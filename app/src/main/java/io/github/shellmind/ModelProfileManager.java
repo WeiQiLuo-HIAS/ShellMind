@@ -51,6 +51,10 @@ public class ModelProfileManager {
 
     public static final String PROTO_GEMINI = "gemini_native";
     public static final String PROTO_OPENAI = "openai_compatible";
+    public static final String DEFAULT_GEMINI_MODEL = "gemini-2.5-flash";
+    public static final String[] DEFAULT_GEMINI_FAILOVERS = {
+            "gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.5-flash-lite"
+    };
 
     private static final String TINY_PNG_1X1_B64 =
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
@@ -59,7 +63,7 @@ public class ModelProfileManager {
      * 纯数据驱动预设模板（仅作 UI 快捷填表，运行时零厂商分支硬编码）
      */
     public static final String[][] PROVIDER_TEMPLATES = {
-            {"gemini", "Google Gemini", "https://generativelanguage.googleapis.com/v1beta", PROTO_GEMINI, "gemini-3.8-flash", "原生支持图文与语音一步直听"},
+            {"gemini", "Google Gemini", "https://generativelanguage.googleapis.com/v1beta", PROTO_GEMINI, "gemini-2.5-flash", "原生支持图文与语音一步直听"},
             {"doubao", "火山方舟·豆包", "https://ark.cn-beijing.volces.com/api/v3", PROTO_OPENAI, "doubao-seed-1-6-250615", "模型名可填模型ID或推理接入点 ep-xxxx"},
             {"deepseek", "DeepSeek", "https://api.deepseek.com/v1", PROTO_OPENAI, "deepseek-chat", "高性价比纯文本推理与工具规划"},
             {"siliconflow", "硅基流动", "https://api.siliconflow.cn/v1", PROTO_OPENAI, "Qwen/Qwen2.5-VL-72B-Instruct", "兼容视觉 VL 与音频转写接口"},
@@ -71,6 +75,11 @@ public class ModelProfileManager {
     private static volatile JSONObject cachedProfile;
     private static final Map<String, String> HOST_ROUTE_CACHE = new ConcurrentHashMap<>();
 
+    static synchronized void resetCacheForTest() {
+        cachedProfile = null;
+        HOST_ROUTE_CACHE.clear();
+    }
+
     public static String inferProtocol(String baseUrl, String policyHint) {
         if ("GEMINI".equalsIgnoreCase(policyHint)) return PROTO_GEMINI;
         if ("OPENAI".equalsIgnoreCase(policyHint)) return PROTO_OPENAI;
@@ -80,9 +89,97 @@ public class ModelProfileManager {
         return PROTO_OPENAI;
     }
 
+    public static boolean isFictionalGeminiModel(String model) {
+        if (model == null) return false;
+        String m = model.trim().toLowerCase(Locale.ROOT);
+        return "gemini-4-hydrogen".equals(m)
+                || "gemini-3.8-flash".equals(m)
+                || "gemini-3.5-flash-lite".equals(m);
+    }
+
+    public static String normalizeRealModelOrDefault(String model) {
+        if (model == null) return DEFAULT_GEMINI_MODEL;
+        String trimmed = model.trim();
+        if (trimmed.isEmpty() || isFictionalGeminiModel(trimmed)) {
+            return DEFAULT_GEMINI_MODEL;
+        }
+        return trimmed;
+    }
+
+    private static boolean migrateFictionalModelsIfNeeded(Context ctx, JSONObject root) {
+        if (root == null) return false;
+        boolean dirty = false;
+        try {
+            if (ctx != null) {
+                SharedPreferences sp = ConfigManager.prefs(ctx);
+                String storedPref = sp.getString("preferred_model", "").trim();
+                if (isFictionalGeminiModel(storedPref)) {
+                    sp.edit().putString("preferred_model", DEFAULT_GEMINI_MODEL).apply();
+                }
+            }
+            JSONObject primary = root.optJSONObject("primary");
+            if (primary != null) {
+                String pModel = primary.optString("model", "").trim();
+                if (isFictionalGeminiModel(pModel) || pModel.isEmpty()) {
+                    primary.put("model", DEFAULT_GEMINI_MODEL);
+                    dirty = true;
+                }
+                JSONArray failovers = primary.optJSONArray("failoverModels");
+                boolean hasFictionalFailover = false;
+                if (failovers != null) {
+                    for (int i = 0; i < failovers.length(); i++) {
+                        if (isFictionalGeminiModel(failovers.optString(i, ""))) {
+                            hasFictionalFailover = true;
+                            break;
+                        }
+                    }
+                }
+                if (hasFictionalFailover) {
+                    JSONArray next = new JSONArray();
+                    for (String fm : DEFAULT_GEMINI_FAILOVERS) {
+                        next.put(fm);
+                    }
+                    primary.put("failoverModels", next);
+                    dirty = true;
+                }
+            }
+            JSONArray saved = root.optJSONArray("savedModels");
+            if (saved != null) {
+                boolean hasFictionalSaved = false;
+                for (int i = 0; i < saved.length(); i++) {
+                    if (isFictionalGeminiModel(saved.optString(i, ""))) {
+                        hasFictionalSaved = true;
+                        break;
+                    }
+                }
+                if (hasFictionalSaved) {
+                    JSONArray migrated = new JSONArray();
+                    for (int i = 0; i < saved.length(); i++) {
+                        String item = saved.optString(i, "").trim();
+                        if (item.isEmpty()) continue;
+                        if (isFictionalGeminiModel(item)) {
+                            addIfMissing(migrated, DEFAULT_GEMINI_MODEL);
+                        } else {
+                            addIfMissing(migrated, item);
+                        }
+                    }
+                    for (String fm : DEFAULT_GEMINI_FAILOVERS) {
+                        addIfMissing(migrated, fm);
+                    }
+                    root.put("savedModels", migrated);
+                    dirty = true;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return dirty;
+    }
+
     public static synchronized JSONObject ensureLoaded(Context ctx) {
         File f = new File(ctx.getFilesDir(), PROFILE_FILENAME);
         if (cachedProfile != null && f.exists() && SCHEMA.equals(cachedProfile.optString("schema"))) {
+            if (migrateFictionalModelsIfNeeded(ctx, cachedProfile)) {
+                persistQuietly(ctx, cachedProfile);
+            }
             return cachedProfile;
         }
         if (f.exists() && f.length() > 10) {
@@ -92,6 +189,9 @@ public class ModelProfileManager {
                 if (n > 0) {
                     JSONObject parsed = new JSONObject(new String(buf, 0, n, StandardCharsets.UTF_8));
                     if (SCHEMA.equals(parsed.optString("schema")) && parsed.has("primary")) {
+                        if (migrateFictionalModelsIfNeeded(ctx, parsed)) {
+                            persistQuietly(ctx, parsed);
+                        }
                         cachedProfile = parsed;
                         return cachedProfile;
                     }
@@ -104,8 +204,11 @@ public class ModelProfileManager {
     private static synchronized JSONObject createFromCurrentPrefs(Context ctx) {
         SharedPreferences sp = ConfigManager.prefs(ctx);
         String baseUrl = sp.getString("base_url", "https://generativelanguage.googleapis.com/v1beta").trim();
-        String model = sp.getString("preferred_model", "gemini-4-hydrogen").trim();
-        if (model.isEmpty()) model = "gemini-4-hydrogen";
+        String rawModel = sp.getString("preferred_model", DEFAULT_GEMINI_MODEL).trim();
+        String model = normalizeRealModelOrDefault(rawModel);
+        if (!model.equals(rawModel)) {
+            sp.edit().putString("preferred_model", model).apply();
+        }
         String proto = inferProtocol(baseUrl, ConfigManager.getApiProtocol(ctx));
 
         JSONObject root = new JSONObject();
@@ -114,8 +217,9 @@ public class ModelProfileManager {
 
             JSONArray failovers = new JSONArray();
             if (PROTO_GEMINI.equals(proto)) {
-                failovers.put("gemini-3.8-flash");
-                failovers.put("gemini-3.5-flash-lite");
+                for (String fm : DEFAULT_GEMINI_FAILOVERS) {
+                    failovers.put(fm);
+                }
             }
 
             JSONObject primary = new JSONObject()
@@ -145,9 +249,9 @@ public class ModelProfileManager {
             JSONArray saved = new JSONArray();
             saved.put(model);
             if (PROTO_GEMINI.equals(proto)) {
-                addIfMissing(saved, "gemini-4-hydrogen");
-                addIfMissing(saved, "gemini-3.8-flash");
-                addIfMissing(saved, "gemini-3.5-flash-lite");
+                for (String fm : DEFAULT_GEMINI_FAILOVERS) {
+                    addIfMissing(saved, fm);
+                }
             }
 
             root.put("primary", primary);
@@ -173,7 +277,11 @@ public class ModelProfileManager {
         JSONObject root = ensureLoaded(ctx);
         SharedPreferences sp = ConfigManager.prefs(ctx);
         String baseUrl = sp.getString("base_url", "https://generativelanguage.googleapis.com/v1beta").trim();
-        String model = sp.getString("preferred_model", "gemini-4-hydrogen").trim();
+        String rawModel = sp.getString("preferred_model", DEFAULT_GEMINI_MODEL).trim();
+        String model = normalizeRealModelOrDefault(rawModel);
+        if (!model.equals(rawModel)) {
+            sp.edit().putString("preferred_model", model).apply();
+        }
         String proto = inferProtocol(baseUrl, ConfigManager.getApiProtocol(ctx));
         try {
             JSONObject primary = root.optJSONObject("primary");
@@ -188,7 +296,9 @@ public class ModelProfileManager {
                 primary.put("imageCapability", "unknown");
                 primary.put("audioCapability", "unknown");
                 if (PROTO_GEMINI.equals(proto) && primary.optJSONArray("failoverModels").length() == 0) {
-                    primary.put("failoverModels", new JSONArray().put("gemini-3.8-flash").put("gemini-3.5-flash-lite"));
+                    JSONArray fms = new JSONArray();
+                    for (String fm : DEFAULT_GEMINI_FAILOVERS) fms.put(fm);
+                    primary.put("failoverModels", fms);
                 } else if (!PROTO_GEMINI.equals(proto)) {
                     primary.put("failoverModels", new JSONArray());
                 }
@@ -273,8 +383,9 @@ public class ModelProfileManager {
             if (!isHelper) {
                 JSONArray failovers = new JSONArray();
                 if (PROTO_GEMINI.equals(cleanProto)) {
-                    failovers.put("gemini-3.8-flash");
-                    failovers.put("gemini-3.5-flash-lite");
+                    for (String fm : DEFAULT_GEMINI_FAILOVERS) {
+                        failovers.put(fm);
+                    }
                 }
                 obj.put("failoverModels", failovers);
                 if (!cleanModel.isEmpty()) {
@@ -346,15 +457,15 @@ public class ModelProfileManager {
         JSONObject primary = getSlot(ctx, "primary");
         Set<String> out = new LinkedHashSet<>();
         if (preferredModel != null && !preferredModel.trim().isEmpty()) {
-            out.add(preferredModel.trim());
+            out.add(normalizeRealModelOrDefault(preferredModel));
         } else if (!primary.optString("model").isEmpty()) {
-            out.add(primary.optString("model"));
+            out.add(normalizeRealModelOrDefault(primary.optString("model")));
         }
         JSONArray arr = primary.optJSONArray("failoverModels");
         if (arr != null) {
             for (int i = 0; i < arr.length(); i++) {
                 String m = arr.optString(i, "").trim();
-                if (!m.isEmpty()) out.add(m);
+                if (!m.isEmpty()) out.add(normalizeRealModelOrDefault(m));
             }
         }
         return new ArrayList<>(out);

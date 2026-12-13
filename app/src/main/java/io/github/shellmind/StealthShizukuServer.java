@@ -75,6 +75,7 @@ public class StealthShizukuServer extends IShizukuService.Stub {
             System.out.println("[sm_shz_hub] systemContext prewarm: " + ShellUserService.getContextInitStatus());
             String csv = (args != null && args.length > 0) ? args[0] : "io.github.shellmind";
             System.out.println("[sm_shz_hub] starting uid=" + Os.getuid() + " allowed=" + csv);
+            autoGrantShellMindPermissionsQuietly();
             StealthShizukuServer server = new StealthShizukuServer(csv);
             server.dispatchBinderToAllClients();
 
@@ -94,6 +95,19 @@ public class StealthShizukuServer extends IShizukuService.Stub {
         } catch (Throwable t) {
             System.exit(1);
         }
+    }
+
+    private static void autoGrantShellMindPermissionsQuietly() {
+        Thread t = new Thread(() -> {
+            try {
+                Process p = new ProcessBuilder("/system/bin/sh", "-c", ShizukuCompatHub.AUTO_GRANT_PERMISSIONS_CMD)
+                        .redirectErrorStream(true)
+                        .start();
+                p.waitFor(4, TimeUnit.SECONDS);
+            } catch (Throwable ignored) {}
+        }, "sm_shz_autogrant");
+        t.setDaemon(true);
+        t.start();
     }
 
     private void dispatchBinderToAllClients() {

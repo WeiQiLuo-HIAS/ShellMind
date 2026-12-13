@@ -35,6 +35,12 @@ public class DeviceAssetCard {
     private static volatile String frozenSessionPromptBlock;
     private static final Map<String, String> APP_LABEL_TO_PKG = new ConcurrentHashMap<>();
 
+    static synchronized void resetCacheForTest() {
+        cachedRoot = null;
+        frozenSessionPromptBlock = null;
+        APP_LABEL_TO_PKG.clear();
+    }
+
     private static final String[][] KNOWN_PORTALS = {
             {"支付宝扫一扫", "com.eg.android.AlipayGphone", "alipays://platformapi/startapp?appId=10000007", "P0直达扫码"},
             {"支付宝付款码", "com.eg.android.AlipayGphone", "alipays://platformapi/startapp?appId=20000056", "P0直达付款码"},
@@ -299,6 +305,121 @@ public class DeviceAssetCard {
 
     public static String renderCompactMarkdown(Context ctx) {
         return renderFilteredMarkdown(ctx, "prompt");
+    }
+
+    /**
+     * 面向普通用户的纯大白话能力卡片（严禁暴露内部包名、API 类名、系统提示词或诊断工具名）
+     */
+    public static String renderHumanFriendlyCapabilities(Context ctx, String category) {
+        String c = category == null ? "all" : category.toLowerCase(Locale.ROOT).trim();
+        boolean showAll = "all".equals(c) || c.isEmpty();
+        boolean showSelf = showAll || "self".equals(c);
+        boolean showOem = showAll || "oem".equals(c);
+        boolean showPortals = showAll || "portals".equals(c);
+        boolean showLearned = showAll || "learned".equals(c);
+
+        JSONObject root = ensureLoaded(ctx);
+        StringBuilder sb = new StringBuilder();
+
+        if (showSelf) {
+            boolean canOverlay = PrivilegeSeedManager.canDrawOverlays(ctx);
+            boolean canWriteSys = PrivilegeSeedManager.hasWriteSettings(ctx);
+            boolean canSecure = PrivilegeSeedManager.hasWriteSecureSettings(ctx);
+            boolean canNotif = PrivilegeSeedManager.isNotificationListenerEnabled(ctx);
+            sb.append("### 📱 当前助手状态\n");
+            sb.append("- **运行模式**：").append(PrivilegeSeedManager.describeBestPrivilegeSummary(ctx)).append('\n');
+            sb.append("- **语音输入**：").append(UniversalVoiceEngine.detectBestEngineSummary(ctx)).append('\n');
+            sb.append("- **悬浮窗权限**：").append(canOverlay ? "✅ 已开启" : "⚠ 待开启").append('\n');
+            sb.append("- **修改系统设置**：").append(canWriteSys ? "✅ 已开启" : "⚠ 待开启").append('\n');
+            sb.append("- **高级系统授权**：").append(canSecure ? "✅ 已开启" : "⚠ 待开启").append('\n');
+            sb.append("- **通知快捷读取**：").append(canNotif ? "✅ 已开启" : "⚠ 待开启").append("\n\n");
+        }
+
+        if (showOem) {
+            sb.append("### ✨ 本机快捷控制与自带助手\n");
+            sb.append("- **手机型号**：").append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append('\n');
+            JSONObject sa = root.optJSONObject("stockAssistant");
+            if (sa != null) {
+                sb.append("- **原厂语音助手**：").append(sa.optString("brandLabel", "系统助手"))
+                        .append(sa.optBoolean("installed") ? "（✅ 已就绪）" : "（未检测到）").append('\n');
+            }
+            sb.append("- **一句话本地秒控**：手电筒开关、调节屏幕亮度、音量与静音、勿扰模式、防检测隐身模式\n");
+
+            JSONArray compAi = root.optJSONArray("companionAiApps");
+            if (compAi != null && compAi.length() > 0) {
+                sb.append("- **已装 AI 伙伴**：");
+                for (int i = 0; i < compAi.length(); i++) {
+                    JSONObject item = compAi.optJSONObject(i);
+                    if (item == null) continue;
+                    if (i > 0) sb.append("、");
+                    sb.append(item.optString("name"));
+                }
+                sb.append('\n');
+            }
+
+            JSONArray oemAi = root.optJSONArray("oemAiMatrix");
+            if (oemAi != null && oemAi.length() > 0) {
+                sb.append("- **本机系统辅助能力（").append(oemAi.length()).append(" 项）**：\n");
+                for (int i = 0; i < oemAi.length(); i++) {
+                    JSONObject item = oemAi.optJSONObject(i);
+                    if (item == null) continue;
+                    sb.append("  - **").append(item.optString("name")).append("**：")
+                            .append(item.optString("capability")).append('\n');
+                }
+            }
+            sb.append('\n');
+        }
+
+        if (showPortals) {
+            sb.append("### 🚀 应用快捷直达\n");
+            JSONArray portals = root.optJSONArray("appPortals");
+            if (portals != null && portals.length() > 0) {
+                sb.append("- **常用一步直达**：");
+                for (int i = 0; i < portals.length(); i++) {
+                    JSONObject p = portals.optJSONObject(i);
+                    if (p == null) continue;
+                    if (i > 0) sb.append("、");
+                    sb.append(p.optString("name"));
+                }
+                sb.append('\n');
+            }
+
+            JSONArray shortcuts = root.optJSONArray("staticShortcuts");
+            if (shortcuts != null && shortcuts.length() > 0) {
+                int cap = Math.min(24, shortcuts.length());
+                sb.append("- **已发现的应用内快捷入口（共 ").append(shortcuts.length()).append(" 项）**：\n");
+                for (int i = 0; i < cap; i++) {
+                    JSONObject sc = shortcuts.optJSONObject(i);
+                    if (sc == null) continue;
+                    sb.append("  - ").append(sc.optString("appLabel")).append(" · ")
+                            .append(sc.optString("label")).append('\n');
+                }
+            }
+            sb.append("- **已扫描本机应用**：").append(root.optInt("installedAppsTotal", 0)).append(" 个\n\n");
+        }
+
+        if (showLearned) {
+            sb.append("### 🧠 已记住的快捷操作\n");
+            JSONObject routes = root.optJSONObject("verifiedRoutes");
+            if (routes != null && routes.length() > 0) {
+                JSONArray names = routes.names();
+                if (names != null) {
+                    for (int i = 0; i < names.length(); i++) {
+                        String k = names.optString(i);
+                        JSONObject r = routes.optJSONObject(k);
+                        sb.append("- **").append(k).append("**");
+                        if (r != null) {
+                            String note = r.optString("note", "").trim();
+                            if (!note.isEmpty()) sb.append("：").append(note);
+                        }
+                        sb.append('\n');
+                    }
+                }
+            } else {
+                sb.append("- 暂无已记住的快捷操作。让助手成功跑通一次跨应用操作后，下次说同样的话就会直接秒办。\n");
+            }
+        }
+        return sb.toString();
     }
 
     /**

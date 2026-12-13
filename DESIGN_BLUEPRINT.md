@@ -1,6 +1,6 @@
-# ShellMind（随身外骨骼）架构设计蓝图 (`v3.2.0`)
+# ShellMind（随身外骨骼）架构设计蓝图 (`v3.3.0`)
 
-> 本文件描述 **ShellMind（随身外骨骼）`v3.2.0`** 的真实工程架构、纯本机 SPAKE2 无线调试配对、零硬编码设备原生应用解析与 0 节点视觉兜底、零固定端口假设的动态端口协商、通用标准 Streamable-HTTP MCP (`/mcp`) 与自描述伴侣网关、安全红线及电脑端 **[DSH 外骨骼工作台（dsh-exoskeleton）](https://github.com/WeiQiLuo-HIAS/dsh-exoskeleton)** 联合契约（Joint Contract v2）。
+> 本文件描述 **ShellMind（随身外骨骼）`v3.3.0`** 的真实工程架构：2×3 满屏 6 标签驾驶舱、写后真值核验与诚实拒绝、Android 14/15 6/6 `appops` 授权与纯本机 SPAKE2 无线调试配对、零硬编码设备原生应用解析与 0 节点视觉兜底、零固定端口假设的动态端口协商与手机热点 SoftAP 发现、通用标准 Streamable-HTTP MCP (`/mcp`) 与自描述伴侣网关、以及电脑端 **[DSH 外骨骼工作台（dsh-exoskeleton）](https://github.com/WeiQiLuo-HIAS/dsh-exoskeleton)** 双层大脑隔离（`📱 随身主脑` + `🏃 外勤轻骑`）与 5 通道一键补救架构（Joint Contract v2）。
 
 ---
 
@@ -15,17 +15,22 @@
 
 ---
 
-## 2. 移动端原生多会话调度底座 (`HarnessSessionStore` & 多模态输入)
+## 2. 2×3 满屏 6 标签驾驶舱 & 原生多会话调度底座 (`HarnessSessionStore`)
 
+- **2×3 满屏 6 标签驾驶舱 (`MainActivity`)**：
+  - 顶部导航采用 2 行 × 3 列无溢出网格布局：**`💬 AI 对话`**、**`🖥 电脑联动`**、**`🎛 快捷操作`**、**`🗂 能力清单`**、**`📒 备忘习惯`**、**`🩺 体检授权`**，窄屏手机无需横向滚动即可一屏直达全部核心能力。
+  - 底栏左下角内置 **`↩` 撤回按钮**，支持随时回滚最近一次本机状态快照（手电筒、亮度、静音、勿扰、隐身模式）。
 - **持久化目录结构**：
   - `files/harness_sessions/index.json`：维护全量会话元数据（`id`、`title`、状态 `idle/running/paused_checkpoint`、断点上下文 `checkpoint`、消息计数、时间戳）与 `activeSessionId`。
   - `files/harness_sessions/<sessionId>/timeline.jsonl`：单调追加渲染事件流（`user` / `thought` / `tool` / `checkpoint` / `assistant` / `system`），超大 base64 多模态附件落盘前外部归档，避免撑爆索引。
   - `files/harness_sessions/<sessionId>/llm_history.json`：标准多轮模型上下文。
-- **上下文压缩 (`/compact`) 与 Markdown 导出 (`/export`)**：
+- **上下文压缩 (`/compact`)、Markdown 导出 (`/export`) 与全角斜杠归一化**：
+  - 支持半角 `/` 与中文输入法全角 **`／`**（如 `／compact`、`／export`）无缝触发斜杠指令。
   - `compactLlmHistory(rootDir, sessionId, keepRecentTurns)` 严格在「干净的用户纯文本轮次（`isCleanTextUserTurn`）」处切分保留边界，**绝不切片到孤立的 `functionResponse` 或 `model` 轮次上**；被裁剪的历史自动生成 `[前序会话归档摘要]` 对话头并写入时间轴系统事件。
-  - `exportSessionMarkdown(rootDir, sessionId)` 将会话元信息与 `timeline.jsonl` 导出为可分享的结构化 Markdown 文档。
-- **主界面 `🎙` 语音、`🗣 连续语音对话` 与 `🖼` 附图直通**：
-  - `MainActivity` 底栏内置 `🎙` 语音直听按钮与 `🖼` 附图选择器（支持相册选图与直传桌面外骨骼沙盘）；`OverlayHudManager` 与快捷开关支持 **`🗣 连续语音对话`** 开关，TTS 播报结束后自动续录下一句。
+  - `exportSessionMarkdown(rootDir, sessionId)` 将会话元信息与 `timeline.jsonl` 写入手机系统 **Downloads（下载）** 目录并自动拉起系统分享面板（Share Sheet）。
+- **主界面 `🎙` 语音、`🗣 连续语音对话`、`🖼` 附图直通与 0-API 本机能力自检**：
+  - `MainActivity` 底栏内置 `↩` 撤回、`🖼` 附图选择器与 `🎙` 语音直听按钮；`OverlayHudManager` 与快捷操作支持 **`🗣 连续语音对话`** 开关，TTS 播报结束后自动续录下一句。
+  - 首页欢迎卡内置 0-API **「🤖 看看我这台手机自带哪些可调用能力」** 自检动作，无需模型密钥即可输出实时硬件开关、权限状态与已识别应用能力摘要。
   - 当手机未配置本地 API Key 且路由处于 `prefer_exo` 时，`UniversalVoiceEngine` 录制 WAV 音频并通过 `ExoRemoteClient` 0-API 直传 **DSH 外骨骼工作台（`dsh-exoskeleton`）** 转写处理。
   - `MainActivity` 与悬浮窗 `OverlayHudManager` 读写同一 `activeSessionId`，遇到登录/付款检查点挂起为 **`▶ 我处理完了，继续执行`** 卡片。
 
@@ -54,31 +59,32 @@
 - **纯 Java SPAKE2 本机无线调试配对 (`WirelessAdbPairer`)**：
   - 严格实现 Twisted Edwards Ed25519 SPAKE2、`adb pair client\0` / `adb pair server\0` 角色协商、TLS 1.3 Keying Material Exporter（`label="adb-label\0"`）、HKDF-SHA256 AES-128-GCM 與 `PeerInfo` RSA 公钥帧格式；结合 `_adb-tls-pairing._tcp.` mDNS 与通知栏 `RemoteInput`，在 Android 11+ 免电脑输入 6 位配对码即可完成本机首次授信。
 - **永久权限过户 (`PrivilegeSeedManager`) & 无线自唤醒 (`SelfAdbReviver`)**：
-  - 通过一次性授权获得 `WRITE_SECURE_SETTINGS`、`DUMP`、`PACKAGE_USAGE_STATS`、`SYSTEM_ALERT_WINDOW` 与通知监听权限；`SelfAdbReviver` 支持 RSA-2048 + TLS 1.3 `_adb-tls-connect._tcp` 按需本地自唤醒 `uid=2000` 权限共享服务 (`ShizukuCompatHub`)。
+  - 兼容 Android 14/15：通过 `pm grant` 授予 `WRITE_SECURE_SETTINGS`、`DUMP`，通过 `appops set` 授予 `WRITE_SETTINGS`、`GET_USAGE_STATS`、`SYSTEM_ALERT_WINDOW`，并通过 `cmd notification allow_listener` 授予通知监听（**6/6 全通过**）；`SelfAdbReviver` 支持 RSA-2048 + TLS 1.3 `_adb-tls-connect._tcp` 按需本地自唤醒 `uid=2000` 权限共享服务 (`ShizukuCompatHub`)。
+- **写后真值核验（Post-Write Truth Verification）与诚实拒绝**：
+  - `FastNluEngine` / `PrivilegeExecutor` 在执行防检测隐身模式、屏幕亮度调节、勿扰模式（DND）与静音切换时，先校验对应前置权限（未授权时直接诚实拒绝并引导前往 **`🩺 体检授权`**，绝不静默假装成功）；写入系统设置后立即回读 `Settings.System` / `Settings.Global` / `AudioManager` / `NotificationManager` 实际状态做写后真值核验，同时保留操作前快照供左下角 **`↩`** 一键撤回。
 - **防检测隐身模式 (`CleanShieldTileService` & 控制台一键恢复)**：
-  - 一键关闭无障碍、无线调试、开发者选项可见性及伴侣端口；需要恢复时通过「🔓 退出隐身恢复调试」或语音口令秒级恢复。
-- **快慢双轨、零假定体检与双账本记忆**：
-  - `FastNluEngine`（`<1ms` 本地直控）+ `AiRouterClient`（多模型协议路由 + 90 秒软熔断 + 视觉回退）+ `DualMemoryVault`（瞬态备忘自动过期 vs `USER.md` 长期偏好）+ `ShellMindDoctor`（6 缝端到端体检与未配对动态提示）。
+  - 一键关闭无障碍、无线调试、开发者选项可见性及伴侣端口并做写后核验；需要恢复时通过「🔓 退出隐身恢复调试」、语音口令或左下角 `↩` 秒级恢复。
+- **快慢双轨、三档真状态体检与双账本记忆**：
+  - `FastNluEngine`（`<1ms` 本地直控）+ `AiRouterClient`（多模型协议路由 + 90 秒软熔断 + 视觉回退，默认真实轻量模型如 `gemini-2.5-flash` / `deepseek-chat`）+ `DualMemoryVault`（支持增改删查的瞬态备忘 vs 纯净个人偏好）+ `ShellMindDoctor`（实时汇总为 **`基础模式`** / **`副屏待激活`** / **`完整就绪✓`** 三档真状态徽章）。
 
 ---
 
-## 5. 通用自描述伴侣网关、`/mcp` 与 DSH 外骨骼工作台协同架构 (`v3.2.0`)
+## 5. 通用自描述伴侣网关、`/mcp` 与 DSH 外骨骼双层大脑协同架构 (`v3.3.0`)
 
 ```text
-手机端 ShellMind（随身外骨骼 v3.2.0）                  电脑端 AI / DSH 外骨骼工作台 (dsh-exoskeleton)
+手机端 ShellMind（随身外骨骼 v3.3.0）                  电脑端 AI / DSH 外骨骼工作台 (dsh-exoskeleton)
 +-----------------------------------+                       +--------------------------------------+
-| MainActivity (🎙/🖼) / OverlayHud |                       | 1) 任意兼容 Streamable-HTTP MCP 客户端 |
+| MainActivity (2×3 6Tab / ↩/🖼/🎙) |                       | 1) 任意兼容 Streamable-HTTP MCP 客户端 |
 |   ├── 📋 复制 AI 接入引导卡       |                       |    └── GET /companion/skill.md       |
-|   ├── ExoRemoteClient             | === LAN / ADB Rev ==> |    └── GET /companion/manifest       |
-|   │   (非VPN物理网卡绑定 / CIDR)  |   (+ /mobile/artifact |    └── POST /mcp (JSON-RPC 2.0)      |
-|   │   (_dsh-exoskeleton._tcp.     |    + WAV语音 + 2x2帧  +--------------------------------------+
-|   │    mDNS + UDP + hubUrls)      |    + urgent:true)     | 2) DSH 外骨骼工作台 (<动态端口>)        |
-|   ├── ExoBridgeReceiver (DUMP)    |                       |   ├── /api/workbench-v2              |
-|   └── MobileCompanionServer       | <== 6位短码主动反连 ==|   ├── /remote/mobile/poll | result   |
-|       (动态空闲端口 <port 0>      |   (/companion/pair       ├── /remote/mobile/artifact        |
-|        + DSH_EXOSKELETON_DISCOVER |    hubUrls + hubToken    └── /dialogue (角色直聊路由)        |
-|        + _shellmind._tcp. mDNS)   |    + /mcp + /skill.md)
-+-----------------------------------+
+|   ├── ExoRemoteClient             | === LAN / SoftAP ===> |    └── GET /companion/manifest       |
+|   │   (非VPN物理网卡 / SoftAP热点 |   (+ /mobile/artifact |    └── POST /mcp (JSON-RPC 2.0)      |
+|   │    + 实时3态自检 + 5通道补救) |    + WAV语音 + 2x2帧  +--------------------------------------+
+|   ├── ExoBridgeReceiver (DUMP)    |    + urgent:true)     | 2) DSH 外骨骼工作台 (<动态端口>)        |
+|   └── MobileCompanionServer       | <== 6位短码主动反连 ==|   ├── 📱 随身主脑 (固定复用隔离会话)    |
+|       (动态空闲端口 <port 0>      |   (/companion/pair       ├── 🏃 外勤轻骑 (轻量模型后台查 App)   |
+|        + DSH_EXOSKELETON_DISCOVER |    hubUrls + hubToken    ├── /remote/mobile/poll | result | artifact
+|        + _shellmind._tcp. mDNS)   |    + /mcp + /skill.md)   └── /dialogue (角色直聊路由)        |
++-----------------------------------+                       +--------------------------------------+
 ```
 
 1. **通用标准 Streamable-HTTP MCP (`/mcp`) (`MobileCompanionServer`)**：
@@ -86,8 +92,15 @@
    - 三通道鉴权：`Authorization: Bearer <token>`、`X-Companion-Token: <token>` 与 `?token=<token>`。
 2. **动态自描述端点 (`/companion/ping`, `/companion/manifest`, `/companion/skill.md`) & `📋 复制 AI 接入引导卡`**：
    - `GET /companion/ping` 返回实时 `port`、`mcpPath`、`skillPath`、`companionUrls`、`manifestSummary`、`savedRecipeCount` 与 `capabilities`；`GET /companion/manifest` 与 `GET /companion/skill.md` 实时输出当前动态端点、配方数量、安全红线与上下文卫生指南。
-3. **零固定端口假设、mDNS/UDP 发现与 `hubUrl` / `hubUrls` / `hubToken` 配对**：
-   - `ConfigManager.getHubUrl` 默认返回空字符串，不预设任何假固定地址；`MobileCompanionServer` 在端口占用时自动回退系统分配空闲端口 (`port 0`)，并在 UDP 广播（`DSH_EXOSKELETON_DISCOVER` / `DSH_EXOSKELETON_FIND_HUB` / `SHELLMIND_DISCOVER`）与 `_shellmind._tcp.` mDNS 广播真实端口。
-   - `POST /companion/pair` 支持接收 `hubUrl`、`hubUrls`、`hubToken` 与动态 `lanPort`，通过 `savePairingWithCandidates` 合并持久化；`ExoRemoteClient` 支持 `_dsh-exoskeleton._tcp.` NSD/mDNS、UDP 桌面发现（物理局域网网卡绑定 + `parseHubDiscoveryReply`）及空配置自适应探测。
-4. **VPN 共存物理网卡绑定、沙盘图文/WAV 语音直传、急单与四级算力路由**：
-   - 保留非 VPN 物理局域网绑定（`ipv4InCidr` + `ConnectivityManager`）、Worker 连续异常自动重发现、`/remote/mobile/artifact` 原型沙盘直传（支持附图、2×2 视频故事板及 WAV 语音）、`urgent: true` 急单、`DUMP` 权限隔离静默唤醒器（`ExoBridgeReceiver`）、四级算力路由（`auto` / `l1_web` / `errand_no_qa` / `l3_main`）、气泡内 **`🧠 升维交主脑`** 与 `/dialogue` 角色直聊。
+3. **实时三态连接自检、手机热点 SoftAP 网卡发现与 `hubUrl` / `hubUrls` 配对**：
+   - `MainActivity` 第 2 标签「🖥 电脑联动」实时执行三态连通性自检（区分 **`未配对`**、**`已配对但电脑离线`** 与 **`在线已连通`**），避免配置残留导致假在线误导。
+   - `ConfigManager.getHubUrl` 默认返回空字符串，不预设任何假固定地址；`MobileCompanionServer` 自动分配空闲动态端口 (`port 0`) 并枚举物理 LAN 与 **手机热点 SoftAP 接口**（`wlan*` / `ap*` / `swlan*` 热点子网）生成候选地址，通过 UDP 发现广播（`DSH_EXOSKELETON_DISCOVER` / `DSH_EXOSKELETON_FIND_HUB` / `SHELLMIND_DISCOVER`）与 `_shellmind._tcp.` mDNS 广播真实端口；`ExoRemoteClient` 同步对 SoftAP 热点网段发起主动探测，实现手机开热点场景零配置直连电脑。
+4. **双层大脑隔离（`📱 随身主脑` + `🏃 外勤轻骑`）与 5 通道一键补救卡**：
+   - 手机聊天气泡发起 **`🧠 升维交主脑`** 或借用电脑大脑时，在电脑端固定复用独立的 **`📱 随身主脑`** 会话（与开发工单彻底隔离），后台翻 App 查信息任务下发给独立上下文的 Hydrogen/Flash **`🏃 外勤轻骑`** 轻量专员（如 `gemini-2.5-flash` / `deepseek-chat`）干净执行，只回传精炼结果。
+   - 当外勤流程中断、超时或触发风控/登录检查点时，手机端渲染 **5 通道一键补救卡**：
+     1. **`📱 改由手机本机后台查`**
+     2. **`✅ 允许电脑本次执行`**
+     3. **`👋 切前台我来登录/验证`**
+     4. **`🔄 换备用轻量模型重跑`**
+     5. **`💬 跳过翻 App 直接推荐`**
+   - 保留非 VPN 物理局域网绑定（`ipv4InCidr` + `ConnectivityManager`）、`/remote/mobile/artifact` 原型沙盘直传（支持附图、2×2 视频故事板及 WAV 语音）、`urgent: true` 急单、`DUMP` 权限隔离静默唤醒器（`ExoBridgeReceiver`）及 `/dialogue` 角色直聊。

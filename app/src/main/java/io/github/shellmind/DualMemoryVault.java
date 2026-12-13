@@ -16,7 +16,7 @@ import java.util.ArrayDeque;
 import java.util.Date;
 import java.util.Deque;
 import java.util.Locale;
-import java.util.UUID;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * ShellMind（随身外骨骼）双账本记忆体系 (Dual-Ledger Memory Vault)：
@@ -33,12 +33,38 @@ public class DualMemoryVault {
     private static final String USER_MD_FILE = "USER.md";
     private static final String JOURNAL_FILE = "journal.jsonl";
     private static final String FTS_DB_NAME = "shellmind_memory_fts.db";
+    static final String DEFAULT_USER_MD = "# 个人偏好与习惯\n"
+            + "- 回答尽量简明扼要，先给结论再列要点\n"
+            + "- 查出行路线优先考虑地铁和高铁\n"
+            + "- 推荐餐厅时避开太辣的菜\n";
 
     private static volatile String frozenUserMarkdown;
     private static volatile boolean ftsNativeReady = true;
     private static volatile String ftsTableName = "memory_fts";
     private static volatile String ftsEngineLabel = "FTS4 (unicode61)";
     private static final Deque<String> PENDING_PULSES = new ArrayDeque<>();
+    private static final AtomicLong POCKET_SEQ = new AtomicLong(0L);
+
+    private static long nextPocketId(JSONArray existing) {
+        long maxExisting = 0L;
+        if (existing != null) {
+            for (int i = 0; i < existing.length(); i++) {
+                JSONObject it = existing.optJSONObject(i);
+                if (it != null) {
+                    long curId = it.optLong("id", 0L);
+                    if (curId > maxExisting) maxExisting = curId;
+                }
+            }
+        }
+        long candidate = Math.max(System.currentTimeMillis(), maxExisting + 1L);
+        while (true) {
+            long prev = POCKET_SEQ.get();
+            long next = Math.max(candidate, prev + 1L);
+            if (POCKET_SEQ.compareAndSet(prev, next)) {
+                return next;
+            }
+        }
+    }
 
     // ==================== 1. 一本多相瞬态跑腿账本 (PocketLedger) ====================
 
@@ -106,7 +132,7 @@ public class DualMemoryVault {
 
         JSONObject entry = new JSONObject();
         try {
-            entry.put("id", "pkt_" + UUID.randomUUID().toString().substring(0, 8));
+            entry.put("id", nextPocketId(all));
             entry.put("lens", lens != null && !lens.isEmpty() ? lens : "errand");
             entry.put("topic", topic);
             entry.put("note", note != null ? note : "");
@@ -145,6 +171,60 @@ public class DualMemoryVault {
         return hit;
     }
 
+    public static synchronized boolean updatePocketItem(
+            Context ctx,
+            long id,
+            String newTopic,
+            String newNote
+    ) {
+        if (ctx == null) return false;
+        JSONArray all = loadPocketItems(ctx, false);
+        for (int i = 0; i < all.length(); i++) {
+            JSONObject item = all.optJSONObject(i);
+            if (item == null) continue;
+            long itemId = item.optLong("id", -1L);
+            long createdAt = item.optLong("createdAt", -1L);
+            String idStr = item.optString("id", "");
+            if (itemId == id || createdAt == id || String.valueOf(id).equals(idStr)) {
+                try {
+                    if (newTopic != null) item.put("topic", newTopic.trim());
+                    if (newNote != null) item.put("note", newNote.trim());
+                    savePocketArrayQuietly(ctx, all);
+                    return true;
+                } catch (Exception ignored) {
+                    return false;
+                }
+            }
+        }
+        return false;
+    }
+
+    public static synchronized boolean updatePocketItem(
+            Context ctx,
+            String id,
+            String newTopic,
+            String newNote
+    ) {
+        if (ctx == null || id == null || id.trim().isEmpty()) return false;
+        String cleanId = id.trim();
+        JSONArray all = loadPocketItems(ctx, false);
+        for (int i = 0; i < all.length(); i++) {
+            JSONObject item = all.optJSONObject(i);
+            if (item == null) continue;
+            if (cleanId.equals(item.optString("id", ""))) {
+                try {
+                    if (newTopic != null) item.put("topic", newTopic.trim());
+                    if (newNote != null) item.put("note", newNote.trim());
+                    savePocketArrayQuietly(ctx, all);
+                    return true;
+                } catch (Exception ignored) {
+                    return false;
+                }
+            }
+        }
+        return false;
+    }
+
     private static void savePocketArrayQuietly(Context ctx, JSONArray arr) {
         try (FileOutputStream fos = new FileOutputStream(new File(ctx.getFilesDir(), POCKET_FILE))) {
             fos.write(arr.toString(2).getBytes(StandardCharsets.UTF_8));
@@ -162,19 +242,22 @@ public class DualMemoryVault {
     public static synchronized String readUserMarkdown(Context ctx) {
         File f = new File(ensureMemDir(ctx), USER_MD_FILE);
         if (!f.exists()) {
-            String seed = "# USER.md — 机主偏好与本机长期经验\n"
-                    + "- 进度汇报铁律：所有智能体每完成一步操作必须简明汇报进度与下一步动作，严禁闷头黑盒干活。\n"
-                    + "- 语音识别偏好：优先使用本机输入法或系统语音识别，默认关闭语音外放播报。\n"
-                    + "- 交互偏好：悬浮球绝不抢夺前台游戏/视频焦点，反馈简洁说人话。\n";
-            writeUserMarkdown(ctx, seed);
-            return seed;
+            writeUserMarkdown(ctx, DEFAULT_USER_MD);
+            return DEFAULT_USER_MD;
         }
         try (FileInputStream fis = new FileInputStream(f)) {
             byte[] buf = new byte[(int) Math.min(f.length(), 8192)];
             int n = fis.read(buf);
-            return n > 0 ? new String(buf, 0, n, StandardCharsets.UTF_8) : "";
+            String cur = n > 0 ? new String(buf, 0, n, StandardCharsets.UTF_8) : "";
+            if (cur.trim().isEmpty()
+                    || cur.startsWith("# 用户画像与长期习惯 (USER.md)\n- 进度汇报铁律")
+                    || cur.startsWith("# USER.md — 机主偏好与本机长期经验\n- 进度汇报铁律")) {
+                writeUserMarkdown(ctx, DEFAULT_USER_MD);
+                return DEFAULT_USER_MD;
+            }
+            return cur;
         } catch (Throwable t) {
-            return "";
+            return DEFAULT_USER_MD;
         }
     }
 

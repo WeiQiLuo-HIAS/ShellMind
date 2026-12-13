@@ -10,7 +10,7 @@
 
 ## 一、通用 MCP 接入流程（任意 MCP 兼容 AI 客户端适用）
 
-`ShellMind（随身外骨骼）v3.2.4` 内置了标准 **Streamable-HTTP MCP 服务端 (`/mcp`)** 与自描述动态能力文档，无需额外安装特定插件即可直接接入，且每台手机自动分配空闲端口（零固定端口配置）：
+`ShellMind（随身外骨骼）v3.3.0` 内置了标准 **Streamable-HTTP MCP 服务端 (`/mcp`)** 与自描述动态能力文档，无需额外安装特定插件即可直接接入，且每台手机自动分配空闲端口（零固定端口配置）：
 
 ### 1. 获取手机端引导卡（推荐）
 1. 在手机打开 **ShellMind → 第 2 个标签「🖥 电脑联动」**（若已连上电脑，点开顶部折叠的 **`⚙ 连接设置`**），确认伴侣网关已运行（系统会自动绑定可用空闲端口，界面会实时显示当前实际端口及 `MCP:` / `Skill:` 地址）。
@@ -43,7 +43,7 @@
 ## 二、给执行装机的 AI 助手的标准流程
 
 ### 1. 判断获取 APK 的方式（二选一）
-- **优先方案**：直接引导或下载项目 GitHub Releases 的最新签名正式包 **`ShellMind-v3.2.4.apk`**（<https://github.com/WeiQiLuo-HIAS/ShellMind/releases>）。
+- **优先方案**：直接引导或下载项目 GitHub Releases 的最新签名正式包 **`ShellMind-v3.3.0.apk`**（<https://github.com/WeiQiLuo-HIAS/ShellMind/releases>）。
 - **本地源码编译（仅当本机已有 JDK 17 与 Android SDK）**：
   ```bash
   gradle testDebugUnitTest assembleDebug
@@ -55,39 +55,41 @@
 
 ```bash
 adb devices -l
-adb install -r ShellMind-v3.2.4.apk
+adb install -r ShellMind-v3.3.0.apk
 ```
 *(若首次安装与旧测试包签名不同提示 `INSTALL_FAILED_UPDATE_INCOMPATIBLE`，先征得用户同意再处理，不可擅自删数据。)*
 
-### 3. 授予「拔线后依然长期有效」的系统权限
+### 3. 授予「拔线后依然长期有效」的系统权限（Android 14/15 实测 6/6 全通过）
 
 > 提示：若用户使用的是 **Android 11+** 手机且身边没有电脑，也可直接引导用户在手机 **ShellMind** 点击 **`📱 纯手机 6 位码配对无线调试`**，通过系统通知栏完成纯本机 SPAKE2 6 位码配对。
 
 ```bash
 adb shell pm grant io.github.shellmind android.permission.WRITE_SECURE_SETTINGS
 adb shell pm grant io.github.shellmind android.permission.DUMP
-adb shell pm grant io.github.shellmind android.permission.PACKAGE_USAGE_STATS
+adb shell appops set io.github.shellmind WRITE_SETTINGS allow
+adb shell appops set io.github.shellmind GET_USAGE_STATS allow
 adb shell appops set io.github.shellmind SYSTEM_ALERT_WINDOW allow
 adb shell cmd notification allow_listener io.github.shellmind/io.github.shellmind.ShellMindNotificationService
 ```
 
-*(兼容性说明：如果旧版系统不支持 `cmd notification allow_listener`，可先读取现有 `settings get secure enabled_notification_listeners` 后拼接追加 `io.github.shellmind/io.github.shellmind.ShellMindNotificationService`，不要粗暴覆盖用户原有的其他通知监听器。)*
+*(兼容性说明：Android 14/15 禁止通过 `pm grant` 直接授予 `PACKAGE_USAGE_STATS` 或 `WRITE_SETTINGS`，请务必使用上述 `appops set` 命令以确保 6/6 全部干净通过；如果旧版系统不支持 `cmd notification allow_listener`，可先读取现有 `settings get secure enabled_notification_listeners` 后拼接追加 `io.github.shellmind/io.github.shellmind.ShellMindNotificationService`，不要粗暴覆盖用户原有的其他通知监听器。)*
 
 ### 4. 可选：为第三方 Shizuku 工具开启「内置权限共享」
-如果用户同时使用第三方需要 Shizuku 的玩机工具，可以用当前连接的 ADB 拉起 ShellMind 内置的轻量权限共享服务（`uid=2000`），并引导用户在 ShellMind「🎛 快捷开关」里单独勾选白名单：
+如果用户同时使用第三方需要 Shizuku 的玩机工具，可以用当前连接的 ADB 拉起 ShellMind 内置的轻量权限共享服务（`uid=2000`），并引导用户在 ShellMind **「🎛 快捷操作」** 里单独勾选白名单：
 
 ```bash
-# 具体启动命令可在手机 ShellMind 的「快捷开关 -> 复制电脑启动命令」直接一键复制
+# 具体启动命令可在手机 ShellMind 的「快捷操作 -> 复制电脑启动命令」直接一键复制
 ```
 
 ### 5. 可选：联动电脑端「🖥 DSH 外骨骼工作台（`dsh-exoskeleton`）」
 如果用户电脑安装了开源项目 **[DSH 外骨骼工作台（dsh-exoskeleton）](https://github.com/WeiQiLuo-HIAS/dsh-exoskeleton)**：
-- **双态「🖥 电脑联动」驾驶舱（第 2 个标签）**：配对成功后，连接参数自动收进 **`⚙ 连接设置`**，界面直接呈现 3 张双向协同卡片：
+- **双态「🖥 电脑联动」驾驶舱（2×3 顶部标签栏第 2 格）**：配对成功后，连接参数自动收进 **`⚙ 连接设置`**，界面实时展示三态连接状态（未配对 / 已配对离线 / 在线已连通）与 3 张双向协同卡片：
   1. **`📱 手机遥控电脑 & 📷 拍照飞进电脑窗口`**：手机端直接给电脑发指令、急单、草稿，或随手拍照直飞桌面端窗口（`/remote/mobile/artifact`）；
   2. **`💻 电脑指挥手机后台查 App`**：桌面 AI 经 `/mcp` 调用手机离屏后台副屏查应用、汇总信息；
-  3. **`🧠 手机聊天借用电脑大脑`**：手机免密钥调用电脑四级算力，并在电脑端固定复用独立的「📱 ShellMind 随身主脑」会话不刷屏（手机后台翻 App 查信息任务派给氢/Flash 轻量模型专员干净执行、只回传精炼结果）；手机端实时显示电脑执行进度、切后台自动发系统通知、切回自动补刷，遇到异常时弹出清晰状态卡提供 5 条一键补救按钮；且当手机直连模型接口因地区限制或网络异常受阻时，**自动故障转移（Failover）至已配对的电脑大脑接力作答**。
-- **同 Wi-Fi / 热点反向免防火墙自动发现与配对（推荐）**：手机伴侣服务会自动分配空闲动态端口，并通过 UDP 发现广播（`DSH_EXOSKELETON_DISCOVER` / `DSH_EXOSKELETON_FIND_HUB`）与 `_shellmind._tcp.` mDNS 广播真实地址；同时手机也通过 `_dsh-exoskeleton._tcp.` mDNS 与 UDP 广播自动发现桌面端真实动态端口。在 `dsh-exoskeleton` 输入手机屏幕上的 **6 位随机配对码**，或点击手机上的 **`📡 自动搜寻同 Wi-Fi / 手机热点电脑`**，即可通过 `POST /companion/pair` 完成 `hubUrl` / `hubUrls` 多候选地址与 `hubToken` 互信交换，**完全绕过电脑入站防火墙、零固定端口依赖**。
+  3. **`🧠 手机聊天借用电脑大脑`**：手机免密钥调用电脑算力，并在电脑端固定复用独立的「📱 随身主脑」会话不刷屏（手机后台翻 App 查信息任务派给独立隔离的轻量「🏃 外勤轻骑」如 `gemini-2.5-flash` / `deepseek-chat` 执行、只回传精炼结果）；手机端实时显示电脑执行进度、切后台自动发系统通知、切回自动补刷，遇到异常时弹出清晰状态卡提供 5 条一键补救按钮（`📱 改由手机本机后台查`、`✅ 允许电脑本次执行`、`👋 切前台我来登录/验证`、`🔄 换备用轻量模型重跑`、`💬 跳过翻 App 直接推荐`）；且当手机直连模型接口因地区限制或网络异常受阻时，**自动故障转移（Failover）至已配对的电脑大脑接力作答**。
+- **同 Wi-Fi / 手机热点（SoftAP）反向免防火墙自动发现与配对（推荐）**：手机伴侣服务会自动分配空闲动态端口，并通过 UDP 发现广播（`DSH_EXOSKELETON_DISCOVER` / `DSH_EXOSKELETON_FIND_HUB`）与 `_shellmind._tcp.` mDNS 广播真实地址，同时支持自动枚举本机 **手机热点 SoftAP 网卡**（如 `wlan*` / `ap*` / `swlan*` 热点子网）实现零配置直连；在 `dsh-exoskeleton` 输入手机屏幕上的 **6 位随机配对码**，或点击手机上的 **`📡 自动搜寻同 Wi-Fi / 手机热点电脑`**，即可通过 `POST /companion/pair` 完成 `hubUrl` / `hubUrls` 多候选地址与 `hubToken` 互信交换，**完全绕过电脑入站防火墙、零固定端口依赖**。
 - **插线兜底模式**：若设备间无法走局域网，可按桌面端实际监听端口执行 `adb reverse tcp:<桌面动态端口> tcp:<桌面动态端口>`，并在配对框填入 `http://127.0.0.1:<桌面动态端口>/api/workbench-v2`。
+- **对话交互与撤回 / 导出细节**：主聊天底栏左下角配有 **`↩` 撤回按钮**（亮度、勿扰、静音与隐身写入后均做真实回读核验，未授权时诚实拒绝并引导前往 **`🩺 体检授权`**）；输入 `/export`（或全角 `／export`）会自动保存 Markdown 至手机 **Downloads（下载）** 目录并弹出系统分享面板，`/compact`（或 `／compact`）同样兼容全角斜杠。
 - **ADB 静默无界面唤醒伴侣（不亮屏、不弹出界面）**：已授 `DUMP` 权限且经由 ADB (`uid=2000`) 可发送受 `android.permission.DUMP` 保护的广播静默拉起伴侣网关与远控 Worker：
   ```bash
   adb shell am broadcast -n io.github.shellmind/.ExoBridgeReceiver --es cmd ensure_companion
@@ -96,8 +98,11 @@ adb shell cmd notification allow_listener io.github.shellmind/io.github.shellmin
 ### 6. 验收（纯只读命令，禁止随意弹出录音悬浮窗）
 
 ```bash
-adb shell "dumpsys package io.github.shellmind | grep -E 'WRITE_SECURE_SETTINGS|DUMP|PACKAGE_USAGE_STATS'"
+adb shell "dumpsys package io.github.shellmind | grep -E 'WRITE_SECURE_SETTINGS|DUMP'"
+adb shell "appops get io.github.shellmind WRITE_SETTINGS"
+adb shell "appops get io.github.shellmind GET_USAGE_STATS"
 adb shell "appops get io.github.shellmind SYSTEM_ALERT_WINDOW"
+adb shell "settings get secure enabled_notification_listeners"
 ```
 
-确认上述权限均为 `granted=true` / `allow` 后，通知用户拔掉数据线，打开手机上的 **ShellMind -> 🩺 体检与开关** 点一次「🩺 重新体检」即可收工。
+确认 `WRITE_SECURE_SETTINGS` 与 `DUMP` 为 `granted=true`、`WRITE_SETTINGS`/`GET_USAGE_STATS`/`SYSTEM_ALERT_WINDOW` 为 `allow`、且通知监听器已包含 `io.github.shellmind`（**6/6 全通过**）后，通知用户拔掉数据线，打开手机上的 **ShellMind -> 🩺 体检授权** 点一次「🩺 重新体检」确认状态为 **`完整就绪✓`** 即可收工。

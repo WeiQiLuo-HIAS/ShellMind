@@ -36,11 +36,10 @@ public class CleanShieldTileService extends TileService {
     private void refreshTileState() {
         Tile t = getQsTile();
         if (t == null) return;
-        String wifiAdb = Settings.Global.getString(getContentResolver(), "adb_wifi_enabled");
-        String a11y = Settings.Secure.getString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
-        boolean clean = PrivilegeSeedManager.isDeveloperOptionsHidden(getApplicationContext())
-                || (!"1".equals(wifiAdb)
-                && (a11y == null || !a11y.contains(PrivilegeSeedManager.A11Y_COMPONENT)));
+        int adbEnabled = Settings.Global.getInt(getContentResolver(), "adb_enabled", 0);
+        int wifiAdb = Settings.Global.getInt(getContentResolver(), "adb_wifi_enabled", 0);
+        boolean a11yOn = PrivilegeSeedManager.isOwnAccessibilityEnabled(getApplicationContext());
+        boolean clean = (adbEnabled == 0 && wifiAdb == 0 && !a11yOn);
         t.setState(clean ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
         t.updateTile();
     }

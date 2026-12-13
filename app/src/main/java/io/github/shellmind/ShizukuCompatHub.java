@@ -76,6 +76,13 @@ public class ShizukuCompatHub {
         }
     }
 
+    public static final String AUTO_GRANT_PERMISSIONS_CMD =
+            "pm grant io.github.shellmind android.permission.WRITE_SECURE_SETTINGS 2>/dev/null || true; "
+                    + "pm grant io.github.shellmind android.permission.DUMP 2>/dev/null || true; "
+                    + "appops set io.github.shellmind WRITE_SETTINGS allow 2>/dev/null || true; "
+                    + "appops set io.github.shellmind GET_USAGE_STATS allow 2>/dev/null || true; "
+                    + "appops set io.github.shellmind SYSTEM_ALERT_WINDOW allow 2>/dev/null || true";
+
     public static String buildAppProcessBootCommand(Context ctx) {
         List<ClientAppInfo> clients = scanShizukuClientApps(ctx);
         StringBuilder allowCsv = new StringBuilder("io.github.shellmind");
@@ -85,7 +92,8 @@ public class ShizukuCompatHub {
                 allowCsv.append(',').append(c.packageName);
             }
         }
-        return "P=$(pm path io.github.shellmind | head -n 1 | cut -d: -f2); "
+        return AUTO_GRANT_PERMISSIONS_CMD + "; "
+                + "P=$(pm path io.github.shellmind | head -n 1 | cut -d: -f2); "
                 + "CLASSPATH=\"$P\" nohup app_process /system/bin --nice-name=sm_shz_hub "
                 + "io.github.shellmind.StealthShizukuServer \"" + allowCsv + "\" </dev/null >/data/local/tmp/sm_shz.log 2>&1 &";
     }

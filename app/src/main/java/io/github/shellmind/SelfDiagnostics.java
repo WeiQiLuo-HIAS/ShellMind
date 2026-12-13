@@ -72,7 +72,7 @@ public class SelfDiagnostics {
             self.put("graftedPermissions", perms);
 
             JSONObject runtime = new JSONObject();
-            runtime.put("privilegeChannel", PrivilegeSeedManager.describeBestPrivilegeSummary(ctx));
+            runtime.put("privilegeChannel", PrivilegeSeedManager.describeInternalPrivilegeTag(ctx));
             runtime.put("hudFloatingActive", OverlayHudManager.isShowingAny());
             runtime.put("voiceEngineSelected", ConfigManager.prefs(ctx).getString("voice_engine_mode", "AUTO"));
             runtime.put("voiceEngineResolved", UniversalVoiceEngine.detectBestEngineSummary(ctx));

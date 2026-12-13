@@ -109,6 +109,28 @@ public class OverlayHudManager {
     }
 
     /**
+     * 当用户切回 ShellMind 主界面时，若底部语音/键盘悬浮舱处于展开态，自动缩回贴边微胶囊以免遮挡主输入框。
+     */
+    public static void collapseToCapsuleIfExpanded(Context ctx) {
+        if (ctx == null) return;
+        final Context app = ctx.getApplicationContext();
+        MAIN.post(() -> {
+            if (!showingL1) return;
+            if (!ConfigManager.isPartEnabled(app, "overlay-hud") || !PrivilegeSeedManager.canDrawOverlays(app)) {
+                UniversalVoiceEngine.stopListening(app);
+                hideL1Internal();
+                return;
+            }
+            UniversalVoiceEngine.stopListening(app);
+            HudForegroundService.demoteMicQuietly(app);
+            HudForegroundService.ensureStarted(app, false);
+            hideL1Internal();
+            ensureL0BallMounted(app);
+            refreshViews(app);
+        });
+    }
+
+    /**
      * 唤起底部灵动语音收音舱：
      * startListeningImmediately = true 时弹出瞬间立即启动麦克风直听，零键盘遮挡、无需手动点输入法麦克风！
      */
@@ -507,9 +529,9 @@ public class OverlayHudManager {
         });
         header.addView(btnToWorkbench);
 
-        // 防误触合并设计：大号独立 [↘ 收起] 胶囊（单击=安全缩回悬浮球，长按0.6s=彻底关闭悬浮球，彻底告别收起/关闭挤在一起误触！）
+        // 防误触合并设计：大号独立 [↘ 收起(长按关)] 胶囊（单击=安全缩回悬浮球，长按0.6s=彻底关闭悬浮球）
         TextView btnCollapseOrClose = new TextView(app);
-        btnCollapseOrClose.setText("↘ 收起");
+        btnCollapseOrClose.setText("↘ 收起(长按关)");
         btnCollapseOrClose.setTextColor(Color.parseColor("#F1F5F9"));
         btnCollapseOrClose.setTextSize(11.5f);
         btnCollapseOrClose.setTypeface(null, Typeface.BOLD);
@@ -692,11 +714,19 @@ public class OverlayHudManager {
             switchKeyboardMode(app, false);
             if (PrivilegeSeedManager.isDeveloperOptionsHidden(app)) {
                 String msg = PrivilegeSeedManager.exitCleanShieldMode(app, true);
-                updateStatus(app, "🔓 退出防检测隐身模式", msg);
+                if (msg != null && msg.startsWith("❌ ")) {
+                    updateStatus(app, "⚠ 需要先开启权限", msg);
+                } else {
+                    updateStatus(app, "🔓 退出防检测隐身模式", msg);
+                }
             } else {
                 String msg = PrivilegeSeedManager.enterCleanShieldMode(app, false);
-                ShizukuCompatHub.stopHubQuietly();
-                updateStatus(app, "🛡 防检测隐身模式", msg);
+                if (msg != null && msg.startsWith("❌ ")) {
+                    updateStatus(app, "⚠ 需要先开启权限", msg);
+                } else {
+                    ShizukuCompatHub.stopHubQuietly();
+                    updateStatus(app, "🛡 防检测隐身模式", msg);
+                }
             }
         });
 
@@ -875,7 +905,7 @@ public class OverlayHudManager {
                 return;
             }
             String qid = questionObj.optString("questionId", questionObj.optString("id", ""));
-            String prompt = questionObj.optString("question", questionObj.optString("title", "桌面外骨骼请求拍板"));
+            String prompt = questionObj.optString("question", questionObj.optString("title", "电脑端请求拍板"));
             JSONArray opts = questionObj.optJSONArray("options");
             if (qid.isEmpty() || opts == null || opts.length() == 0) {
                 boxExoQuestion.setVisibility(View.GONE);
@@ -886,7 +916,7 @@ public class OverlayHudManager {
             boxExoQuestion.setVisibility(View.VISIBLE);
 
             TextView tvQ = new TextView(app);
-            tvQ.setText("🖥 桌面外骨骼待拍板：" + prompt);
+            tvQ.setText("🖥 电脑端待你拍板：" + prompt);
             tvQ.setTextColor(Color.parseColor("#FBBF24"));
             tvQ.setTextSize(12f);
             tvQ.setTypeface(null, Typeface.BOLD);

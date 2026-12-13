@@ -102,8 +102,25 @@ public class SelfAdbReviver {
         }
     }
 
+    public static void ensurePermissionsAutoGrantedViaHub(Context ctx) {
+        if (ctx == null) return;
+        try {
+            if (PrivilegeSeedManager.hasWriteSecureSettings(ctx)
+                    && PrivilegeSeedManager.hasDump(ctx)
+                    && PrivilegeSeedManager.hasWriteSettings(ctx)
+                    && PrivilegeSeedManager.hasUsageStats(ctx)
+                    && PrivilegeSeedManager.canDrawOverlays(ctx)) {
+                return;
+            }
+            if (ShizukuCompatHub.isHubAlive()) {
+                PrivilegeExecutor.execute(PrivilegeExecutor.Mode.SHIZUKU, ShizukuCompatHub.AUTO_GRANT_PERMISSIONS_CMD);
+            }
+        } catch (Throwable ignored) {}
+    }
+
     public static ReviveResult autoEnsureShizukuHub(Context ctx, boolean interactiveKeyBind) {
         if (ShizukuCompatHub.isHubAlive()) {
+            ensurePermissionsAutoGrantedViaHub(ctx);
             return new ReviveResult(true, 0, true, true, "✅ 内置高权限服务 (uid=2000) 已在线，无需重复唤醒。");
         }
         String bootCmd = ShizukuCompatHub.buildAppProcessBootCommand(ctx);
@@ -112,14 +129,19 @@ public class SelfAdbReviver {
         if (r5555.tlsHandshakeOk) {
             boolean alive = r5555.hubAlive || pollHubAlive(1800L);
             if (alive) {
+                ensurePermissionsAutoGrantedViaHub(ctx);
                 return new ReviveResult(true, 5555, true, true,
                         "✅ 脱机本地 ADB (127.0.0.1:5555) 唤醒成功！内置高权限服务 (uid=2000) 已上线。");
             }
         }
         ReviveResult tlsRes = reviveShizukuHubOverLocalTls(ctx);
         if (tlsRes.tlsHandshakeOk && !tlsRes.hubAlive && pollHubAlive(1800L)) {
+            ensurePermissionsAutoGrantedViaHub(ctx);
             return new ReviveResult(tlsRes.portFound, tlsRes.port, true, true,
                     "✅ 脱机 TLSv1.3 本地无线 ADB 唤醒成功！内置高权限服务 (uid=2000) 已上线。");
+        }
+        if (tlsRes.hubAlive) {
+            ensurePermissionsAutoGrantedViaHub(ctx);
         }
         return tlsRes;
     }

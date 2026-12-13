@@ -53,7 +53,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * 1. 全链路接入 SelfDiagnostics 遥测日志，任何错误码 100% 透明可查；
  * 2. 修复 Android 15 下讯飞后台 SpeechService 受限或返回非 20006 错误码时未降级的问题（1.1s 首帧看门狗 + 全错误码无条件瞬时降级）；
  * 3. 原生 AudioRecord VAD 直听支持蓝牙耳机麦克风自动路由 (SCO / BLE Headset)、自适应环境底噪阈值，
- *    以及 gemini-3.8-flash -> gemini-3.5-flash-lite -> gemini-4-hydrogen 三模型无感容灾转写！
+ *    以及 gemini-2.5-flash -> gemini-2.0-flash -> gemini-2.5-flash-lite 三模型无感容灾转写！
  */
 public class UniversalVoiceEngine {
 

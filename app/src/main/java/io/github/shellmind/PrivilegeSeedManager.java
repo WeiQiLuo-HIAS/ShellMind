@@ -47,21 +47,41 @@ public class PrivilegeSeedManager {
     }
 
     public static boolean hasWriteSecureSettings(Context ctx) {
-        return ctx.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS)
-                == PackageManager.PERMISSION_GRANTED;
+        if (ctx == null) return false;
+        try {
+            return ctx.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS)
+                    == PackageManager.PERMISSION_GRANTED;
+        } catch (Throwable t) {
+            return false;
+        }
     }
 
     public static boolean hasDump(Context ctx) {
-        return ctx.checkSelfPermission(Manifest.permission.DUMP)
-                == PackageManager.PERMISSION_GRANTED;
+        if (ctx == null) return false;
+        try {
+            return ctx.checkSelfPermission(Manifest.permission.DUMP)
+                    == PackageManager.PERMISSION_GRANTED;
+        } catch (Throwable t) {
+            return false;
+        }
     }
 
     public static boolean hasWriteSettings(Context ctx) {
-        return Settings.System.canWrite(ctx);
+        if (ctx == null) return false;
+        try {
+            return Settings.System.canWrite(ctx);
+        } catch (Throwable t) {
+            return false;
+        }
     }
 
     public static boolean canDrawOverlays(Context ctx) {
-        return Settings.canDrawOverlays(ctx);
+        if (ctx == null) return false;
+        try {
+            return Settings.canDrawOverlays(ctx);
+        } catch (Throwable t) {
+            return false;
+        }
     }
 
     public static boolean hasUsageStats(Context ctx) {
@@ -272,32 +292,67 @@ public class PrivilegeSeedManager {
         } catch (Throwable ignored) {}
     }
 
+    public static boolean isOwnAccessibilityEnabled(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            String raw = Settings.Secure.getString(
+                    ctx.getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+            return raw != null && raw.contains(A11Y_COMPONENT);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static String readGlobalSettingQuietly(Context ctx, String key) {
+        if (ctx == null) return null;
+        try {
+            return Settings.Global.getString(ctx.getContentResolver(), key);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     /**
      * 🛡️ 防检测隐身模式：
-     * 销毁隐身虚拟副屏、立即关闭自身无障碍与无线调试；拔线或强制模式下同步关闭 USB 调试与开发者选项。
+     * 销毁隐身虚拟副屏、静默关闭兼容中枢与自身无障碍及无线调试；拔线或强制模式下同步关闭 USB 调试与开发者选项，并回读核验真值。
      */
     public static String enterCleanShieldMode(Context ctx, boolean forceDisableUsbAndDevOpts) {
+        if (ctx == null) {
+            return "❌ 未能开启防检测隐身：上下文无效。";
+        }
         PrivilegeExecutor.releaseBgDisplay();
         MobileCompanionServer.stopQuietly();
+        ShizukuCompatHub.stopHubQuietly();
         forceDisableOwnAccessibility(ctx);
         putGlobal(ctx, "adb_wifi_enabled", "0");
 
         boolean usbNow = isUsbPlugged(ctx);
-        if (forceDisableUsbAndDevOpts) {
+        if (forceDisableUsbAndDevOpts || !usbNow) {
             putGlobal(ctx, "adb_enabled", "0");
             putGlobal(ctx, "development_settings_enabled", "0");
+        }
+
+        boolean adbOn = "1".equals(readGlobalSettingQuietly(ctx, "adb_enabled"));
+        boolean wifiAdbOn = "1".equals(readGlobalSettingQuietly(ctx, "adb_wifi_enabled"));
+        boolean devOn = "1".equals(readGlobalSettingQuietly(ctx, "development_settings_enabled"));
+        boolean a11yOn = isOwnAccessibilityEnabled(ctx);
+        boolean hasSeed = hasWriteSecureSettings(ctx);
+
+        if (!forceDisableUsbAndDevOpts && usbNow && hasSeed && !wifiAdbOn && !a11yOn && adbOn) {
             FeedbackController.pulseSuccess(ctx);
-            return "🛡️ 已进入完整「防检测隐身模式」：无障碍=0、无线调试=0、USB调试=0、开发者选项=0（永久权限仍在）。";
+            return "🛡 已开启「插线保护模式」：无障碍=0、无线调试=0（检测到正连电脑 USB，已保留 USB ADB；拔线前再点一次可全关开发者选项）。";
+        }
+
+        boolean verified = hasSeed && !adbOn && !wifiAdbOn && !a11yOn && (!forceDisableUsbAndDevOpts || !devOn);
+        if (!verified) {
+            return "❌ 未能开启防检测隐身：当前缺少「修改系统安全设置」高级授权，USB 调试或无障碍仍处于开启状态，请勿直接启动风控敏感应用。请前往「🩺 体检授权」开启权限，或手动在系统开发者选项关闭调试开关。";
         }
 
         FeedbackController.pulseSuccess(ctx);
-        if (usbNow) {
-            return "🛡️ 已开启「插线保护防检测模式」：无障碍=0、无线调试=0（检测到正连电脑 USB，已保留 USB ADB；拔线前再点一次可全关开发者选项）。";
-        } else {
-            putGlobal(ctx, "adb_enabled", "0");
-            putGlobal(ctx, "development_settings_enabled", "0");
-            return "🛡️ 已进入「防检测隐身模式」：无障碍=0、无线调试=0、USB调试=0、开发者选项=0，可放心启动游戏或银行应用。";
+        if (forceDisableUsbAndDevOpts) {
+            return "🛡 已进入防检测隐身模式：无障碍=0、无线调试=0、USB调试=0、开发者选项=0（永久权限仍在）。";
         }
+        return "🛡 已进入防检测隐身模式：无障碍=0、无线调试=0、USB调试=0、开发者选项=0，可放心启动游戏或银行应用。";
     }
 
     /**
@@ -317,6 +372,9 @@ public class PrivilegeSeedManager {
      * 🔓 一键退出「防检测隐身模式」：恢复隐藏的开发者选项与 USB 调试开关
      */
     public static String exitCleanShieldMode(Context ctx, boolean openDevSettingsIfAdbBlocked) {
+        if (ctx == null) {
+            return "❌ 未能自动恢复调试开关：上下文无效。";
+        }
         putGlobal(ctx, "development_settings_enabled", "1");
         putGlobal(ctx, "adb_enabled", "1");
 
@@ -342,7 +400,7 @@ public class PrivilegeSeedManager {
             }
             return "🔓 已恢复隐藏的「开发者选项」(1)；当前系统限制应用直接打开 USB 调试开关，已自动为你打开「开发者选项」页面，请顺手拨开「USB 调试」。";
         }
-        return "⚠ 当前尚未授予永久设置权限（WRITE_SECURE_SETTINGS），请先前往「设置 → 关于本机」连续点击 7 次版本号开启开发者选项。";
+        return "❌ 未能自动恢复调试开关：当前缺少「修改系统安全设置」高级授权，请先前往「🩺 体检授权」开启权限，或前往「设置 → 关于本机」连续点击 7 次版本号开启开发者选项。";
     }
 
     private static boolean isLocalHostAddress(InetAddress host) {
@@ -503,9 +561,18 @@ public class PrivilegeSeedManager {
         boolean seed = hasWriteSecureSettings(ctx);
         boolean shi = PrivilegeExecutor.isShizukuGranted();
         boolean root = PrivilegeExecutor.hasSuBinary();
+        if (seed && (shi || root)) return "完整管家模式";
+        if (seed || shi || root) return "高级设置已就绪（后台副屏待激活）";
+        return "基础对话模式";
+    }
+
+    public static String describeInternalPrivilegeTag(Context ctx) {
+        boolean seed = hasWriteSecureSettings(ctx);
+        boolean shi = PrivilegeExecutor.isShizukuGranted();
+        boolean root = PrivilegeExecutor.hasSuBinary();
         if (seed && shi) return "SEED+ADB (免电脑长期授权 + Shizuku)";
         if (seed && root) return "SEED+SU (免电脑长期授权 + Root)";
-        if (seed) return "已开启免电脑长期授权";
+        if (seed) return "SEED✓ (已开启免电脑长期授权)";
         if (root) return "SU (Root 超级用户)";
         if (shi) return "ADB✓ (Shizuku UserService)";
         return "SH (基础沙箱模式)";

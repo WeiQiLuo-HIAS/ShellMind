@@ -113,7 +113,11 @@ public class WirelessAdbPairReceiver extends BroadcastReceiver {
                         true);
 
                 int connectPort = PrivilegeSeedManager.autoReviveAndDiscoverWirelessAdbPort(appCtx, 4200);
+                if (connectPort > 0) {
+                    SelfAdbReviver.executeLocalShellOverTls(appCtx, connectPort, ShizukuCompatHub.AUTO_GRANT_PERMISSIONS_CMD);
+                }
                 SelfAdbReviver.ReviveResult reviveRes = SelfAdbReviver.autoEnsureShizukuHub(appCtx, false);
+                SelfAdbReviver.ensurePermissionsAutoGrantedViaHub(appCtx);
 
                 if (reviveRes != null && reviveRes.hubAlive) {
                     WirelessAdbPairer.postPairingStatusNotification(

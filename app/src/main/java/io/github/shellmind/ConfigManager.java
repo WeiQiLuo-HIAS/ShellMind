@@ -50,7 +50,8 @@ public class ConfigManager {
 
     public static boolean isPartEnabled(Context ctx, String partId) {
         if (ctx == null) return true;
-        return prefs(ctx).getBoolean("part_" + partId, true);
+        SharedPreferences sp = prefs(ctx);
+        return sp == null || sp.getBoolean("part_" + partId, true);
     }
 
     public static void setPartEnabled(Context ctx, String partId, boolean enabled) {
@@ -299,6 +300,10 @@ public class ConfigManager {
         prefs(ctx).edit().putString("hub_candidates", csvUrls != null ? csvUrls.trim() : "").apply();
     }
 
+    public static synchronized String getOrCreateCompanionPairCode(Context ctx) {
+        return getOrCreateHubPairCode(ctx);
+    }
+
     public static synchronized String getOrCreateHubPairCode(Context ctx) {
         if (ctx == null) return "000000";
         String cur = prefs(ctx).getString("hub_pair_code", "").trim();
@@ -306,6 +311,17 @@ public class ConfigManager {
             return cur;
         }
         return regenerateHubPairCode(ctx);
+    }
+
+    public static String getPreferredModel(Context ctx) {
+        if (ctx == null) return ModelProfileManager.DEFAULT_GEMINI_MODEL;
+        SharedPreferences sp = prefs(ctx);
+        String raw = sp.getString("preferred_model", ModelProfileManager.DEFAULT_GEMINI_MODEL).trim();
+        String migrated = ModelProfileManager.normalizeRealModelOrDefault(raw);
+        if (!migrated.equals(raw)) {
+            sp.edit().putString("preferred_model", migrated).apply();
+        }
+        return migrated;
     }
 
     public static synchronized String regenerateHubPairCode(Context ctx) {

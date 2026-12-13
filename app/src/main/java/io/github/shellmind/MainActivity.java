@@ -19,6 +19,7 @@ import android.os.Bundle;
 import android.provider.MediaStore;
 import android.provider.Settings;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -42,8 +43,6 @@ import android.graphics.Insets;
 import android.os.Build;
 import android.view.WindowInsets;
 import java.io.File;
-import java.io.FileOutputStream;
-import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -59,19 +58,19 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import rikka.shizuku.Shizuku;
 
 /**
- * ShellMind（随身外骨骼）全景界面 - L2 Panorama Exoskeleton UI：
+ * ShellMind 全景界面：
  * 包含 6 大模块化标签页：
- * 1. 💬 AI 助手（<1ms 快反射 + 多模型容灾 Agent 时间轴 + [↩ 撤回] + [✋ 插话] + 🎙 语音直听 + 🖼 附图）
- * 2. 🗂 功能清单（通用硬件与系统直控面板 + 深链传送门 + 原厂助手 3 秒自学习）
- * 3. 🎛 快捷开关（常用开关 + 🗣 连续语音对话 + OEM 能力 + 内置权限共享 + 📱 纯手机 6 位码配对）
- * 4. 📒 备忘与习惯（一本多相瞬态跑腿账本 PocketLedger + SQLite FTS5 秒搜 + USER.md 编辑）
- * 5. 🖥 桌面外骨骼（直连电脑 dsh-exoskeleton 动态端口实时状态、剪贴板一键配对与拍板决策）
- * 6. 🩺 体检与开关（ShellMind Doctor 6 缝体检 + 脉冲无障碍实测 + 三档预设 + 12零件独立开关 + 脱敏导出）
+ * 1. 💬 AI 对话（本地秒执行 + 多模型容灾对话 + 撤回 + 插话 + 语音直听 + 附图）
+ * 2. 🖥 电脑联动（实时连接状态检测、一键搜寻、6 位配对码、远程遥控与拍板）
+ * 3. 🎛 快捷操作（常用系统开关 + 连续语音对话 + 本机 AI 能力 + 内置权限共享）
+ * 4. 🗂 能力清单（人话本机能力卡片 + 直接试一下 + 应用配方）
+ * 5. 📒 备忘习惯（随手临时备忘 + 长期个人习惯与偏好）
+ * 6. 🩺 体检授权（设备准备度卡片 + 电脑授权命令 + 模块开关 + 备份导出）
  */
 public class MainActivity extends Activity implements CommandCoordinator.UiSink {
 
     private static final String DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
-    private static final String EXO_SPINNER_ITEM = "🖥 桌面外骨骼接力";
+    private static final String EXO_SPINNER_ITEM = "🖥 电脑大脑";
     private static final int REQ_PICK_IMAGE = 2001;
     private static final int REQ_RECORD_AUDIO = 2002;
     private static final int REQ_POST_NOTIFICATIONS = 2003;
@@ -87,20 +86,20 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             ConfigManager.TTS_ALWAYS
     };
     private static final String[][] TABS = {
-            {"chat", "💬 AI 助手"},
+            {"chat", "💬 AI 对话"},
             {"exo", "🖥 电脑联动"},
-            {"console", "🎛 快捷开关"},
-            {"assets", "🗂 功能清单"},
-            {"memory", "📒 备忘与习惯"},
-            {"doctor", "🩺 体检与开关"}
+            {"console", "🎛 快捷操作"},
+            {"assets", "🗂 能力清单"},
+            {"memory", "📒 备忘习惯"},
+            {"doctor", "🩺 体检授权"}
     };
 
     private static final String[][] ASSET_FILTERS = {
             {"all", "全部"},
             {"self", "应用状态"},
             {"oem", "手机自带 AI"},
-            {"portals", "应用快捷入口"},
-            {"learned", "已学会的快捷操作"},
+            {"portals", "应用直达"},
+            {"learned", "已学动作"},
             {"recipes", "🧩 应用配方"}
     };
 
@@ -108,7 +107,6 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
     private LinearLayout bgProgressBanner, handoffResumeBanner;
     private TextView tvBgProgressPill, activePendingStatusView;
     private Button btnHandoffContinue;
-    private HorizontalScrollView tabScroll;
     private View accentBar, accentDivider;
     private Spinner spinnerModel;
     private Button btnMode, btnHudToggle, btnLogs, btnSettings, btnSessionList, btnNewSession, btnUndoQuick, btnAttachImage, btnVoiceInput, btnSend;
@@ -129,11 +127,13 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
     private final List<String> auditLogs = Collections.synchronizedList(new ArrayList<>());
     private final List<CountDownLatch> pendingLatches = new CopyOnWriteArrayList<>();
     private final List<String> spinnerModelItems = new ArrayList<>();
+    private final List<String> spinnerDisplayLabels = new ArrayList<>();
     private volatile String pendingImageJpegB64 = null;
     private volatile boolean pendingSandboxUploadAfterPick = false;
     private volatile Uri pendingCameraUri = null;
     private volatile int pendingCameraMode = 0;
     private volatile boolean startVoiceAfterRecordPerm = false;
+    private volatile boolean pendingAutoOpenWirelessPairAfterNotifPerm = false;
     private volatile boolean activityVisible = false;
     private volatile int consecutiveSilentVoiceTimeouts = 0;
     private volatile boolean manualVoiceStop = false;
@@ -141,7 +141,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
     private volatile boolean busy = false;
     private boolean exoManualDrawerExpanded = false;
     private boolean exoSettingsOpen = false;
+    private boolean exoSettingsManualOverride = false;
     private boolean exoAdvancedDrawerOpen = false;
+    private EditText exoLastTokenInput = null;
     private String exoRemoteInputDraft = "";
     private String exoRoleTargetDraft = "@coordinator";
     private String exoTicketDraft = "";
@@ -195,7 +197,6 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             });
         }
         topBar = findViewById(R.id.topBar);
-        tabScroll = findViewById(R.id.tabScroll);
         tabBar = findViewById(R.id.tabBar);
         harnessSessionBar = findViewById(R.id.harnessSessionBar);
         btnSessionList = findViewById(R.id.btnSessionList);
@@ -234,7 +235,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 String chosen = spinnerModelItems.get(position);
                 if (EXO_SPINNER_ITEM.equals(chosen)) {
                     ConfigManager.setExoRouteMode(MainActivity.this, "prefer_exo");
-                    Toast.makeText(MainActivity.this, "已切换为 🖥 桌面外骨骼接力（优先电脑端协同）", Toast.LENGTH_SHORT).show();
+                    toast("已切换为 🖥 电脑大脑（优先电脑端协同）");
                     if ("exo".equals(activeTab)) renderActiveTabPanel();
                 } else if (ModelProfileManager.CUSTOM_SPINNER_ITEM.equals(chosen)) {
                     refreshModelSpinner();
@@ -243,9 +244,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                     ModelProfileManager.selectPrimaryModel(MainActivity.this, chosen);
                     ConfigManager.setExoRouteMode(MainActivity.this, "auto");
                     if (ModelProfileManager.getApiKeyForSlot(MainActivity.this, "primary").isEmpty()) {
-                        Toast.makeText(MainActivity.this,
-                                "提示：本机未配置 API Key，可点右上角 ⚙ 填写，或选「🖥 桌面外骨骼接力」免 Key 对话",
-                                Toast.LENGTH_LONG).show();
+                        toastLong("提示：本机未配置 API Key，可点右上角 ⚙ 填写，或选「🖥 电脑大脑」免 Key 对话");
                     }
                     if ("exo".equals(activeTab)) renderActiveTabPanel();
                 }
@@ -264,17 +263,18 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         rebuildTabStrip();
 
         btnMode.setOnClickListener(v -> {
-            if (currentMode == PrivilegeExecutor.Mode.SHIZUKU) {
-                currentMode = PrivilegeExecutor.Mode.ROOT;
-            } else if (currentMode == PrivilegeExecutor.Mode.ROOT) {
-                currentMode = PrivilegeExecutor.Mode.SHELL;
+            boolean hasSeed = PrivilegeSeedManager.hasWriteSecureSettings(this);
+            boolean shiReady = PrivilegeExecutor.isShizukuGranted();
+            if (hasSeed && shiReady) {
+                toast("✅ 完整就绪：永久授权与后台副屏均已激活");
             } else {
-                currentMode = PrivilegeExecutor.Mode.SHIZUKU;
-                PrivilegeExecutor.requestShizukuIfAvailable(1001);
+                switchTab("doctor");
+                if (hasSeed) {
+                    toastLong("请前往「🎛 快捷操作」或按体检引导激活后台副屏");
+                } else {
+                    toastLong("请按「🩺 体检授权」页面引导开启系统权限");
+                }
             }
-            updateModeButton();
-            addSystemNote("权限通道状态：" + PrivilegeSeedManager.describeBestPrivilegeSummary(this)
-                    + " · Shell执行器=" + currentMode.tag);
         });
 
         btnHudToggle.setOnClickListener(v -> {
@@ -283,8 +283,8 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 return;
             }
             OverlayHudManager.toggleHud(this);
-            Toast.makeText(this, OverlayHudManager.isShowingAny()
-                    ? "正在收起悬浮球" : "已开启悬浮球", Toast.LENGTH_SHORT).show();
+            toast(OverlayHudManager.isShowingAny()
+                    ? "正在收起悬浮球" : "已开启悬浮球");
         });
 
         btnUndoQuick.setOnClickListener(v -> {
@@ -327,6 +327,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
     @Override
     protected void onResume() {
         super.onResume();
+        OverlayHudManager.collapseToCapsuleIfExpanded(this);
         activityVisible = true;
         updateChatForegroundVisible();
         UiLayoutInspector.registerForeground(this);
@@ -369,20 +370,31 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
     private void rebuildTabStrip() {
         tabBar.removeAllViews();
-        for (String[] t : TABS) {
-            final String id = t[0];
-            boolean sel = id.equals(activeTab);
-            Button b = makeActionBtn(t[1],
-                    sel ? theme.accent : "#181C28",
-                    sel ? "#FFFFFF" : "#CBD5E1");
-            b.setTextSize(12f);
-            b.setPadding(dp(11), 0, dp(11), 0);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT, dp(30));
-            lp.setMarginEnd(dp(6));
-            b.setLayoutParams(lp);
-            b.setOnClickListener(v -> switchTab(id));
-            tabBar.addView(b);
+        for (int row = 0; row < 2; row++) {
+            LinearLayout rowLayout = new LinearLayout(this);
+            rowLayout.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            if (row > 0) rlp.topMargin = dp(4);
+            rowLayout.setLayoutParams(rlp);
+            for (int col = 0; col < 3; col++) {
+                int idx = row * 3 + col;
+                if (idx >= TABS.length) break;
+                final String id = TABS[idx][0];
+                boolean sel = id.equals(activeTab);
+                Button b = makeActionBtn(TABS[idx][1],
+                        sel ? theme.accent : "#181C28",
+                        sel ? "#FFFFFF" : "#CBD5E1");
+                b.setTextSize(11.5f);
+                b.setSingleLine(true);
+                b.setPadding(dp(4), 0, dp(4), 0);
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(32), 1f);
+                if (col < 2) lp.setMarginEnd(dp(4));
+                b.setLayoutParams(lp);
+                b.setOnClickListener(v -> switchTab(id));
+                rowLayout.addView(b);
+            }
+            tabBar.addView(rowLayout);
         }
     }
 
@@ -416,7 +428,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 allowEditFocus ? ViewGroup.FOCUS_BEFORE_DESCENDANTS : ViewGroup.FOCUS_BLOCK_DESCENDANTS);
 
         if ("assets".equals(activeTab)) {
-            renderAssetsTab();
+            renderCapabilitiesTab();
         } else if ("console".equals(activeTab)) {
             renderConsoleTab();
         } else if ("memory".equals(activeTab)) {
@@ -424,27 +436,27 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         } else if ("exo".equals(activeTab)) {
             renderExoTab();
         } else if ("doctor".equals(activeTab)) {
-            renderDoctorAndPartsTab();
+            renderDoctorTab();
         }
         scrollView.post(() -> scrollView.scrollTo(0, 0));
     }
 
     /**
-     * Tab 2: 🗂 纯静态与已学习资产卡（只读展示，彻底与交互按钮隔离）
+     * Tab 4: 🗂 能力清单（人话能力卡片 + 快捷直达「试一下」+ 应用配方）
      */
-    private void renderAssetsTab() {
+    private void renderCapabilitiesTab() {
         LinearLayout mdCard = makeCard(theme.card, theme.border, theme.cornerRadiusDp);
         LinearLayout topRow = new LinearLayout(this);
         topRow.setOrientation(LinearLayout.HORIZONTAL);
         topRow.setGravity(Gravity.CENTER_VERTICAL);
-        TextView tvT = makeSectionHeader("🗂 本机功能清单（已扫描到的快捷入口，只读）");
+        TextView tvT = makeSectionHeader("🗂 本机能力清单（自动扫描）");
         tvT.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         Button btnRescan = makeActionBtn("🔄 重扫", "#1E293B", "#38BDF8");
         btnRescan.setLayoutParams(new LinearLayout.LayoutParams(dp(78), dp(32)));
         btnRescan.setOnClickListener(v -> {
             DeviceAssetCard.rescanAndPersist(this);
             renderActiveTabPanel();
-            Toast.makeText(this, "已重新扫描本机功能清单", Toast.LENGTH_SHORT).show();
+            toast("已重新扫描本机能力清单");
         });
         topRow.addView(tvT);
         topRow.addView(btnRescan);
@@ -479,14 +491,127 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         mdBox.setPadding(0, dp(6), 0, 0);
         if (!"recipes".equals(activeAssetFilter)) {
             MarkdownRenderer.renderInto(this, mdBox,
-                    DeviceAssetCard.renderFilteredMarkdown(this, activeAssetFilter), theme, 13f, "#E2E8F0");
+                    DeviceAssetCard.renderHumanFriendlyCapabilities(this, activeAssetFilter), theme, 13f, "#E2E8F0");
             mdCard.addView(mdBox);
         }
         layoutTabPanel.addView(mdCard);
 
+        if (!"recipes".equals(activeAssetFilter) && !"self".equals(activeAssetFilter)) {
+            renderCapabilityQuickTryCard();
+        }
+
         if ("recipes".equals(activeAssetFilter) || "learned".equals(activeAssetFilter) || "all".equals(activeAssetFilter)) {
             renderAppRecipesSection();
         }
+    }
+
+    private void renderCapabilityQuickTryCard() {
+        JSONObject root = DeviceAssetCard.ensureLoaded(this);
+        LinearLayout tryCard = makeCard(theme.card, "#26334D", theme.cornerRadiusDp);
+        tryCard.addView(makeSectionHeader("⚡ 直接试一下"));
+        int added = 0;
+
+        boolean showPortals = "all".equals(activeAssetFilter) || "portals".equals(activeAssetFilter);
+        boolean showLearned = "all".equals(activeAssetFilter) || "learned".equals(activeAssetFilter);
+        boolean showOem = "oem".equals(activeAssetFilter);
+
+        if (showLearned) {
+            JSONObject routes = root.optJSONObject("verifiedRoutes");
+            JSONArray names = routes != null ? routes.names() : null;
+            if (names != null) {
+                for (int i = 0; i < names.length() && added < 6; i++) {
+                    final String key = names.optString(i, "").trim();
+                    JSONObject r = routes.optJSONObject(key);
+                    final String spec = r != null ? r.optString("actionSpec", "").trim() : "";
+                    if (key.isEmpty() || spec.isEmpty()) continue;
+                    addTryActionRow(tryCard, "🧠 " + key, () -> {
+                        boolean ok = DeviceAssetCard.launchActionSpec(MainActivity.this, spec);
+                        toast(ok ? "已执行：" + key : "未能直接打开，可在 AI 对话中执行");
+                    });
+                    added++;
+                }
+            }
+        }
+
+        if (showPortals) {
+            JSONArray portals = root.optJSONArray("appPortals");
+            if (portals != null) {
+                for (int i = 0; i < portals.length() && added < 8; i++) {
+                    JSONObject p = portals.optJSONObject(i);
+                    if (p == null) continue;
+                    final String pName = p.optString("name", "").trim();
+                    final String uriTpl = p.optString("uriTemplate", "").trim();
+                    if (pName.isEmpty() || uriTpl.isEmpty() || uriTpl.contains("{query}")) continue;
+                    addTryActionRow(tryCard, "🚀 " + pName, () -> {
+                        boolean ok = DeviceAssetCard.launchUriPortal(MainActivity.this, uriTpl);
+                        toast(ok ? "已打开：" + pName : "未能打开：" + pName);
+                    });
+                    added++;
+                }
+            }
+            JSONArray shortcuts = root.optJSONArray("staticShortcuts");
+            if (shortcuts != null) {
+                for (int i = 0; i < shortcuts.length() && added < 10; i++) {
+                    JSONObject sc = shortcuts.optJSONObject(i);
+                    if (sc == null) continue;
+                    final String label = (sc.optString("appLabel", "") + " · " + sc.optString("label", "")).trim();
+                    final String spec = sc.optString("actionSpec", "").trim();
+                    if (label.isEmpty() || spec.isEmpty()) continue;
+                    addTryActionRow(tryCard, "⚡ " + label, () -> {
+                        boolean ok = DeviceAssetCard.launchActionSpec(MainActivity.this, spec);
+                        toast(ok ? "已打开：" + label : "未能打开：" + label);
+                    });
+                    added++;
+                }
+            }
+        }
+
+        if (showOem) {
+            JSONArray oemMatrix = OemPrivilegeDiscovery.discoverAll(this);
+            for (int i = 0; i < oemMatrix.length() && added < 6; i++) {
+                JSONObject item = oemMatrix.optJSONObject(i);
+                if (item == null || !item.optBoolean("callable", false)) continue;
+                final String role = item.optString("role", OemPrivilegeDiscovery.ROLE_AGENT_GUI);
+                final String label = item.optString("name", item.optString("pkg"));
+                addTryActionRow(tryCard, "🤖 " + label, () -> new Thread(() -> {
+                    String msg = OemPrivilegeDiscovery.invokeByRole(getApplicationContext(), role, "");
+                    runOnUiThread(() -> toastLong(msg));
+                }).start());
+                added++;
+            }
+        }
+
+        if (added == 0) {
+            addTryActionRow(tryCard, "🔦 打开手电筒（支持一键撤回）", () -> runQuickLocal("打开手电筒"));
+            addTryActionRow(tryCard, "🩺 检查设备权限准备度", () -> switchTab("doctor"));
+        }
+        layoutTabPanel.addView(tryCard);
+    }
+
+    private void addTryActionRow(LinearLayout parent, String title, Runnable onTry) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(5), 0, dp(3));
+
+        TextView tv = new TextView(this);
+        tv.setText(title);
+        tv.setTextColor(Color.parseColor("#E2E8F0"));
+        tv.setTextSize(12.5f);
+        tv.setSingleLine(true);
+        tv.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        tlp.setMarginEnd(dp(8));
+        tv.setLayoutParams(tlp);
+
+        Button btnTry = makeActionBtn("试一下", "#1E293B", "#38BDF8");
+        btnTry.setTextSize(11.5f);
+        btnTry.setLayoutParams(new LinearLayout.LayoutParams(dp(66), dp(30)));
+        btnTry.setOnClickListener(v -> onTry.run());
+
+        row.addView(tv);
+        row.addView(btnTry);
+        parent.addView(row);
     }
 
     private void renderAppRecipesSection() {
@@ -494,7 +619,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         LinearLayout headerRow = new LinearLayout(this);
         headerRow.setOrientation(LinearLayout.HORIZONTAL);
         headerRow.setGravity(Gravity.CENTER_VERTICAL);
-        TextView tvTitle = makeSectionHeader("🧩 应用探索经验配方库 (AppRecipeVault)");
+        TextView tvTitle = makeSectionHeader("🧩 已记住的应用直达配方");
         tvTitle.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         Button btnAdd = makeActionBtn("➕ 新增/编辑配方", theme.accent, "#FFFFFF");
         btnAdd.setTextSize(11.5f);
@@ -507,7 +632,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         recipeCard.addView(headerRow);
 
         TextView tvSub = new TextView(this);
-        tvSub.setText("在隐身后台副屏跑通新 App 后自动沉淀，后续复用可 2 秒直达。也可手动录入或维护包名配方。");
+        tvSub.setText("在后台副屏查过新应用后会自动记下直达路径，下次直接 2 秒打开，也可手动添加或修改。");
         tvSub.setTextColor(Color.parseColor("#94A3B8"));
         tvSub.setTextSize(11.5f);
         tvSub.setPadding(0, dp(4), 0, dp(6));
@@ -583,7 +708,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 btnDel.setLayoutParams(dlp);
                 btnDel.setOnClickListener(v -> {
                     boolean ok = AppRecipeVault.deleteRecipe(MainActivity.this, pkg);
-                    Toast.makeText(MainActivity.this,
+                    Toast.makeText(getApplicationContext(),
                             ok ? "已删除配方: " + pkg : "删除失败: " + pkg, Toast.LENGTH_SHORT).show();
                     renderActiveTabPanel();
                 });
@@ -669,15 +794,15 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                                 .put("verifiedStepsNote", note);
                         JSONObject saved = AppRecipeVault.saveRecipe(MainActivity.this, raw);
                         if (saved == null) {
-                            Toast.makeText(MainActivity.this,
+                            Toast.makeText(getApplicationContext(),
                                     "保存失败：请填写合法包名（如 com.example.app）", Toast.LENGTH_LONG).show();
                         } else {
-                            Toast.makeText(MainActivity.this,
+                            Toast.makeText(getApplicationContext(),
                                     "已保存配方: " + saved.optString("appName"), Toast.LENGTH_SHORT).show();
                             renderActiveTabPanel();
                         }
                     } catch (Throwable t) {
-                        Toast.makeText(MainActivity.this, "保存异常: " + t.getMessage(), Toast.LENGTH_SHORT).show();
+                        Toast.makeText(getApplicationContext(), "保存异常: " + t.getMessage(), Toast.LENGTH_SHORT).show();
                     }
                 })
                 .setNegativeButton("取消", null)
@@ -708,7 +833,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         addFlexBtn(row2, "☀ 关闭勿扰", "#1E2538", "#CBD5E1",
                 v -> runQuickLocal("关闭勿扰"));
         addFlexBtn(row2, "↩ 撤回上步", "#2C2415", "#FBBF24", v -> {
-            Toast.makeText(this, StateSnapshotManager.undoLast(this), Toast.LENGTH_SHORT).show();
+            Toast.makeText(getApplicationContext(), StateSnapshotManager.undoLast(this), Toast.LENGTH_SHORT).show();
             DeviceAssetCard.rescanAndPersist(this);
             renderActiveTabPanel();
         });
@@ -727,11 +852,11 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         row4.setOrientation(LinearLayout.HORIZONTAL);
         row4.setPadding(0, dp(6), 0, 0);
         addFlexBtn(row4, "🎯 3秒学习原厂助手", "#251E34", "#C084FC", v -> {
-            Toast.makeText(this, "请在 3 秒内呼出你的原厂语音助手窗口...", Toast.LENGTH_LONG).show();
+            Toast.makeText(getApplicationContext(), "请在 3 秒内呼出你的原厂语音助手窗口...", Toast.LENGTH_LONG).show();
             new Thread(() -> {
                 String res = StockAssistantScaffold.learnForegroundAssistantAfterDelay(getApplicationContext(), 3200);
                 runOnUiThread(() -> {
-                    Toast.makeText(MainActivity.this, res, Toast.LENGTH_LONG).show();
+                    Toast.makeText(getApplicationContext(), res, Toast.LENGTH_LONG).show();
                     renderActiveTabPanel();
                 });
             }).start();
@@ -768,7 +893,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 manualVoiceStop = true;
                 CommandCoordinator.cancelPendingContinuousVoiceTurn();
             }
-            Toast.makeText(this,
+            Toast.makeText(getApplicationContext(),
                     checked ? "🗣 已开启连续语音对话" : "🔇 已关闭连续语音对话",
                     Toast.LENGTH_SHORT).show();
         });
@@ -777,7 +902,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         ctrlCard.addView(contRow);
 
         TextView tvHwTip = new TextView(this);
-        tvHwTip.setText("提示：机型专属硬件开关无需硬编码，直接让 AI 助手实测并写入「已学会的快捷操作」或放入 oem-recipes/*.json 即可本地秒执行。");
+        tvHwTip.setText("提示：机型专属开关无需手动设置，直接在「💬 AI 对话」里下指令跑通后会自动记入「已学动作」，下次本地秒执行。");
         tvHwTip.setTextColor(Color.parseColor("#64748B"));
         tvHwTip.setTextSize(11f);
         tvHwTip.setPadding(0, dp(6), 0, 0);
@@ -785,11 +910,11 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
         layoutTabPanel.addView(ctrlCard);
 
-        // 动态跨品牌 OEM 特权协同调试区（零硬编码单一品牌，日常由 AI 助手在对话中自动调度）
+        // 动态跨品牌 OEM 特权协同调试区（日常由 AI 对话自动调度）
         LinearLayout oemCard = makeCard(theme.card, "#C084FC", theme.cornerRadiusDp);
         oemCard.addView(makeSectionHeader("🤖 手机自带系统 AI 入口（自动扫描）"));
         TextView oemHint = new TextView(this);
-        oemHint.setText("日常只需直接跟「💬 AI 助手」对话即可自动调度，无需手动点按钮；下方仅展示本机探测到的系统 AI 入口用于调试。");
+        oemHint.setText("日常只需在「💬 AI 对话」正常聊天即可自动调用，无需手动点按钮；下方仅展示本机探测到的系统 AI 入口。");
         oemHint.setTextColor(Color.parseColor("#94A3B8"));
         oemHint.setTextSize(11.5f);
         oemHint.setPadding(0, dp(4), 0, dp(6));
@@ -827,7 +952,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                     btnInvoke.setLayoutParams(new LinearLayout.LayoutParams(dp(64), dp(32)));
                     btnInvoke.setOnClickListener(v -> new Thread(() -> {
                         String msg = OemPrivilegeDiscovery.invokeByRole(getApplicationContext(), role, "");
-                        runOnUiThread(() -> Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show());
+                        runOnUiThread(() -> Toast.makeText(getApplicationContext(), msg, Toast.LENGTH_LONG).show());
                     }).start());
                     oRow.addView(btnInvoke);
                 }
@@ -839,7 +964,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         // 内置权限共享（可免装原版 Shizuku）
         LinearLayout shzCard = makeCard(theme.card, "#38BDF8", theme.cornerRadiusDp);
         boolean hubAlive = ShizukuCompatHub.isHubAlive();
-        shzCard.addView(makeSectionHeader("🔌 内置权限共享（可免装 Shizuku）· " + (hubAlive ? "🟢 运行中 (uid=2000)" : "⚪ 待命（进游戏零驻留）")));
+        shzCard.addView(makeSectionHeader("🔌 内置权限共享（可免装 Shizuku）· " + (hubAlive ? "🟢 后台副屏已就绪" : "⚪ 待命（进游戏零驻留）")));
 
         TextView tvShzHint = new TextView(this);
         tvShzHint.setText("无需安装原版 Shizuku 即可规避部分检测；勾选下方需要权限的应用即可共享，点击「防检测隐身模式」可立即断供隐藏，需要连电脑调试时点击「退出隐身恢复调试」即可一键恢复隐藏的开发者选项与 USB 调试。");
@@ -852,11 +977,11 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         reviveRow.setOrientation(LinearLayout.HORIZONTAL);
         reviveRow.setPadding(0, dp(2), 0, dp(8));
         addFlexBtn(reviveRow, "⚡ 本机无线调试唤醒", "#152936", "#38BDF8", v -> {
-            Toast.makeText(this, "正在扫描本机调试端口并唤醒共享权限...", Toast.LENGTH_SHORT).show();
+            Toast.makeText(getApplicationContext(), "正在扫描本机调试端口并唤醒共享权限...", Toast.LENGTH_SHORT).show();
             new Thread(() -> {
                 SelfAdbReviver.ReviveResult r = SelfAdbReviver.autoEnsureShizukuHub(getApplicationContext(), true);
                 runOnUiThread(() -> {
-                    Toast.makeText(MainActivity.this, r.detail, Toast.LENGTH_LONG).show();
+                    Toast.makeText(getApplicationContext(), r.detail, Toast.LENGTH_LONG).show();
                     updateModeButton();
                     renderActiveTabPanel();
                 });
@@ -868,7 +993,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             if (cm != null) {
                 cm.setPrimaryClip(ClipData.newPlainText("shizuku_hub_boot", cmd));
             }
-            Toast.makeText(this, "已复制内置权限共享启动命令到剪贴板", Toast.LENGTH_SHORT).show();
+            Toast.makeText(getApplicationContext(), "已复制内置权限共享启动命令到剪贴板", Toast.LENGTH_SHORT).show();
         });
         shzCard.addView(reviveRow);
 
@@ -907,22 +1032,27 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
     }
 
     /**
-     * Tab 3: 📒 双账本记忆 (一本多相瞬态跑腿账本 PocketLedger + SQLite FTS5 + USER.md)
+     * Tab 5: 📒 备忘习惯（随手临时备忘 + 长期个人习惯与偏好）
      */
     private void renderMemoryTab() {
-        // 1. 临时备忘与取件码
+        // 1. 随手临时备忘
         LinearLayout pktCard = makeCard(theme.card, theme.accent, theme.cornerRadiusDp);
-        pktCard.addView(makeSectionHeader("📦 临时备忘与取件码（到期自动清理，不占长期记忆）"));
+        pktCard.addView(makeSectionHeader("📦 随手临时备忘（到期自动清理）"));
 
         LinearLayout addRow = new LinearLayout(this);
         addRow.setOrientation(LinearLayout.HORIZONTAL);
+        addRow.setGravity(Gravity.CENTER_VERTICAL);
         addRow.setPadding(0, dp(8), 0, dp(6));
-        EditText etPkt = makeStyledEdit("", "输入取件码或临时待办（如 菜鸟驿站 5-2-1088）...", false);
-        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(0, dp(38), 1f);
+        EditText etPkt = makeStyledEdit("", "随手记个取件码或待办…", false);
+        etPkt.setSingleLine(true);
+        etPkt.setEllipsize(TextUtils.TruncateAt.END);
+        etPkt.setMinHeight(dp(40));
+        etPkt.setPadding(dp(11), dp(8), dp(11), dp(8));
+        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         elp.setMarginEnd(dp(6));
         etPkt.setLayoutParams(elp);
         Button btnAddPkt = makeActionBtn("+ 记下来", theme.accent, "#FFFFFF");
-        btnAddPkt.setLayoutParams(new LinearLayout.LayoutParams(dp(88), dp(38)));
+        btnAddPkt.setLayoutParams(new LinearLayout.LayoutParams(dp(84), dp(40)));
         btnAddPkt.setOnClickListener(v -> {
             String txt = etPkt.getText().toString().trim();
             if (!txt.isEmpty()) {
@@ -946,64 +1076,115 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             for (int i = 0; i < activePkts.length(); i++) {
                 JSONObject item = activePkts.optJSONObject(i);
                 if (item == null) continue;
-                final String id = item.optString("id");
+                final String rawIdStr = item.optString("id", "");
+                final long itemIdLong = item.optLong("id", item.optLong("createdAt", 0L));
+                final String lens = item.optString("lens", "");
+                final String topic = item.optString("topic", "").trim();
+                final String note = item.optString("note", "").trim();
+                String lensLabel = mapPocketLensLabel(lens);
+
+                String displayLine;
+                if (note.isEmpty() || note.equals(topic)) {
+                    displayLine = "• [" + lensLabel + "] " + (!topic.isEmpty() ? topic : note);
+                } else if (!topic.isEmpty() && note.startsWith(topic)) {
+                    displayLine = "• [" + lensLabel + "] " + note;
+                } else if (topic.isEmpty()) {
+                    displayLine = "• [" + lensLabel + "] " + note;
+                } else {
+                    displayLine = "• [" + lensLabel + "] " + topic + "\n  " + note;
+                }
+
                 LinearLayout itemRow = new LinearLayout(this);
                 itemRow.setOrientation(LinearLayout.HORIZONTAL);
                 itemRow.setGravity(Gravity.CENTER_VERTICAL);
-                itemRow.setPadding(0, dp(4), 0, dp(4));
+                itemRow.setPadding(0, dp(5), 0, dp(5));
 
                 TextView tvInfo = new TextView(this);
-                tvInfo.setText("• [" + item.optString("lens") + "] " + item.optString("topic")
-                        + "\n  " + item.optString("note"));
+                tvInfo.setText(displayLine);
                 tvInfo.setTextColor(Color.parseColor("#F1F5F9"));
                 tvInfo.setTextSize(12.5f);
-                tvInfo.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+                ilp.setMarginEnd(dp(6));
+                tvInfo.setLayoutParams(ilp);
+
+                Button btnEdit = makeActionBtn("✏ 编辑", "#1E293B", "#38BDF8");
+                btnEdit.setTextSize(11.5f);
+                LinearLayout.LayoutParams editLp = new LinearLayout.LayoutParams(dp(58), dp(32));
+                editLp.setMarginEnd(dp(4));
+                btnEdit.setLayoutParams(editLp);
+                btnEdit.setOnClickListener(v -> showEditPocketItemDialog(itemIdLong, topic, note));
 
                 Button btnDone = makeActionBtn("✓ 划掉", "#1B2E25", "#4ADE80");
-                btnDone.setLayoutParams(new LinearLayout.LayoutParams(dp(64), dp(32)));
+                btnDone.setTextSize(11.5f);
+                btnDone.setLayoutParams(new LinearLayout.LayoutParams(dp(58), dp(32)));
                 btnDone.setOnClickListener(v -> {
-                    DualMemoryVault.markPocketDone(this, id);
+                    DualMemoryVault.markPocketDone(this, rawIdStr);
                     renderActiveTabPanel();
                 });
 
                 itemRow.addView(tvInfo);
+                itemRow.addView(btnEdit);
                 itemRow.addView(btnDone);
                 pktCard.addView(itemRow);
             }
         }
         layoutTabPanel.addView(pktCard);
 
-        // 2. SQLite FTS 全文检索测试 + USER.md 机主长期记忆编辑
+        // 2. 长期个人习惯与偏好 + 本地关键词搜索
         LinearLayout memCard = makeCard(theme.card, theme.border, theme.cornerRadiusDp);
-        boolean ftsOk = DualMemoryVault.isFts5Supported(this);
-        String ftsLabel = DualMemoryVault.getFtsEngineLabel(this);
-        memCard.addView(makeSectionHeader("🧠 长期偏好与习惯（USER.md + 本地全文搜索 " + ftsLabel + "=" + (ftsOk ? "已启用" : "降级") + "）"));
+        memCard.addView(makeSectionHeader("🧠 长期个人习惯与偏好"));
 
         LinearLayout searchRow = new LinearLayout(this);
         searchRow.setOrientation(LinearLayout.HORIZONTAL);
-        searchRow.setPadding(0, dp(6), 0, dp(6));
-        EditText etFts = makeStyledEdit("", "输入关键词搜索长期记忆 (" + ftsLabel + ")...", false);
-        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, dp(38), 1f);
+        searchRow.setGravity(Gravity.CENTER_VERTICAL);
+        searchRow.setPadding(0, dp(8), 0, dp(6));
+        EditText etFts = makeStyledEdit("", "输入关键词搜备忘…", false);
+        etFts.setSingleLine(true);
+        etFts.setEllipsize(TextUtils.TruncateAt.END);
+        etFts.setMinHeight(dp(40));
+        etFts.setPadding(dp(11), dp(8), dp(11), dp(8));
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         slp.setMarginEnd(dp(6));
         etFts.setLayoutParams(slp);
-        Button btnSearch = makeActionBtn("全文检索", "#1E293B", "#38BDF8");
-        btnSearch.setLayoutParams(new LinearLayout.LayoutParams(dp(86), dp(38)));
+        Button btnSearch = makeActionBtn("搜索", "#1E293B", "#38BDF8");
+        btnSearch.setLayoutParams(new LinearLayout.LayoutParams(dp(74), dp(40)));
         TextView tvSearchRes = new TextView(this);
-        tvSearchRes.setTextColor(Color.parseColor("#38BDF8"));
-        tvSearchRes.setTextSize(11.5f);
-        tvSearchRes.setTypeface(Typeface.MONOSPACE);
+        tvSearchRes.setTextColor(Color.parseColor("#CBD5E1"));
+        tvSearchRes.setTextSize(12f);
+        tvSearchRes.setPadding(0, dp(2), 0, dp(6));
+        tvSearchRes.setVisibility(View.GONE);
         btnSearch.setOnClickListener(v -> {
             String q = etFts.getText().toString().trim();
+            tvSearchRes.setVisibility(View.VISIBLE);
+            if (q.isEmpty()) {
+                tvSearchRes.setText("请输入关键词后再点搜索。");
+                return;
+            }
             JSONArray hits = DualMemoryVault.searchMemoryFts(this, q, 5);
-            tvSearchRes.setText("检索命中 " + hits.length() + " 条:\n" + hits.toString());
+            if (hits.length() == 0) {
+                tvSearchRes.setText("未找到与「" + q + "」相关的记录。");
+                return;
+            }
+            StringBuilder sb = new StringBuilder("找到 " + hits.length() + " 条相关记录：\n");
+            for (int i = 0; i < hits.length(); i++) {
+                JSONObject h = hits.optJSONObject(i);
+                if (h == null) continue;
+                String hTitle = h.optString("title", "").replace("USER.md", "个人偏好").trim();
+                String hBody = h.optString("body", "").trim();
+                if (hBody.length() > 120) hBody = hBody.substring(0, 120) + "…";
+                sb.append(i + 1).append(". ");
+                if (!hTitle.isEmpty()) sb.append(hTitle).append("：");
+                sb.append(hBody).append('\n');
+            }
+            tvSearchRes.setText(sb.toString().trim());
         });
         searchRow.addView(etFts);
         searchRow.addView(btnSearch);
         memCard.addView(searchRow);
         memCard.addView(tvSearchRes);
 
-        memCard.addView(makeFieldLabel("USER.md（记录你的个人习惯，可直接编辑，最多 2000 字）"));
-        EditText etUserMd = makeStyledEdit(DualMemoryVault.readUserMarkdown(this), "编辑 USER.md...", false);
+        memCard.addView(makeFieldLabel("长期个人习惯与偏好（可直接编辑，最多 2000 字）"));
+        EditText etUserMd = makeStyledEdit(DualMemoryVault.readUserMarkdown(this), "写下你的常用偏好或习惯…", false);
         etUserMd.setSingleLine(false);
         etUserMd.setMinLines(5);
         etUserMd.setMaxLines(10);
@@ -1018,20 +1199,75 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         btnSaveMd.setOnClickListener(v -> {
             DualMemoryVault.writeUserMarkdown(this, etUserMd.getText().toString());
             DualMemoryVault.resetFrozenSessionCache();
-            Toast.makeText(this, "个人习惯已保存并更新本地索引", Toast.LENGTH_SHORT).show();
+            toast("个人习惯已保存并更新本地索引");
         });
         memCard.addView(btnSaveMd);
         layoutTabPanel.addView(memCard);
     }
 
+    private static String mapPocketLensLabel(String lens) {
+        if (lens == null) return "备忘";
+        String l = lens.trim().toLowerCase(Locale.ROOT);
+        if ("pickup".equals(l)) return "取件/临时";
+        if ("errand".equals(l)) return "待办";
+        if ("preference".equals(l)) return "偏好";
+        return l.isEmpty() ? "备忘" : lens.trim();
+    }
+
+    private void showEditPocketItemDialog(long itemId, String curTopic, String curNote) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(18), dp(12), dp(18), dp(8));
+        box.setBackgroundColor(ThemeManager.parseColorSafe(theme.surface, Color.parseColor("#11131A")));
+
+        box.addView(makeFieldLabel("标题 / 摘要"));
+        EditText etTopic = makeStyledEdit(curTopic, "简短标题（如 菜鸟驿站取件码）", false);
+        etTopic.setSingleLine(true);
+        etTopic.setEllipsize(TextUtils.TruncateAt.END);
+        etTopic.setMinHeight(dp(40));
+        box.addView(etTopic);
+
+        box.addView(makeFieldLabel("详细内容"));
+        EditText etNote = makeStyledEdit(curNote, "完整备忘内容或备注…", false);
+        etNote.setSingleLine(false);
+        etNote.setMinLines(2);
+        etNote.setMaxLines(4);
+        box.addView(etNote);
+
+        new AlertDialog.Builder(this)
+                .setTitle("✏ 编辑随手备忘")
+                .setView(box)
+                .setPositiveButton("保存", (d, w) -> {
+                    String newTopic = etTopic.getText().toString().trim();
+                    String newNote = etNote.getText().toString().trim();
+                    if (newTopic.isEmpty() && newNote.isEmpty()) {
+                        toast("内容不能为空");
+                        return;
+                    }
+                    if (newTopic.isEmpty()) {
+                        newTopic = newNote.length() > 18 ? newNote.substring(0, 18) : newNote;
+                    }
+                    boolean ok = DualMemoryVault.updatePocketItem(MainActivity.this, itemId, newTopic, newNote);
+                    toast(ok ? "已更新备忘" : "未找到该条备忘");
+                    renderActiveTabPanel();
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
     /**
-     * Tab 2: 🖥 电脑联动 (dsh-exoskeleton 双向无线联动中心)
+     * Tab 2: 🖥 电脑联动 (双向无线联动中心)
      */
+    private TextView activeExoDynSummaryView;
+    private LinearLayout activeExoPendingQuestionsBox;
+    private Runnable activeExoProbeRunner;
+
     private void renderExoTab() {
         if (ConfigManager.isPartEnabled(this, "exo-remote")) {
             MobileCompanionServer.ensureStarted(getApplicationContext());
         }
-        if (!ConfigManager.isExoPaired(this)) {
+        boolean hasAnyPairHistory = ConfigManager.isExoPaired(this) || !ConfigManager.getHubUrl(this).isEmpty();
+        if (!hasAnyPairHistory) {
             renderExoUnpairedState();
         } else {
             renderExoPairedState();
@@ -1062,24 +1298,33 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         btnAutoFind.setLayoutParams(aflp);
         btnAutoFind.setOnClickListener(v -> {
             tvScanStatus.setText("📡 正在搜寻同 Wi-Fi / 热点局域网中的电脑...");
-            tvScanStatus.setTextColor(Color.parseColor("#FBBF24"));
+            tvScanStatus.setTextColor(Color.parseColor("#38BDF8"));
             new Thread(() -> {
-                String res = ExoRemoteClient.discoverDesktopExoUrl(getApplicationContext());
-                ExoRemoteClient.ProbeStatus ps = ExoRemoteClient.probeAndFetchState(getApplicationContext(), false);
+                ExoRemoteClient.discoverDesktopExoUrl(getApplicationContext());
+                ExoRemoteClient.LiveConnectionProbe live =
+                        ExoRemoteClient.probeLiveConnectionWithAutoHeal(getApplicationContext());
                 runOnUiThread(() -> {
-                    if (ConfigManager.isExoPaired(MainActivity.this) && ps.authorized) {
-                        Toast.makeText(MainActivity.this, "✅ 已连上电脑！", Toast.LENGTH_SHORT).show();
+                    boolean hasToken = !ConfigManager.getHubToken(MainActivity.this).isEmpty();
+                    if ("ONLINE".equals(live.status) && hasToken) {
+                        toast("✅ 已连上电脑！");
                         refreshModelSpinner();
                         renderActiveTabPanel();
                         return;
                     }
-                    String tip = res;
-                    if (ps.reachable && !ps.authorized) {
-                        tip = "🟢 已找到同网络电脑！请在电脑端点「搜寻手机」并输入下方 6 位配对码，或点击「剪贴板导入配对 / 扫码连接」。";
+                    if ("AUTH_REQUIRED".equals(live.status)) {
+                        String tip = "🟠 已发现电脑，请输入 6 位配对码完成连接";
+                        tvScanStatus.setText(tip);
+                        tvScanStatus.setTextColor(Color.parseColor("#FBBF24"));
+                        exoSettingsOpen = true;
+                        exoManualDrawerExpanded = true;
+                        toastLong(tip);
+                        renderActiveTabPanel();
+                        return;
                     }
+                    String tip = "🟡 暂未搜寻到同网络电脑，请确认手机和电脑连在同一 Wi-Fi 或手机热点，或展开下方手动填写";
                     tvScanStatus.setText(tip);
-                    tvScanStatus.setTextColor(Color.parseColor(ps.reachable ? "#38BDF8" : "#FBBF24"));
-                    Toast.makeText(MainActivity.this, tip, Toast.LENGTH_LONG).show();
+                    tvScanStatus.setTextColor(Color.parseColor("#FBBF24"));
+                    toastLong(tip);
                 });
             }).start();
         });
@@ -1096,7 +1341,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         codeBox.addView(tvCodeTitle);
 
         TextView tvCodeHint = new TextView(this);
-        tvCodeHint.setText("电脑端装了 DSH 外骨骼工作台？在电脑上点搜寻手机、输入这 6 位数字即可，无需查 IP 或端口");
+        tvCodeHint.setText("电脑端打开协同工作台后，在电脑上点搜寻手机并输入这 6 位数字即可，无需查 IP 或端口");
         tvCodeHint.setTextColor(Color.parseColor("#94A3B8"));
         tvCodeHint.setTextSize(11.5f);
         tvCodeHint.setPadding(0, dp(3), 0, dp(6));
@@ -1107,7 +1352,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         codeRow.setGravity(Gravity.CENTER_VERTICAL);
 
         final TextView tvBigCode = new TextView(this);
-        tvBigCode.setText(ConfigManager.getOrCreateHubPairCode(this));
+        tvBigCode.setText(ConfigManager.getOrCreateCompanionPairCode(this));
         tvBigCode.setTextColor(Color.parseColor("#38BDF8"));
         tvBigCode.setTextSize(22f);
         tvBigCode.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
@@ -1120,7 +1365,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         btnRefreshCode.setOnClickListener(v -> {
             String nextCode = ConfigManager.regenerateHubPairCode(MainActivity.this);
             tvBigCode.setText(nextCode);
-            Toast.makeText(MainActivity.this, "已刷新 6 位配对码: " + nextCode, Toast.LENGTH_SHORT).show();
+            toast("已刷新 6 位配对码: " + nextCode);
         });
         codeRow.addView(tvBigCode);
         codeRow.addView(btnRefreshCode);
@@ -1188,39 +1433,74 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         layoutTabPanel.addView(previewCard);
     }
 
+    private void applyCardColors(LinearLayout card, String fillHex, String strokeHex) {
+        if (card == null) return;
+        GradientDrawable gd = new GradientDrawable();
+        gd.setColor(ThemeManager.parseColorSafe(fillHex, Color.parseColor("#131A26")));
+        gd.setStroke(dp(1), ThemeManager.parseColorSafe(strokeHex, Color.parseColor("#38BDF8")));
+        gd.setCornerRadius(dp(theme.cornerRadiusDp));
+        card.setBackground(gd);
+    }
+
     private void renderExoPairedState() {
-        // Slim green status bar with right toggle ⚙ 连接设置
-        LinearLayout headerStrip = makeCard("#10251B", "#22C55E", theme.cornerRadiusDp);
+        // Live status banner starts neutral ("🔄 正在核实电脑连接…") until real probe completes
+        final LinearLayout headerStrip = makeCard("#131A26", "#38BDF8", theme.cornerRadiusDp);
         headerStrip.setOrientation(LinearLayout.HORIZONTAL);
         headerStrip.setGravity(Gravity.CENTER_VERTICAL);
         headerStrip.setPadding(dp(12), dp(8), dp(10), dp(8));
 
-        TextView tvConnected = new TextView(this);
-        tvConnected.setText("🟢 已连上你的电脑（双向无线联动已就绪）");
-        tvConnected.setTextColor(Color.parseColor("#4ADE80"));
+        final TextView tvConnected = new TextView(this);
+        tvConnected.setText("🔄 正在核实电脑连接…");
+        tvConnected.setTextColor(Color.parseColor("#BAE6FD"));
         tvConnected.setTextSize(12.5f);
         tvConnected.setTypeface(null, Typeface.BOLD);
         tvConnected.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
-        Button btnConnSettings = makeActionBtn(exoSettingsOpen ? "✕ 收起" : "⚙ 连接设置", "#183326", "#E2E8F0");
+        final Button btnConnSettings = makeActionBtn(exoSettingsOpen ? "✕ 收起" : "⚙ 连接设置", "#1E293B", "#E2E8F0");
         btnConnSettings.setTextSize(11.5f);
         btnConnSettings.setPadding(dp(10), 0, dp(10), 0);
         btnConnSettings.setLayoutParams(new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, dp(30)));
-        btnConnSettings.setOnClickListener(v -> {
-            exoSettingsOpen = !exoSettingsOpen;
-            renderActiveTabPanel();
-        });
         headerStrip.addView(tvConnected);
         headerStrip.addView(btnConnSettings);
         layoutTabPanel.addView(headerStrip);
 
-        if (exoSettingsOpen) {
-            LinearLayout cfgCard = makeCard(theme.card, "#38BDF8", theme.cornerRadiusDp);
-            cfgCard.addView(makeSectionHeader("⚙ 连接与配对设置"));
-            cfgCard.addView(buildManualConnectionForm(true));
-            layoutTabPanel.addView(cfgCard);
-        }
+        // Offline recovery banner (shown prominently only when OFFLINE)
+        final LinearLayout offlineRecoveryCard = makeCard("#241C0E", "#F59E0B", theme.cornerRadiusDp);
+        offlineRecoveryCard.setVisibility(View.GONE);
+        TextView tvOfflineTip = new TextView(this);
+        tvOfflineTip.setText("切换了 Wi-Fi、拔掉数据线或开了手机热点？点此一键自动找回");
+        tvOfflineTip.setTextColor(Color.parseColor("#FDE68A"));
+        tvOfflineTip.setTextSize(12f);
+        tvOfflineTip.setPadding(0, 0, 0, dp(8));
+        offlineRecoveryCard.addView(tvOfflineTip);
+
+        LinearLayout offBtnRow = new LinearLayout(this);
+        offBtnRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button btnRediscoverProminent = makeActionBtn("📡 重新搜寻电脑", "#F59E0B", "#0B0F19");
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(0, dp(40), 1.4f);
+        rlp.setMarginEnd(dp(6));
+        btnRediscoverProminent.setLayoutParams(rlp);
+        Button btnImportOff = makeActionBtn("📥 导入 / 扫码", "#1E293B", "#E2E8F0");
+        btnImportOff.setLayoutParams(new LinearLayout.LayoutParams(0, dp(40), 1f));
+        btnImportOff.setOnClickListener(v -> openImportPairingOrScanDialog());
+        offBtnRow.addView(btnRediscoverProminent);
+        offBtnRow.addView(btnImportOff);
+        offlineRecoveryCard.addView(offBtnRow);
+        layoutTabPanel.addView(offlineRecoveryCard);
+
+        final LinearLayout cfgCard = makeCard(theme.card, "#38BDF8", theme.cornerRadiusDp);
+        cfgCard.addView(makeSectionHeader("⚙ 连接与配对设置"));
+        cfgCard.addView(buildManualConnectionForm(true));
+        cfgCard.setVisibility(exoSettingsOpen ? View.VISIBLE : View.GONE);
+        layoutTabPanel.addView(cfgCard);
+
+        btnConnSettings.setOnClickListener(v -> {
+            exoSettingsOpen = !exoSettingsOpen;
+            exoSettingsManualOverride = true;
+            cfgCard.setVisibility(exoSettingsOpen ? View.VISIBLE : View.GONE);
+            btnConnSettings.setText(exoSettingsOpen ? "✕ 收起" : "⚙ 连接设置");
+        });
 
         // Card 1: 手机遥控电脑干活 & 随手拍传电脑
         renderExoRemoteAndPhotoCard();
@@ -1233,6 +1513,93 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
         // Collapsed Bottom Drawer
         renderExoAdvancedDrawer();
+
+        final java.util.function.Consumer<Boolean> runProbe = (rediscoverFirst) -> {
+            applyCardColors(headerStrip, "#131A26", "#38BDF8");
+            tvConnected.setText("🔄 正在核实电脑连接…");
+            tvConnected.setTextColor(Color.parseColor("#BAE6FD"));
+            if (activeExoDynSummaryView != null) {
+                activeExoDynSummaryView.setText("🔄 正在核实电脑连接…");
+            }
+            new Thread(() -> {
+                if (rediscoverFirst) {
+                    ExoRemoteClient.discoverDesktopExoUrl(getApplicationContext());
+                }
+                ExoRemoteClient.LiveConnectionProbe live =
+                        ExoRemoteClient.probeLiveConnectionWithAutoHeal(getApplicationContext());
+                ExoRemoteClient.ProbeStatus ps = "ONLINE".equals(live.status)
+                        ? ExoRemoteClient.probeAndFetchState(getApplicationContext(), false)
+                        : null;
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed() || !"exo".equals(activeTab)) return;
+                    String st = live != null && live.status != null ? live.status : "OFFLINE";
+                    boolean hasToken = !ConfigManager.getHubToken(MainActivity.this).isEmpty();
+                    if ("ONLINE".equals(st) && hasToken) {
+                        applyCardColors(headerStrip, "#10251B", "#22C55E");
+                        tvConnected.setText("🟢 已连上你的电脑（双向无线联动实时在线）");
+                        tvConnected.setTextColor(Color.parseColor("#4ADE80"));
+                        offlineRecoveryCard.setVisibility(View.GONE);
+                        if (!exoSettingsManualOverride) {
+                            exoSettingsOpen = false;
+                            cfgCard.setVisibility(View.GONE);
+                            btnConnSettings.setText("⚙ 连接设置");
+                        }
+                        String summary = ps != null
+                                ? formatHumanExoDynamics(ps)
+                                : ("🟢 " + (live.desktopName != null && !live.desktopName.isEmpty()
+                                        ? live.desktopName : "你的电脑") + " 实时在线，随时待命接收指令。");
+                        exoLastDynSummary = summary;
+                        if (activeExoDynSummaryView != null) activeExoDynSummaryView.setText(summary);
+                        if (activeExoPendingQuestionsBox != null) {
+                            renderPendingQuestionsBox(activeExoPendingQuestionsBox, ps, activeExoDynSummaryView);
+                        }
+                        if (rediscoverFirst) {
+                            toast("✅ 已连上电脑（实时在线）");
+                        }
+                    } else if ("AUTH_REQUIRED".equals(st) || ("ONLINE".equals(st) && !hasToken)) {
+                        applyCardColors(headerStrip, "#241C0E", "#F59E0B");
+                        tvConnected.setText("🟠 已发现电脑，请输入 6 位配对码完成连接");
+                        tvConnected.setTextColor(Color.parseColor("#FBBF24"));
+                        offlineRecoveryCard.setVisibility(View.GONE);
+                        exoSettingsOpen = true;
+                        cfgCard.setVisibility(View.VISIBLE);
+                        btnConnSettings.setText("✕ 收起");
+                        if (exoLastTokenInput != null) {
+                            exoLastTokenInput.requestFocus();
+                        }
+                        String msg = "🟠 已发现电脑，请输入 6 位配对码或电脑配对密钥完成连接。";
+                        exoLastDynSummary = msg;
+                        if (activeExoDynSummaryView != null) activeExoDynSummaryView.setText(msg);
+                        if (activeExoPendingQuestionsBox != null) {
+                            activeExoPendingQuestionsBox.setVisibility(View.GONE);
+                        }
+                        if (rediscoverFirst) {
+                            toastLong("🟠 已发现电脑，请输入 6 位配对码完成连接");
+                        }
+                    } else if ("UNPAIRED".equals(st) && !ConfigManager.isExoPaired(MainActivity.this)) {
+                        renderActiveTabPanel();
+                    } else {
+                        applyCardColors(headerStrip, "#241C0E", "#F59E0B");
+                        tvConnected.setText("🟡 已配对过电脑，当前暂未连通");
+                        tvConnected.setTextColor(Color.parseColor("#FBBF24"));
+                        offlineRecoveryCard.setVisibility(View.VISIBLE);
+                        String msg = "🟡 已配对过电脑，当前暂未连通。切换了 Wi-Fi、拔掉数据线或开了手机热点？点上方「📡 重新搜寻电脑」一键自动找回。";
+                        exoLastDynSummary = msg;
+                        if (activeExoDynSummaryView != null) activeExoDynSummaryView.setText(msg);
+                        if (activeExoPendingQuestionsBox != null) {
+                            activeExoPendingQuestionsBox.setVisibility(View.GONE);
+                        }
+                        if (rediscoverFirst) {
+                            toastLong("🟡 当前暂未连通，请确认手机与电脑在同一 Wi-Fi 或手机热点下");
+                        }
+                    }
+                });
+            }).start();
+        };
+
+        activeExoProbeRunner = () -> runProbe.accept(false);
+        btnRediscoverProminent.setOnClickListener(v -> runProbe.accept(true));
+        runProbe.accept(false);
     }
 
     private LinearLayout buildManualConnectionForm(boolean includePairedActions) {
@@ -1245,11 +1612,20 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             topTools.setOrientation(LinearLayout.HORIZONTAL);
             topTools.setPadding(0, 0, 0, dp(6));
             addFlexBtn(topTools, "📡 重新搜寻电脑", "#152936", "#38BDF8", v -> {
-                Toast.makeText(this, "📡 正在重新搜寻同网络电脑...", Toast.LENGTH_SHORT).show();
+                toast("📡 正在重新搜寻同网络电脑...");
                 new Thread(() -> {
-                    String res = ExoRemoteClient.discoverDesktopExoUrl(getApplicationContext());
+                    ExoRemoteClient.discoverDesktopExoUrl(getApplicationContext());
+                    ExoRemoteClient.LiveConnectionProbe live =
+                            ExoRemoteClient.probeLiveConnectionWithAutoHeal(getApplicationContext());
                     runOnUiThread(() -> {
-                        Toast.makeText(MainActivity.this, res, Toast.LENGTH_LONG).show();
+                        boolean hasToken = !ConfigManager.getHubToken(MainActivity.this).isEmpty();
+                        if ("ONLINE".equals(live.status) && hasToken) {
+                            toast("✅ 已连上电脑");
+                        } else if ("AUTH_REQUIRED".equals(live.status) || !hasToken) {
+                            toastLong("🟠 已发现电脑，请输入 6 位配对码或配对密钥完成连接");
+                        } else {
+                            toastLong("🟡 暂未连通电脑，请检查是否在同一 Wi-Fi 或热点");
+                        }
                         renderActiveTabPanel();
                     });
                 }).start();
@@ -1262,7 +1638,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             pairBar.setGravity(Gravity.CENTER_VERTICAL);
             pairBar.setPadding(0, dp(2), 0, dp(6));
             final TextView tvCodeInline = new TextView(this);
-            tvCodeInline.setText("6 位配对码：" + ConfigManager.getOrCreateHubPairCode(this));
+            tvCodeInline.setText("6 位配对码：" + ConfigManager.getOrCreateCompanionPairCode(this));
             tvCodeInline.setTextColor(Color.parseColor("#38BDF8"));
             tvCodeInline.setTextSize(12.5f);
             tvCodeInline.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
@@ -1292,16 +1668,17 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             box.addView(btnCard);
         }
 
-        box.addView(makeFieldLabel("电脑端连接地址 (URL)"));
+        box.addView(makeFieldLabel("服务接口地址（选填，自动搜寻可留空）"));
         EditText etUrl = makeStyledEdit(ConfigManager.getHubUrl(this), "如 http://192.168.1.50:8952/api/workbench-v2", false);
         box.addView(etUrl);
 
-        box.addView(makeFieldLabel("访问密钥 (Bearer Token)"));
+        box.addView(makeFieldLabel("电脑配对密钥"));
         EditText etToken = makeStyledEdit(ConfigManager.getHubToken(this), "填入电脑端配对密钥", true);
+        exoLastTokenInput = etToken;
         box.addView(etToken);
 
-        box.addView(makeFieldLabel("指定工作区目录 (Workspace，可选)"));
-        EditText etWs = makeStyledEdit(ConfigManager.getHubWorkspace(this), "留空默认当前活跃工作区", false);
+        box.addView(makeFieldLabel("指定电脑文件夹（留空默认）"));
+        EditText etWs = makeStyledEdit(ConfigManager.getHubWorkspace(this), "指定电脑文件夹（留空默认）", false);
         box.addView(etWs);
 
         LinearLayout saveRow = new LinearLayout(this);
@@ -1310,24 +1687,26 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         addFlexBtn(saveRow, "💾 保存连接参数", theme.accent, "#FFFFFF", v -> {
             ConfigManager.saveExoPairing(this,
                     etUrl.getText().toString(), etToken.getText().toString(), etWs.getText().toString());
+            exoSettingsManualOverride = false;
             ExoRemoteClient.startOrEnsureMobileWorkerLoop(getApplicationContext());
             refreshModelSpinner();
-            Toast.makeText(this, "连接参数已保存", Toast.LENGTH_SHORT).show();
+            toast("连接参数已保存");
             renderActiveTabPanel();
         });
         if (includePairedActions) {
             addFlexBtn(saveRow, "🔓 断开配对", "#2D1820", "#F87171", v -> {
                 ConfigManager.saveExoPairing(this, "", "", "");
                 exoSettingsOpen = false;
+                exoSettingsManualOverride = false;
                 exoAdvancedDrawerOpen = false;
                 refreshModelSpinner();
-                Toast.makeText(this, "已清除本地电脑配对参数", Toast.LENGTH_SHORT).show();
+                toast("已清除本地电脑配对参数");
                 renderActiveTabPanel();
             });
         }
         box.addView(saveRow);
 
-        Button btnGetExo = makeActionBtn("🌐 获取电脑端 DSH 外骨骼工作台 ↗", "#182234", "#38BDF8");
+        Button btnGetExo = makeActionBtn("🌐 获取电脑端协同工作台 ↗", "#182234", "#38BDF8");
         btnGetExo.setTextSize(11.5f);
         LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(34));
@@ -1338,7 +1717,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             try {
                 startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
             } catch (Throwable t) {
-                Toast.makeText(this, "请用浏览器打开: " + url, Toast.LENGTH_LONG).show();
+                toastLong("请用浏览器打开: " + url);
             }
         });
         box.addView(btnGetExo);
@@ -1406,16 +1785,18 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         dynBox.addView(dynHeader);
 
         final TextView tvDynSummary = new TextView(this);
-        tvDynSummary.setText(exoLastDynSummary.isEmpty() ? "⏳ 正在同步电脑最新状态..." : exoLastDynSummary);
+        tvDynSummary.setText(exoLastDynSummary.isEmpty() ? "🔄 正在核实电脑连接…" : exoLastDynSummary);
         tvDynSummary.setTextColor(Color.parseColor("#E2E8F0"));
         tvDynSummary.setTextSize(12f);
         tvDynSummary.setPadding(0, dp(6), 0, dp(2));
         dynBox.addView(tvDynSummary);
+        activeExoDynSummaryView = tvDynSummary;
 
         final LinearLayout boxPendingQuestions = new LinearLayout(this);
         boxPendingQuestions.setOrientation(LinearLayout.VERTICAL);
         boxPendingQuestions.setVisibility(View.GONE);
         dynBox.addView(boxPendingQuestions);
+        activeExoPendingQuestionsBox = boxPendingQuestions;
 
         btnMicRemote.setOnClickListener(v -> startExoVoiceRemoteCapture(etRemote, btnMicRemote, tvDynSummary));
 
@@ -1425,7 +1806,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         addFlexBtn(actionRow1, "🚀 发给电脑立即执行", theme.accent, "#FFFFFF", v -> {
             String cmd = etRemote.getText().toString().trim();
             if (cmd.isEmpty()) {
-                Toast.makeText(this, "请先输入或说出要让电脑执行的指令", Toast.LENGTH_SHORT).show();
+                Toast.makeText(getApplicationContext(), "请先输入或说出要让电脑执行的指令", Toast.LENGTH_SHORT).show();
                 return;
             }
             etRemote.setText("");
@@ -1471,20 +1852,22 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         card.addView(dynBox);
         layoutTabPanel.addView(card);
 
-        final Runnable refreshAction = () -> {
-            tvDynSummary.setText("⏳ 正在刷新电脑最新动态...");
-            new Thread(() -> {
-                ExoRemoteClient.ProbeStatus ps = ExoRemoteClient.probeAndFetchState(getApplicationContext(), false);
-                String summary = formatHumanExoDynamics(ps);
-                runOnUiThread(() -> {
-                    exoLastDynSummary = summary;
-                    tvDynSummary.setText(summary);
-                    renderPendingQuestionsBox(boxPendingQuestions, ps, tvDynSummary);
-                });
-            }).start();
-        };
-        btnRefreshDyn.setOnClickListener(v -> refreshAction.run());
-        refreshAction.run();
+        btnRefreshDyn.setOnClickListener(v -> {
+            if (activeExoProbeRunner != null) {
+                activeExoProbeRunner.run();
+            } else {
+                tvDynSummary.setText("🔄 正在核实电脑连接…");
+                new Thread(() -> {
+                    ExoRemoteClient.ProbeStatus ps = ExoRemoteClient.probeAndFetchState(getApplicationContext(), false);
+                    String summary = formatHumanExoDynamics(ps);
+                    runOnUiThread(() -> {
+                        exoLastDynSummary = summary;
+                        tvDynSummary.setText(summary);
+                        renderPendingQuestionsBox(boxPendingQuestions, ps, tvDynSummary);
+                    });
+                }).start();
+            }
+        });
     }
 
     private void renderExoPhoneErrandCard() {
@@ -1540,7 +1923,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                     LinearLayout.LayoutParams.MATCH_PARENT, dp(38)));
             btnEnableBg.setOnClickListener(v -> {
                 switchTab("console");
-                Toast.makeText(this, "请点击「本机无线调试唤醒」或「纯手机 6 位码配对」激活后台隐身屏幕", Toast.LENGTH_LONG).show();
+                toastLong("请前往「🎛 快捷操作」点击「本机无线调试唤醒」或「纯手机 6 位码配对」激活后台隐身屏幕");
             });
             card.addView(btnEnableBg);
         }
@@ -1551,8 +1934,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         LinearLayout card = makeCard(theme.card, theme.border, theme.cornerRadiusDp);
         card.addView(makeSectionHeader("🧠 手机日常聊天借用电脑大脑（免手机密钥 · 自动防地区拦截）"));
 
+        String desc = "在「💬 AI 对话」聊天时，可自由选择优先使用电脑端大模型，或优先本机并在网络受限时自动切换电脑兜底。";
         TextView tvDesc = new TextView(this);
-        tvDesc.setText("在「💬 AI 助手」聊天时，可自由选择优先使用电脑端大模型，或优先本机并在网络受限时自动切换电脑兜底。");
+        tvDesc.setText(desc);
         tvDesc.setTextColor(Color.parseColor("#94A3B8"));
         tvDesc.setTextSize(11.5f);
         tvDesc.setPadding(0, dp(4), 0, dp(6));
@@ -1674,7 +2058,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             exoTicketDraft = ticket;
             String msg = etDialogueMsg.getText().toString().trim();
             if (msg.isEmpty()) {
-                Toast.makeText(this, "请先输入消息内容", Toast.LENGTH_SHORT).show();
+                Toast.makeText(getApplicationContext(), "请先输入消息内容", Toast.LENGTH_SHORT).show();
                 return;
             }
             tvDialogueFeed.setText("⏳ 正在发送给 " + exoRoleTargetDraft + "...");
@@ -1692,7 +2076,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                     tvDialogueFeed.setText(formatted);
                     if (sendRes.optBoolean("ok", false)) {
                         etDialogueMsg.setText("");
-                        Toast.makeText(MainActivity.this, "消息已投递", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(getApplicationContext(), "消息已投递", Toast.LENGTH_SHORT).show();
                     }
                 });
             }).start();
@@ -1776,7 +2160,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                             exoLastDynSummary = nextSummary;
                             tvDynSummary.setText(nextSummary);
                             renderPendingQuestionsBox(container, nextPs, tvDynSummary);
-                            Toast.makeText(MainActivity.this, "✅ 已拍板：" + res, Toast.LENGTH_SHORT).show();
+                            Toast.makeText(getApplicationContext(), "✅ 已拍板：" + res, Toast.LENGTH_SHORT).show();
                         });
                     }).start();
                 });
@@ -1907,7 +2291,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                     btnMic.setText("🎙");
                     btnMic.setTextColor(Color.parseColor("#4ADE80"));
                     if (errorMsg != null && !errorMsg.trim().isEmpty()) {
-                        Toast.makeText(MainActivity.this, errorMsg, Toast.LENGTH_SHORT).show();
+                        Toast.makeText(getApplicationContext(), errorMsg, Toast.LENGTH_SHORT).show();
                     }
                 });
             }
@@ -1950,7 +2334,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 if (tvStatus != null) tvStatus.setText(waitMsg);
                 syncSessionBarFromDiskQuietly();
                 if (showToast) {
-                    Toast.makeText(MainActivity.this, "⏳ 已发给电脑，思考中…", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(getApplicationContext(), "⏳ 已发给电脑，思考中…", Toast.LENGTH_SHORT).show();
                 }
             });
             return;
@@ -1976,7 +2360,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             if (tvStatus != null) tvStatus.setText(dr.replyMarkdown);
             syncSessionBarFromDiskQuietly();
             if (showToast) {
-                Toast.makeText(MainActivity.this,
+                Toast.makeText(getApplicationContext(),
                         dr.accepted ? "✅ 已发给电脑执行" : "⚠ 发送未成功，请检查电脑连接",
                         Toast.LENGTH_SHORT).show();
             }
@@ -2002,7 +2386,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 .setItems(items.toArray(new String[0]), (d, which) -> {
                     if (which == 0) {
                         if (clipText.isEmpty()) {
-                            Toast.makeText(this, "剪贴板为空，请先在电脑端复制配对信息或引导卡", Toast.LENGTH_LONG).show();
+                            Toast.makeText(getApplicationContext(), "剪贴板为空，请先在电脑端复制配对信息或引导卡", Toast.LENGTH_LONG).show();
                         } else {
                             importPairingStringAndRefresh(clipText);
                         }
@@ -2028,7 +2412,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                     .setNegativeButton("取消", null)
                     .show();
         } catch (Throwable t) {
-            Toast.makeText(this, "打开扫码器失败: " + t.getMessage(), Toast.LENGTH_SHORT).show();
+            Toast.makeText(getApplicationContext(), "打开扫码器失败: " + t.getMessage(), Toast.LENGTH_SHORT).show();
             showManualPairingPasteDialog();
         }
     }
@@ -2048,20 +2432,20 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
     private void importPairingStringAndRefresh(String rawText) {
         ExoRemoteClient.PairingParseResult parsed = ExoRemoteClient.parsePairingPayload(rawText);
         if (parsed == null || !parsed.ok) {
-            Toast.makeText(this, parsed != null && !parsed.error.isEmpty()
+            Toast.makeText(getApplicationContext(), parsed != null && !parsed.error.isEmpty()
                     ? parsed.error : "未识别到有效配对信息", Toast.LENGTH_LONG).show();
             return;
         }
         if ("pairing_code".equals(parsed.kind)) {
-            Toast.makeText(this,
-                    "请在电脑端点击「搜寻手机」并输入本机显示的 6 位配对码: " + ConfigManager.getOrCreateHubPairCode(this),
+            Toast.makeText(getApplicationContext(),
+                    "请在电脑端点击「搜寻手机」并输入本机显示的 6 位配对码: " + ConfigManager.getOrCreateCompanionPairCode(this),
                     Toast.LENGTH_LONG).show();
             return;
         }
         ExoRemoteClient.applyPairingPayload(this, parsed);
         ExoRemoteClient.startOrEnsureMobileWorkerLoop(getApplicationContext());
         refreshModelSpinner();
-        Toast.makeText(this, "✅ 已导入电脑端配对信息", Toast.LENGTH_SHORT).show();
+        Toast.makeText(getApplicationContext(), "✅ 已导入电脑端配对信息", Toast.LENGTH_SHORT).show();
         renderActiveTabPanel();
     }
 
@@ -2081,16 +2465,16 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
         if (cm != null) {
             cm.setPrimaryClip(ClipData.newPlainText(label, text != null ? text : ""));
-            Toast.makeText(this, toastMsg, Toast.LENGTH_SHORT).show();
+            Toast.makeText(getApplicationContext(), toastMsg, Toast.LENGTH_SHORT).show();
         } else {
-            Toast.makeText(this, "无法访问系统剪贴板", Toast.LENGTH_SHORT).show();
+            Toast.makeText(getApplicationContext(), "无法访问系统剪贴板", Toast.LENGTH_SHORT).show();
         }
     }
 
     private void launchCameraCapture(int cameraMode) {
         Uri uri = CameraCaptureProvider.createCaptureUri(this);
         if (uri == null) {
-            Toast.makeText(this, "无法创建临时拍照文件路径", Toast.LENGTH_SHORT).show();
+            Toast.makeText(getApplicationContext(), "无法创建临时拍照文件路径", Toast.LENGTH_SHORT).show();
             return;
         }
         pendingCameraUri = uri;
@@ -2104,11 +2488,11 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         } catch (ActivityNotFoundException e) {
             pendingCameraUri = null;
             pendingCameraMode = 0;
-            Toast.makeText(this, "未找到可用的系统相机应用，请改用相册选图", Toast.LENGTH_LONG).show();
+            Toast.makeText(getApplicationContext(), "未找到可用的系统相机应用，请改用相册选图", Toast.LENGTH_LONG).show();
         } catch (Throwable t) {
             pendingCameraUri = null;
             pendingCameraMode = 0;
-            Toast.makeText(this, "启动相机失败: " + t.getMessage(), Toast.LENGTH_LONG).show();
+            Toast.makeText(getApplicationContext(), "启动相机失败: " + t.getMessage(), Toast.LENGTH_LONG).show();
         }
     }
 
@@ -2121,7 +2505,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 .setView(etNote)
                 .setPositiveButton("🚀 发送并唤醒电脑", (d, w) -> {
                     final String note = etNote.getText().toString().trim();
-                    Toast.makeText(MainActivity.this, "⏳ 正在飞传照片到电脑窗口...", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(getApplicationContext(), "⏳ 正在飞传照片到电脑窗口...", Toast.LENGTH_SHORT).show();
                     new Thread(() -> {
                         JSONObject art = ExoRemoteClient.uploadMobileArtifact(
                                 getApplicationContext(),
@@ -2144,7 +2528,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                                 : ("⚠ 传图失败: " + art.optString("error", "请检查电脑连接"));
                         runOnUiThread(() -> {
                             exoLastDynSummary = msg;
-                            Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show();
+                            Toast.makeText(getApplicationContext(), msg, Toast.LENGTH_LONG).show();
                             if ("exo".equals(activeTab)) renderActiveTabPanel();
                         });
                     }).start();
@@ -2174,7 +2558,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 .setPositiveButton("发送", (d, w) -> {
                     String raw = et.getText().toString().trim();
                     if (raw.isEmpty()) {
-                        Toast.makeText(MainActivity.this, "内容为空，已取消", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(getApplicationContext(), "内容为空，已取消", Toast.LENGTH_SHORT).show();
                         return;
                     }
                     sendPrefixedExoCommandAsync(prefix, raw, tvStatus);
@@ -2204,15 +2588,15 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                     getApplicationContext(),
                     sid,
                     HarnessSessionStore.TYPE_SYSTEM,
-                    "🖥 桌面外骨骼 · " + prefix.replace("：", ""),
+                    "🖥 电脑联动 · " + prefix.replace("：", ""),
                     res,
                     ok,
                     null);
             runOnUiThread(() -> {
                 if (tvStatus != null) tvStatus.setText(res);
                 syncSessionBarFromDiskQuietly();
-                Toast.makeText(MainActivity.this,
-                        ok ? "✅ 已投递至桌面外骨骼" : "⚠ 投递异常，请检查状态",
+                Toast.makeText(getApplicationContext(),
+                        ok ? "✅ 已发往电脑端" : "⚠ 发送异常，请检查电脑连接",
                         Toast.LENGTH_SHORT).show();
             });
         }).start();
@@ -2232,7 +2616,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 : ("⚠ 上传沙盘失败: " + res.optString("error", "unknown"));
         runOnUiThread(() -> {
             if (tvStatus != null) tvStatus.setText(msg);
-            Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show();
+            Toast.makeText(getApplicationContext(), msg, Toast.LENGTH_LONG).show();
         });
     }
 
@@ -2276,17 +2660,19 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 ? urls.optString(0, "http://127.0.0.1:" + port)
                 : ("http://127.0.0.1:" + port);
         String token = ConfigManager.getHubToken(ctx);
-        String pairCode = ConfigManager.getOrCreateHubPairCode(ctx);
+        String pairCode = ConfigManager.getOrCreateCompanionPairCode(ctx);
         String skillUrl = token.isEmpty()
                 ? (baseUrl + "/companion/skill.md")
                 : (baseUrl + "/companion/skill.md?token=" + Uri.encode(token));
         String mcpUrl = baseUrl + "/mcp";
+        String pairJson = "{\"code\":\"" + pairCode + "\",\"clientName\":\"My-AI\"}";
         String authHint = token.isEmpty()
-                ? ("请先用 6 位配对码 " + pairCode + " 调 POST " + baseUrl + "/companion/pair 换取或填入访问 Token")
-                : ("认证 Header: Authorization: Bearer " + token + " 或 X-Companion-Token: " + token + "（也可在 URL 附带 ?token=" + token + "）");
+                ? ("请先调用 POST " + baseUrl + "/companion/pair 并提交 JSON `" + pairJson + "` 换取访问密钥")
+                : ("认证 Header: Authorization: Bearer " + token + " 或 X-Companion-Token: " + token
+                        + "（也可在 URL 附带 ?token=" + token + "；如需重新配对可向 POST " + baseUrl + "/companion/pair 提交 JSON `" + pairJson + "`）");
         String hubUrl = ConfigManager.getHubUrl(ctx);
         String workbenchNote = (!token.isEmpty() && !hubUrl.isEmpty())
-                ? (" 已配对 DSH 外骨骼工作台: " + hubUrl)
+                ? (" 已配对电脑端工作台: " + hubUrl)
                 : "";
 
         return "请连接我的手机 ShellMind：先读取动态说明 " + skillUrl + "（" + authHint + "）了解手机后台副屏与全部操作能力；\n"
@@ -2391,12 +2777,12 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
     }
 
     /**
-     * Tab 5: 🧩 12 零件独立开关 & ShellMind Doctor 6 缝全链路体检
+     * Tab 6: 🩺 体检授权（纯中文设备准备度卡片 + 一键授权命令 + 模块开关）
      */
-    private void renderDoctorAndPartsTab() {
+    private void renderDoctorTab() {
         // 1. 一键体检面板
         LinearLayout docCard = makeCard(theme.card, theme.accent, theme.cornerRadiusDp);
-        docCard.addView(makeSectionHeader("🩺 一键体检 · 6 项核心能力检查"));
+        docCard.addView(makeSectionHeader("🩺 设备准备度体检与权限引导"));
 
         LinearLayout permGuideBox = new LinearLayout(this);
         permGuideBox.setOrientation(LinearLayout.VERTICAL);
@@ -2424,13 +2810,29 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         btnPurePhonePairDoc.setLayoutParams(ppDocLp);
         btnPurePhonePairDoc.setOnClickListener(v -> startWirelessAdbPairingWithPermissionCheck());
         permGuideBox.addView(btnPurePhonePairDoc);
+
+        Button btnCopyAdbGrant = makeActionBtn("📋 复制完整电脑授权命令（Android 14/15 通用）", "#172536", "#38BDF8");
+        LinearLayout.LayoutParams adbLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(36));
+        adbLp.setMargins(0, dp(6), 0, 0);
+        btnCopyAdbGrant.setLayoutParams(adbLp);
+        btnCopyAdbGrant.setOnClickListener(v -> {
+            String cmds = "adb shell pm grant io.github.shellmind android.permission.WRITE_SECURE_SETTINGS\n"
+                    + "adb shell pm grant io.github.shellmind android.permission.DUMP\n"
+                    + "adb shell appops set io.github.shellmind WRITE_SETTINGS allow\n"
+                    + "adb shell appops set io.github.shellmind GET_USAGE_STATS allow\n"
+                    + "adb shell appops set io.github.shellmind SYSTEM_ALERT_WINDOW allow";
+            copyPlainTextToClipboard("shellmind_adb_grants", cmds,
+                    "已复制 5 条电脑授权命令（Android 14/15 通用）");
+        });
+        permGuideBox.addView(btnCopyAdbGrant);
         docCard.addView(permGuideBox);
 
         final LinearLayout reportBox = new LinearLayout(this);
         reportBox.setOrientation(LinearLayout.VERTICAL);
-        reportBox.setPadding(0, dp(6), 0, dp(6));
+        reportBox.setPadding(0, dp(8), 0, dp(6));
         TextView tvLoading = new TextView(this);
-        tvLoading.setText("⏳ 正在逐项检查 6 项核心能力...");
+        tvLoading.setText("⏳ 正在逐项检查设备准备度…");
         tvLoading.setTextColor(Color.parseColor("#94A3B8"));
         reportBox.addView(tvLoading);
         docCard.addView(reportBox);
@@ -2438,23 +2840,21 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         LinearLayout docBtnRow = new LinearLayout(this);
         docBtnRow.setOrientation(LinearLayout.HORIZONTAL);
         addFlexBtn(docBtnRow, "🩺 重新体检", theme.accent, "#FFFFFF", v -> renderActiveTabPanel());
-        addFlexBtn(docBtnRow, "⚡ 实测临时无障碍（用完自动关闭）", "#1E293B", "#38BDF8", v -> {
-            Toast.makeText(this, "正在测试临时无障碍读取屏幕...", Toast.LENGTH_SHORT).show();
+        addFlexBtn(docBtnRow, "⚡ 实测临时辅助（用完自动关闭）", "#1E293B", "#38BDF8", v -> {
+            toast("正在测试临时屏幕辅助…");
             new Thread(() -> {
                 try {
-                    long t0 = System.currentTimeMillis();
                     ShellMindAccessibilityService.SemanticDump dump =
                             PrivilegeSeedManager.withAccessibilityPulse(getApplicationContext(), 850,
                                     svc -> svc.dumpSemanticTree(30));
-                    long dt = System.currentTimeMillis() - t0;
                     String after = android.provider.Settings.Secure.getString(
                             getContentResolver(), android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
                     boolean cleanAfter = (after == null || !after.contains(PrivilegeSeedManager.A11Y_COMPONENT));
-                    final String msg = "✅ 临时读屏成功 (" + dt + "ms)：抓取控件 " + dump.nodes.length()
-                            + " 个，用完自动关闭=" + cleanAfter;
-                    runOnUiThread(() -> Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show());
+                    final String msg = "✅ 临时读屏成功：识别控件 " + dump.nodes.length()
+                            + " 个，用完已自动关闭=" + (cleanAfter ? "是" : "否");
+                    runOnUiThread(() -> toastLong(msg));
                 } catch (Throwable e) {
-                    runOnUiThread(() -> Toast.makeText(MainActivity.this, "⚠ 临时读屏测试失败: " + e.getMessage(), Toast.LENGTH_LONG).show());
+                    runOnUiThread(() -> toastLong("⚠ 临时读屏测试未成功：" + e.getMessage()));
                 }
             }).start();
         });
@@ -2463,8 +2863,10 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
         new Thread(() -> {
             ShellMindDoctor.DoctorReport rep = ShellMindDoctor.runAll(getApplicationContext());
-            runOnUiThread(() -> MarkdownRenderer.renderInto(
-                    MainActivity.this, reportBox, rep.toMarkdown(), theme, 12.5f, "#E2E8F0"));
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed() || !"doctor".equals(activeTab)) return;
+                renderDoctorReadinessCards(reportBox, rep);
+            });
         }).start();
 
         // 1.5 语音唤醒与识别引擎
@@ -2487,7 +2889,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         swNiche.setChecked(heldNow);
         swNiche.setOnCheckedChangeListener((btn, checked) -> {
             String msg = PrivilegeSeedManager.setAssistantNicheTakeover(this, checked);
-            Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+            toastLong(msg);
         });
         nicheRow.addView(tvNiche);
         nicheRow.addView(swNiche);
@@ -2502,7 +2904,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 {UniversalVoiceEngine.MODE_IFLYTEK, "讯飞直连"},
                 {UniversalVoiceEngine.MODE_SYSTEM, "系统服务"},
                 {UniversalVoiceEngine.MODE_IME_PANEL, "输入法面板"},
-                {UniversalVoiceEngine.MODE_CLOUD_VAD, "原生VAD"}
+                {UniversalVoiceEngine.MODE_CLOUD_VAD, "原生检测"}
         };
         for (String[] vm : veModes) {
             final String mKey = vm[0];
@@ -2517,7 +2919,8 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         // 2. 使用模式预设与语音播报设置
         LinearLayout profCard = makeCard(theme.card, theme.border, theme.cornerRadiusDp);
         String curProf = ConfigManager.getProfile(this);
-        profCard.addView(makeSectionHeader("🎛 使用模式预设（当前：" + curProf + "）"));
+        String curProfLabel = mapProfileDisplayName(curProf);
+        profCard.addView(makeSectionHeader("🎛 使用模式预设（当前：" + curProfLabel + "）"));
 
         LinearLayout profRow = new LinearLayout(this);
         profRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -2556,9 +2959,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         profCard.addView(ttsRow);
         layoutTabPanel.addView(profCard);
 
-        // 3. 12 项功能模块独立开关
+        // 3. 功能模块独立开关
         LinearLayout partsCard = makeCard(theme.card, theme.border, theme.cornerRadiusDp);
-        partsCard.addView(makeSectionHeader("🧩 12 项功能模块独立开关"));
+        partsCard.addView(makeSectionHeader("🧩 功能模块独立开关"));
 
         for (String[] part : ConfigManager.PARTS) {
             final String pid = part[0];
@@ -2572,13 +2975,13 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             txtCol.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
             TextView tvName = new TextView(this);
-            tvName.setText(part[1] + "  (" + pid + ")");
+            tvName.setText(part[1]);
             tvName.setTextColor(Color.parseColor("#F1F5F9"));
             tvName.setTextSize(12.5f);
             tvName.setTypeface(null, Typeface.BOLD);
 
             TextView tvDesc = new TextView(this);
-            tvDesc.setText(part[2]);
+            tvDesc.setText(part[2].replace("桌面外骨骼", "电脑联动"));
             tvDesc.setTextColor(Color.parseColor("#94A3B8"));
             tvDesc.setTextSize(11f);
 
@@ -2597,12 +3000,12 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         LinearLayout ioRow = new LinearLayout(this);
         ioRow.setOrientation(LinearLayout.HORIZONTAL);
         ioRow.setPadding(0, dp(10), 0, 0);
-        addFlexBtn(ioRow, "📤 脱敏导出配置到剪贴板", "#1E293B", "#38BDF8", v -> {
+        addFlexBtn(ioRow, "📤 导出备份配置（不含密钥）", "#1E293B", "#38BDF8", v -> {
             String json = ConfigManager.exportSanitizedJson(this).toString();
             ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
             if (cm != null) {
-                cm.setPrimaryClip(ClipData.newPlainText("ShellMind Sanitized Config", json));
-                Toast.makeText(this, "已导出脱敏 JSON（已自动剥离 API Key 与 Token）", Toast.LENGTH_LONG).show();
+                cm.setPrimaryClip(ClipData.newPlainText("ShellMind Config", json));
+                toastLong("已复制不含密钥的备份配置到剪贴板");
             }
         });
         addFlexBtn(ioRow, "📥 从剪贴板导入配置", "#1E293B", "#4ADE80", v -> {
@@ -2614,15 +3017,127 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                         ConfigManager.importSanitizedJson(this, new JSONObject(cs.toString().trim()));
                         applyTheme();
                         renderActiveTabPanel();
-                        Toast.makeText(this, "配置与主题已成功导入并实时生效", Toast.LENGTH_SHORT).show();
+                        toast("配置与外观已成功导入并实时生效");
                         return;
                     }
                 } catch (Exception ignored) {}
             }
-            Toast.makeText(this, "剪贴板中未找到合法的 ShellMind 配置 JSON", Toast.LENGTH_SHORT).show();
+            toast("剪贴板中未找到有效的 ShellMind 配置");
         });
         partsCard.addView(ioRow);
         layoutTabPanel.addView(partsCard);
+    }
+
+    private void renderDoctorReadinessCards(LinearLayout reportBox, ShellMindDoctor.DoctorReport rep) {
+        reportBox.removeAllViews();
+        if (rep == null || rep.seams == null) return;
+
+        TextView tvSummary = new TextView(this);
+        tvSummary.setText("🩺 设备准备度：" + rep.passCount + " / " + rep.seams.size() + " 项已就绪");
+        tvSummary.setTextColor(Color.parseColor("#F8FAFC"));
+        tvSummary.setTextSize(13f);
+        tvSummary.setTypeface(null, Typeface.BOLD);
+        tvSummary.setPadding(0, 0, 0, dp(6));
+        reportBox.addView(tvSummary);
+
+        for (ShellMindDoctor.SeamResult s : rep.seams) {
+            if (s == null) continue;
+            boolean ok = "PASS".equals(s.status);
+            LinearLayout itemCard = makeCard(
+                    ok ? "#102119" : "#221A0E",
+                    ok ? "#22C55E" : "#F59E0B",
+                    10);
+            itemCard.setPadding(dp(10), dp(8), dp(10), dp(8));
+
+            LinearLayout top = new LinearLayout(this);
+            top.setOrientation(LinearLayout.HORIZONTAL);
+            top.setGravity(Gravity.CENTER_VERTICAL);
+
+            TextView tvTitle = new TextView(this);
+            tvTitle.setText(humanDoctorTitle(s.id, s.title));
+            tvTitle.setTextColor(Color.parseColor("#F1F5F9"));
+            tvTitle.setTextSize(12.5f);
+            tvTitle.setTypeface(null, Typeface.BOLD);
+            tvTitle.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+            TextView tvBadge = new TextView(this);
+            tvBadge.setText(ok ? "✅ 已开启" : "⚠ 待开启");
+            tvBadge.setTextColor(Color.parseColor(ok ? "#4ADE80" : "#FBBF24"));
+            tvBadge.setTextSize(11.5f);
+            tvBadge.setTypeface(null, Typeface.BOLD);
+
+            top.addView(tvTitle);
+            top.addView(tvBadge);
+            itemCard.addView(top);
+
+            TextView tvDetail = new TextView(this);
+            tvDetail.setText(humanDoctorDetail(s.id, s.detail));
+            tvDetail.setTextColor(Color.parseColor("#CBD5E1"));
+            tvDetail.setTextSize(11.5f);
+            tvDetail.setPadding(0, dp(4), 0, 0);
+            itemCard.addView(tvDetail);
+
+            reportBox.addView(itemCard);
+        }
+    }
+
+    private static String mapProfileDisplayName(String profile) {
+        if (ConfigManager.PROFILE_HEADSET.equals(profile)) return "耳机动嘴";
+        if (ConfigManager.PROFILE_GEEK.equals(profile)) return "极客台面";
+        return "静默无感";
+    }
+
+    private String humanDoctorTitle(String id, String rawTitle) {
+        if ("seam-1:overlay-window".equals(id)) return "1. 悬浮球与语音小窗";
+        if ("seam-2:ime-speech".equals(id)) return "2. 语音输入与识别";
+        if ("seam-3:privilege-seed".equals(id)) return "3. 永久授权与临时屏幕辅助";
+        if ("seam-4:stock-assistant".equals(id)) return "4. 手机自带助手与功能清单";
+        if ("seam-5:notif-memory".equals(id)) return "5. 通知读取与备忘检索";
+        if ("seam-6:exo-bridge".equals(id)) return "6. 电脑无线联动通道";
+        return sanitizeDoctorJargon(rawTitle);
+    }
+
+    private String humanDoctorDetail(String id, String rawDetail) {
+        if ("seam-3:privilege-seed".equals(id)) {
+            boolean wsSec = PrivilegeSeedManager.hasWriteSecureSettings(this);
+            boolean wsSys = PrivilegeSeedManager.hasWriteSettings(this);
+            boolean usage = PrivilegeSeedManager.hasUsageStats(this);
+            String a11yBefore = Settings.Secure.getString(
+                    getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+            boolean zeroRest = (a11yBefore == null || !a11yBefore.contains(PrivilegeSeedManager.A11Y_COMPONENT));
+            return "永久基础授权：" + (wsSec ? "已开启" : "待开启")
+                    + " · 系统调节：" + (wsSys ? "已开启" : "待开启")
+                    + " · 应用状态读取：" + (usage ? "已开启" : "待开启")
+                    + " · 平时无障碍自动关闭：" + (zeroRest ? "正常" : "需关闭");
+        }
+        if ("seam-5:notif-memory".equals(id)) {
+            boolean notifAllowed = PrivilegeSeedManager.isNotificationListenerEnabled(this);
+            return "通知读取权限：" + (notifAllowed ? "已开启" : "待开启（可选）") + " · 本地备忘搜索：已开启";
+        }
+        return sanitizeDoctorJargon(rawDetail);
+    }
+
+    private static String sanitizeDoctorJargon(String raw) {
+        if (raw == null) return "";
+        return raw
+                .replace("[FAIL]", "待开启")
+                .replace("[WARN]", "待开启")
+                .replace("[PASS]", "已开启")
+                .replace("`FAIL`", "待开启")
+                .replace("`WARN`", "待开启")
+                .replace("`PASS`", "已开启")
+                .replace("WRITE_SECURE_SETTINGS", "永久基础授权")
+                .replace("WRITE_SECURE", "永久基础授权")
+                .replace("WRITE_SETTINGS", "系统设置修改权限")
+                .replace("PACKAGE_USAGE_STATS", "应用状态读取权限")
+                .replace("USAGE_STATS", "应用状态读取权限")
+                .replace("FTS5 (unicode61)", "本地搜索")
+                .replace("FTS4 (unicode61)", "本地搜索")
+                .replace("FTS5", "本地搜索")
+                .replace("FTS4", "本地搜索")
+                .replace("μs", "微秒")
+                .replace("桌面外骨骼", "电脑联动")
+                .trim();
     }
 
     private void runQuickLocal(String phrase) {
@@ -2644,7 +3159,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
     }
 
     private void openOverlayPermissionSettings() {
-        Toast.makeText(this, "首次使用悬浮球请先打开系统的『显示在其他应用上层』开关，已为你打开设置页", Toast.LENGTH_LONG).show();
+        Toast.makeText(getApplicationContext(), "首次使用悬浮球请先打开系统的『显示在其他应用上层』开关，已为你打开设置页", Toast.LENGTH_LONG).show();
         Intent intent = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                 Uri.parse("package:" + getPackageName()));
         launchSettingsIntentWithFallback(intent);
@@ -2652,12 +3167,12 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
     private void requestMicrophonePermission() {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-            Toast.makeText(this, "✅ 麦克风权限已开启，可以直接语音对话了", Toast.LENGTH_SHORT).show();
+            Toast.makeText(getApplicationContext(), "✅ 麦克风权限已开启，可以直接语音对话了", Toast.LENGTH_SHORT).show();
             return;
         }
         boolean askedBefore = prefs().getBoolean("asked_record_audio_perm", false);
         if (askedBefore && !shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)) {
-            Toast.makeText(this, "麦克风权限已被系统拦截，请在应用权限页开启『麦克风』", Toast.LENGTH_LONG).show();
+            Toast.makeText(getApplicationContext(), "麦克风权限已被系统拦截，请在应用权限页开启『麦克风』", Toast.LENGTH_LONG).show();
             Intent appSettings = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                     Uri.parse("package:" + getPackageName()));
             launchSettingsIntentWithFallback(appSettings);
@@ -2702,14 +3217,14 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         LinearLayout card = makeCard(theme.card, theme.border, theme.cornerRadiusDp);
         card.setTag("welcome_card");
         TextView title = new TextView(this);
-        title.setText("ShellMind（随身外骨骼）v" + BuildConfig.VERSION_NAME + " · 你的免 Root 安卓随身 AI 助手");
+        title.setText("ShellMind v" + BuildConfig.VERSION_NAME + " · 你的免 Root 安卓随身 AI 助手");
         title.setTextColor(Color.parseColor("#F3F4F6"));
         title.setTextSize(14f * theme.fontScale);
         title.setTypeface(null, Typeface.BOLD);
         card.addView(title);
 
         TextView sub = new TextView(this);
-        sub.setText("悬浮球随时唤起 · 常用指令本地秒执行 · 支持无 API 联动电脑端「桌面外骨骼」");
+        sub.setText("悬浮球随时唤起 · 常用指令本地秒执行 · 支持免 API 联动电脑");
         sub.setTextColor(Color.parseColor("#94A3B8"));
         sub.setTextSize(11.5f);
         sub.setPadding(0, dp(3), 0, dp(4));
@@ -2718,9 +3233,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         String[][] starters = {
                 {"🩺 一键体检：检查 6 项核心权限与功能", "一键体检"},
                 {"🔦 试试本地秒执行：打开手电筒（支持一键撤回）", "打开手电筒"},
-                {"🤖 看看我这台手机自带哪些可调用的系统 AI", "查一下本机有哪些厂商内置高权限 AI 组件，随时待命调起"},
+                {"🤖 看看我这台手机自带哪些可调用能力", "__LOCAL_CAPABILITY_SCAN__"},
                 {"🛸 开启侧边悬浮球（点一下说话 · 长按关闭）", "__TOGGLE_HUD__"},
-                {"🧭 打开新手引导（配置桌面外骨骼或模型 API）", "__OPEN_WIZARD__"}
+                {"🧭 打开新手引导（配置电脑联动或模型 API）", "__OPEN_WIZARD__"}
         };
 
         for (String[] item : starters) {
@@ -2742,7 +3257,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                         return;
                     }
                     OverlayHudManager.showCapsule(this);
-                    Toast.makeText(this, "已开启侧边悬浮球（点一下即可说话或打字）", Toast.LENGTH_LONG).show();
+                    toastLong("已开启侧边悬浮球（点一下即可说话或打字）");
+                } else if ("__LOCAL_CAPABILITY_SCAN__".equals(item[1])) {
+                    runLocalZeroApiCapabilityScan();
                 } else {
                     CommandCoordinator.dispatchAsync(this, item[1], false);
                 }
@@ -2752,6 +3269,70 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         layoutMessages.addView(card);
     }
 
+    private void runLocalZeroApiCapabilityScan() {
+        removeWelcomeCardIfPresent();
+        final String userPrompt = "看看我这台手机自带哪些可调用能力";
+        addBubble("你", userPrompt, true);
+        new Thread(() -> {
+            Context app = getApplicationContext();
+            JSONObject stockProfile = StockAssistantScaffold.detectProfileJson(app);
+            JSONArray oemList = OemPrivilegeDiscovery.discoverAll(app);
+            boolean hasIfly = UniversalVoiceEngine.hasIflytekSpeechService(app);
+            String defaultIme = Settings.Secure.getString(app.getContentResolver(), Settings.Secure.DEFAULT_INPUT_METHOD);
+            android.content.ComponentName extRec = UniversalVoiceEngine.findExternalRecognitionService(app, defaultIme);
+
+            StringBuilder md = new StringBuilder();
+            md.append("已为你在本机离线扫描完毕（无需联网或 API Key）：\n\n");
+
+            boolean stockInstalled = stockProfile != null && stockProfile.optBoolean("installed", false);
+            String stockLabel = stockProfile != null ? stockProfile.optString("brandLabel", "未检测到") : "未检测到";
+            md.append("1. **手机原厂语音助手**：");
+            md.append(stockInstalled ? ("✅ 已检测到「" + stockLabel + "」") : "未检测到预装原厂助手，可直接使用 ShellMind 本地控制");
+            md.append("\n\n");
+
+            md.append("2. **系统内置可调用能力**：\n");
+            if (oemList != null && oemList.length() > 0) {
+                for (int i = 0; i < oemList.length(); i++) {
+                    JSONObject item = oemList.optJSONObject(i);
+                    if (item == null) continue;
+                    String name = item.optString("name", item.optString("pkg", "系统组件"));
+                    String role = item.optString("role", "");
+                    boolean callable = item.optBoolean("callable", false);
+                    String roleDesc = mapOemRolePlain(role);
+                    md.append("- **").append(name).append("**（").append(roleDesc).append(" · ")
+                            .append(callable ? "可直接调用" : "后台辅助可调").append("）\n");
+                }
+            } else {
+                md.append("- 未发现额外厂商系统 AI 组件，常用控制均由 ShellMind 本机通道直接完成\n");
+            }
+            md.append("\n");
+
+            md.append("3. **本地语音识别通道**：\n");
+            md.append("- 讯飞语音直连：").append(hasIfly ? "✅ 支持" : "未安装（可走系统或输入法语音）").append('\n');
+            md.append("- 系统语音识别服务：").append(extRec != null ? ("✅ 已就绪（" + extRec.getPackageName() + "）") : "未发现独立服务（将自动使用输入法语音或原生收音）").append('\n');
+            md.append("\n👉 你可以点击顶部 **「🗂 能力清单」** 试一下直达入口，或点击 **「🩺 体检授权」** 开启更多权限。");
+
+            final String reportMd = md.toString();
+            String sid = HarnessSessionStore.ensureActiveSession(app).id;
+            HarnessSessionStore.appendTimelineEvent(app, sid, HarnessSessionStore.TYPE_USER, "你", userPrompt, true, null);
+            HarnessSessionStore.appendTimelineEvent(app, sid, HarnessSessionStore.TYPE_ASSISTANT, "ShellMind · 本机扫描（免 Key）", reportMd, true, null);
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                addBubble("ShellMind · 本机扫描（免 Key）", reportMd, false);
+                syncSessionBarFromDiskQuietly();
+            });
+        }).start();
+    }
+
+    private static String mapOemRolePlain(String role) {
+        if (OemPrivilegeDiscovery.ROLE_AGENT_GUI.equals(role)) return "系统内置 AI 助理";
+        if (OemPrivilegeDiscovery.ROLE_TRANSLATE.equals(role)) return "系统翻译 / 字幕";
+        if (OemPrivilegeDiscovery.ROLE_SCREEN_OCR.equals(role)) return "系统智慧识屏";
+        if (OemPrivilegeDiscovery.ROLE_SANDBOX_HUB.equals(role)) return "跨应用传送中转";
+        if (OemPrivilegeDiscovery.ROLE_NPU_ENGINE.equals(role)) return "本机端侧 AI 引擎";
+        return "系统扩展能力";
+    }
+
     private void submitInputFromWorkbench() {
         String text = etInput.getText().toString().trim();
         String img = pendingImageJpegB64;
@@ -2759,6 +3340,11 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         etInput.setText("");
         pendingImageJpegB64 = null;
         if (btnAttachImage != null) btnAttachImage.setText("🖼");
+        if ("/doctor".equalsIgnoreCase(text) && (img == null || img.isEmpty())) {
+            switchTab("doctor");
+            toast("已打开「🩺 体检授权」页面");
+            return;
+        }
         CommandCoordinator.dispatchMultimodalAsync(this, text, img, null, false);
     }
 
@@ -2770,26 +3356,31 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         boolean preferExoFirst = exoEnabled && (emptyLocalKey || "prefer_exo".equals(routeMode));
 
         spinnerModelItems.clear();
+        spinnerDisplayLabels.clear();
         if (preferExoFirst) {
             spinnerModelItems.add(EXO_SPINNER_ITEM);
+            spinnerDisplayLabels.add("🖥 电脑大脑");
         }
         for (String m : rawItems) {
-            if (exoEnabled && emptyLocalKey && "gemini-4-hydrogen".equals(m)) {
+            if ("gemini-4-hydrogen".equals(m) || "gemini-3.8-flash".equals(m)) {
                 continue;
             }
             spinnerModelItems.add(m);
+            spinnerDisplayLabels.add(formatModelDisplayLabel(m));
         }
         if (exoEnabled && !preferExoFirst) {
             int customIdx = spinnerModelItems.indexOf(ModelProfileManager.CUSTOM_SPINNER_ITEM);
             if (customIdx >= 0) {
                 spinnerModelItems.add(customIdx, EXO_SPINNER_ITEM);
+                spinnerDisplayLabels.add(customIdx, "🖥 电脑大脑");
             } else {
                 spinnerModelItems.add(EXO_SPINNER_ITEM);
+                spinnerDisplayLabels.add("🖥 电脑大脑");
             }
         }
 
-        ArrayAdapter<String> adapter = new ArrayAdapter<>(this, R.layout.spinner_item, spinnerModelItems);
-        adapter.setDropDownViewResource(R.layout.spinner_item);
+        ArrayAdapter<String> adapter = new ArrayAdapter<>(this, R.layout.spinner_item, spinnerDisplayLabels);
+        adapter.setDropDownViewResource(R.layout.spinner_dropdown_item);
         suppressModelSpinnerEvent = true;
         spinnerModel.setAdapter(adapter);
 
@@ -2809,6 +3400,21 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             spinnerModel.setSelection(selIdx, false);
         }
         spinnerModel.post(() -> suppressModelSpinnerEvent = false);
+    }
+
+    private static String formatModelDisplayLabel(String rawModel) {
+        if (rawModel == null) return "";
+        if (EXO_SPINNER_ITEM.equals(rawModel)) return "🖥 电脑大脑";
+        if (ModelProfileManager.CUSTOM_SPINNER_ITEM.equals(rawModel)) return rawModel;
+        if ("gemini-2.5-flash".equalsIgnoreCase(rawModel)) return "Gemini 2.5 Flash";
+        if ("gemini-2.5-pro".equalsIgnoreCase(rawModel)) return "Gemini 2.5 Pro";
+        if ("gemini-2.5-flash-lite".equalsIgnoreCase(rawModel)) return "Gemini 2.5 Lite";
+        if ("deepseek-chat".equalsIgnoreCase(rawModel)) return "DeepSeek";
+        if ("deepseek-reasoner".equalsIgnoreCase(rawModel)) return "DeepSeek R1";
+        if ("qwen-omni-turbo".equalsIgnoreCase(rawModel)) return "通义千问 Omni";
+        if ("google/gemini-2.5-flash".equalsIgnoreCase(rawModel)) return "OR · Gemini 2.5";
+        if (rawModel.startsWith("doubao-")) return "豆包大模型";
+        return rawModel;
     }
 
     private void handleVoiceButtonClick() {
@@ -2900,7 +3506,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                                 (android.view.inputmethod.InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
                         if (imm != null) imm.showSoftInput(etInput, 0);
                     }
-                    Toast.makeText(MainActivity.this, "已呼出输入法语音面板，说完直接发送即可", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(getApplicationContext(), "已呼出输入法语音面板，说完直接发送即可", Toast.LENGTH_SHORT).show();
                 });
             }
 
@@ -2931,27 +3537,29 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                     }
                     consecutiveSilentVoiceTimeouts = 0;
                     runOnUiThread(() -> Toast.makeText(
-                            MainActivity.this,
+                            getApplicationContext(),
                             "🔇 连续语音已静默收起（连续 2 次未检测到说话）",
                             Toast.LENGTH_SHORT).show());
                     return;
                 }
                 consecutiveSilentVoiceTimeouts = 0;
                 if (!manualVoiceStop && errorMsg != null && !errorMsg.trim().isEmpty()) {
-                    runOnUiThread(() -> Toast.makeText(MainActivity.this, errorMsg, Toast.LENGTH_SHORT).show());
+                    runOnUiThread(() -> Toast.makeText(getApplicationContext(), errorMsg, Toast.LENGTH_SHORT).show());
                 }
             }
         });
     }
 
-    private void startWirelessAdbPairingWithPermissionCheck() {
+    public void startWirelessAdbPairingWithPermissionCheck() {
         if (Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED) {
-            Toast.makeText(this, "请先授予通知权限，以便在通知栏输入 6 位无线调试配对码", Toast.LENGTH_LONG).show();
+            pendingAutoOpenWirelessPairAfterNotifPerm = true;
+            toastLong("请先授予通知权限，以便在通知栏输入 6 位无线调试配对码");
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_POST_NOTIFICATIONS);
             return;
         }
+        OnboardingWizard.dismissActiveDialogQuietly();
         WirelessAdbPairer.startNotificationPairingFlow(this);
     }
 
@@ -2961,7 +3569,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         labels.add("🖼 从相册选择图片 / 截图");
         labels.add("📸 立即抓取当前画面");
         labels.add("📐 0 流量自检当前界面排版裁切");
-        labels.add("🧠 升维交主脑（剥离免费草稿 · 唤醒桌面主脑/反重力）");
+        labels.add("🧠 交电脑主脑深思（跳过快速草稿 · 唤醒电脑端全力回答）");
         if (pendingImageJpegB64 != null) {
             labels.add("❌ 清除已附加的图片");
         }
@@ -2977,7 +3585,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                         pick.addCategory(Intent.CATEGORY_OPENABLE);
                         startActivityForResult(Intent.createChooser(pick, "选择要发送给 AI 助手的图片"), REQ_PICK_IMAGE);
                     } else if (which == 2) {
-                        Toast.makeText(this, "正在抓取并压缩画面...", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(getApplicationContext(), "正在抓取并压缩画面...", Toast.LENGTH_SHORT).show();
                         new Thread(() -> {
                             Bitmap bmp = VisionGateway.captureAppOrDeviceScreen(getApplicationContext(), MainActivity.this);
                             VisionGateway.ImagePayload payload = VisionGateway.compressImageToJpegBase64(
@@ -2989,7 +3597,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                                     addSystemNote("📸 已附带截屏（" + payload.width + "x" + payload.height
                                             + ", " + Math.max(1, payload.byteLen / 1024) + "KB），输入问题点「执行」即可发送。");
                                 } else {
-                                    Toast.makeText(MainActivity.this, "抓屏失败，请改从相册选图", Toast.LENGTH_SHORT).show();
+                                    Toast.makeText(getApplicationContext(), "抓屏失败，请改从相册选图", Toast.LENGTH_SHORT).show();
                                 }
                             });
                         }).start();
@@ -3008,7 +3616,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                     } else if (which == 5) {
                         pendingImageJpegB64 = null;
                         btnAttachImage.setText("🖼");
-                        Toast.makeText(this, "已取消图片附件", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(getApplicationContext(), "已取消图片附件", Toast.LENGTH_SHORT).show();
                     }
                 })
                 .show();
@@ -3029,7 +3637,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                         if (payload != null) {
                             promptNoteAndSendToExo(payload.base64, "手机相册附图");
                         } else {
-                            Toast.makeText(MainActivity.this, "图片读取失败", Toast.LENGTH_SHORT).show();
+                            Toast.makeText(getApplicationContext(), "图片读取失败", Toast.LENGTH_SHORT).show();
                         }
                     });
                     return;
@@ -3041,7 +3649,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                         addSystemNote("🖼 已压缩并附加图片（" + payload.width + "x" + payload.height
                                 + ", " + Math.max(1, payload.byteLen / 1024) + "KB），输入描述后点「执行」即可发送。");
                     } else {
-                        Toast.makeText(MainActivity.this, "图片读取失败", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(getApplicationContext(), "图片读取失败", Toast.LENGTH_SHORT).show();
                     }
                 });
             }).start();
@@ -3079,7 +3687,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 final VisionGateway.ImagePayload finalPayload = payload;
                 runOnUiThread(() -> {
                     if (finalPayload == null) {
-                        Toast.makeText(MainActivity.this, "拍照读取失败，请重试", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(getApplicationContext(), "拍照读取失败，请重试", Toast.LENGTH_SHORT).show();
                         return;
                     }
                     if (camMode == CAMERA_MODE_EXO) {
@@ -3107,7 +3715,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             boolean granted = grantResults != null && grantResults.length > 0
                     && grantResults[0] == PackageManager.PERMISSION_GRANTED;
             if (granted) {
-                Toast.makeText(this, "✅ 已允许麦克风权限，现在可以语音对话了", Toast.LENGTH_SHORT).show();
+                Toast.makeText(getApplicationContext(), "✅ 已允许麦克风权限，现在可以语音对话了", Toast.LENGTH_SHORT).show();
                 if (startVoiceAfterRecordPerm) {
                     startVoiceAfterRecordPerm = false;
                     startChatVoiceCapture(false);
@@ -3117,18 +3725,23 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             } else {
                 startVoiceAfterRecordPerm = false;
                 if (!shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)) {
-                    Toast.makeText(this, "麦克风权限未开启，可再次点击按钮前往系统权限页开启", Toast.LENGTH_LONG).show();
+                    Toast.makeText(getApplicationContext(), "麦克风权限未开启，可再次点击按钮前往系统权限页开启", Toast.LENGTH_LONG).show();
                 } else {
-                    Toast.makeText(this, "未允许麦克风权限，语音对话暂不可用", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(getApplicationContext(), "未允许麦克风权限，语音对话暂不可用", Toast.LENGTH_SHORT).show();
                 }
             }
         } else if (requestCode == REQ_POST_NOTIFICATIONS) {
             boolean granted = grantResults != null && grantResults.length > 0
                     && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            boolean shouldContinue = pendingAutoOpenWirelessPairAfterNotifPerm;
+            pendingAutoOpenWirelessPairAfterNotifPerm = false;
             if (granted) {
-                WirelessAdbPairer.startNotificationPairingFlow(this);
+                OnboardingWizard.dismissActiveDialogQuietly();
+                if (shouldContinue || true) {
+                    WirelessAdbPairer.startNotificationPairingFlow(this);
+                }
             } else {
-                Toast.makeText(this, "需要通知权限才能在通知栏输入 6 位无线配对码", Toast.LENGTH_LONG).show();
+                toastLong("需要通知权限才能在通知栏输入 6 位无线配对码");
             }
         }
     }
@@ -3158,10 +3771,29 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         JSONObject primary = ModelProfileManager.getSlot(this, "primary");
         final String[] selLabel = {primary.optString("label", "主模型")};
         final String[] selProto = {primary.optString("wireProtocol", ModelProfileManager.PROTO_OPENAI)};
+        String curBaseUrl = primary.optString("baseUrl", DEFAULT_BASE_URL);
+        final String[] activeKeyLink = OnboardingWizard.resolveProviderKeyLink(selLabel[0], curBaseUrl);
 
-        EditText etUrl = makeStyledEdit(primary.optString("baseUrl", DEFAULT_BASE_URL), "API Base URL", false);
-        EditText etMdl = makeStyledEdit(primary.optString("model", ""), "模型名 或 豆包 ep-xxxx", false);
+        EditText etUrl = makeStyledEdit(curBaseUrl, "服务接口地址（选填）", false);
+        EditText etMdl = makeStyledEdit(primary.optString("model", "gemini-2.5-flash"), "模型名 或 豆包 ep-xxxx", false);
         EditText etK = makeStyledEdit("", "API Key（留空则沿用当前本机密钥）", true);
+
+        Button btnGetKey = makeActionBtn(activeKeyLink[0], "#1E293B", "#38BDF8");
+        LinearLayout.LayoutParams gkLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(34));
+        gkLp.setMargins(0, dp(6), 0, 0);
+        btnGetKey.setLayoutParams(gkLp);
+        btnGetKey.setOnClickListener(v -> {
+            if (activeKeyLink[1] != null && !activeKeyLink[1].isEmpty()) {
+                try {
+                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(activeKeyLink[1])));
+                } catch (Throwable t) {
+                    toastLong("请用浏览器打开: " + activeKeyLink[1]);
+                }
+            } else {
+                toastLong("请从你使用的模型服务商控制台复制 API Key");
+            }
+        });
 
         HorizontalScrollView hs = new HorizontalScrollView(this);
         hs.setHorizontalScrollBarEnabled(false);
@@ -3178,19 +3810,27 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 selLabel[0] = tpl[1];
                 selProto[0] = tpl[3];
                 if (!tpl[2].isEmpty()) etUrl.setText(tpl[2]);
-                if (!tpl[4].isEmpty()) etMdl.setText(tpl[4]);
+                if (!tpl[4].isEmpty()) {
+                    String m = ("gemini-3.8-flash".equals(tpl[4]) || "gemini-4-hydrogen".equals(tpl[4]))
+                            ? "gemini-2.5-flash" : tpl[4];
+                    etMdl.setText(m);
+                }
+                String[] link = OnboardingWizard.resolveProviderKeyLink(tpl[0], tpl[2]);
+                activeKeyLink[0] = link[0];
+                activeKeyLink[1] = link[1];
+                btnGetKey.setText(link[0]);
             });
             chips.addView(cb);
         }
         hs.addView(chips);
         box.addView(hs);
 
-        box.addView(makeFieldLabel("Base URL"));
+        box.addView(makeFieldLabel("服务接口地址（选填）"));
         box.addView(etUrl);
-        box.addView(makeFieldLabel("模型 ID / 接入点 (如 doubao-seed-1-6 / ep-xxxx / deepseek-chat)"));
+        box.addView(makeFieldLabel("模型 ID / 接入点 (如 gemini-2.5-flash / deepseek-chat / ep-xxxx)"));
         box.addView(etMdl);
 
-        Button btnFetch = makeActionBtn("🔍 拉取远端 /models 列表", "#182234", "#38BDF8");
+        Button btnFetch = makeActionBtn("🔍 拉取远端可用模型列表", "#182234", "#38BDF8");
         LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(34));
         flp.setMargins(0, dp(6), 0, 0);
@@ -3200,7 +3840,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             String k = etK.getText().toString().trim();
             if (k.isEmpty()) k = ModelProfileManager.getApiKeyForSlot(this, "primary");
             if (u.isEmpty() || k.isEmpty()) {
-                Toast.makeText(this, "请先确保 Base URL 与 API Key 非空", Toast.LENGTH_SHORT).show();
+                toast("请先确保服务接口地址与 API Key 非空");
                 return;
             }
             final String useK = k;
@@ -3211,7 +3851,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                     runOnUiThread(() -> {
                         if (isFinishing() || isDestroyed()) return;
                         if (list.isEmpty()) {
-                            Toast.makeText(MainActivity.this, "未返回模型清单，可直接手动输入模型名", Toast.LENGTH_SHORT).show();
+                            toast("未返回模型清单，可直接手动输入模型名");
                             return;
                         }
                         String[] arr = list.toArray(new String[0]);
@@ -3221,13 +3861,14 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                                 .show();
                     });
                 } catch (Throwable err) {
-                    runOnUiThread(() -> Toast.makeText(MainActivity.this, "拉取失败: " + err.getMessage(), Toast.LENGTH_LONG).show());
+                    runOnUiThread(() -> toastLong("拉取失败: " + err.getMessage()));
                 }
             }).start();
         });
         box.addView(btnFetch);
 
         box.addView(makeFieldLabel("API Key（留空表示保留原密钥，绝对只存本机）"));
+        box.addView(btnGetKey);
         box.addView(etK);
 
         new AlertDialog.Builder(this)
@@ -3282,7 +3923,12 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         runOnUiThread(() -> {
             activePendingStatusView = null;
             if (bgProgressBanner != null) bgProgressBanner.setVisibility(View.GONE);
-            addBubble("⚡ 本地秒执行", "**" + result.badge + "**\n" + result.summary, false);
+            String body = result.summary != null ? result.summary : "";
+            if (result.badge != null && result.badge.startsWith("🩺")) {
+                body = sanitizeDoctorJargon(body)
+                        + "\n\n👉 也可点击顶部 **「🩺 体检授权」** 标签查看各项准备度并一键开启权限";
+            }
+            addBubble("⚡ 本地秒执行", "**" + result.badge + "**\n" + body, false);
             syncSessionBarFromDiskQuietly();
         });
     }
@@ -3526,7 +4172,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 String u = etUrl.getText().toString().trim();
                 String k = etKey.getText().toString().trim();
                 if (u.isEmpty() || k.isEmpty()) {
-                    Toast.makeText(this, "请先填写 Base URL 和 API Key", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(getApplicationContext(), "请先填写 Base URL 和 API Key", Toast.LENGTH_SHORT).show();
                     return;
                 }
                 new Thread(() -> {
@@ -3536,7 +4182,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                         runOnUiThread(() -> {
                             if (isFinishing() || isDestroyed()) return;
                             if (list.isEmpty()) {
-                                Toast.makeText(MainActivity.this, "无模型列表返回，可手填模型名", Toast.LENGTH_SHORT).show();
+                                Toast.makeText(getApplicationContext(), "无模型列表返回，可手填模型名", Toast.LENGTH_SHORT).show();
                                 return;
                             }
                             String[] arr = list.toArray(new String[0]);
@@ -3546,7 +4192,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                                     .show();
                         });
                     } catch (Throwable err) {
-                        runOnUiThread(() -> Toast.makeText(MainActivity.this, "拉取失败: " + err.getMessage(), Toast.LENGTH_SHORT).show());
+                        runOnUiThread(() -> Toast.makeText(getApplicationContext(), "拉取失败: " + err.getMessage(), Toast.LENGTH_SHORT).show());
                     }
                 }).start();
             });
@@ -3566,7 +4212,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 String m = etModel.getText().toString().trim();
                 String k = etKey.getText().toString().trim();
                 if (u.isEmpty() || m.isEmpty() || k.isEmpty()) {
-                    Toast.makeText(this, "请填写完整 URL、模型与 Key", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(getApplicationContext(), "请填写完整 URL、模型与 Key", Toast.LENGTH_SHORT).show();
                     return;
                 }
                 btnSave.setEnabled(false);
@@ -3623,7 +4269,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
         rootContainer.setBackgroundColor(bgColor);
         topBar.setBackgroundColor(surfaceColor);
-        tabScroll.setBackgroundColor(surfaceColor);
+        tabBar.setBackgroundColor(surfaceColor);
         if (harnessSessionBar != null) harnessSessionBar.setBackgroundColor(surfaceColor);
         bottomBar.setBackgroundColor(surfaceColor);
         accentBar.setBackgroundColor(accentColor);
@@ -3647,17 +4293,14 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         boolean hasSeed = PrivilegeSeedManager.hasWriteSecureSettings(this);
         boolean shiReady = PrivilegeExecutor.isShizukuGranted();
         if (hasSeed && shiReady) {
-            btnMode.setText("完整授权✓");
+            btnMode.setText("完整就绪✓");
             btnMode.setTextColor(Color.parseColor("#4ADE80"));
         } else if (hasSeed) {
-            btnMode.setText("已授权✓");
+            btnMode.setText("副屏待激活");
+            btnMode.setTextColor(Color.parseColor("#FBBF24"));
+        } else if (shiReady) {
+            btnMode.setText("副屏已开✓");
             btnMode.setTextColor(Color.parseColor("#4ADE80"));
-        } else if (currentMode == PrivilegeExecutor.Mode.SHIZUKU) {
-            btnMode.setText(shiReady ? "调试已连✓" : "待授权");
-            btnMode.setTextColor(Color.parseColor(shiReady ? "#4ADE80" : "#38BDF8"));
-        } else if (currentMode == PrivilegeExecutor.Mode.ROOT) {
-            btnMode.setText("Root");
-            btnMode.setTextColor(Color.parseColor("#FF4D64"));
         } else {
             btnMode.setText("基础模式");
             btnMode.setTextColor(Color.parseColor("#94A3B8"));
@@ -3681,55 +4324,75 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         scroll.addView(box);
 
         TextView title = new TextView(this);
-        title.setText("⚙ ShellMind（随身外骨骼）v" + BuildConfig.VERSION_NAME + " 模型与外观设置");
+        title.setText("⚙ ShellMind v" + BuildConfig.VERSION_NAME + " 模型与外观设置");
         title.setTextColor(Color.parseColor("#F3F4F6"));
         title.setTextSize(15.5f);
         title.setTypeface(null, Typeface.BOLD);
         box.addView(title);
 
-        box.addView(makeFieldLabel("API Key（支持 Gemini / 火山方舟豆包 / DeepSeek / 自定义，密钥仅存本机）"));
+        box.addView(makeFieldLabel("API Key（支持 Gemini / 豆包 / DeepSeek / 自定义，仅存本机）"));
         EditText etKey = makeStyledEdit(getApiKey(), "填入 API Key", true);
         box.addView(etKey);
 
-        box.addView(makeFieldLabel("API Base URL（非谷歌地址自动走 OpenAI 兼容协议，支持 /api/v3 等任意路径）"));
-        EditText etBase = makeStyledEdit(prefs().getString("base_url", DEFAULT_BASE_URL), "API Base URL", false);
+        box.addView(makeFieldLabel("服务接口地址（选填）"));
+        EditText etBase = makeStyledEdit(prefs().getString("base_url", DEFAULT_BASE_URL), "服务接口地址（选填）", false);
         box.addView(etBase);
 
-        box.addView(makeFieldLabel("思考深度策略（默认 AUTO 大小脑自动切换）"));
+        box.addView(makeFieldLabel("思考深度"));
         String[] thinkPolicies = {"AUTO", "LOW", "HIGH", "XHIGH"};
+        String[] thinkLabels = {"AUTO（自动切换）", "LOW（快速响应）", "HIGH（深度思考）", "XHIGH（全力推理）"};
         Spinner spThink = new Spinner(this);
-        ArrayAdapter<String> thinkAdapter = new ArrayAdapter<>(this, R.layout.spinner_item, thinkPolicies);
-        thinkAdapter.setDropDownViewResource(R.layout.spinner_item);
+        ArrayAdapter<String> thinkAdapter = new ArrayAdapter<>(this, R.layout.spinner_item, thinkLabels);
+        thinkAdapter.setDropDownViewResource(R.layout.spinner_dropdown_item);
         spThink.setAdapter(thinkAdapter);
-        spThink.setBackgroundResource(R.drawable.bg_input);
+        spThink.setBackgroundResource(R.drawable.bg_spinner_input);
+        spThink.setPopupBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.parseColor("#191C26")));
+        spThink.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(42)));
         String curPolicy = ConfigManager.getThinkingPolicy(this);
         for (int i = 0; i < thinkPolicies.length; i++) {
             if (thinkPolicies[i].equalsIgnoreCase(curPolicy)) spThink.setSelection(i);
         }
         box.addView(spThink);
 
-        box.addView(makeFieldLabel("预设主题切换（或直接在对话中让 AI 热修改）"));
+        box.addView(makeFieldLabel("界面主题"));
         String[] themeItems = new String[ThemeManager.PRESET_NAMES.length + 1];
         System.arraycopy(ThemeManager.PRESET_NAMES, 0, themeItems, 0, ThemeManager.PRESET_NAMES.length);
-        themeItems[ThemeManager.PRESET_NAMES.length] = "自定义 JSON 主题 (" + theme.name + ")";
+        themeItems[ThemeManager.PRESET_NAMES.length] = "自定义外观 (" + theme.name + ")";
 
         Spinner spTheme = new Spinner(this);
         ArrayAdapter<String> themeAdapter = new ArrayAdapter<>(this, R.layout.spinner_item, themeItems);
-        themeAdapter.setDropDownViewResource(R.layout.spinner_item);
+        themeAdapter.setDropDownViewResource(R.layout.spinner_dropdown_item);
         spTheme.setAdapter(themeAdapter);
-        spTheme.setBackgroundResource(R.drawable.bg_input);
+        spTheme.setBackgroundResource(R.drawable.bg_spinner_input);
+        spTheme.setPopupBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.parseColor("#191C26")));
+        spTheme.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(42)));
         int savedPreset = prefs().getInt("theme_preset", 0);
         spTheme.setSelection(savedPreset >= 0 && savedPreset < ThemeManager.PRESET_NAMES.length
                 ? savedPreset : ThemeManager.PRESET_NAMES.length);
         box.addView(spTheme);
 
-        box.addView(makeFieldLabel("当前主题 JSON 配置"));
-        EditText etThemeJson = makeStyledEdit(theme.toJsonString(), "{ ... }", false);
+        final EditText etThemeJson = makeStyledEdit(theme.toJsonString(), "{ ... }", false);
         etThemeJson.setSingleLine(false);
         etThemeJson.setMinLines(4);
         etThemeJson.setMaxLines(7);
         etThemeJson.setTypeface(Typeface.MONOSPACE);
         etThemeJson.setTextSize(11.5f);
+        etThemeJson.setVisibility(View.GONE);
+
+        Button btnAdvThemeToggle = makeActionBtn("🎨 高级自定义外观参数（开发者）", "#181C28", "#94A3B8");
+        btnAdvThemeToggle.setTextSize(11.5f);
+        LinearLayout.LayoutParams advLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(34));
+        advLp.setMargins(0, dp(10), 0, dp(4));
+        btnAdvThemeToggle.setLayoutParams(advLp);
+        btnAdvThemeToggle.setOnClickListener(v -> {
+            boolean vis = etThemeJson.getVisibility() == View.VISIBLE;
+            etThemeJson.setVisibility(vis ? View.GONE : View.VISIBLE);
+            btnAdvThemeToggle.setText(vis ? "🎨 高级自定义外观参数（开发者）" : "▴ 收起高级外观参数");
+        });
+        box.addView(btnAdvThemeToggle);
         box.addView(etThemeJson);
 
         final String initialJson = theme.toJsonString().trim();
@@ -3751,7 +4414,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                         try {
                             ThemeManager.applyPatchAndSave(this, new JSONObject(editedJson));
                         } catch (Exception e) {
-                            Toast.makeText(this, "主题 JSON 格式有误，已保留原主题", Toast.LENGTH_LONG).show();
+                            toastLong("外观参数格式有误，已保留原主题");
                         }
                     } else if (selectedThemePos < ThemeManager.PRESET_NAMES.length) {
                         ThemeManager.savePreset(this, selectedThemePos);
@@ -3759,10 +4422,10 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                     applyTheme();
                     addSystemNote("✨ 设置与主题（" + theme.name + "）已实时生效。");
                 })
-                .setNeutralButton("清空会话记忆缓存", (d, w) -> {
+                .setNeutralButton("清空当前对话记忆", (d, w) -> {
                     CommandCoordinator.clearSessionHistory(this);
                     renderActiveHarnessTimeline();
-                    Toast.makeText(this, "已重置当前会话上下文与时间轴", Toast.LENGTH_SHORT).show();
+                    toast("已重置当前对话记录");
                 })
                 .setNegativeButton("取消", null)
                 .show();
@@ -4046,14 +4709,14 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
     private void createAndSwitchNewSession() {
         if (CommandCoordinator.isAgentLoopRunning()) {
-            Toast.makeText(this, "⏳ 当前有任务正在执行，请先等待完成或点 [⏹ 急停]", Toast.LENGTH_SHORT).show();
+            Toast.makeText(getApplicationContext(), "⏳ 当前有任务正在执行，请先等待完成或点 [⏹ 急停]", Toast.LENGTH_SHORT).show();
             return;
         }
         HarnessSessionStore.createNewSession(this, null);
         CommandCoordinator.reloadActiveSessionIntoMemory(this);
         if (!"chat".equals(activeTab)) switchTab("chat");
         renderActiveHarnessTimeline();
-        Toast.makeText(this, "已新建独立会话", Toast.LENGTH_SHORT).show();
+        Toast.makeText(getApplicationContext(), "已新建独立会话", Toast.LENGTH_SHORT).show();
     }
 
     private void showSessionManagerDialog() {
@@ -4068,7 +4731,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         sv.addView(root);
 
         TextView sub = new TextView(this);
-        sub.setText("当前会话：" + active.title + "（" + active.messageCount + " 条事件）");
+        sub.setText("当前对话：" + active.title + "（" + active.messageCount + " 条记录）");
         sub.setTextColor(Color.parseColor("#94A3B8"));
         sub.setTextSize(12f);
         sub.setPadding(0, 0, 0, dp(8));
@@ -4079,7 +4742,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         quickRow.setPadding(0, 0, 0, dp(10));
 
         Button btnRename = makeActionBtn("✏ 重命名", "#1E293B", "#E2E8F0");
-        Button btnCompact = makeActionBtn("🗜 压缩 (/compact)", "#162A3A", "#38BDF8");
+        Button btnCompact = makeActionBtn("🗜 精简上下文", "#162A3A", "#38BDF8");
         Button btnDelete = makeActionBtn("🗑 删除当前", "#2D1820", "#F87171");
 
         LinearLayout.LayoutParams q1 = new LinearLayout.LayoutParams(0, dp(34), 1f);
@@ -4099,35 +4762,15 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         quickRow.addView(btnDelete);
         root.addView(quickRow);
 
-        Button btnExportMd = makeActionBtn("📤 导出会话 Markdown", "#182234", "#38BDF8");
+        Button btnExportMd = makeActionBtn("📤 导出并分享对话", "#182234", "#38BDF8");
         btnExportMd.setTextSize(12f);
         LinearLayout.LayoutParams exLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(34));
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(36));
         exLp.setMargins(0, 0, 0, dp(10));
         btnExportMd.setLayoutParams(exLp);
         btnExportMd.setOnClickListener(v -> {
-            String md = HarnessSessionStore.exportSessionMarkdown(MainActivity.this, active.id);
-            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-            if (cm != null) {
-                cm.setPrimaryClip(ClipData.newPlainText("ShellMind Session", md));
-            }
-            String savedPath = "";
-            try {
-                File exportDir = getExternalFilesDir("exports");
-                if (exportDir == null) exportDir = new File(getFilesDir(), "exports");
-                if (!exportDir.exists()) exportDir.mkdirs();
-                String safeId = active.id.replaceAll("[^a-zA-Z0-9._-]", "_");
-                File outFile = new File(exportDir, safeId + ".md");
-                try (FileOutputStream fos = new FileOutputStream(outFile)) {
-                    fos.write(md.getBytes(StandardCharsets.UTF_8));
-                }
-                savedPath = outFile.getAbsolutePath();
-            } catch (Throwable ignored) {}
-            Toast.makeText(MainActivity.this,
-                    savedPath.isEmpty()
-                            ? "已复制会话 Markdown 到剪贴板"
-                            : ("已复制并导出 Markdown:\n" + savedPath),
-                    Toast.LENGTH_LONG).show();
+            String res = CommandCoordinator.exportAndShareActiveSession(MainActivity.this, active.id, true);
+            toastLong(res);
         });
         root.addView(btnExportMd);
 
@@ -4152,32 +4795,32 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
         btnCompact.setOnClickListener(v -> {
             if (CommandCoordinator.isAgentLoopRunning()) {
-                Toast.makeText(this, "⏳ 任务执行中，请稍后再压缩上下文", Toast.LENGTH_SHORT).show();
+                Toast.makeText(getApplicationContext(), "⏳ 任务执行中，请稍后再压缩上下文", Toast.LENGTH_SHORT).show();
                 return;
             }
             int removed = HarnessSessionStore.compactLlmHistory(this, active.id, 8);
             CommandCoordinator.reloadActiveSessionIntoMemory(this);
             renderActiveHarnessTimeline();
             if (dlgHolder[0] != null) dlgHolder[0].dismiss();
-            Toast.makeText(this,
+            Toast.makeText(getApplicationContext(),
                     removed > 0 ? "已压缩上下文（清理 " + removed + " 条旧消息）" : "当前上下文已足够精简",
                     Toast.LENGTH_SHORT).show();
         });
 
         btnDelete.setOnClickListener(v -> {
             if (CommandCoordinator.isAgentLoopRunning()) {
-                Toast.makeText(this, "⏳ 任务执行中，请先停止再删除会话", Toast.LENGTH_SHORT).show();
+                Toast.makeText(getApplicationContext(), "⏳ 任务执行中，请先停止再删除会话", Toast.LENGTH_SHORT).show();
                 return;
             }
             HarnessSessionStore.deleteSession(this, active.id);
             CommandCoordinator.reloadActiveSessionIntoMemory(this);
             renderActiveHarnessTimeline();
             if (dlgHolder[0] != null) dlgHolder[0].dismiss();
-            Toast.makeText(this, "已删除会话并切换到最近会话", Toast.LENGTH_SHORT).show();
+            Toast.makeText(getApplicationContext(), "已删除会话并切换到最近会话", Toast.LENGTH_SHORT).show();
         });
 
         TextView listHeader = new TextView(this);
-        listHeader.setText("全部会话（点击切换）：");
+        listHeader.setText("全部对话（点击切换）：");
         listHeader.setTextColor(Color.parseColor("#CBD5E1"));
         listHeader.setTextSize(12f);
         listHeader.setTypeface(null, Typeface.BOLD);
@@ -4207,7 +4850,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             row.addView(tvTitle);
 
             TextView tvMeta = new TextView(this);
-            tvMeta.setText(s.messageCount + " 条事件 · " + stLabel);
+            tvMeta.setText(s.messageCount + " 条记录 · " + stLabel);
             tvMeta.setTextColor(Color.parseColor("#94A3B8"));
             tvMeta.setTextSize(11.5f);
             tvMeta.setPadding(0, dp(2), 0, 0);
@@ -4215,7 +4858,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
             row.setOnClickListener(v -> {
                 if (!isCur && CommandCoordinator.isAgentLoopRunning()) {
-                    Toast.makeText(this, "⏳ 当前有任务正在执行，请先等待完成或点 [⏹ 急停]", Toast.LENGTH_SHORT).show();
+                    toast("⏳ 当前有任务正在执行，请先等待完成或点 [⏹ 急停]");
                     return;
                 }
                 HarnessSessionStore.switchSession(this, s.id);
@@ -4228,9 +4871,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         }
 
         dlgHolder[0] = new AlertDialog.Builder(this)
-                .setTitle("☰ Harness 多会话管理")
+                .setTitle("☰ 历史对话管理")
                 .setView(sv)
-                .setPositiveButton("＋ 新建会话", (d, w) -> createAndSwitchNewSession())
+                .setPositiveButton("＋ 新对话", (d, w) -> createAndSwitchNewSession())
                 .setNegativeButton("关闭", null)
                 .show();
     }
@@ -4364,7 +5007,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 } catch (Throwable ignored) {}
             }
             Toast.makeText(
-                    MainActivity.this,
+                    getApplicationContext(),
                     launched
                             ? "已为你打开应用，完成后点顶部「我已弄好，让电脑继续」"
                             : "请切到目标应用完成登录/验证，回来后点顶部「我已弄好，让电脑继续」",
@@ -4546,7 +5189,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 if (cm != null) {
                     cm.setPrimaryClip(ClipData.newPlainText("ShellMind", text != null ? text : ""));
                 }
-                Toast.makeText(MainActivity.this, "已复制回复", Toast.LENGTH_SHORT).show();
+                Toast.makeText(getApplicationContext(), "已复制回复", Toast.LENGTH_SHORT).show();
             });
             actionRow.addView(btnCopy);
 
@@ -4657,6 +5300,14 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
     private void scrollToBottom() {
         scrollView.post(() -> scrollView.fullScroll(View.FOCUS_DOWN));
+    }
+
+    private void toast(String msg) {
+        Toast.makeText(getApplicationContext(), msg, Toast.LENGTH_SHORT).show();
+    }
+
+    private void toastLong(String msg) {
+        Toast.makeText(getApplicationContext(), msg, Toast.LENGTH_LONG).show();
     }
 
     private int dp(int v) {

@@ -73,7 +73,7 @@ public class FastNluEngine {
             {"RESTORE_DEV", "恢复开发者", "找回开发者", "开启开发者", "打开开发者", "恢复调试", "恢复usb调试", "开启usb调试", "打开usb调试", "退出隐身"},
             {"TORCH", "手电筒", "闪光灯", "手电"},
             {"BRIGHTNESS", "亮度", "屏幕亮度", "调亮", "调暗", "亮一点", "暗一点"},
-            {"VOLUME", "音量", "声音", "媒体音量", "静音", "大声点", "小声点"},
+            {"VOLUME", "音量", "声音", "媒体音量", "静音", "大声点", "小声点", "mute", "unmute", "silent"},
             {"DND", "勿扰模式", "勿扰", "免打扰"},
             {"ALARM", "闹钟", "叫我起床", "定个闹钟"},
             {"TIMER", "倒计时", "计时器"},
@@ -283,11 +283,13 @@ public class FastNluEngine {
             // 3. 防检测隐身模式
             if (tags.contains("RESTORE_DEV") || (tags.contains("SHIELD") && wantOff)) {
                 String msg = PrivilegeSeedManager.exitCleanShieldMode(ctx, true);
-                return done(t0, "🔓 已退出防检测隐身模式", msg);
+                String badge = msg.startsWith("❌") ? "❌ 未能恢复调试开关" : "🔓 已退出防检测隐身模式";
+                return done(t0, badge, msg);
             }
             if (tags.contains("SHIELD")) {
                 String msg = PrivilegeSeedManager.enterCleanShieldMode(ctx, false);
-                return done(t0, "🛡 已进入防检测隐身模式", msg);
+                String badge = msg.startsWith("❌") ? "❌ 未能开启防检测隐身" : "🛡 已进入防检测隐身模式";
+                return done(t0, badge, msg);
             }
 
             // 3.5 已学会的快捷操作闭环（仅精确或带动作前缀的完整匹配，禁止宽松 contains 误劫持）
@@ -309,8 +311,9 @@ public class FastNluEngine {
                     || text.startsWith("记一下") || text.startsWith("记个"))) {
                 String body = text.replaceFirst("^(记住取件码|记一下取件码|记一下待办|记一下|记个备忘|记个待办)[：:\\s]*", "").trim();
                 if (!body.isEmpty()) {
-                    DualMemoryVault.addPocketItem(ctx, "errand",
-                            body.length() > 18 ? body.substring(0, 18) : body, body, 24);
+                    String topic = body.length() > 18 ? body.substring(0, 18) : body;
+                    String note = body.equals(topic) ? "" : body;
+                    DualMemoryVault.addPocketItem(ctx, "errand", topic, note, 24);
                     FeedbackController.pulseSuccess(ctx);
                     return done(t0, "📒 已记入临时备忘", "已记下（24h 到期自动清理，不占用长期偏好）：" + body);
                 }
@@ -321,12 +324,13 @@ public class FastNluEngine {
                 StateSnapshotManager.setTorchWithSnapshot(ctx, !wantOff && wantOn);
                 FeedbackController.pulseSuccess(ctx);
                 return done(t0, "🔦 手电筒" + (wantOff ? "已关" : "已开"),
-                        "已通过 CameraManager 原生控制闪光灯（可点 ↩ 撤回）");
+                        "已切换手机闪光灯开关（可点 ↩ 撤回）");
             }
 
             // 6. 屏幕亮度
             if (tags.contains("BRIGHTNESS")) {
-                StateSnapshotManager.snapshotBrightness(ctx);
+                int beforeMode = Settings.System.getInt(ctx.getContentResolver(),
+                        Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL);
                 int cur = Settings.System.getInt(ctx.getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, 128);
                 int nextVal;
                 Matcher m = NUM_PATTERN.matcher(text);
@@ -338,54 +342,153 @@ public class FastNluEngine {
                 } else {
                     nextVal = Math.min(255, cur + 55);
                 }
+                boolean hasWrite = PrivilegeSeedManager.hasWriteSettings(ctx);
                 PrivilegeSeedManager.putSystem(ctx, Settings.System.SCREEN_BRIGHTNESS_MODE, "0");
-                PrivilegeSeedManager.putSystem(ctx, Settings.System.SCREEN_BRIGHTNESS, String.valueOf(nextVal));
+                boolean putOk = PrivilegeSeedManager.putSystem(ctx, Settings.System.SCREEN_BRIGHTNESS, String.valueOf(nextVal));
+                int after = Settings.System.getInt(ctx.getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, cur);
+                boolean changed = (hasWrite && putOk) || (nextVal != cur && after == nextVal) || (putOk && after == nextVal);
+                if (!hasWrite && !changed) {
+                    return done(t0, "⚠ 需开启修改系统设置权限",
+                            "尚未授予「修改系统设置」权限，屏幕亮度未改变。请先前往「🩺 体检授权」点一下开启权限。");
+                }
+                StateSnapshotManager.snapshotBrightnessWithValues(beforeMode, cur);
                 int shownPct = Math.round(nextVal * 100f / 255f);
                 FeedbackController.pulseSuccess(ctx);
                 return done(t0, "☀ 亮度 ➔ " + shownPct + "%", "屏幕亮度已调至 " + shownPct + "%（可点 ↩ 撤回）");
             }
 
-            // 10. 媒体音量与静音
+            // 10. 媒体/铃声/通知音量与静音
             if (tags.contains("VOLUME")) {
                 AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
                 if (am != null) {
-                    StateSnapshotManager.snapshotStreamVolume(ctx, AudioManager.STREAM_MUSIC, "媒体音量");
-                    int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
-                    int cur = am.getStreamVolume(AudioManager.STREAM_MUSIC);
-                    int next;
-                    if (text.contains("取消静音") || text.contains("解除静音") || text.contains("关闭静音") || text.contains("恢复声音")) {
-                        next = Math.max(1, Math.round(max * 0.5f));
-                    } else if (text.contains("静音") || wantOff) {
-                        next = 0;
-                    } else {
-                        Matcher m = NUM_PATTERN.matcher(text);
-                        if (m.find()) {
-                            int pct = Math.max(0, Math.min(100, Integer.parseInt(m.group(1))));
-                            next = Math.round(pct * max / 100f);
-                        } else if (text.contains("小") || text.contains("低") || text.contains("降") || text.contains("减")) {
-                            next = Math.max(0, cur - Math.max(1, max / 6));
-                        } else {
-                            next = Math.min(max, cur + Math.max(1, max / 6));
+                    String lowText = text.toLowerCase(Locale.ROOT);
+                    boolean isUnmute = lowText.contains("unmute")
+                            || text.contains("取消静音") || text.contains("解除静音")
+                            || text.contains("关闭静音") || text.contains("恢复声音");
+                    boolean isMute = !isUnmute && (lowText.contains("mute")
+                            || lowText.contains("silent") || text.contains("静音") || wantOff);
+                    int maxMusic = Math.max(1, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
+                    int curMusic = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+
+                    if (isMute || isUnmute) {
+                        int maxRing = Math.max(1, am.getStreamMaxVolume(AudioManager.STREAM_RING));
+                        int curRing = am.getStreamVolume(AudioManager.STREAM_RING);
+                        int maxNotif = Math.max(1, am.getStreamMaxVolume(AudioManager.STREAM_NOTIFICATION));
+                        int curNotif = am.getStreamVolume(AudioManager.STREAM_NOTIFICATION);
+
+                        int targetMusic = isMute ? 0 : Math.max(1, Math.round(maxMusic * 0.5f));
+                        int targetRing = isMute ? 0 : Math.max(1, Math.round(maxRing * 0.5f));
+                        int targetNotif = isMute ? 0 : Math.max(1, Math.round(maxNotif * 0.5f));
+
+                        am.setStreamVolume(AudioManager.STREAM_MUSIC, targetMusic, 0);
+                        boolean ringerBlocked = false;
+                        try {
+                            am.setStreamVolume(AudioManager.STREAM_RING, targetRing, 0);
+                        } catch (SecurityException se) {
+                            ringerBlocked = true;
                         }
+                        try {
+                            am.setStreamVolume(AudioManager.STREAM_NOTIFICATION, targetNotif, 0);
+                        } catch (SecurityException se) {
+                            ringerBlocked = true;
+                        }
+
+                        int afterMusic = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+                        int afterRing = am.getStreamVolume(AudioManager.STREAM_RING);
+                        int afterNotif = am.getStreamVolume(AudioManager.STREAM_NOTIFICATION);
+                        boolean musicOk = (afterMusic == targetMusic) || (targetMusic == curMusic);
+                        boolean ringOk = !ringerBlocked && (afterRing == targetRing);
+                        boolean notifOk = !ringerBlocked && (afterNotif == targetNotif);
+
+                        if (!musicOk && !ringOk && !notifOk) {
+                            return done(t0, "⚠ 静音操作未生效", "系统限制了当前音量修改，请手动调整音量键或前往「🩺 体检授权」检查权限。");
+                        }
+                        StateSnapshotManager.snapshotVolumeStreams(
+                                isMute ? "静音前音量" : "取消静音前音量",
+                                new int[]{AudioManager.STREAM_MUSIC, AudioManager.STREAM_RING, AudioManager.STREAM_NOTIFICATION},
+                                new int[]{curMusic, curRing, curNotif});
+                        FeedbackController.pulseSuccess(ctx);
+                        if (isMute) {
+                            String extra = (ringOk || notifOk) ? "媒体与铃声已关闭" : "媒体音已关闭（铃声受勿扰限制未变动）";
+                            return done(t0, "🔇 已静音", extra + "（可点 ↩ 撤回）");
+                        }
+                        return done(t0, "🔊 已取消静音", "声音已恢复（可点 ↩ 撤回）");
+                    }
+
+                    int next;
+                    Matcher m = NUM_PATTERN.matcher(text);
+                    if (m.find()) {
+                        int pct = Math.max(0, Math.min(100, Integer.parseInt(m.group(1))));
+                        next = Math.round(pct * maxMusic / 100f);
+                    } else if (text.contains("小") || text.contains("低") || text.contains("降") || text.contains("减")) {
+                        next = Math.max(0, curMusic - Math.max(1, maxMusic / 6));
+                    } else {
+                        next = Math.min(maxMusic, curMusic + Math.max(1, maxMusic / 6));
                     }
                     am.setStreamVolume(AudioManager.STREAM_MUSIC, next, 0);
-                    int pct = Math.round(next * 100f / max);
+                    int after = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+                    if (next != curMusic && after == curMusic) {
+                        return done(t0, "⚠ 音量未改变", "系统阻止了音量调整，请手动按音量键调整。");
+                    }
+                    StateSnapshotManager.snapshotStreamVolumeWithValue(AudioManager.STREAM_MUSIC, "媒体音量", curMusic);
+                    int pct = Math.round(next * 100f / maxMusic);
                     FeedbackController.pulseSuccess(ctx);
-                    return done(t0, "🔊 音量 ➔ " + pct + "%", "媒体音量已调至 " + next + "/" + max + "（可点 ↩ 撤回）");
+                    return done(t0, "🔊 音量 ➔ " + pct + "%", "媒体音量已调至 " + next + "/" + maxMusic + "（可点 ↩ 撤回）");
                 }
             }
 
             // 11. 勿扰模式
             if (tags.contains("DND")) {
-                StateSnapshotManager.snapshotGlobalSetting(ctx, "zen_mode", "勿扰模式");
-                String zen = wantOff ? "0" : "1";
-                PrivilegeSeedManager.putGlobal(ctx, "zen_mode", zen);
                 NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
-                if (nm != null && nm.isNotificationPolicyAccessGranted()) {
-                    nm.setInterruptionFilter(wantOff
-                            ? NotificationManager.INTERRUPTION_FILTER_ALL
-                            : NotificationManager.INTERRUPTION_FILTER_PRIORITY);
+                boolean hasPolicy = nm != null && nm.isNotificationPolicyAccessGranted();
+                boolean hasSec = PrivilegeSeedManager.hasWriteSecureSettings(ctx);
+                String prevZen = Settings.Global.getString(ctx.getContentResolver(), "zen_mode");
+                int prevFilter = nm != null
+                        ? nm.getCurrentInterruptionFilter()
+                        : NotificationManager.INTERRUPTION_FILTER_ALL;
+
+                String targetZen = wantOff ? "0" : "1";
+                int targetFilter = wantOff
+                        ? NotificationManager.INTERRUPTION_FILTER_ALL
+                        : NotificationManager.INTERRUPTION_FILTER_PRIORITY;
+
+                boolean zenPutOk = PrivilegeSeedManager.putGlobal(ctx, "zen_mode", targetZen);
+                boolean policyApplied = false;
+                if (hasPolicy && nm != null) {
+                    try {
+                        nm.setInterruptionFilter(targetFilter);
+                        policyApplied = true;
+                    } catch (Throwable ignored) {}
                 }
+
+                String afterZen = Settings.Global.getString(ctx.getContentResolver(), "zen_mode");
+                int afterFilter = nm != null
+                        ? nm.getCurrentInterruptionFilter()
+                        : NotificationManager.INTERRUPTION_FILTER_UNKNOWN;
+                boolean filterChanged = policyApplied && (wantOff
+                        ? afterFilter == NotificationManager.INTERRUPTION_FILTER_ALL
+                        : afterFilter != NotificationManager.INTERRUPTION_FILTER_ALL);
+                boolean zenChanged = zenPutOk || targetZen.equals(afterZen);
+
+                if ((!hasPolicy && !hasSec) || (!filterChanged && !zenChanged)) {
+                    return done(t0, "⚠ 需开启勿扰控制权限",
+                            "尚未授予「勿扰模式控制」权限，勿扰状态未改变。请先前往「🩺 体检授权」开启权限。");
+                }
+
+                StateSnapshotManager.push("勿扰模式恢复原状", c -> {
+                    boolean restored = false;
+                    if (PrivilegeSeedManager.putGlobal(c, "zen_mode", prevZen != null ? prevZen : "0")) {
+                        restored = true;
+                    }
+                    NotificationManager m = (NotificationManager) c.getSystemService(Context.NOTIFICATION_SERVICE);
+                    if (m != null && m.isNotificationPolicyAccessGranted()) {
+                        m.setInterruptionFilter(prevFilter);
+                        restored = true;
+                    }
+                    if (!restored) {
+                        throw new IllegalStateException("缺少勿扰模式控制权限");
+                    }
+                });
                 FeedbackController.pulseSuccess(ctx);
                 return done(t0, "🌙 勿扰" + (wantOff ? "已关" : "已开"), "已静默切换系统勿扰状态（可点 ↩ 撤回）");
             }
@@ -567,6 +670,6 @@ public class FastNluEngine {
 
     private static FastResult done(long startNano, String badge, String detail) {
         long micros = Math.max(1, (System.nanoTime() - startNano) / 1000L);
-        return new FastResult(true, badge, detail + " · `" + micros + "μs`", micros);
+        return new FastResult(true, badge, detail, micros);
     }
 }

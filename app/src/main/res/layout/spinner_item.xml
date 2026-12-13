@@ -2,9 +2,14 @@
 <TextView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:padding="8dp"
+    android:minHeight="30dp"
+    android:paddingStart="8dp"
+    android:paddingEnd="24dp"
+    android:paddingTop="4dp"
+    android:paddingBottom="4dp"
+    android:gravity="center_vertical"
     android:textColor="#F3F4F6"
-    android:textSize="12sp"
+    android:textSize="11.5sp"
     android:singleLine="true"
     android:ellipsize="end"
-    android:background="#191C26"/>
+    android:background="@android:color/transparent"/>

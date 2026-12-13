@@ -14,7 +14,9 @@ import android.os.Build;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.BufferedInputStream;
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -25,17 +27,21 @@ import java.net.DatagramSocket;
 import java.net.HttpURLConnection;
 import java.net.Inet4Address;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.InterfaceAddress;
 import java.net.NetworkInterface;
 import java.net.Proxy;
+import java.net.Socket;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Enumeration;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletionService;
@@ -73,9 +79,43 @@ public class ExoRemoteClient {
     private static final int POLL_HTTP_ERR = -3;
     private static volatile long lastSeq = 0;
     private static volatile Context sAppContext;
+    private static volatile boolean lastDiscoveryNeedsAuth = false;
+    private static volatile String lastDiscoveredHubUrl = "";
     private static final AtomicBoolean workerLoopStarted = new AtomicBoolean(false);
     private static final Set<String> ACTIVE_REPLY_WATCHERS = ConcurrentHashMap.newKeySet();
     private static final Pattern IPV4_PATTERN = Pattern.compile("\\b((?:\\d{1,3}\\.){3}\\d{1,3})\\b");
+
+    public static boolean isLastDiscoveryNeedsAuth() {
+        return lastDiscoveryNeedsAuth;
+    }
+
+    public static class LocalLanInterface {
+        public final String name;
+        public final Inet4Address inet4;
+        public final int prefixLen;
+        public final InetAddress broadcast;
+
+        public LocalLanInterface(String name, Inet4Address inet4, int prefixLen, InetAddress broadcast) {
+            this.name = name != null ? name : "";
+            this.inet4 = inet4;
+            this.prefixLen = prefixLen;
+            this.broadcast = broadcast;
+        }
+    }
+
+    public static class LiveConnectionProbe {
+        public final String status; // "ONLINE", "AUTH_REQUIRED", "OFFLINE", "UNPAIRED"
+        public final String hubUrl;
+        public final String desktopName;
+        public final String summary;
+
+        public LiveConnectionProbe(String status, String hubUrl, String desktopName, String summary) {
+            this.status = status != null ? status : "OFFLINE";
+            this.hubUrl = hubUrl != null ? hubUrl : "";
+            this.desktopName = desktopName != null ? desktopName : "";
+            this.summary = summary != null ? summary : "";
+        }
+    }
 
     private static void captureAppContext(Context ctx) {
         if (ctx != null) {
@@ -301,6 +341,314 @@ public class ExoRemoteClient {
         if (a == null || b == null) return false;
         int mask = (prefixLen == 32) ? -1 : (~0 << (32 - prefixLen));
         return (a & mask) == (b & mask);
+    }
+
+    private static boolean isSkippedVirtualOrCellularIface(String name) {
+        if (name == null) return true;
+        String n = name.trim().toLowerCase(java.util.Locale.ROOT);
+        if (n.isEmpty() || "lo".equals(n)) return true;
+        return n.startsWith("tun")
+                || n.startsWith("ppp")
+                || n.startsWith("dummy")
+                || n.startsWith("rmnet")
+                || n.startsWith("ccmni")
+                || n.startsWith("v4-rmnet");
+    }
+
+    private static InetAddress computeIpv4Broadcast(Inet4Address addr, int prefixLen) {
+        if (addr == null || prefixLen < 1 || prefixLen > 32) return null;
+        try {
+            byte[] raw = addr.getAddress();
+            int ipInt = ((raw[0] & 0xFF) << 24) | ((raw[1] & 0xFF) << 16)
+                    | ((raw[2] & 0xFF) << 8) | (raw[3] & 0xFF);
+            int mask = (prefixLen == 32) ? -1 : (~0 << (32 - prefixLen));
+            int bcast = (ipInt & mask) | (~mask);
+            return InetAddress.getByAddress(new byte[]{
+                    (byte) ((bcast >> 24) & 0xFF),
+                    (byte) ((bcast >> 16) & 0xFF),
+                    (byte) ((bcast >> 8) & 0xFF),
+                    (byte) (bcast & 0xFF)
+            });
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    public static List<LocalLanInterface> listActiveLocalLanInterfaces() {
+        List<LocalLanInterface> out = new ArrayList<>();
+        try {
+            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                NetworkInterface nif = ifaces.nextElement();
+                if (nif == null || !nif.isUp() || nif.isLoopback() || nif.isVirtual()) continue;
+                String name = nif.getName();
+                if (isSkippedVirtualOrCellularIface(name)) continue;
+                List<InterfaceAddress> ifAddrs = nif.getInterfaceAddresses();
+                if (ifAddrs == null) continue;
+                for (InterfaceAddress ia : ifAddrs) {
+                    if (ia == null || !(ia.getAddress() instanceof Inet4Address)) continue;
+                    Inet4Address v4 = (Inet4Address) ia.getAddress();
+                    if (v4.isLoopbackAddress()) continue;
+                    String ip = v4.getHostAddress();
+                    if (!isLocalOrVirtualLanHost(ip)) continue;
+                    int prefix = ia.getNetworkPrefixLength();
+                    if (prefix <= 0 || prefix > 32) prefix = 24;
+                    InetAddress bcast = ia.getBroadcast();
+                    if (bcast == null) {
+                        bcast = computeIpv4Broadcast(v4, prefix);
+                    }
+                    out.add(new LocalLanInterface(name, v4, prefix, bcast));
+                }
+            }
+        } catch (Throwable ignored) {}
+        return out;
+    }
+
+    private static boolean hasPhysicalConnectivityNetworkForHost(Context ctx, String host) {
+        if (ctx == null || host == null || host.startsWith("127.") || parseIpv4Int(host) == null) {
+            return false;
+        }
+        try {
+            ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return false;
+            Network[] networks = cm.getAllNetworks();
+            if (networks == null) return false;
+            for (Network net : networks) {
+                if (net == null) continue;
+                NetworkCapabilities nc = cm.getNetworkCapabilities(net);
+                if (nc == null || nc.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue;
+                boolean isPhysicalLan = nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                        || nc.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                        || nc.hasTransport(NetworkCapabilities.TRANSPORT_USB);
+                if (!isPhysicalLan) continue;
+                LinkProperties lp = cm.getLinkProperties(net);
+                if (lp == null) continue;
+                List<LinkAddress> linkAddrs = lp.getLinkAddresses();
+                if (linkAddrs == null) continue;
+                for (LinkAddress la : linkAddrs) {
+                    if (la == null || !(la.getAddress() instanceof Inet4Address)) continue;
+                    if (ipv4InCidr(host, la.getAddress().getHostAddress(), la.getPrefixLength())) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    static LocalLanInterface findUnregisteredSoftApInterface(Context ctx, String host) {
+        if (host == null || host.startsWith("127.") || parseIpv4Int(host) == null) {
+            return null;
+        }
+        if (hasPhysicalConnectivityNetworkForHost(ctx, host)) {
+            return null;
+        }
+        for (LocalLanInterface iface : listActiveLocalLanInterfaces()) {
+            if (iface.inet4 != null && ipv4InCidr(host, iface.inet4.getHostAddress(), iface.prefixLen)) {
+                return iface;
+            }
+        }
+        return null;
+    }
+
+    private static final class HttpWireResponse {
+        final int code;
+        final String body;
+        HttpWireResponse(int code, String body) {
+            this.code = code;
+            this.body = body != null ? body : "";
+        }
+    }
+
+    private static HttpWireResponse executeBoundInterfaceHttp(
+            URL url,
+            String method,
+            Map<String, String> headers,
+            byte[] body,
+            LocalLanInterface iface,
+            int connectTimeoutMs,
+            int readTimeoutMs
+    ) throws Exception {
+        int port = url.getPort() > 0 ? url.getPort() : ("https".equalsIgnoreCase(url.getProtocol()) ? 443 : 80);
+        String hostHeader = url.getPort() > 0 ? (url.getHost() + ":" + port) : url.getHost();
+        String path = url.getFile();
+        if (path == null || path.isEmpty()) path = "/";
+
+        try (Socket sock = new Socket()) {
+            sock.bind(new InetSocketAddress(iface.inet4, 0));
+            sock.connect(new InetSocketAddress(url.getHost(), port), connectTimeoutMs);
+            sock.setSoTimeout(readTimeoutMs);
+
+            StringBuilder req = new StringBuilder();
+            req.append(method).append(' ').append(path).append(" HTTP/1.1\r\n");
+            req.append("Host: ").append(hostHeader).append("\r\n");
+            req.append("Connection: close\r\n");
+            if (headers != null) {
+                for (Map.Entry<String, String> e : headers.entrySet()) {
+                    if (e.getKey() != null && e.getValue() != null) {
+                        req.append(e.getKey()).append(": ").append(e.getValue()).append("\r\n");
+                    }
+                }
+            }
+            if (body != null) {
+                req.append("Content-Length: ").append(body.length).append("\r\n");
+            }
+            req.append("\r\n");
+
+            OutputStream os = sock.getOutputStream();
+            os.write(req.toString().getBytes(StandardCharsets.US_ASCII));
+            if (body != null && body.length > 0) {
+                os.write(body);
+            }
+            os.flush();
+
+            BufferedInputStream bis = new BufferedInputStream(sock.getInputStream());
+            String statusLine = readHttpLine(bis);
+            if (statusLine == null || statusLine.isEmpty()) {
+                throw new IOException("Empty HTTP status line from " + hostHeader);
+            }
+            String[] statusParts = statusLine.trim().split("\\s+");
+            int code = -1;
+            if (statusParts.length >= 2) {
+                try {
+                    code = Integer.parseInt(statusParts[1]);
+                } catch (NumberFormatException ignored) {}
+            }
+            if (code <= 0) {
+                throw new IOException("Invalid HTTP status line: " + statusLine);
+            }
+
+            int contentLength = -1;
+            boolean chunked = false;
+            String headerLine;
+            while ((headerLine = readHttpLine(bis)) != null && !headerLine.isEmpty()) {
+                int colon = headerLine.indexOf(':');
+                if (colon <= 0) continue;
+                String name = headerLine.substring(0, colon).trim().toLowerCase(java.util.Locale.ROOT);
+                String val = headerLine.substring(colon + 1).trim();
+                if ("content-length".equals(name)) {
+                    try {
+                        contentLength = Integer.parseInt(val);
+                    } catch (NumberFormatException ignored) {}
+                } else if ("transfer-encoding".equals(name) && val.toLowerCase(java.util.Locale.ROOT).contains("chunked")) {
+                    chunked = true;
+                }
+            }
+
+            byte[] respBytes;
+            if (chunked) {
+                respBytes = readHttpChunkedBody(bis);
+            } else if (contentLength >= 0) {
+                respBytes = readHttpExactOrEof(bis, contentLength);
+            } else {
+                respBytes = readAllBytes(bis);
+            }
+            return new HttpWireResponse(code, new String(respBytes, StandardCharsets.UTF_8));
+        }
+    }
+
+    private static HttpWireResponse executeHttpRequest(
+            Context ctx,
+            String urlStr,
+            String method,
+            Map<String, String> headers,
+            byte[] body,
+            int connectTimeoutMs,
+            int readTimeoutMs
+    ) throws Exception {
+        URL u = new URL(urlStr);
+        Context effectiveCtx = ctx != null ? ctx : sAppContext;
+        if ("http".equalsIgnoreCase(u.getProtocol())) {
+            LocalLanInterface softAp = findUnregisteredSoftApInterface(effectiveCtx, u.getHost());
+            if (softAp != null) {
+                return executeBoundInterfaceHttp(u, method, headers, body, softAp, connectTimeoutMs, readTimeoutMs);
+            }
+        }
+        HttpURLConnection conn = null;
+        try {
+            conn = openLanAwareConnection(u);
+            conn.setRequestMethod(method);
+            conn.setConnectTimeout(connectTimeoutMs);
+            conn.setReadTimeout(readTimeoutMs);
+            if (headers != null) {
+                for (Map.Entry<String, String> e : headers.entrySet()) {
+                    if (e.getKey() != null && e.getValue() != null) {
+                        conn.setRequestProperty(e.getKey(), e.getValue());
+                    }
+                }
+            }
+            if (body != null) {
+                conn.setDoOutput(true);
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(body);
+                }
+            }
+            int code = conn.getResponseCode();
+            String respBody = readStream(code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream());
+            return new HttpWireResponse(code, respBody);
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static String readHttpLine(InputStream in) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        int prev = -1;
+        int b;
+        while ((b = in.read()) != -1) {
+            if (b == '\n') {
+                byte[] arr = baos.toByteArray();
+                int len = (prev == '\r' && arr.length > 0) ? arr.length - 1 : arr.length;
+                return new String(arr, 0, len, StandardCharsets.US_ASCII);
+            }
+            baos.write(b);
+            prev = b;
+        }
+        if (baos.size() == 0) return null;
+        return new String(baos.toByteArray(), StandardCharsets.US_ASCII);
+    }
+
+    private static byte[] readHttpExactOrEof(InputStream in, int len) throws IOException {
+        if (len <= 0) return new byte[0];
+        ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(len, 65536));
+        byte[] buf = new byte[4096];
+        int remaining = len;
+        while (remaining > 0) {
+            int n = in.read(buf, 0, Math.min(buf.length, remaining));
+            if (n < 0) break;
+            out.write(buf, 0, n);
+            remaining -= n;
+        }
+        return out.toByteArray();
+    }
+
+    private static byte[] readHttpChunkedBody(InputStream in) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        while (true) {
+            String sizeLine = readHttpLine(in);
+            if (sizeLine == null) break;
+            int semi = sizeLine.indexOf(';');
+            String hex = (semi >= 0 ? sizeLine.substring(0, semi) : sizeLine).trim();
+            if (hex.isEmpty()) continue;
+            int size = Integer.parseInt(hex, 16);
+            if (size <= 0) {
+                readHttpLine(in);
+                break;
+            }
+            out.write(readHttpExactOrEof(in, size));
+            readHttpLine(in);
+        }
+        return out.toByteArray();
+    }
+
+    private static byte[] readAllBytes(InputStream in) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        int n;
+        while ((n = in.read(buf)) != -1) {
+            out.write(buf, 0, n);
+        }
+        return out.toByteArray();
     }
 
     private static HttpURLConnection openLanAwareConnection(URL url) throws Exception {
@@ -615,45 +963,105 @@ public class ExoRemoteClient {
     }
 
     private static List<String> discoverHubViaUdpBroadcast(Context ctx) {
-        Set<String> found = new LinkedHashSet<>();
-        DatagramSocket ds = null;
-        try {
-            ds = new DatagramSocket();
-            ds.setBroadcast(true);
-            ds.setSoTimeout(350);
-            bindDatagramSocketToPhysicalLan(ctx, ds);
-
-            List<InetAddress> bcasts = collectBroadcastAddresses();
-            byte[][] probes = new byte[][]{
-                    UDP_PROBE_FIND_HUB.getBytes(StandardCharsets.UTF_8),
-                    UDP_PROBE_DISCOVER.getBytes(StandardCharsets.UTF_8)
-            };
-            for (InetAddress bcast : bcasts) {
-                for (byte[] probe : probes) {
+        final Set<String> found = Collections.synchronizedSet(new LinkedHashSet<>());
+        List<LocalLanInterface> ifaces = listActiveLocalLanInterfaces();
+        final byte[][] probes = new byte[][]{
+                UDP_PROBE_FIND_HUB.getBytes(StandardCharsets.UTF_8),
+                UDP_PROBE_DISCOVER.getBytes(StandardCharsets.UTF_8)
+        };
+        if (ifaces.isEmpty()) {
+            DatagramSocket ds = null;
+            try {
+                ds = new DatagramSocket();
+                ds.setBroadcast(true);
+                ds.setSoTimeout(350);
+                bindDatagramSocketToPhysicalLan(ctx, ds);
+                List<InetAddress> bcasts = collectBroadcastAddresses();
+                for (InetAddress bcast : bcasts) {
+                    for (byte[] probe : probes) {
+                        try {
+                            ds.send(new DatagramPacket(probe, probe.length, bcast, HUB_UDP_DISCOVERY_PORT));
+                        } catch (Throwable ignored) {}
+                    }
+                }
+                long deadline = System.currentTimeMillis() + 900L;
+                byte[] buf = new byte[4096];
+                while (System.currentTimeMillis() < deadline) {
                     try {
-                        ds.send(new DatagramPacket(probe, probe.length, bcast, HUB_UDP_DISCOVERY_PORT));
-                    } catch (Throwable ignored) {}
+                        DatagramPacket pkt = new DatagramPacket(buf, buf.length);
+                        ds.receive(pkt);
+                        String body = new String(pkt.getData(), pkt.getOffset(), pkt.getLength(), StandardCharsets.UTF_8);
+                        String senderIp = pkt.getAddress() != null ? pkt.getAddress().getHostAddress() : "";
+                        found.addAll(parseHubDiscoveryReply(body, senderIp));
+                    } catch (Throwable timeoutOrErr) {
+                        if (System.currentTimeMillis() >= deadline) break;
+                    }
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                if (ds != null) {
+                    try { ds.close(); } catch (Throwable ignored) {}
                 }
             }
+            return new ArrayList<>(found);
+        }
 
-            long deadline = System.currentTimeMillis() + 900L;
-            byte[] buf = new byte[4096];
-            while (System.currentTimeMillis() < deadline) {
+        final InetAddress globalBcast;
+        InetAddress gb = null;
+        try {
+            gb = InetAddress.getByName("255.255.255.255");
+        } catch (Throwable ignored) {}
+        globalBcast = gb;
+
+        ExecutorService pool = Executors.newFixedThreadPool(Math.max(1, Math.min(6, ifaces.size())));
+        final CountDownLatch latch = new CountDownLatch(ifaces.size());
+        for (final LocalLanInterface iface : ifaces) {
+            pool.execute(() -> {
+                DatagramSocket ds = null;
                 try {
-                    DatagramPacket pkt = new DatagramPacket(buf, buf.length);
-                    ds.receive(pkt);
-                    String body = new String(pkt.getData(), pkt.getOffset(), pkt.getLength(), StandardCharsets.UTF_8);
-                    String senderIp = pkt.getAddress() != null ? pkt.getAddress().getHostAddress() : "";
-                    found.addAll(parseHubDiscoveryReply(body, senderIp));
-                } catch (Throwable timeoutOrErr) {
-                    if (System.currentTimeMillis() >= deadline) break;
+                    ds = new DatagramSocket(new InetSocketAddress(iface.inet4, 0));
+                    ds.setBroadcast(true);
+                    ds.setSoTimeout(300);
+
+                    List<InetAddress> targets = new ArrayList<>();
+                    if (iface.broadcast != null) targets.add(iface.broadcast);
+                    if (globalBcast != null && !targets.contains(globalBcast)) targets.add(globalBcast);
+                    for (InetAddress bcast : targets) {
+                        for (byte[] probe : probes) {
+                            try {
+                                ds.send(new DatagramPacket(probe, probe.length, bcast, HUB_UDP_DISCOVERY_PORT));
+                            } catch (Throwable ignored) {}
+                        }
+                    }
+
+                    long deadline = System.currentTimeMillis() + 750L;
+                    byte[] buf = new byte[4096];
+                    while (System.currentTimeMillis() < deadline) {
+                        try {
+                            DatagramPacket pkt = new DatagramPacket(buf, buf.length);
+                            ds.receive(pkt);
+                            String body = new String(pkt.getData(), pkt.getOffset(), pkt.getLength(), StandardCharsets.UTF_8);
+                            String senderIp = pkt.getAddress() != null ? pkt.getAddress().getHostAddress() : "";
+                            found.addAll(parseHubDiscoveryReply(body, senderIp));
+                        } catch (Throwable timeoutOrErr) {
+                            if (System.currentTimeMillis() >= deadline) break;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    if (ds != null) {
+                        try { ds.close(); } catch (Throwable ignored) {}
+                    }
+                    latch.countDown();
                 }
-            }
-        } catch (Throwable ignored) {
+            });
+        }
+        try {
+            latch.await(1050L, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
         } finally {
-            if (ds != null) {
-                try { ds.close(); } catch (Throwable ignored) {}
-            }
+            pool.shutdownNow();
         }
         return new ArrayList<>(found);
     }
@@ -705,13 +1113,31 @@ public class ExoRemoteClient {
         return new ArrayList<>(found);
     }
 
+    private static final class ProbeHit {
+        final String base;
+        final int httpCode;
+        ProbeHit(String base, int httpCode) {
+            this.base = base;
+            this.httpCode = httpCode;
+        }
+        boolean isAuthorized() {
+            return httpCode >= 200 && httpCode < 300;
+        }
+        boolean isAuthRequired() {
+            return httpCode == 401 || httpCode == 403;
+        }
+    }
+
     public static String discoverDesktopExoUrl(Context ctx) {
         if (ctx == null) return "未找到有效上下文";
         captureAppContext(ctx);
+        lastDiscoveryNeedsAuth = false;
+        lastDiscoveredHubUrl = "";
+        String token = ConfigManager.getHubToken(ctx);
         Set<String> fastCandidates = new LinkedHashSet<>();
         Set<String> explicitSavedBases = new LinkedHashSet<>();
 
-        // 0. 优先动态探测：Wi-Fi 物理网卡 UDP 广播 + mDNS (_dsh-exoskeleton._tcp.) 自动发现动态端口
+        // 0. 优先动态探测：按所有物理 LAN / SoftAP 网卡绑定的 UDP 广播 + mDNS (_dsh-exoskeleton._tcp.) 自动发现动态端口
         List<String> dynamicDiscovered = new ArrayList<>();
         dynamicDiscovered.addAll(discoverHubViaUdpBroadcast(ctx));
         dynamicDiscovered.addAll(discoverHubViaNsd(ctx));
@@ -764,54 +1190,82 @@ public class ExoRemoteClient {
             }
         }
 
-        String winner = probeFirstReachableBase(new ArrayList<>(fastCandidates), explicitSavedBases, 1800L);
+        ProbeHit hit = probeFirstReachableHit(ctx, new ArrayList<>(fastCandidates), token, explicitSavedBases, 1800L);
 
-        // 3. 若直连/ARP 均未命中，再对当前局域网/热点子网做分层探测
-        if (winner == null || winner.isEmpty()) {
-            Set<String> subnetCandidates = new LinkedHashSet<>();
-            List<String> subnetIps = enumerateLocalSubnetCandidates(260);
-            for (int port : fallbackPorts) {
-                for (String ip : subnetIps) {
-                    subnetCandidates.add("http://" + ip + ":" + port + "/api/workbench-v2");
-                }
+        // 3. 优先对所有活跃 LAN / SoftAP /24 子网扫描主端口 8952（避免备用端口挤占时间预算）
+        if (hit == null) {
+            List<String> allSubnetIps = enumerateLocalSubnetCandidates(600);
+            List<String> primaryPortBases = new ArrayList<>(allSubnetIps.size());
+            for (String ip : allSubnetIps) {
+                primaryPortBases.add("http://" + ip + ":" + DEFAULT_PORT + "/api/workbench-v2");
             }
-            winner = probeFirstReachableBase(new ArrayList<>(subnetCandidates), explicitSavedBases, 2500L);
+            hit = probeFirstReachableHit(ctx, primaryPortBases, token, explicitSavedBases, 3800L);
         }
 
-        if (winner != null && !winner.isEmpty()) {
-            ConfigManager.saveExoPairing(ctx, winner, null, null);
-            mergeAndSaveCandidateUrls(ctx, Collections.singletonList(winner));
+        // 4. 若主端口 8952 全部 /24 子网均未命中，再扫描备用端口 8955..8962（网关与优先地址）
+        if (hit == null) {
+            Set<String> fallbackBases = new LinkedHashSet<>();
+            List<String> priorityIps = enumerateLocalSubnetCandidates(180);
+            for (int port : fallbackPorts) {
+                if (port == DEFAULT_PORT) continue;
+                for (String ip : neighborIps) {
+                    fallbackBases.add("http://" + ip + ":" + port + "/api/workbench-v2");
+                }
+                for (String ip : priorityIps) {
+                    fallbackBases.add("http://" + ip + ":" + port + "/api/workbench-v2");
+                }
+            }
+            hit = probeFirstReachableHit(ctx, new ArrayList<>(fallbackBases), token, explicitSavedBases, 2500L);
+        }
+
+        if (hit != null && hit.base != null && !hit.base.isEmpty()) {
+            lastDiscoveredHubUrl = hit.base;
+            mergeAndSaveCandidateUrls(ctx, Collections.singletonList(hit.base));
+            if (hit.isAuthRequired() || (token.isEmpty() && !hit.isAuthorized())) {
+                lastDiscoveryNeedsAuth = true;
+                if (!token.isEmpty()) {
+                    ConfigManager.saveExoPairing(ctx, hit.base, null, null);
+                }
+                return "✅ 已发现电脑端（" + hit.base + "，需输入 6 位配对码完成授权）";
+            }
+            lastDiscoveryNeedsAuth = false;
+            ConfigManager.saveExoPairing(ctx, hit.base, null, null);
             startOrEnsureMobileWorkerLoop(ctx);
-            return "✅ 已自动发现桌面外骨骼并切换至: " + winner;
+            return "✅ 已自动发现桌面外骨骼并切换至: " + hit.base;
         }
         return "⚠ 暂未扫到在线桌面外骨骼。请确认电脑已启动 dsh-exoskeleton 且手机与电脑连着同一 Wi-Fi、手机热点或 USB 数据线。";
     }
 
-    private static String probeFirstReachableBase(List<String> bases) {
-        return probeFirstReachableBase(bases, Collections.emptySet(), 3500L);
-    }
-
-    private static String probeFirstReachableBase(List<String> bases, Set<String> explicitSavedBases, long budgetMs) {
+    private static ProbeHit probeFirstReachableHit(
+            Context ctx, List<String> bases, String token, Set<String> explicitSavedBases, long budgetMs) {
         if (bases == null || bases.isEmpty()) return null;
-        int poolSize = Math.max(1, Math.min(36, bases.size()));
+        int poolSize = Math.max(1, Math.min(48, bases.size()));
         ExecutorService pool = Executors.newFixedThreadPool(poolSize);
-        CompletionService<String> ecs = new ExecutorCompletionService<>(pool);
+        CompletionService<ProbeHit> ecs = new ExecutorCompletionService<>(pool);
+        ProbeHit authRequiredFallback = null;
         try {
             for (final String base : bases) {
                 final boolean allowAny = explicitSavedBases != null && explicitSavedBases.contains(base);
-                ecs.submit(() -> checkExoPingOrState(base, allowAny) ? base : null);
+                ecs.submit(() -> probeBaseStatus(ctx, base, token, allowAny));
             }
             long deadline = System.currentTimeMillis() + Math.max(500L, budgetMs);
             int remaining = bases.size();
             while (remaining > 0) {
                 long remain = deadline - System.currentTimeMillis();
                 if (remain <= 0) break;
-                Future<String> f = ecs.poll(remain, TimeUnit.MILLISECONDS);
+                Future<ProbeHit> f = ecs.poll(remain, TimeUnit.MILLISECONDS);
                 if (f == null) break;
                 remaining--;
                 try {
-                    String hit = f.get();
-                    if (hit != null) return hit;
+                    ProbeHit hit = f.get();
+                    if (hit != null) {
+                        if (hit.isAuthorized()) {
+                            return hit;
+                        }
+                        if (hit.isAuthRequired() && authRequiredFallback == null) {
+                            authRequiredFallback = hit;
+                        }
+                    }
                 } catch (Throwable ignored) {}
             }
         } catch (InterruptedException ie) {
@@ -819,24 +1273,31 @@ public class ExoRemoteClient {
         } finally {
             pool.shutdownNow();
         }
-        return null;
+        return authRequiredFallback;
     }
 
-    private static boolean checkExoPingOrState(String base) {
-        return checkExoPingOrState(base, false);
-    }
-
-    private static boolean checkExoPingOrState(String base, boolean allowAnyExplicitUrl) {
-        int pingCode = probeSingleEndpoint(base + "/remote/ping", allowAnyExplicitUrl);
-        if (pingCode == 200 || pingCode == 401 || pingCode == 403) {
-            return true;
+    private static ProbeHit probeBaseStatus(Context ctx, String base, String token, boolean allowAnyExplicitUrl) {
+        int pingCode = probeSingleEndpoint(ctx, base + "/remote/ping", token, allowAnyExplicitUrl);
+        if (pingCode == 200) {
+            int stateCode = probeSingleEndpoint(ctx, base + "/remote/state?sinceSeq=0", token, allowAnyExplicitUrl);
+            if (stateCode == 200) {
+                return new ProbeHit(base, 200);
+            }
+            if (stateCode == 401 || stateCode == 403) {
+                return new ProbeHit(base, stateCode);
+            }
+            return new ProbeHit(base, (token == null || token.isEmpty()) ? 401 : 200);
         }
-        // Only fall back to /remote/state when /remote/ping explicitly returned 404 (never double-wait on timeout)
+        if (pingCode == 401 || pingCode == 403) {
+            return new ProbeHit(base, pingCode);
+        }
         if (pingCode == 404) {
-            int stateCode = probeSingleEndpoint(base + "/remote/state?sinceSeq=0", allowAnyExplicitUrl);
-            return stateCode == 200 || stateCode == 401 || stateCode == 403;
+            int stateCode = probeSingleEndpoint(ctx, base + "/remote/state?sinceSeq=0", token, allowAnyExplicitUrl);
+            if (stateCode == 200 || stateCode == 401 || stateCode == 403) {
+                return new ProbeHit(base, stateCode);
+            }
         }
-        return false;
+        return null;
     }
 
     static boolean isValidPingBody(String body) {
@@ -844,8 +1305,7 @@ public class ExoRemoteClient {
         return body.contains("dsh-exoskeleton") || body.contains("seq") || body.contains("contractVersion");
     }
 
-    private static int probeSingleEndpoint(String urlStr, boolean allowAnyExplicitUrl) {
-        HttpURLConnection conn = null;
+    private static int probeSingleEndpoint(Context ctx, String urlStr, String token, boolean allowAnyExplicitUrl) {
         try {
             URL u = new URL(urlStr);
             String proto = u.getProtocol();
@@ -856,46 +1316,52 @@ public class ExoRemoteClient {
             if (!allowAnyExplicitUrl && !isLocalOrVirtualLanHost(host)) {
                 return -1;
             }
-            conn = openLanAwareConnection(u);
-            conn.setRequestMethod("GET");
-            conn.setConnectTimeout(280);
-            conn.setReadTimeout(380);
-            int code = conn.getResponseCode();
-            if (code == 200) {
-                String body = readStream(conn.getInputStream());
-                if (isValidPingBody(body)) {
-                    return 200;
-                }
-                return -1;
+            Map<String, String> headers = new LinkedHashMap<>();
+            if (token != null && !token.isEmpty()) {
+                headers.put("Authorization", "Bearer " + token);
             }
-            return code;
+            HttpWireResponse resp = executeHttpRequest(ctx, urlStr, "GET", headers, null, 450, 500);
+            if (resp.code == 200) {
+                if (urlStr.contains("/remote/ping")) {
+                    return isValidPingBody(resp.body) ? 200 : -1;
+                }
+                return 200;
+            }
+            return resp.code;
         } catch (Throwable ignored) {
             return -1;
-        } finally {
-            if (conn != null) conn.disconnect();
         }
     }
 
     private static List<String> enumerateLocalSubnetCandidates(int cap) {
         Set<String> out = new LinkedHashSet<>();
         List<String[]> subnets = new ArrayList<>();
-        try {
-            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
-            while (ifaces != null && ifaces.hasMoreElements()) {
-                NetworkInterface nif = ifaces.nextElement();
-                if (!nif.isUp() || nif.isLoopback()) continue;
-                Enumeration<InetAddress> addrs = nif.getInetAddresses();
-                while (addrs.hasMoreElements()) {
-                    InetAddress addr = addrs.nextElement();
-                    if (!(addr instanceof Inet4Address)) continue;
-                    String ip = addr.getHostAddress();
-                    if (!isLocalOrVirtualLanHost(ip)) continue;
-                    int lastDot = ip.lastIndexOf('.');
-                    if (lastDot <= 0) continue;
-                    subnets.add(new String[]{ip.substring(0, lastDot + 1), ip.substring(lastDot + 1)});
+        for (LocalLanInterface iface : listActiveLocalLanInterfaces()) {
+            if (iface.inet4 == null) continue;
+            String ip = iface.inet4.getHostAddress();
+            int lastDot = ip.lastIndexOf('.');
+            if (lastDot <= 0) continue;
+            subnets.add(new String[]{ip.substring(0, lastDot + 1), ip.substring(lastDot + 1)});
+        }
+        if (subnets.isEmpty()) {
+            try {
+                Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+                while (ifaces != null && ifaces.hasMoreElements()) {
+                    NetworkInterface nif = ifaces.nextElement();
+                    if (!nif.isUp() || nif.isLoopback()) continue;
+                    Enumeration<InetAddress> addrs = nif.getInetAddresses();
+                    while (addrs.hasMoreElements()) {
+                        InetAddress addr = addrs.nextElement();
+                        if (!(addr instanceof Inet4Address)) continue;
+                        String ip = addr.getHostAddress();
+                        if (!isLocalOrVirtualLanHost(ip)) continue;
+                        int lastDot = ip.lastIndexOf('.');
+                        if (lastDot <= 0) continue;
+                        subnets.add(new String[]{ip.substring(0, lastDot + 1), ip.substring(lastDot + 1)});
+                    }
                 }
-            }
-        } catch (Throwable ignored) {}
+            } catch (Throwable ignored) {}
+        }
 
         // Pass 1: priority hosts (1..30, 100..145) across active interfaces
         for (String[] sn : subnets) {
@@ -920,6 +1386,81 @@ public class ExoRemoteClient {
         }
     }
 
+    public static LiveConnectionProbe probeLiveConnectionWithAutoHeal(Context ctx) {
+        captureAppContext(ctx);
+        if (ctx == null) {
+            return new LiveConnectionProbe("UNPAIRED", "", "", "尚未初始化上下文");
+        }
+        String token = ConfigManager.getHubToken(ctx);
+        boolean hasToken = !token.isEmpty();
+        String savedUrl = trimSlash(ConfigManager.getHubUrl(ctx));
+        String desktopName = ConfigManager.prefs(ctx).getString("hub_desktop_name", "").trim();
+        String ws = ConfigManager.getHubWorkspace(ctx);
+
+        if (!savedUrl.isEmpty()) {
+            ProbeStatus direct = fetchRemoteStateOnce(ctx, savedUrl, token, ws);
+            if (direct.httpCode == 404 && !ws.isEmpty()) {
+                ConfigManager.saveHubConfig(ctx, null, null, "", null);
+                direct = fetchRemoteStateOnce(ctx, savedUrl, token, "");
+            }
+            if (direct.authorized) {
+                String dn = extractDesktopName(direct.statePayload, desktopName);
+                return new LiveConnectionProbe("ONLINE", savedUrl, dn,
+                        "电脑无线联动在线已连接" + (dn.isEmpty() ? "" : "（" + dn + "）"));
+            }
+            if (direct.httpCode == 401 || direct.httpCode == 403) {
+                return new LiveConnectionProbe("AUTH_REQUIRED", savedUrl, desktopName,
+                        "已发现电脑端（" + savedUrl + "），等待输入 6 位配对码完成授权");
+            }
+        }
+
+        if (!hasToken) {
+            if (lastDiscoveryNeedsAuth && !lastDiscoveredHubUrl.isEmpty()) {
+                ProbeStatus discProbe = fetchRemoteStateOnce(ctx, lastDiscoveredHubUrl, token, "");
+                if (discProbe.httpCode == 401 || discProbe.httpCode == 403) {
+                    return new LiveConnectionProbe("AUTH_REQUIRED", lastDiscoveredHubUrl, desktopName,
+                            "已发现电脑端（" + lastDiscoveredHubUrl + "），等待输入 6 位配对码完成授权");
+                }
+            }
+            return new LiveConnectionProbe("UNPAIRED", "", desktopName,
+                    "尚未与电脑端配对（点「扫码/配对」或输入 6 位配对码即可连接）");
+        }
+
+        String disc = discoverDesktopExoUrl(ctx);
+        String newUrl = trimSlash(ConfigManager.getHubUrl(ctx));
+        if (lastDiscoveryNeedsAuth) {
+            String authUrl = !lastDiscoveredHubUrl.isEmpty() ? lastDiscoveredHubUrl : newUrl;
+            return new LiveConnectionProbe("AUTH_REQUIRED", authUrl, desktopName,
+                    "已发现电脑端（" + authUrl + "），需输入 6 位配对码完成授权");
+        }
+        if (!newUrl.isEmpty() && disc.startsWith("✅")) {
+            ProbeStatus healed = fetchRemoteStateOnce(ctx, newUrl, token, ConfigManager.getHubWorkspace(ctx));
+            if (healed.authorized) {
+                String dn = extractDesktopName(healed.statePayload, desktopName);
+                return new LiveConnectionProbe("ONLINE", newUrl, dn,
+                        "已自动切换至可用电脑连接" + (dn.isEmpty() ? "" : "（" + dn + "）"));
+            }
+            if (healed.httpCode == 401 || healed.httpCode == 403) {
+                return new LiveConnectionProbe("AUTH_REQUIRED", newUrl, desktopName,
+                        "已发现电脑端（" + newUrl + "），需输入 6 位配对码完成授权");
+            }
+        }
+
+        return new LiveConnectionProbe("OFFLINE", !newUrl.isEmpty() ? newUrl : savedUrl, desktopName,
+                "电脑端当前离线或不在同一局域网/热点内");
+    }
+
+    private static String extractDesktopName(JSONObject statePayload, String fallback) {
+        if (statePayload != null) {
+            String dn = firstNonEmpty(
+                    statePayload.optString("desktopName", ""),
+                    statePayload.optString("hostName", ""),
+                    statePayload.optString("machineName", ""));
+            if (!dn.isEmpty()) return dn;
+        }
+        return fallback != null ? fallback : "";
+    }
+
     public static ProbeStatus probeAndFetchState(Context ctx, boolean resetSeq) {
         captureAppContext(ctx);
         if (ctx == null) {
@@ -931,11 +1472,14 @@ public class ExoRemoteClient {
         }
         if (resetSeq) lastSeq = 0;
         String base = trimSlash(ConfigManager.getHubUrl(ctx));
+        String token = ConfigManager.getHubToken(ctx);
         if (base.isEmpty()) {
+            if (lastDiscoveryNeedsAuth && !lastDiscoveredHubUrl.isEmpty()) {
+                return fetchRemoteStateOnce(ctx, lastDiscoveredHubUrl, token, "");
+            }
             return new ProbeStatus(false, false, 0,
                     "尚未配对桌面端（可在「桌面外骨骼」自动搜寻动态端口或导入配对）", null);
         }
-        String token = ConfigManager.getHubToken(ctx);
         String ws = ConfigManager.getHubWorkspace(ctx);
 
         ProbeStatus first = fetchRemoteStateOnce(ctx, base, token, ws);
@@ -953,18 +1497,14 @@ public class ExoRemoteClient {
             urlSb.append("&workspaceDir=").append(encodeQueryParam(ws));
         }
 
-        HttpURLConnection conn = null;
         try {
-            conn = openLanAwareConnection(new URL(urlSb.toString()));
-            conn.setRequestMethod("GET");
-            conn.setConnectTimeout(1500);
-            conn.setReadTimeout(3500);
-            if (!token.isEmpty()) {
-                conn.setRequestProperty("Authorization", "Bearer " + token);
+            Map<String, String> headers = new LinkedHashMap<>();
+            if (token != null && !token.isEmpty()) {
+                headers.put("Authorization", "Bearer " + token);
             }
-
-            int code = conn.getResponseCode();
-            String body = readStream(code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream());
+            HttpWireResponse resp = executeHttpRequest(ctx, urlSb.toString(), "GET", headers, null, 1500, 3500);
+            int code = resp.code;
+            String body = resp.body;
 
             if (code >= 200 && code < 300) {
                 JSONObject json = body.isEmpty() ? new JSONObject() : new JSONObject(body);
@@ -972,7 +1512,7 @@ public class ExoRemoteClient {
                 if (seq > lastSeq) lastSeq = seq;
 
                 JSONObject activeQ = extractOpenQuestion(json);
-                if (activeQ != null) {
+                if (activeQ != null && ctx != null) {
                     OverlayHudManager.renderExoQuestion(ctx, activeQ);
                 }
                 return new ProbeStatus(true, true, code,
@@ -988,8 +1528,6 @@ public class ExoRemoteClient {
         } catch (Throwable e) {
             return new ProbeStatus(false, false, -1,
                     "未连上桌面外骨骼 (" + base + ": " + e.getMessage() + ")", null);
-        } finally {
-            if (conn != null) conn.disconnect();
         }
     }
 
@@ -1368,25 +1906,18 @@ public class ExoRemoteClient {
         JSONObject payload = buildContractV2CommandPayload(
                 command, contextMode, tier, escalateToMainBrain, stripL1DraftAdvice, idempotencyKey,
                 false, requestId, mobileSessionId, mobileSessionTitle, 10000, options);
-        HttpURLConnection conn = null;
         try {
-            conn = openLanAwareConnection(new URL(urlSb.toString()));
-            conn.setRequestMethod("POST");
-            conn.setConnectTimeout(2200);
-            conn.setReadTimeout(18000);
-            conn.setDoOutput(true);
-            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
-            conn.setRequestProperty("x-workbench-remote", "1");
-            if (!token.isEmpty()) {
-                conn.setRequestProperty("Authorization", "Bearer " + token);
+            Map<String, String> headers = new LinkedHashMap<>();
+            headers.put("Content-Type", "application/json; charset=UTF-8");
+            headers.put("x-workbench-remote", "1");
+            if (token != null && !token.isEmpty()) {
+                headers.put("Authorization", "Bearer " + token);
             }
-
-            try (OutputStream os = conn.getOutputStream()) {
-                os.write(payload.toString().getBytes(StandardCharsets.UTF_8));
-            }
-
-            int code = conn.getResponseCode();
-            String body = readStream(code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream());
+            HttpWireResponse resp = executeHttpRequest(
+                    sAppContext, urlSb.toString(), "POST", headers,
+                    payload.toString().getBytes(StandardCharsets.UTF_8), 2200, 18000);
+            int code = resp.code;
+            String body = resp.body;
             if (code >= 200 && code < 300) {
                 JSONObject obj = null;
                 try {
@@ -1425,8 +1956,6 @@ public class ExoRemoteClient {
             return new DelegateResult(false, "❌ 桌面外骨骼连接失败: " + ioe.getMessage(), tier, -1);
         } catch (Throwable e) {
             return new DelegateResult(false, "❌ 桌面外骨骼连接失败: " + e.getMessage(), tier, -1);
-        } finally {
-            if (conn != null) conn.disconnect();
         }
     }
 
@@ -1532,75 +2061,59 @@ public class ExoRemoteClient {
                 .put("manifest", manifest)
                 .put("waitMs", 12000);
 
-        HttpURLConnection conn = null;
-        try {
-            conn = openLanAwareConnection(new URL(base + "/remote/mobile/poll"));
-            conn.setRequestMethod("POST");
-            conn.setConnectTimeout(2000);
-            conn.setReadTimeout(15000);
-            conn.setDoOutput(true);
-            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
-            conn.setRequestProperty("x-workbench-remote", "1");
-            if (!token.isEmpty()) conn.setRequestProperty("Authorization", "Bearer " + token);
-
-            try (OutputStream os = conn.getOutputStream()) {
-                os.write(caps.toString().getBytes(StandardCharsets.UTF_8));
-            }
-            int code = conn.getResponseCode();
-            if (code == 401 || code == 403) {
-                return POLL_AUTH_FAIL;
-            }
-            if (code == 404) {
-                // 兼容尚未升级 /remote/mobile/poll 的 v1 桌面端
-                return POLL_HTTP_404;
-            }
-            if (code < 200 || code >= 300) return POLL_HTTP_ERR;
-            String body = readStream(conn.getInputStream());
-            if (body.isEmpty()) return POLL_OK_IDLE;
-            JSONObject resp = new JSONObject(body);
-            JSONObject action = resp.has("op") ? resp : resp.optJSONObject("action");
-            if (action == null || !action.has("op")) return POLL_OK_IDLE;
-
-            String actionId = action.optString("actionId", "");
-            String taskId = action.optString("taskId", "");
-            String ticketId = action.optString("ticketId", "");
-            String op = action.optString("op", "");
-            JSONObject args = action.optJSONObject("params");
-            if (args == null) args = action.optJSONObject("args");
-            if (args == null) args = action;
-            JSONObject res = BgVirtualDisplayManager.executeMobileOp(app, op, args);
-            res.put("actionId", actionId);
-            if (!taskId.isEmpty()) res.put("taskId", taskId);
-            if (!ticketId.isEmpty()) res.put("ticketId", ticketId);
-            String currentApp = res.optString("currentApp",
-                    res.optString("packageName", res.optString("pkg", "")));
-            if (!currentApp.isEmpty()) res.put("currentApp", currentApp);
-            postMobileResult(base, token, res);
-            return POLL_OK_HANDLED;
-        } finally {
-            if (conn != null) conn.disconnect();
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("Content-Type", "application/json; charset=UTF-8");
+        headers.put("x-workbench-remote", "1");
+        if (token != null && !token.isEmpty()) {
+            headers.put("Authorization", "Bearer " + token);
         }
+        HttpWireResponse wire = executeHttpRequest(
+                app, base + "/remote/mobile/poll", "POST", headers,
+                caps.toString().getBytes(StandardCharsets.UTF_8), 2000, 15000);
+        int code = wire.code;
+        if (code == 401 || code == 403) {
+            return POLL_AUTH_FAIL;
+        }
+        if (code == 404) {
+            // 兼容尚未升级 /remote/mobile/poll 的 v1 桌面端
+            return POLL_HTTP_404;
+        }
+        if (code < 200 || code >= 300) return POLL_HTTP_ERR;
+        String body = wire.body;
+        if (body.isEmpty()) return POLL_OK_IDLE;
+        JSONObject resp = new JSONObject(body);
+        JSONObject action = resp.has("op") ? resp : resp.optJSONObject("action");
+        if (action == null || !action.has("op")) return POLL_OK_IDLE;
+
+        String actionId = action.optString("actionId", "");
+        String taskId = action.optString("taskId", "");
+        String ticketId = action.optString("ticketId", "");
+        String op = action.optString("op", "");
+        JSONObject args = action.optJSONObject("params");
+        if (args == null) args = action.optJSONObject("args");
+        if (args == null) args = action;
+        JSONObject res = BgVirtualDisplayManager.executeMobileOp(app, op, args);
+        res.put("actionId", actionId);
+        if (!taskId.isEmpty()) res.put("taskId", taskId);
+        if (!ticketId.isEmpty()) res.put("ticketId", ticketId);
+        String currentApp = res.optString("currentApp",
+                res.optString("packageName", res.optString("pkg", "")));
+        if (!currentApp.isEmpty()) res.put("currentApp", currentApp);
+        postMobileResult(app, base, token, res);
+        return POLL_OK_HANDLED;
     }
 
-    private static void postMobileResult(String base, String token, JSONObject resultPayload) {
-        HttpURLConnection conn = null;
+    private static void postMobileResult(Context app, String base, String token, JSONObject resultPayload) {
         try {
-            conn = openLanAwareConnection(new URL(base + "/remote/mobile/result"));
-            conn.setRequestMethod("POST");
-            conn.setConnectTimeout(2000);
-            conn.setReadTimeout(6000);
-            conn.setDoOutput(true);
-            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
-            conn.setRequestProperty("x-workbench-remote", "1");
-            if (!token.isEmpty()) conn.setRequestProperty("Authorization", "Bearer " + token);
-            try (OutputStream os = conn.getOutputStream()) {
-                os.write(resultPayload.toString().getBytes(StandardCharsets.UTF_8));
+            Map<String, String> headers = new LinkedHashMap<>();
+            headers.put("Content-Type", "application/json; charset=UTF-8");
+            headers.put("x-workbench-remote", "1");
+            if (token != null && !token.isEmpty()) {
+                headers.put("Authorization", "Bearer " + token);
             }
-            conn.getResponseCode();
-        } catch (Throwable ignored) {
-        } finally {
-            if (conn != null) conn.disconnect();
-        }
+            executeHttpRequest(app, base + "/remote/mobile/result", "POST", headers,
+                    resultPayload.toString().getBytes(StandardCharsets.UTF_8), 2000, 6000);
+        } catch (Throwable ignored) {}
     }
 
     public static String decideQuestion(Context ctx, String questionId, int oneBasedOptionIndex) {
@@ -1778,25 +2291,16 @@ public class ExoRemoteClient {
             int connectTimeoutMs,
             int readTimeoutMs
     ) throws Exception {
-        HttpURLConnection conn = null;
-        try {
-            conn = openLanAwareConnection(new URL(urlStr));
-            conn.setRequestMethod("POST");
-            conn.setConnectTimeout(connectTimeoutMs);
-            conn.setReadTimeout(readTimeoutMs);
-            conn.setDoOutput(true);
-            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
-            conn.setRequestProperty("x-workbench-remote", "1");
-            if (token != null && !token.isEmpty()) {
-                conn.setRequestProperty("Authorization", "Bearer " + token);
-            }
-            try (OutputStream os = conn.getOutputStream()) {
-                os.write(body.toString().getBytes(StandardCharsets.UTF_8));
-            }
-            return parseDialogueResponse(conn);
-        } finally {
-            if (conn != null) conn.disconnect();
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("Content-Type", "application/json; charset=UTF-8");
+        headers.put("x-workbench-remote", "1");
+        if (token != null && !token.isEmpty()) {
+            headers.put("Authorization", "Bearer " + token);
         }
+        HttpWireResponse resp = executeHttpRequest(
+                sAppContext, urlStr, "POST", headers,
+                body.toString().getBytes(StandardCharsets.UTF_8), connectTimeoutMs, readTimeoutMs);
+        return parseDialogueResponse(resp);
     }
 
     public static JSONObject sendRoleDialogue(
@@ -2112,27 +2616,20 @@ public class ExoRemoteClient {
             String token,
             JSONObject postBody
     ) throws Exception {
-        HttpURLConnection conn = null;
-        try {
-            conn = openLanAwareConnection(new URL(urlStr));
-            conn.setRequestMethod(method);
-            conn.setConnectTimeout(2200);
-            conn.setReadTimeout("GET".equals(method) ? 6000 : 8000);
-            if (token != null && !token.isEmpty()) {
-                conn.setRequestProperty("Authorization", "Bearer " + token);
-            }
-            if (!"GET".equals(method) && postBody != null) {
-                conn.setDoOutput(true);
-                conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
-                conn.setRequestProperty("x-workbench-remote", "1");
-                try (OutputStream os = conn.getOutputStream()) {
-                    os.write(postBody.toString().getBytes(StandardCharsets.UTF_8));
-                }
-            }
-            return parseDialogueResponse(conn);
-        } finally {
-            if (conn != null) conn.disconnect();
+        Map<String, String> headers = new LinkedHashMap<>();
+        if (token != null && !token.isEmpty()) {
+            headers.put("Authorization", "Bearer " + token);
         }
+        byte[] payloadBytes = null;
+        if (!"GET".equals(method) && postBody != null) {
+            headers.put("Content-Type", "application/json; charset=UTF-8");
+            headers.put("x-workbench-remote", "1");
+            payloadBytes = postBody.toString().getBytes(StandardCharsets.UTF_8);
+        }
+        HttpWireResponse resp = executeHttpRequest(
+                sAppContext, urlStr, method, headers, payloadBytes,
+                2200, "GET".equals(method) ? 6000 : 8000);
+        return parseDialogueResponse(resp);
     }
 
     static JSONObject normalizeReverseDialogueResponse(JSONObject revResp) {
@@ -2193,10 +2690,10 @@ public class ExoRemoteClient {
         return err;
     }
 
-    private static JSONObject parseDialogueResponse(HttpURLConnection conn) throws Exception {
-        int code = conn.getResponseCode();
+    private static JSONObject parseDialogueResponse(HttpWireResponse resp) throws Exception {
+        int code = resp.code;
         boolean isSuccess = code >= 200 && code < 300;
-        String body = readStream(isSuccess ? conn.getInputStream() : conn.getErrorStream());
+        String body = resp.body;
         JSONObject out = null;
         if (!body.isEmpty()) {
             try {

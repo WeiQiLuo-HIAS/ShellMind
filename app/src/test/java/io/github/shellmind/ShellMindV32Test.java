@@ -3,6 +3,7 @@ package io.github.shellmind;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -224,7 +225,7 @@ public class ShellMindV32Test {
 
     @Test
     public void visionFallbackAndDynamicVersionInPingAndMcp() throws Exception {
-        assertEquals("3.2.4", BuildConfig.VERSION_NAME);
+        assertEquals("3.3.0", BuildConfig.VERSION_NAME);
 
         // 0-node snapshot triggers visionFallback
         JSONObject zeroNodeOut = new JSONObject();
@@ -1084,6 +1085,234 @@ public class ShellMindV32Test {
                 });
             }
         }
+    }
+
+    @Test
+    public void companionPairAcceptsCodeAndClientNameAndMintsToken() throws Exception {
+        File tmpDir = Files.createTempDirectory("sm_v33_pair_code_").toFile();
+        try {
+            Context ctx = createInMemoryPrefsContext(tmpDir);
+            String pairCode = ConfigManager.getOrCreateCompanionPairCode(ctx);
+            assertNotNull(pairCode);
+            assertTrue("Expected 6-digit pair code, got: " + pairCode, pairCode.matches("^[1-9]\\d{5}$"));
+            assertEquals(pairCode, ConfigManager.getOrCreateCompanionPairCode(ctx));
+
+            final String[] savedToken = {""};
+            final String[] savedDesktop = {""};
+            MobileCompanionServer.ConfigBridge bridge = new MobileCompanionServer.ConfigBridge() {
+                @Override public String getPairCode() { return pairCode; }
+                @Override public String getHubToken() { return savedToken[0]; }
+                @Override public void savePairing(String hubUrl, String hubToken, String desktopName) {
+                    savedToken[0] = hubToken != null ? hubToken : "";
+                    savedDesktop[0] = desktopName != null ? desktopName : "";
+                }
+                @Override public String getDeviceId() { return "dev_v33_pair"; }
+                @Override public String getDeviceName() { return "PhoneV33"; }
+                @Override public JSONArray getCapabilities() { return new JSONArray().put("mcp_streamable_http"); }
+                @Override public boolean isVirtualDisplayReady() { return false; }
+                @Override public JSONObject executeMobileOp(String op, JSONObject params) { return new JSONObject(); }
+            };
+
+            MobileCompanionServer server = new MobileCompanionServer(0, false, bridge);
+            server.start();
+            try {
+                String base = "http://127.0.0.1:" + server.getPort();
+                HttpResp okResp = httpCall("POST", base + "/companion/pair", null,
+                        new JSONObject()
+                                .put("code", pairCode)
+                                .put("clientName", "QA-Test")
+                                .toString());
+                assertEquals(200, okResp.code);
+                JSONObject json = new JSONObject(okResp.body);
+                assertTrue(json.getBoolean("ok"));
+                String minted = json.optString("token", "");
+                assertTrue("Expected 32-char hex token, got: " + minted, minted.matches("^[0-9a-f]{32}$"));
+                assertEquals(minted, json.optString("hubToken", ""));
+                assertEquals(minted, savedToken[0]);
+                assertEquals("QA-Test", savedDesktop[0]);
+
+                HttpResp manifestResp = httpCall("GET", base + "/companion/manifest", minted, null);
+                assertEquals(200, manifestResp.code);
+            } finally {
+                server.stop();
+            }
+        } finally {
+            deleteDirQuietly(tmpDir);
+        }
+    }
+
+    @Test
+    public void fullWidthSlashCommandsCompactAndExportWork() throws Exception {
+        File tmpDir = Files.createTempDirectory("sm_v33_slash_cmd_").toFile();
+        try {
+            Context ctx = createInMemoryPrefsContext(tmpDir);
+            HarnessSessionStore.SessionMeta s = HarnessSessionStore.createNewSession(ctx, "导出与压缩测试");
+            JSONArray hist = new JSONArray();
+            for (int i = 0; i < 12; i++) {
+                hist.put(new JSONObject().put("role", "user").put("parts",
+                        new JSONArray().put(new JSONObject().put("text", "用户消息 " + i))));
+                hist.put(new JSONObject().put("role", "model").put("parts",
+                        new JSONArray().put(new JSONObject().put("text", "助手回复 " + i))));
+            }
+            HarnessSessionStore.saveLlmHistory(ctx, s.id, hist);
+            HarnessSessionStore.appendTimelineEvent(ctx, s.id, HarnessSessionStore.TYPE_USER, "我", "第一句", true, null);
+            HarnessSessionStore.appendTimelineEvent(ctx, s.id, HarnessSessionStore.TYPE_ASSISTANT, "ShellMind", "第一句回复", true, null);
+
+            assertTrue(CommandCoordinator.handleUserCommand(ctx, "\uFF0Fcompact"));
+            JSONArray compacted = HarnessSessionStore.loadLlmHistory(ctx, s.id);
+            assertTrue("Expected compacted history < 24 turns, was " + compacted.length(), compacted.length() < 24);
+
+            assertTrue(CommandCoordinator.handleUserCommand(ctx, "\uFF0Fexport"));
+            String exportedSummary = CommandCoordinator.exportAndShareActiveSession(ctx, s.id, false);
+            assertTrue(exportedSummary.contains("会话导出完成"));
+            assertTrue(exportedSummary.contains("第一句"));
+
+            File exportsDir = new File(tmpDir, "exports/ShellMind-Exports");
+            File[] exportedFiles = exportsDir.listFiles();
+            assertNotNull(exportedFiles);
+            assertTrue(exportedFiles.length >= 1);
+        } finally {
+            deleteDirQuietly(tmpDir);
+        }
+    }
+
+    @Test
+    public void dualMemoryVaultUsesNoviceDefaultAndEditsPocketMemo() throws Exception {
+        File tmpDir = Files.createTempDirectory("sm_v33_memory_").toFile();
+        try {
+            DualMemoryVault.resetFrozenSessionCache();
+            Context ctx = createInMemoryPrefsContext(tmpDir);
+
+            String fresh = DualMemoryVault.readUserMarkdown(ctx);
+            assertFalse(fresh.contains("进度汇报铁律"));
+            assertTrue(fresh.contains("回答尽量简明扼要"));
+
+            File memDir = new File(tmpDir, "memory");
+            if (!memDir.exists()) memDir.mkdirs();
+            File userMd = new File(memDir, "USER.md");
+            Files.write(userMd.toPath(),
+                    ("# 用户画像与长期习惯 (USER.md)\n- 进度汇报铁律：所有智能体每完成一步操作必须简明汇报进度与下一步动作。\n")
+                            .getBytes(StandardCharsets.UTF_8));
+            String migrated = DualMemoryVault.readUserMarkdown(ctx);
+            assertFalse(migrated.contains("进度汇报铁律"));
+            assertTrue(migrated.contains("查出行路线优先考虑地铁和高铁"));
+
+            JSONObject added = DualMemoryVault.addPocketItem(ctx, "errand", "取快递", "菜鸟驿站 12-3-456", 24);
+            long id = added.optLong("id", 0L);
+            assertTrue(id > 0L);
+
+            assertTrue(DualMemoryVault.updatePocketItem(ctx, id, "取大件快递", "丰巢柜取件码 889911"));
+            assertFalse(DualMemoryVault.updatePocketItem(ctx, 999999999999L, "不存在", "不存在"));
+
+            JSONArray active = DualMemoryVault.loadPocketItems(ctx, true);
+            assertEquals(1, active.length());
+            assertEquals("取大件快递", active.getJSONObject(0).getString("topic"));
+            assertEquals("丰巢柜取件码 889911", active.getJSONObject(0).getString("note"));
+        } finally {
+            DualMemoryVault.resetFrozenSessionCache();
+            deleteDirQuietly(tmpDir);
+        }
+    }
+
+    @Test
+    public void fictionalModelsMigrateToRealGeminiDefaults() throws Exception {
+        File tmpDir = Files.createTempDirectory("sm_v33_models_").toFile();
+        try {
+            ModelProfileManager.resetCacheForTest();
+            Context ctx = createInMemoryPrefsContext(tmpDir);
+            ConfigManager.prefs(ctx).edit().putString("preferred_model", "gemini-4-hydrogen").apply();
+
+            JSONObject legacyProfile = new JSONObject()
+                    .put("schema", ModelProfileManager.SCHEMA)
+                    .put("primary", new JSONObject()
+                            .put("label", "Google Gemini")
+                            .put("baseUrl", "https://generativelanguage.googleapis.com/v1beta")
+                            .put("model", "gemini-4-hydrogen")
+                            .put("wireProtocol", ModelProfileManager.PROTO_GEMINI)
+                            .put("failoverModels", new JSONArray()
+                                    .put("gemini-3.8-flash")
+                                    .put("gemini-3.5-flash-lite")))
+                    .put("helper", new JSONObject().put("enabled", false))
+                    .put("savedModels", new JSONArray()
+                            .put("gemini-4-hydrogen")
+                            .put("gemini-3.8-flash")
+                            .put("gemini-3.5-flash-lite"));
+            Files.write(new File(tmpDir, ModelProfileManager.PROFILE_FILENAME).toPath(),
+                    legacyProfile.toString(2).getBytes(StandardCharsets.UTF_8));
+
+            JSONObject loaded = ModelProfileManager.ensureLoaded(ctx);
+            assertEquals("gemini-2.5-flash", ConfigManager.getPreferredModel(ctx));
+            assertEquals("gemini-2.5-flash", loaded.getJSONObject("primary").getString("model"));
+
+            List<String> cascade = ModelProfileManager.getFailoverCascade(ctx, null);
+            assertEquals(Arrays.asList("gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.5-flash-lite"), cascade);
+            assertEquals("gemini-2.5-flash", ModelProfileManager.PROVIDER_TEMPLATES[0][4]);
+        } finally {
+            ModelProfileManager.resetCacheForTest();
+            deleteDirQuietly(tmpDir);
+        }
+    }
+
+    @Test
+    public void privilegeAndFastNluNeverLieWhenPermissionsMissing() throws Exception {
+        File tmpDir = Files.createTempDirectory("sm_v33_truth_").toFile();
+        try {
+            DeviceAssetCard.resetCacheForTest();
+            while (StateSnapshotManager.canUndo()) {
+                StateSnapshotManager.undoLast(null);
+            }
+            Context baseCtx = createInMemoryPrefsContext(tmpDir);
+            Context deniedCtx = new ContextWrapper(baseCtx) {
+                @Override public Context getApplicationContext() { return this; }
+                @Override public SharedPreferences getSharedPreferences(String name, int mode) {
+                    return baseCtx.getSharedPreferences(name, mode);
+                }
+                @Override public File getFilesDir() { return baseCtx.getFilesDir(); }
+                @Override public int checkSelfPermission(String permission) { return PackageManager.PERMISSION_DENIED; }
+                @Override public Object getSystemService(String name) { return null; }
+            };
+
+            String shieldRes = PrivilegeSeedManager.enterCleanShieldMode(deniedCtx, false);
+            assertTrue("Expected failure prefix, got: " + shieldRes, shieldRes.startsWith("❌ 未能开启防检测隐身"));
+            assertFalse(shieldRes.contains("🛡 已进入防检测隐身模式"));
+
+            String exitRes = PrivilegeSeedManager.exitCleanShieldMode(deniedCtx, false);
+            assertTrue("Expected failure prefix, got: " + exitRes, exitRes.startsWith("❌ 未能自动恢复调试开关"));
+
+            assertEquals("基础对话模式", PrivilegeSeedManager.describeBestPrivilegeSummary(deniedCtx));
+
+            FastNluEngine.FastResult brightRes = FastNluEngine.tryExecuteLocal(deniedCtx, "调高屏幕亮度");
+            assertTrue(brightRes.matched);
+            assertEquals("⚠ 需开启修改系统设置权限", brightRes.badge);
+            assertFalse(brightRes.summary.contains("μs"));
+            assertFalse(StateSnapshotManager.canUndo());
+
+            FastNluEngine.FastResult dndRes = FastNluEngine.tryExecuteLocal(deniedCtx, "打开勿扰模式");
+            assertTrue(dndRes.matched);
+            assertEquals("⚠ 需开启勿扰控制权限", dndRes.badge);
+            assertFalse(StateSnapshotManager.canUndo());
+
+            assertTrue(FastNluEngine.scanTags("mute").contains("VOLUME"));
+            assertTrue(FastNluEngine.scanTags("unmute").contains("VOLUME"));
+
+            String humanCap = DeviceAssetCard.renderHumanFriendlyCapabilities(deniedCtx, "all");
+            assertFalse(humanCap.contains("Self-Blueprint"));
+            assertFalse(humanCap.contains("moe.shizuku"));
+            assertFalse(humanCap.contains("CameraManager.setTorchMode"));
+            assertFalse(humanCap.contains("inspect_self_diagnostics"));
+        } finally {
+            DeviceAssetCard.resetCacheForTest();
+            deleteDirQuietly(tmpDir);
+        }
+    }
+
+    private static void deleteDirQuietly(File dir) {
+        if (dir == null || !dir.exists()) return;
+        try (Stream<Path> walk = Files.walk(dir.toPath())) {
+            walk.sorted((a, b) -> b.compareTo(a)).forEach(p -> {
+                try { Files.deleteIfExists(p); } catch (Exception ignored) {}
+            });
+        } catch (Throwable ignored) {}
     }
 
     private static Context createInMemoryPrefsContext() {

@@ -69,14 +69,18 @@ public class StateSnapshotManager {
     public static void snapshotGlobalSetting(Context ctx, String key, String humanName) {
         final String prev = Settings.Global.getString(ctx.getContentResolver(), key);
         push(humanName + " 恢复为 " + (prev != null ? prev : "默认值"), c -> {
-            PrivilegeSeedManager.putGlobal(c, key, prev != null ? prev : "0");
+            if (!PrivilegeSeedManager.putGlobal(c, key, prev != null ? prev : "0")) {
+                throw new IllegalStateException("缺少修改系统安全设置权限");
+            }
         });
     }
 
     public static void snapshotSystemSetting(Context ctx, String key, String humanName) {
         final String prev = Settings.System.getString(ctx.getContentResolver(), key);
         push(humanName + " 恢复为 " + (prev != null ? prev : "默认值"), c -> {
-            PrivilegeSeedManager.putSystem(c, key, prev != null ? prev : "0");
+            if (!PrivilegeSeedManager.putSystem(c, key, prev != null ? prev : "0")) {
+                throw new IllegalStateException("缺少修改系统设置权限");
+            }
         });
     }
 
@@ -85,11 +89,18 @@ public class StateSnapshotManager {
             final int prevVal = Settings.System.getInt(ctx.getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, 128);
             final int prevMode = Settings.System.getInt(ctx.getContentResolver(), Settings.System.SCREEN_BRIGHTNESS_MODE,
                     Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL);
-            push("屏幕亮度恢复为 " + Math.round(prevVal * 100f / 255f) + "%", c -> {
-                PrivilegeSeedManager.putSystem(c, Settings.System.SCREEN_BRIGHTNESS_MODE, String.valueOf(prevMode));
-                PrivilegeSeedManager.putSystem(c, Settings.System.SCREEN_BRIGHTNESS, String.valueOf(prevVal));
-            });
+            snapshotBrightnessWithValues(prevMode, prevVal);
         } catch (Throwable ignored) {}
+    }
+
+    public static void snapshotBrightnessWithValues(final int prevMode, final int prevVal) {
+        push("屏幕亮度恢复为 " + Math.round(prevVal * 100f / 255f) + "%", c -> {
+            boolean modeOk = PrivilegeSeedManager.putSystem(c, Settings.System.SCREEN_BRIGHTNESS_MODE, String.valueOf(prevMode));
+            boolean valOk = PrivilegeSeedManager.putSystem(c, Settings.System.SCREEN_BRIGHTNESS, String.valueOf(prevVal));
+            if (!modeOk && !valOk) {
+                throw new IllegalStateException("缺少修改系统设置权限");
+            }
+        });
     }
 
     public static void snapshotStreamVolume(Context ctx, int streamType, String streamLabel) {
@@ -97,11 +108,39 @@ public class StateSnapshotManager {
             AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
             if (am == null) return;
             final int prev = am.getStreamVolume(streamType);
-            push(streamLabel + "恢复为 " + prev, c -> {
-                AudioManager a = (AudioManager) c.getSystemService(Context.AUDIO_SERVICE);
-                if (a != null) a.setStreamVolume(streamType, prev, 0);
-            });
+            snapshotStreamVolumeWithValue(streamType, streamLabel, prev);
         } catch (Throwable ignored) {}
+    }
+
+    public static void snapshotStreamVolumeWithValue(final int streamType, String streamLabel, final int prev) {
+        push(streamLabel + "恢复为 " + prev, c -> {
+            AudioManager a = (AudioManager) c.getSystemService(Context.AUDIO_SERVICE);
+            if (a == null) throw new IllegalStateException("无法访问音量服务");
+            a.setStreamVolume(streamType, prev, 0);
+            if (a.getStreamVolume(streamType) != prev) {
+                throw new IllegalStateException("系统限制修改该音量");
+            }
+        });
+    }
+
+    public static void snapshotVolumeStreams(String label, final int[] streamTypes, final int[] prevVolumes) {
+        if (streamTypes == null || prevVolumes == null || streamTypes.length == 0) return;
+        push(label, c -> {
+            AudioManager a = (AudioManager) c.getSystemService(Context.AUDIO_SERVICE);
+            if (a == null) throw new IllegalStateException("无法访问音量服务");
+            int restored = 0;
+            for (int i = 0; i < Math.min(streamTypes.length, prevVolumes.length); i++) {
+                try {
+                    a.setStreamVolume(streamTypes[i], prevVolumes[i], 0);
+                    if (a.getStreamVolume(streamTypes[i]) == prevVolumes[i]) {
+                        restored++;
+                    }
+                } catch (SecurityException ignored) {}
+            }
+            if (restored == 0) {
+                throw new IllegalStateException("未能恢复音量（可能被系统勿扰限制）");
+            }
+        });
     }
 
     public static void setTorchWithSnapshot(Context ctx, boolean turnOn) throws Exception {

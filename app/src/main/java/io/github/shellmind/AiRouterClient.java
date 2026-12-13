@@ -21,7 +21,7 @@ import java.util.Locale;
 
 /**
  * 外骨骼多模型容灾路由器 (AiRouterClient)：
- * 1. 6s 超时 / 503 / 429 自动无感降级瀑布流：首选模型 ➔ gemini-3.8-flash ➔ gemini-3.5-flash-lite；
+ * 1. 6s 超时 / 503 / 429 自动无感降级瀑布流：首选模型 ➔ gemini-2.5-flash ➔ gemini-2.0-flash ➔ gemini-2.5-flash-lite；
  * 2. AUTO 大小脑思考深度自适应（简单动作走 LOW 秒回，多步跨应用/排障走 HIGH/XHIGH）；
  * 3. 双协议原生兼容：Google Gemini (:generateContent) + OpenAI/DeepSeek/SiliconFlow (/chat/completions) 工具调用无缝互转；
  * 4. 物理工具收束 (RoleConfinement)：敏感收银台/密码界面从物理 Schema 上摘除 UI 点击工具；

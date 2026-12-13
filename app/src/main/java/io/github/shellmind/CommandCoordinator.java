@@ -1,6 +1,14 @@
 package io.github.shellmind;
 
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.ContentValues;
 import android.content.Context;
+import android.content.Intent;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Environment;
+import android.provider.MediaStore;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -379,6 +387,9 @@ public class CommandCoordinator {
     public static boolean handleUserCommand(Context ctx, String rawInput) {
         if (ctx == null || rawInput == null) return false;
         String trimmed = rawInput.trim();
+        if (trimmed.startsWith("\uFF0F")) {
+            trimmed = "/" + trimmed.substring(1);
+        }
         if (!trimmed.startsWith("/")) return false;
         String lower = trimmed.toLowerCase(java.util.Locale.ROOT);
         String cmd = lower;
@@ -396,23 +407,8 @@ public class CommandCoordinator {
         String sessionId = ensureSessionLoaded(app);
 
         if ("/export".equals(cmd)) {
-            String md = HarnessSessionStore.exportSessionMarkdown(app, sessionId);
-            String savedPath = "";
-            try {
-                java.io.File exportDir = new java.io.File(app.getFilesDir(), "exports");
-                if (!exportDir.exists()) exportDir.mkdirs();
-                java.io.File outFile = new java.io.File(exportDir, sessionId + "_" + System.currentTimeMillis() + ".md");
-                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(outFile)) {
-                    fos.write(md.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-                }
-                savedPath = outFile.getAbsolutePath();
-            } catch (Throwable ignored) {}
-            String preview = md.length() > 1800 ? md.substring(0, 1800) + "\n\n…(已截断，完整内容已保存至导出文件)" : md;
-            String note = "📄 会话已导出为 Markdown"
-                    + (savedPath.isEmpty() ? "" : "（`" + savedPath + "`）")
-                    + "：\n\n" + preview;
-            OverlayHudManager.updateStatus(app, "📄 已导出 Markdown", savedPath.isEmpty() ? "会话导出完成" : savedPath);
-            emitSystemNote(app, sessionId, note);
+            String summary = exportAndShareActiveSession(app, sessionId, true);
+            emitSystemNote(app, sessionId, summary);
             return true;
         }
 
@@ -462,6 +458,94 @@ public class CommandCoordinator {
         if (sink != null) sink.onSessionTimelineReplaced();
         OverlayHudManager.updateStatus(app, "🧹 已清空会话", msg);
         return true;
+    }
+
+    public static String exportAndShareActiveSession(Context ctx, String sessionId, boolean launchChooser) {
+        if (ctx == null) return "未找到有效上下文";
+        Context app = ctx.getApplicationContext();
+        String sid = (sessionId != null && !sessionId.trim().isEmpty())
+                ? sessionId.trim()
+                : ensureSessionLoaded(app);
+        String md = HarnessSessionStore.exportSessionMarkdown(app, sid);
+        if (md == null) md = "";
+
+        boolean copied = false;
+        try {
+            ClipboardManager cm = (ClipboardManager) app.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText("ShellMind 会话导出", md));
+                copied = true;
+            }
+        } catch (Throwable ignored) {}
+
+        String fileName = "ShellMind_" + sid + "_" + System.currentTimeMillis() + ".md";
+        Uri downloadUri = null;
+        String savedLabel = "";
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                ContentValues cv = new ContentValues();
+                cv.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
+                cv.put(MediaStore.Downloads.MIME_TYPE, "text/markdown");
+                cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/ShellMind-Exports");
+                cv.put(MediaStore.Downloads.IS_PENDING, 1);
+                Uri inserted = app.getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                if (inserted != null) {
+                    try (java.io.OutputStream os = app.getContentResolver().openOutputStream(inserted)) {
+                        if (os != null) {
+                            os.write(md.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                            os.flush();
+                        }
+                    }
+                    ContentValues doneVals = new ContentValues();
+                    doneVals.put(MediaStore.Downloads.IS_PENDING, 0);
+                    app.getContentResolver().update(inserted, doneVals, null, null);
+                    downloadUri = inserted;
+                    savedLabel = "Download/ShellMind-Exports/" + fileName;
+                }
+            } catch (Throwable ignored) {}
+        }
+
+        if (savedLabel.isEmpty()) {
+            try {
+                java.io.File baseDir = app.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS);
+                if (baseDir == null) {
+                    baseDir = new java.io.File(app.getFilesDir(), "exports");
+                }
+                java.io.File exportDir = new java.io.File(baseDir, "ShellMind-Exports");
+                if (!exportDir.exists()) exportDir.mkdirs();
+                java.io.File outFile = new java.io.File(exportDir, fileName);
+                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(outFile)) {
+                    fos.write(md.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                }
+                savedLabel = outFile.getAbsolutePath();
+            } catch (Throwable ignored) {}
+        }
+
+        if (launchChooser) {
+            try {
+                Intent send = new Intent(Intent.ACTION_SEND);
+                send.putExtra(Intent.EXTRA_SUBJECT, "ShellMind 对话导出");
+                send.putExtra(Intent.EXTRA_TEXT, md);
+                if (downloadUri != null) {
+                    send.setType("text/markdown");
+                    send.putExtra(Intent.EXTRA_STREAM, downloadUri);
+                    send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                } else {
+                    send.setType("text/plain");
+                }
+                Intent chooser = Intent.createChooser(send, "分享对话记录");
+                chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                app.startActivity(chooser);
+            } catch (Throwable ignored) {}
+        }
+
+        StringBuilder summary = new StringBuilder("📄 会话导出完成");
+        if (copied) summary.append("，已复制到剪贴板");
+        if (!savedLabel.isEmpty()) summary.append("，并保存至：").append(savedLabel);
+        String preview = md.length() > 1200 ? md.substring(0, 1200) + "\n\n…(完整内容已保存并复制)" : md;
+        OverlayHudManager.updateStatus(app, "📄 已导出对话", savedLabel.isEmpty() ? "已复制到剪贴板" : savedLabel);
+        return summary.toString() + "\n\n" + preview;
     }
 
     static boolean isBoilerplateDraft(String draft) {
@@ -822,12 +906,12 @@ public class CommandCoordinator {
                 org.json.JSONObject primarySlot = ModelProfileManager.getSlot(app, "primary");
                 String baseUrl = primarySlot.optString("baseUrl",
                         ConfigManager.prefs(app).getString("base_url", "https://generativelanguage.googleapis.com/v1beta"));
-                String preferredModel = primarySlot.optString("model",
-                        ConfigManager.prefs(app).getString("preferred_model", "gemini-4-hydrogen"));
+                String preferredModel = ModelProfileManager.normalizeRealModelOrDefault(
+                        primarySlot.optString("model", ConfigManager.getPreferredModel(app)));
                 String[] levels = {"LOW", "HIGH", "XHIGH"};
                 int thinkIdx = forceEscalateMainBrain ? 2 : Math.max(0, Math.min(2, ConfigManager.prefs(app).getInt("think_idx", 1)));
                 String thinkLevel = levels[thinkIdx];
-                String modeDesc = PrivilegeSeedManager.describeBestPrivilegeSummary(app);
+                String modeDesc = PrivilegeSeedManager.describeInternalPrivilegeTag(app);
 
                 String pulseTail = DualMemoryVault.drainTailPulseBlock();
                 JSONArray userParts = new JSONArray();

@@ -25,6 +25,7 @@ import java.net.Socket;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Enumeration;
 import java.util.LinkedHashSet;
@@ -127,6 +128,7 @@ public class MobileCompanionServer {
     }
 
     private static volatile MobileCompanionServer sActiveInstance;
+    private static final SecureRandom TOKEN_RNG = new SecureRandom();
 
     private final int requestedPort;
     private final boolean enableDiscovery;
@@ -410,13 +412,14 @@ public class MobileCompanionServer {
             }
 
             String resolvedToken = resolveRequestToken(authHeader, companionTokenHeader, queryStr);
-            routeRequest(method, path, resolvedToken, acceptHeader,
+            routeRequest(sock.getInetAddress(), method, path, resolvedToken, acceptHeader,
                     new String(bodyBytes, StandardCharsets.UTF_8), out);
         } catch (Throwable ignored) {
         }
     }
 
     private void routeRequest(
+            InetAddress remoteAddr,
             String method,
             String path,
             String authToken,
@@ -523,20 +526,30 @@ public class MobileCompanionServer {
         }
 
         if ("POST".equals(method) && "/companion/pair".equals(path)) {
+            if (!isLoopbackOrLanAddress(remoteAddr)) {
+                SelfDiagnostics.log("COMPANION", "pair rejected: non_lan_remote");
+                writeJsonResponse(out, 403, errorJson("forbidden_remote_host"));
+                return;
+            }
             JSONObject req = parseJsonObjectSafe(bodyStr);
             if (req == null) {
                 SelfDiagnostics.log("COMPANION", "pair failed: invalid_json");
                 writeJsonResponse(out, 400, errorJson("invalid_json"));
                 return;
             }
-            String pairingCode = safeTrim(req.optString("pairingCode", ""));
+            String pairingCode = firstNonEmptyStr(
+                    req.optString("pairingCode", ""),
+                    req.optString("code", ""),
+                    req.optString("pairCode", ""));
             String savedCode = safeTrim(bridge.getPairCode());
             String savedToken = safeTrim(bridge.getHubToken());
             boolean codeMatch = !savedCode.isEmpty() && !pairingCode.isEmpty()
                     && constantTimeEquals(savedCode, pairingCode);
             boolean bearerMatch = !savedToken.isEmpty() && !authToken.isEmpty()
                     && constantTimeEquals(savedToken, authToken);
-            String desktopName = safeTrim(req.optString("desktopName", ""));
+            String desktopName = firstNonEmptyStr(
+                    req.optString("desktopName", ""),
+                    req.optString("clientName", ""));
             if (!codeMatch && !bearerMatch) {
                 SelfDiagnostics.log("COMPANION", "pair failed: invalid_pairing_code desktop="
                         + (desktopName.isEmpty() ? "-" : desktopName));
@@ -549,8 +562,11 @@ public class MobileCompanionServer {
             JSONArray hubUrls = req.optJSONArray("hubUrls");
             if (hubUrls == null) hubUrls = req.optJSONArray("candidateUrls");
             int lanPort = req.optInt("lanPort", -1);
-            String hubToken = safeTrim(req.optString("hubToken", req.optString("token", "")));
-            bridge.savePairingWithCandidates(hubUrl, hubUrls, lanPort, hubToken, desktopName);
+            String reqToken = safeTrim(req.optString("hubToken", req.optString("token", "")));
+            String effectiveToken = !reqToken.isEmpty()
+                    ? reqToken
+                    : (!savedToken.isEmpty() ? savedToken : generateHexToken32());
+            bridge.savePairingWithCandidates(hubUrl, hubUrls, lanPort, effectiveToken, desktopName);
             SelfDiagnostics.log("COMPANION", "pair ok: desktop="
                     + (desktopName.isEmpty() ? "-" : desktopName)
                     + " url=" + (hubUrl.isEmpty() ? "-" : hubUrl));
@@ -559,6 +575,8 @@ public class MobileCompanionServer {
             JSONObject resp = new JSONObject();
             try {
                 resp.put("ok", true);
+                resp.put("token", effectiveToken);
+                resp.put("hubToken", effectiveToken);
                 resp.put("port", getPort());
                 resp.put("mcpPath", "/mcp");
                 resp.put("skillPath", "/companion/skill.md");
@@ -1036,6 +1054,34 @@ public class MobileCompanionServer {
         return MessageDigest.isEqual(
                 a.getBytes(StandardCharsets.UTF_8),
                 b.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static boolean isLoopbackOrLanAddress(InetAddress addr) {
+        if (addr == null) return true;
+        if (addr.isLoopbackAddress() || addr.isSiteLocalAddress() || addr.isLinkLocalAddress()) {
+            return true;
+        }
+        String host = addr.getHostAddress();
+        return ExoRemoteClient.isLocalOrVirtualLanHost(host);
+    }
+
+    private static String firstNonEmptyStr(String... vals) {
+        if (vals == null) return "";
+        for (String v : vals) {
+            if (v != null && !v.trim().isEmpty()) return v.trim();
+        }
+        return "";
+    }
+
+    private static String generateHexToken32() {
+        byte[] bytes = new byte[16];
+        TOKEN_RNG.nextBytes(bytes);
+        StringBuilder sb = new StringBuilder(32);
+        for (byte b : bytes) {
+            sb.append(Character.forDigit((b >> 4) & 0xF, 16));
+            sb.append(Character.forDigit(b & 0xF, 16));
+        }
+        return sb.toString();
     }
 
     static boolean shouldRespondToUdpDiscovery(String msg) {

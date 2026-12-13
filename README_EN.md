@@ -6,10 +6,10 @@
 
 ## Core Highlights
 
-- **🎙 Speak Anytime, Hands-Free**: Tap the edge floating bubble or chat mic to talk, or enable continuous hands-free conversation; flashlight, brightness, mute, and pickup codes finish in a blink with one-tap undo.
-- **👻 Silent Background Errands**: Keep watching videos or chatting on your main screen while your AI butler opens apps and checks details on an invisible background display; it always pauses before logins, verification codes, or payments for your approval.
+- **🎙 Speak Anytime, Hands-Free**: Tap the edge floating bubble or chat mic to talk, or enable continuous hands-free conversation; flashlight, brightness, mute, and pickup codes verify real permissions and post-write state, with one-tap undo via the bottom-left `↩` button.
+- **👻 Silent Background Errands**: Keep watching videos or chatting on your main screen while your AI butler opens apps and checks details on an invisible background display; it pauses before logins, verification codes, or payments with a clear 5-action recovery card for your decision.
 - **🎬 Understands Links, Screenshots & Short Videos**: Drop in long articles, chat screenshots, or shared short-video links where the key information lives inside the video frames — it summarizes the takeaways right away.
-- **🖥 Works Standalone or With Your PC**: Use your own model key directly on the phone, or connect over the same Wi-Fi / hotspot to any desktop AI or **[DSH Exoskeleton](https://github.com/WeiQiLuo-HIAS/dsh-exoskeleton)** (zero phone key required; includes one-tap stealth mode before opening banking apps or games).
+- **🖥 Works Standalone or With Your PC**: Clean 2×3 6-tab cockpit (`💬 AI Chat`, `🖥 PC Link`, `🎛 Quick Ops`, `🗂 Capabilities`, `📒 Memos & Habits`, `🩺 Health Check`); enter your own model key on the phone, or link over Wi-Fi or your **phone hotspot** to any desktop AI or **[DSH Exoskeleton](https://github.com/WeiQiLuo-HIAS/dsh-exoskeleton)** (zero phone key required, live 3-state connection check, and one-tap stealth mode before opening banking apps or games).
 
 ## Why Not Just Use Siri or Your Phone's Built-in Assistant?
 
@@ -23,15 +23,15 @@
 ## Get Started in 3 Steps
 
 > [!TIP]
-> **Do NOT click green Code -> Download ZIP** (that downloads developer source files, not a phone installer). Download **ShellMind-v3.2.4.apk** from **[Releases](https://github.com/WeiQiLuo-HIAS/ShellMind/releases/latest)**; when upgrading later, install directly over your existing app to keep all chats and settings.
+> **Do NOT click green Code -> Download ZIP** (that downloads developer source files, not a phone installer). Download **ShellMind-v3.3.0.apk** from **[Releases](https://github.com/WeiQiLuo-HIAS/ShellMind/releases/latest)**; when upgrading later, install directly over your existing app to keep all chats and settings.
 
-1. After installing, tap **Turn on flashlight** to test instant local control, and allow floating overlay & microphone permissions when prompted;
-2. Enter your own model key on the phone, or open Tab #2 (**🖥 电脑联动 / PC Link**) to pair wirelessly in 10 seconds with a 6-digit code or onboarding card (remote-control your PC from bed, snap camera photos straight into a PC window, send voice directly, and auto-failover to your PC brain if direct phone access is blocked);
+1. After installing, tap **Turn on flashlight** or **Check what my phone can do** to test instant zero-key capabilities, and open **🩺 Health Check** to allow floating overlay & microphone permissions;
+2. Enter your own model key on the phone, or open Tab #2 (**🖥 电脑联动 / PC Link**) to pair wirelessly over Wi-Fi or phone hotspot in 10 seconds with a 6-digit code or onboarding card (live 3-state connection check, remote-control your PC from bed, snap camera photos straight into a PC window, send voice directly, and auto-failover to your PC brain if direct phone access is blocked);
 3. *(Optional)* On Android 11+, enter the 6-digit wireless debugging code directly in the notification shade (no PC needed) to unlock silent background errands (see the [Beginner Guide](./docs/BEGINNER_GUIDE_ZH.md)).
 
 ## Guides & Companion Project
 
-- 📚 [Beginner Guide (ZH)](./docs/BEGINNER_GUIDE_ZH.md) ｜ [Full Changelog (v3.2.4)](./CHANGELOG.md) ｜ [Desktop & Multi-AI Setup](./AI_SETUP.md) ｜ [Community OEM Recipes](./examples/oem-recipes/README.md) ｜ [Offline Demo Source](./docs/demo/index.html) *(download to open locally, or use the live web demo link at the top)*
+- 📚 [Beginner Guide (ZH)](./docs/BEGINNER_GUIDE_ZH.md) ｜ [Full Changelog (v3.3.0)](./CHANGELOG.md) ｜ [Desktop & Multi-AI Setup](./AI_SETUP.md) ｜ [Community OEM Recipes](./examples/oem-recipes/README.md) ｜ [Offline Demo Source](./docs/demo/index.html) *(download to open locally, or use the live web demo link at the top)*
 - 🖥 Desktop Companion: **[DSH Exoskeleton](https://github.com/WeiQiLuo-HIAS/dsh-exoskeleton)** ([Web Demo](https://weiqiluo-hias.github.io/dsh-exoskeleton/))
 
 ---
@@ -41,7 +41,7 @@
 
 ```text
 +-----------------------------------------------------------------------+
-|             ShellMind (Pocket Exoskeleton) Android APK (v3.2.4)       |
+|             ShellMind (Pocket Exoskeleton) Android APK (v3.3.0)       |
 |                                                                       |
 |  [Floating Pod / MainActivity (🎙/🖼)] -> [FastNluEngine (<1ms ops)]  |
 |             |                             [📋 复制 AI 接入引导卡]      |

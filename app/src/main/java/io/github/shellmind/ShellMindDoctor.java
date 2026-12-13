@@ -76,11 +76,27 @@ public class ShellMindDoctor {
 
         public String toMarkdown() {
             StringBuilder sb = new StringBuilder();
-            sb.append("### 🩺 ShellMind 一键体检 (").append(passCount).append("/").append(seams.size()).append(" 通过)\n");
+            sb.append("### 🩺 ShellMind 一键体检 (").append(passCount).append("/").append(seams.size()).append(" 项已就绪)\n");
             for (SeamResult s : seams) {
                 String icon = "PASS".equals(s.status) ? "✅" : ("WARN".equals(s.status) ? "⚠️" : "❌");
-                sb.append("- ").append(icon).append(" **").append(s.title).append("** [`").append(s.status).append("`]：")
+                String label = "PASS".equals(s.status) ? "✅ 已开启" : ("WARN".equals(s.status) ? "⚠ 待完善" : "⚠ 待开启");
+                sb.append("- ").append(icon).append(" **").append(s.title).append("**（").append(label).append("）：")
                         .append(s.detail).append('\n');
+            }
+            return sb.toString();
+        }
+
+        public String buildPlainReport() {
+            StringBuilder sb = new StringBuilder();
+            sb.append("🩺 ShellMind 体检报告 (").append(passCount).append("/").append(seams.size()).append(" 项已就绪)\n");
+            for (SeamResult s : seams) {
+                String label = "PASS".equals(s.status) ? "✅ 已开启" : "⚠ 待开启";
+                String cleanTitle = s.title != null ? s.title.replace("桌面端协同通道", "电脑无线联动") : "";
+                String cleanDetail = s.detail != null
+                        ? s.detail.replace("桌面外骨骼", "电脑无线联动").replace("桌面端", "电脑端")
+                        : "";
+                sb.append("- ").append(cleanTitle).append(" [").append(label).append("]：")
+                        .append(cleanDetail).append('\n');
             }
             return sb.toString();
         }
@@ -135,9 +151,11 @@ public class ShellMindDoctor {
                 "seam-3:privilege-seed",
                 "检查 3 · 永久授权与临时无障碍",
                 (wsSec && wsSys) ? "PASS" : "FAIL",
-                "WRITE_SECURE=" + wsSec + ", WRITE_SETTINGS=" + wsSys
-                        + ", DUMP=" + dump + ", USAGE_STATS=" + usage
-                        + ", 平时无障碍自动关闭=" + zeroRestBefore
+                "修改系统安全设置=" + (wsSec ? "✅ 已开启" : "⚠ 待开启")
+                        + "，修改系统设置=" + (wsSys ? "✅ 已开启" : "⚠ 待开启")
+                        + "，读取界面布局=" + (dump ? "✅ 已开启" : "⚠ 待开启")
+                        + "，识别当前应用=" + (usage ? "✅ 已开启" : "⚠ 待开启")
+                        + "，平时无障碍自动关闭=" + (zeroRestBefore ? "✅ 已开启" : "⚠ 待开启")
         ));
 
         // 检查 4: 手机自带助手与功能清单
@@ -152,22 +170,21 @@ public class ShellMindDoctor {
                 "检查 4 · 手机自带助手与功能清单",
                 (hwCount > 0 && appTotal > 0) ? "PASS" : "WARN",
                 "原厂助手=" + (sa != null ? sa.optString("brandLabel") : "未知")
-                        + " (installed=" + saInstalled + ")，系统快捷开关=" + hwCount + "项，已扫描应用=" + appTotal + "个"
+                        + "（" + (saInstalled ? "✅ 已开启" : "⚠ 待开启") + "），系统快捷开关=" + hwCount + "项，已扫描应用=" + appTotal + "个"
         ));
 
         // 检查 5: 通知快捷回复与备忘搜索
         boolean notifAllowed = PrivilegeSeedManager.isNotificationListenerEnabled(ctx);
         boolean ftsOk = DualMemoryVault.isFts5Supported(ctx);
-        String ftsLabel = DualMemoryVault.getFtsEngineLabel(ctx);
         list.add(new SeamResult(
                 "seam-5:notif-memory",
                 "检查 5 · 通知回复与本地搜索记忆",
                 (notifAllowed && ftsOk) ? "PASS" : (ftsOk ? "WARN" : "FAIL"),
-                "通知读取权限=" + (notifAllowed ? "已开启" : "未开启")
-                        + "，本地全文搜索 (" + ftsLabel + ")=" + (ftsOk ? "正常" : "降级")
+                "通知读取权限=" + (notifAllowed ? "✅ 已开启" : "⚠ 待开启")
+                        + "，本地搜索记忆=" + (ftsOk ? "✅ 已开启" : "⚠ 待开启")
         ));
 
-        // 检查 6: 桌面外骨骼联动
+        // 检查 6: 电脑无线联动
         String configuredHubUrl = ConfigManager.getHubUrl(ctx);
         ExoRemoteClient.ProbeStatus exo = ExoRemoteClient.probeAndFetchState(ctx, false);
         list.add(buildExoBridgeSeam(configuredHubUrl, exo));
@@ -178,7 +195,7 @@ public class ShellMindDoctor {
             if ("PASS".equals(r.status)) pass++;
             else if ("WARN".equals(r.status)) warn++;
         }
-        String summary = pass + "/" + list.size() + " 项通过 · "
+        String summary = pass + "/" + list.size() + " 项已就绪 · "
                 + PrivilegeSeedManager.describeBestPrivilegeSummary(ctx);
         DoctorReport report = new DoctorReport(list, pass, warn, summary);
         try (java.io.FileOutputStream fos = new java.io.FileOutputStream(
@@ -201,7 +218,7 @@ public class ShellMindDoctor {
         boolean authorized = exo != null && exo.authorized;
         String detail = (exo != null && exo.message != null && !exo.message.isEmpty())
                 ? exo.message
-                : "尚未配对桌面端（可在「桌面外骨骼」自动搜寻动态端口或导入配对）";
+                : "尚未配对电脑端（可在「电脑联动」自动搜寻或扫码配对）";
         return new SeamResult(
                 "seam-6:exo-bridge",
                 formatExoSeamTitle(configuredUrl),

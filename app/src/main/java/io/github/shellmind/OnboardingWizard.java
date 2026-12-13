@@ -3,7 +3,6 @@ package io.github.shellmind;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
@@ -41,6 +40,55 @@ public class OnboardingWizard {
         void onComplete(PrivilegeExecutor.Mode recommendedMode);
     }
 
+    private static java.lang.ref.WeakReference<AlertDialog> activeDialogRef;
+
+    public static void dismissActiveDialogQuietly() {
+        if (activeDialogRef == null) return;
+        AlertDialog dlg = activeDialogRef.get();
+        activeDialogRef = null;
+        if (dlg != null && dlg.isShowing()) {
+            try {
+                dlg.dismiss();
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    /**
+     * 根据所选模型服务商返回对应的获取 API Key 按钮文案与控制台网址。
+     */
+    public static String[] resolveProviderKeyLink(String providerIdOrLabel, String baseUrl) {
+        String id = providerIdOrLabel != null ? providerIdOrLabel.toLowerCase(java.util.Locale.ROOT) : "";
+        String url = baseUrl != null ? baseUrl.toLowerCase(java.util.Locale.ROOT) : "";
+        if (id.contains("deepseek") || url.contains("deepseek.com")) {
+            return new String[]{"获取 DeepSeek Key ↗", "https://platform.deepseek.com/api_keys"};
+        }
+        if (id.contains("siliconflow") || id.contains("硅基") || url.contains("siliconflow.cn")) {
+            return new String[]{"获取硅基流动 Key ↗", "https://cloud.siliconflow.cn"};
+        }
+        if (id.contains("qwen") || id.contains("百炼") || id.contains("通义") || url.contains("dashscope.aliyuncs.com")) {
+            return new String[]{"打开百炼控制台 ↗", "https://bailian.console.aliyun.com"};
+        }
+        if (id.contains("doubao") || id.contains("豆包") || id.contains("火山") || url.contains("volces.com")) {
+            return new String[]{"打开火山方舟 ↗", "https://console.volcengine.com/ark"};
+        }
+        if (id.contains("openrouter") || url.contains("openrouter.ai")) {
+            return new String[]{"获取 OpenRouter Key ↗", "https://openrouter.ai/keys"};
+        }
+        if (id.contains("gemini") || id.contains("google") || url.contains("generativelanguage.googleapis.com")) {
+            return new String[]{"免费 Gemini Key ↗", "https://aistudio.google.com/apikey"};
+        }
+        if (id.contains("custom") || id.contains("自定义")) {
+            return new String[]{"请从服务商后台获取 Key", ""};
+        }
+        return new String[]{"免费 Gemini Key ↗", "https://aistudio.google.com/apikey"};
+    }
+
+    private static void toastApp(Context ctx, String msg, int duration) {
+        if (ctx != null) {
+            Toast.makeText(ctx.getApplicationContext(), msg, duration).show();
+        }
+    }
+
     public static void show(Activity activity, ThemeManager theme, OnCompleteListener listener) {
         SharedPreferences sp = activity.getSharedPreferences("shellmind_cfg", Activity.MODE_PRIVATE);
         float density = activity.getResources().getDisplayMetrics().density;
@@ -55,7 +103,7 @@ public class OnboardingWizard {
         scroll.addView(root);
 
         TextView header = new TextView(activity);
-        header.setText("欢迎使用 ShellMind（随身外骨骼）· 2 分钟快速上手");
+        header.setText("欢迎使用 ShellMind · 2 分钟快速上手");
         header.setTextColor(Color.parseColor("#F3F4F6"));
         header.setTextSize(16.5f);
         header.setTypeface(null, Typeface.BOLD);
@@ -79,7 +127,7 @@ public class OnboardingWizard {
         // --- 步骤 1：配置模型接口与 API Key（支持任意厂商/模型） ---
         root.addView(makeSectionTitle(activity, "第 1 步：配置模型接口与 API Key", theme.accent, p8));
         TextView keyHint = new TextView(activity);
-        keyHint.setText("如搭配电脑端「桌面外骨骼 (DSH 外骨骼工作台)」免费 ACP 使用，手机端可不填 API Key；如需手机独立对话，选下方模板填好地址与密钥（仅存本机）。");
+        keyHint.setText("如已搭配电脑联动使用，手机端可不填 API Key；如需手机独立对话，选下方服务商模板填好地址与密钥（仅存本机）。");
         keyHint.setTextColor(Color.parseColor("#94A3B8"));
         keyHint.setTextSize(12f);
         root.addView(keyHint);
@@ -88,11 +136,22 @@ public class OnboardingWizard {
                 sp.getString("base_url", "https://generativelanguage.googleapis.com/v1beta"),
                 ConfigManager.getApiProtocol(activity))};
         final String[] selectedLabel = {"当前配置"};
+        String initBaseUrl = sp.getString("base_url", "https://generativelanguage.googleapis.com/v1beta");
+        String initModel = sp.getString("preferred_model", "gemini-2.5-flash");
+        if (initModel.isEmpty() || "gemini-3.8-flash".equals(initModel) || "gemini-4-hydrogen".equals(initModel)) {
+            initModel = "gemini-2.5-flash";
+        }
+        final String[] activeKeyLink = resolveProviderKeyLink("", initBaseUrl);
 
-        EditText etBase = makeStyledEdit(activity, sp.getString("base_url", "https://generativelanguage.googleapis.com/v1beta"),
-                "Base URL（如 https://ark.cn-beijing.volces.com/api/v3）", false, density);
-        EditText etModel = makeStyledEdit(activity, sp.getString("preferred_model", "gemini-3.8-flash"),
+        EditText etBase = makeStyledEdit(activity, initBaseUrl,
+                "服务接口地址（选填，如 https://ark.cn-beijing.volces.com/api/v3）", false, density);
+        EditText etModel = makeStyledEdit(activity, initModel,
                 "模型 ID / 豆包 ep-xxxx", false, density);
+
+        LinearLayout keyBtnRow = new LinearLayout(activity);
+        keyBtnRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button btnGetKey = makeBtn(activity, activeKeyLink[0], "#1E293B", "#38BDF8", density);
+        Button btnPasteKey = makeBtn(activity, "📋 粘贴 Key", "#1E293B", "#F3F4F6", density);
 
         HorizontalScrollView tplScroll = new HorizontalScrollView(activity);
         tplScroll.setHorizontalScrollBarEnabled(false);
@@ -109,8 +168,16 @@ public class OnboardingWizard {
                 selectedLabel[0] = tpl[1];
                 selectedProto[0] = tpl[3];
                 if (!tpl[2].isEmpty()) etBase.setText(tpl[2]);
-                if (!tpl[4].isEmpty()) etModel.setText(tpl[4]);
-                Toast.makeText(activity, tpl[1] + "：" + tpl[5], Toast.LENGTH_SHORT).show();
+                if (!tpl[4].isEmpty()) {
+                    String m = ("gemini-3.8-flash".equals(tpl[4]) || "gemini-4-hydrogen".equals(tpl[4]))
+                            ? "gemini-2.5-flash" : tpl[4];
+                    etModel.setText(m);
+                }
+                String[] link = resolveProviderKeyLink(tpl[0], tpl[2]);
+                activeKeyLink[0] = link[0];
+                activeKeyLink[1] = link[1];
+                btnGetKey.setText(link[0]);
+                toastApp(activity, tpl[1] + "：" + tpl[5], Toast.LENGTH_SHORT);
             });
             tplRow.addView(tb);
         }
@@ -119,10 +186,6 @@ public class OnboardingWizard {
         root.addView(etBase);
         root.addView(etModel);
 
-        LinearLayout keyBtnRow = new LinearLayout(activity);
-        keyBtnRow.setOrientation(LinearLayout.HORIZONTAL);
-        Button btnGetKey = makeBtn(activity, "免费 Gemini Key ↗", "#1E293B", "#38BDF8", density);
-        Button btnPasteKey = makeBtn(activity, "📋 粘贴 Key", "#1E293B", "#F3F4F6", density);
         LinearLayout.LayoutParams rowLeft = new LinearLayout.LayoutParams(0, Math.round(36 * density), 1.3f);
         rowLeft.setMargins(0, Math.round(6 * density), Math.round(6 * density), Math.round(6 * density));
         btnGetKey.setLayoutParams(rowLeft);
@@ -154,7 +217,7 @@ public class OnboardingWizard {
             String u = etBase.getText().toString().trim();
             String k = etKey.getText().toString().trim();
             if (u.isEmpty() || k.isEmpty()) {
-                Toast.makeText(activity, "请先填写 Base URL 和 API Key", Toast.LENGTH_SHORT).show();
+                toastApp(activity, "请先填写服务接口地址和 API Key", Toast.LENGTH_SHORT);
                 return;
             }
             new Thread(() -> {
@@ -163,7 +226,7 @@ public class OnboardingWizard {
                     activity.runOnUiThread(() -> {
                         if (activity.isFinishing() || activity.isDestroyed()) return;
                         if (list.isEmpty()) {
-                            Toast.makeText(activity, "接口未返回模型清单（豆包等可手填接入点 ep-xxxx）", Toast.LENGTH_LONG).show();
+                            toastApp(activity, "接口未返回模型清单（豆包等可手填接入点 ep-xxxx）", Toast.LENGTH_LONG);
                             return;
                         }
                         String[] arr = list.toArray(new String[0]);
@@ -173,50 +236,61 @@ public class OnboardingWizard {
                                 .show();
                     });
                 } catch (Throwable err) {
-                    activity.runOnUiThread(() -> Toast.makeText(activity, "拉取失败: " + err.getMessage(), Toast.LENGTH_LONG).show());
+                    activity.runOnUiThread(() -> toastApp(activity, "拉取失败: " + err.getMessage(), Toast.LENGTH_LONG));
                 }
             }).start();
         });
         root.addView(btnFetchModels);
 
-        btnGetKey.setOnClickListener(v -> openUrl(activity, "https://aistudio.google.com/apikey"));
+        btnGetKey.setOnClickListener(v -> {
+            if (activeKeyLink[1] != null && !activeKeyLink[1].isEmpty()) {
+                openUrl(activity, activeKeyLink[1]);
+            } else {
+                toastApp(activity, "请从你使用的模型服务商控制台复制 API Key，再点右侧「粘贴 Key」", Toast.LENGTH_LONG);
+            }
+        });
         btnPasteKey.setOnClickListener(v -> {
             ClipboardManager cm = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
             if (cm != null && cm.hasPrimaryClip() && cm.getPrimaryClip() != null && cm.getPrimaryClip().getItemCount() > 0) {
                 CharSequence cs = cm.getPrimaryClip().getItemAt(0).getText();
                 if (cs != null && cs.length() > 0) {
                     etKey.setText(cs.toString().trim());
-                    Toast.makeText(activity, "已从剪贴板填入 API Key", Toast.LENGTH_SHORT).show();
+                    toastApp(activity, "已从剪贴板填入 API Key", Toast.LENGTH_SHORT);
                     return;
                 }
             }
-            Toast.makeText(activity, "剪贴板为空，请先复制 API Key", Toast.LENGTH_SHORT).show();
+            toastApp(activity, "剪贴板为空，请先复制 API Key", Toast.LENGTH_SHORT);
         });
 
         // --- 步骤 2：高级系统权限（连电脑授权一次，拔线长期有效） ---
         root.addView(makeSectionTitle(activity, "第 2 步：高级系统权限（一次授权 · 拔线有效）", theme.accent, p12));
         TextView permGuide = new TextView(activity);
         permGuide.setText(
-                "• 永久免连电脑权限（推荐）：用电脑 ADB 授权一次后，拔线/重启均长期有效；无需长期开着原版 Shizuku。\n"
-                        + "• 若需给本机其他工具提供权限：可在「🎛 快捷开关」启用内置权限共享。\n"
-                        + "• KernelSU / Magisk 用户直接在管理器授予本应用 root 即可。");
+                "• 永久免连电脑权限（推荐）：授权一次后拔线/重启均长期有效；无需长期开着原版 Shizuku。\n"
+                        + "• 若需给本机其他工具提供权限：可在「🎛 快捷操作」启用内置权限共享。\n"
+                        + "• Root 用户直接在管理器授予本应用 root 即可。");
         permGuide.setTextColor(Color.parseColor("#94A3B8"));
         permGuide.setTextSize(12f);
         permGuide.setPadding(0, 0, 0, p8 / 2);
         root.addView(permGuide);
 
-        Button btnShizukuAction = makeBtn(activity, "检测 Shizuku 状态...", "#1E293B", "#4ADE80", density);
+        Button btnShizukuAction = makeBtn(activity, "检测权限状态...", "#1E293B", "#4ADE80", density);
         root.addView(btnShizukuAction);
 
         Button btnPurePhonePair = makeBtn(activity, "📱 纯手机 6 位码配对无线调试（免电脑首次激活）", "#152936", "#38BDF8", density);
         btnPurePhonePair.setOnClickListener(v -> {
+            if (activity instanceof MainActivity) {
+                ((MainActivity) activity).startWirelessAdbPairingWithPermissionCheck();
+                return;
+            }
             if (Build.VERSION.SDK_INT >= 33
                     && activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                     != PackageManager.PERMISSION_GRANTED) {
-                Toast.makeText(activity, "请先允许通知权限，以便在通知栏直接输入 6 位配对码", Toast.LENGTH_LONG).show();
+                toastApp(activity, "请先允许通知权限，以便在通知栏直接输入 6 位配对码", Toast.LENGTH_LONG);
                 activity.requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 2003);
                 return;
             }
+            dismissActiveDialogQuietly();
             WirelessAdbPairer.startNotificationPairingFlow(activity);
         });
         root.addView(btnPurePhonePair);
@@ -227,7 +301,7 @@ public class OnboardingWizard {
                 activity.startActivity(new Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS));
             } catch (Exception e) {
                 activity.startActivity(new Intent(Settings.ACTION_SETTINGS));
-                Toast.makeText(activity, "请先在「关于手机」连续点击版本号 7 次开启开发者选项", Toast.LENGTH_LONG).show();
+                toastApp(activity, "请先在「关于手机」连续点击版本号 7 次开启开发者选项", Toast.LENGTH_LONG);
             }
         });
         root.addView(btnDevOpts);
@@ -244,17 +318,17 @@ public class OnboardingWizard {
             boolean shiGranted = PrivilegeExecutor.isShizukuGranted();
 
             StringBuilder sb = new StringBuilder("【当前设备实时体检】\n");
-            sb.append(hasKey ? "✅ API Key：已填写\n" : "⭕ API Key：未填写（如用桌面外骨骼联动可跳过）\n");
+            sb.append(hasKey ? "✅ API Key：已填写\n" : "⭕ API Key：未填写（如用电脑联动可跳过）\n");
             sb.append(hasSeed ? "✅ 永久免连电脑权限已激活（无需安装原版 Shizuku）\n"
-                    : "⭕ 永久免连电脑权限：待电脑 ADB 一次授权\n");
+                    : "⭕ 永久免连电脑权限：待一次授权\n");
             if (shiGranted) {
-                sb.append("✅ 内置权限共享 / ADB：已就绪 (uid=2000)\n");
+                sb.append("✅ 内置权限共享 / 后台副屏：已就绪\n");
                 btnShizukuAction.setText("✅ 完整授权已就绪");
-                btnShizukuAction.setOnClickListener(v -> Toast.makeText(activity, "永久权限 + ADB 完整授权已就绪！", Toast.LENGTH_SHORT).show());
+                btnShizukuAction.setOnClickListener(v -> toastApp(activity, "永久权限与后台副屏均已完整就绪！", Toast.LENGTH_SHORT));
             } else if (hasSeed) {
-                sb.append("⚡ 内置权限共享：待命（可在「快捷开关」按需唤醒）\n");
+                sb.append("⚡ 内置权限共享：待命（可在「🎛 快捷操作」按需唤醒）\n");
                 btnShizukuAction.setText("✅ 已激活永久授权（可免装原版 Shizuku）");
-                btnShizukuAction.setOnClickListener(v -> Toast.makeText(activity, "永久权限已就绪，如需共享给其他应用请前往「快捷开关」唤醒。", Toast.LENGTH_SHORT).show());
+                btnShizukuAction.setOnClickListener(v -> toastApp(activity, "永久权限已就绪，如需共享给其他应用请前往「🎛 快捷操作」唤醒。", Toast.LENGTH_SHORT));
             } else if (shiRunning) {
                 sb.append("⚠️ Shizuku：服务运行中，点下方按钮一键授权\n");
                 btnShizukuAction.setText("⚡ 一键授权 Shizuku 权限");
@@ -267,18 +341,18 @@ public class OnboardingWizard {
                     if (launch != null) activity.startActivity(launch);
                 });
             } else {
-                sb.append("⭕ ADB / Shizuku：未连接（可用电脑 ADB 一次授权，拔线也有效）\n");
+                sb.append("⭕ 后台副屏权限：未连接（可用电脑或纯手机 6 位码激活）\n");
                 btnShizukuAction.setText("打开开发者选项 / 无线调试 ↗");
                 btnShizukuAction.setOnClickListener(v -> {
                     try {
                         activity.startActivity(new Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS));
                     } catch (Exception e) {
                         activity.startActivity(new Intent(Settings.ACTION_SETTINGS));
-                        Toast.makeText(activity, "请先在「关于手机」连续点击版本号 7 次开启开发者选项", Toast.LENGTH_LONG).show();
+                        toastApp(activity, "请先在「关于手机」连续点击版本号 7 次开启开发者选项", Toast.LENGTH_LONG);
                     }
                 });
             }
-            sb.append(hasRoot ? "✅ Root (su)：已检测到 Root 权限通道" : "⭕ Root (su)：未检测到（KernelSU 用户请在管理器授权本应用）");
+            sb.append(hasRoot ? "✅ Root 通道：已检测到" : "⭕ Root 通道：未检测到（普通免 Root 手机忽略此项）");
             statusView.setText(sb.toString());
         };
 
@@ -324,7 +398,11 @@ public class OnboardingWizard {
                 })
                 .create();
 
+        activeDialogRef = new java.lang.ref.WeakReference<>(dialog);
         dialog.setOnDismissListener(d -> {
+            if (activeDialogRef != null && activeDialogRef.get() == dialog) {
+                activeDialogRef = null;
+            }
             try {
                 Shizuku.removeRequestPermissionResultListener(permListener);
             } catch (Throwable ignored) {}
@@ -395,7 +473,7 @@ public class OnboardingWizard {
         try {
             act.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
         } catch (Exception e) {
-            Toast.makeText(act, "请用浏览器打开: " + url, Toast.LENGTH_LONG).show();
+            toastApp(act, "请用浏览器打开: " + url, Toast.LENGTH_LONG);
         }
     }
 }

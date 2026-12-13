@@ -696,9 +696,20 @@ public class WirelessAdbPairer {
             return;
         }
 
+        boolean devEnabled = true;
+        try {
+            devEnabled = Settings.Global.getInt(app.getContentResolver(), "development_settings_enabled", 0) == 1;
+        } catch (Throwable ignored) {}
+        if (!devEnabled) {
+            showToastMain(app, "请先开启「开发者选项」：在『关于手机』连续点击 7 次版本号，然后再回来点无线配对。");
+            openDeviceInfoSettings(app);
+            return;
+        }
+
         ensurePairingChannel(app);
         startPairingDiscovery(app);
         postPairingInputNotification(app, null);
+        showToastMain(app, "配对框已挂在顶部通知栏，请在无线调试里点『使用配对码配对』后下拉通知输入 6 位码");
         openWirelessDebuggingSettings(app);
     }
 
@@ -959,6 +970,20 @@ public class WirelessAdbPairer {
         }
     }
 
+    private static void openDeviceInfoSettings(Context app) {
+        try {
+            Intent info = new Intent(Settings.ACTION_DEVICE_INFO_SETTINGS);
+            info.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            app.startActivity(info);
+        } catch (Throwable t) {
+            try {
+                Intent fallback = new Intent(Settings.ACTION_SETTINGS);
+                fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                app.startActivity(fallback);
+            } catch (Throwable ignored) {}
+        }
+    }
+
     private static void openWirelessDebuggingSettings(Context app) {
         try {
             Intent dev = new Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS);
@@ -974,8 +999,10 @@ public class WirelessAdbPairer {
     }
 
     private static void showToastMain(Context app, String msg) {
+        if (app == null || msg == null) return;
+        final Context toastCtx = app.getApplicationContext() != null ? app.getApplicationContext() : app;
         new Handler(Looper.getMainLooper()).post(() ->
-                Toast.makeText(app, msg, Toast.LENGTH_LONG).show());
+                Toast.makeText(toastCtx, msg, Toast.LENGTH_LONG).show());
     }
 
     private static boolean isLocalHostAddress(InetAddress host) {

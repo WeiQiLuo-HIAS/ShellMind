@@ -539,29 +539,29 @@ public class ShellMindCoreTest {
         AiRouterClient.resetPrimaryCooldownForTest();
         try {
             long t0 = 1_700_000_000_000L;
-            assertFalse(AiRouterClient.shouldSkipCoolingPrimary("gemini-4-pro", t0));
+            assertFalse(AiRouterClient.shouldSkipCoolingPrimary("gemini-2.5-pro", t0));
 
-            AiRouterClient.recordPrimaryFailoverSuccess("gemini-4-pro", "gemini-3.8-flash", t0);
+            AiRouterClient.recordPrimaryFailoverSuccess("gemini-2.5-pro", "gemini-2.5-flash", t0);
 
             // Active before 90_000ms expiry
-            assertTrue(AiRouterClient.shouldSkipCoolingPrimary("gemini-4-pro", t0));
-            assertTrue(AiRouterClient.shouldSkipCoolingPrimary("gemini-4-pro", t0 + 89_999L));
+            assertTrue(AiRouterClient.shouldSkipCoolingPrimary("gemini-2.5-pro", t0));
+            assertTrue(AiRouterClient.shouldSkipCoolingPrimary("gemini-2.5-pro", t0 + 89_999L));
 
             // Model change isolation: other primaries must not be skipped
-            assertFalse(AiRouterClient.shouldSkipCoolingPrimary("gemini-3.8-flash", t0 + 1_000L));
+            assertFalse(AiRouterClient.shouldSkipCoolingPrimary("gemini-2.5-flash", t0 + 1_000L));
             assertFalse(AiRouterClient.shouldSkipCoolingPrimary("deepseek-chat", t0 + 1_000L));
 
             // Candidate ordering promotes working fallback first and moves cooling primary last
             List<String> ordered = AiRouterClient.orderCandidatesWithCooldown(
-                    java.util.Arrays.asList("gemini-4-pro", "gemini-3.5-flash-lite", "gemini-3.8-flash"),
-                    "gemini-4-pro",
-                    "gemini-3.8-flash"
+                    java.util.Arrays.asList("gemini-2.5-pro", "gemini-2.5-flash-lite", "gemini-2.5-flash"),
+                    "gemini-2.5-pro",
+                    "gemini-2.5-flash"
             );
-            assertEquals(java.util.Arrays.asList("gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-4-pro"), ordered);
+            assertEquals(java.util.Arrays.asList("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro"), ordered);
 
             // Expired at >= 90_000ms
-            assertFalse(AiRouterClient.shouldSkipCoolingPrimary("gemini-4-pro", t0 + 90_000L));
-            assertFalse(AiRouterClient.shouldSkipCoolingPrimary("gemini-4-pro", t0 + 120_000L));
+            assertFalse(AiRouterClient.shouldSkipCoolingPrimary("gemini-2.5-pro", t0 + 90_000L));
+            assertFalse(AiRouterClient.shouldSkipCoolingPrimary("gemini-2.5-pro", t0 + 120_000L));
         } finally {
             AiRouterClient.resetPrimaryCooldownForTest();
         }
