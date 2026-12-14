@@ -209,6 +209,8 @@ public class CommandCoordinator {
         default void onRealtimeApprovalResolved(String approvalId, boolean approved) {}
         default void onIncomingDesktopPairRequest(MobileCompanionServer.IncomingPairRequest req) {}
         default void onStructuredFailureCard(HarnessSessionStore.FailureMeta meta) {}
+        default void onWorkspaceLayoutUpdated(WorkspaceLayoutConfig cfg, String highlightModuleId, String actionNote) {}
+        default ScreenLayoutSpec getCurrentScreenLayoutSpec() { return null; }
         default String requestCredentialCard(String slot, String title, String presetProvider, String reason) {
             return "当前无交互界面，请打开 ShellMind 主台面进行安全配置。";
         }
@@ -1516,6 +1518,8 @@ public class CommandCoordinator {
             return "💬 正在处理通知快捷消息...";
         } else if ("update_config".equals(name) || "update_theme".equals(name)) {
             return "⚙ 正在调整设置...";
+        } else if ("configure_workspace".equals(name)) {
+            return "🧩 正在现场装配界面功能模块...";
         } else if ("query_ui_tree".equals(name) || "ui_action_batch".equals(name)) {
             return "👁 正在按步骤协助操作屏幕...";
         } else if ("read_share_link".equals(name)) {
@@ -1645,6 +1649,14 @@ public class CommandCoordinator {
                 if (sink != null) sink.onThemeUpdated();
                 emitToolAudit(app, sessionId, true, "🎨 热换肤 [" + updated.name + "]", updated.toJsonString());
                 return "主题已实时生效: " + updated.toJson().toString();
+            }
+
+            if ("configure_workspace".equals(name)) {
+                JSONObject res = executeConfigureWorkspace(app, args, sink);
+                String out = res.toString();
+                emitToolAudit(app, sessionId, res.optBoolean("ok", false),
+                        "🧩 界面模块装配 [" + res.optString("action", "get") + "]", out);
+                return out;
             }
 
             if ("read_share_link".equals(name)) {
@@ -1940,6 +1952,185 @@ public class CommandCoordinator {
         }
     }
 
+    static JSONObject executeConfigureWorkspace(Context app, JSONObject args, UiSink sink) {
+        JSONObject out = new JSONObject();
+        String action = args != null ? args.optString("action", "get").trim().toLowerCase(java.util.Locale.ROOT) : "get";
+        if (action.isEmpty()) action = "get";
+        WorkspaceLayoutConfig cfg = WorkspaceLayoutConfig.load(app);
+        boolean ok = true;
+        boolean changed = false;
+        String highlightMod = "";
+        String note = "";
+
+        try {
+            if ("get".equals(action)) {
+                note = "已读取当前工作台模块配置与屏幕形态。";
+            } else if ("mount".equals(action)) {
+                Integer pos = args != null && args.has("position") && !args.isNull("position")
+                        ? args.optInt("position") : null;
+                List<String> targets = extractModuleTargets(args);
+                if (targets.isEmpty()) {
+                    ok = false;
+                    note = "未识别要装入的功能模块，请指定 exo、console、apps、memory 或 doctor。";
+                } else {
+                    List<String> mountedNames = new ArrayList<>();
+                    int curPos = pos != null ? pos : -1;
+                    for (String raw : targets) {
+                        String norm = WorkspaceLayoutConfig.normalizeModuleId(raw);
+                        if (norm != null && cfg.mountModule(norm, curPos >= 0 ? curPos : null)) {
+                            if (curPos >= 0) curPos++;
+                            if (highlightMod.isEmpty()) highlightMod = norm;
+                            mountedNames.add(WorkspaceLayoutConfig.getModulePlainName(norm));
+                            changed = true;
+                        }
+                    }
+                    if (!changed) {
+                        ok = false;
+                        note = "未能识别目标模块名称。";
+                    } else {
+                        if (!highlightMod.isEmpty()) {
+                            cfg.setSideModule(highlightMod);
+                        }
+                        note = "已装入模块：" + joinChineseList(mountedNames);
+                    }
+                }
+            } else if ("unmount".equals(action)) {
+                List<String> targets = extractModuleTargets(args);
+                if (targets.isEmpty()) {
+                    ok = false;
+                    note = "未识别要收起的功能模块。";
+                } else {
+                    List<String> hiddenNames = new ArrayList<>();
+                    boolean hitMinGuard = false;
+                    for (String raw : targets) {
+                        String norm = WorkspaceLayoutConfig.normalizeModuleId(raw);
+                        if (norm == null) continue;
+                        if (cfg.unmountModule(norm)) {
+                            hiddenNames.add(WorkspaceLayoutConfig.getModulePlainName(norm));
+                            changed = true;
+                        } else {
+                            hitMinGuard = true;
+                        }
+                    }
+                    if (!changed && hitMinGuard) {
+                        ok = false;
+                        note = "至少需要保留 1 个可见功能模块，未全部收起。";
+                    } else if (!changed) {
+                        ok = false;
+                        note = "未能识别要收起的模块名称。";
+                    } else {
+                        note = "已收起模块：" + joinChineseList(hiddenNames)
+                                + (hitMinGuard ? "（已自动保留最后 1 个模块）" : "");
+                    }
+                }
+            } else if ("reorder".equals(action)) {
+                List<String> order = extractModuleTargets(args);
+                if (cfg.reorderModules(order)) {
+                    changed = true;
+                    note = "已按新顺序排列界面模块。";
+                } else {
+                    ok = false;
+                    note = "请提供有效的模块顺序列表。";
+                }
+            } else if ("set_side_module".equals(action)) {
+                String raw = args != null ? args.optString("module", "") : "";
+                if (raw.trim().isEmpty()) {
+                    List<String> targets = extractModuleTargets(args);
+                    if (!targets.isEmpty()) raw = targets.get(0);
+                }
+                String norm = WorkspaceLayoutConfig.normalizeModuleId(raw);
+                if (norm != null && cfg.setSideModule(norm)) {
+                    changed = true;
+                    highlightMod = norm;
+                    note = "已将「" + WorkspaceLayoutConfig.getModulePlainName(norm) + "」装入右侧面板。";
+                } else {
+                    ok = false;
+                    note = "未识别目标功能模块名称。";
+                }
+            } else if ("set_layout".equals(action)) {
+                String rawLayout = args != null ? args.optString("layout", "") : "";
+                if (cfg.setDualPanePref(rawLayout)) {
+                    changed = true;
+                    String pref = cfg.getDualPanePref();
+                    note = ScreenLayoutSpec.PREF_DUAL.equals(pref)
+                            ? "已切换为双栏偏好（宽屏生效）。"
+                            : (ScreenLayoutSpec.PREF_SINGLE.equals(pref)
+                            ? "已切换为单栏视图。"
+                            : "已恢复按窗口宽度自动切换单双栏。");
+                } else {
+                    ok = false;
+                    note = "布局模式仅支持 auto、dual 或 single。";
+                }
+            } else if ("reset".equals(action)) {
+                cfg.reset();
+                changed = true;
+                highlightMod = cfg.getSideModule();
+                note = "已恢复默认界面布局与全部功能模块。";
+            } else {
+                ok = false;
+                note = "不支持的操作类型：" + action;
+            }
+
+            if (changed) {
+                WorkspaceLayoutConfig.save(app, cfg);
+                if (sink != null) {
+                    sink.onWorkspaceLayoutUpdated(cfg.copy(), highlightMod, note);
+                }
+            }
+
+            out.put("ok", ok);
+            out.put("action", action);
+            out.put("note", note);
+            out.put("workspace", cfg.toJson());
+            ScreenLayoutSpec spec = sink != null ? sink.getCurrentScreenLayoutSpec() : null;
+            if (spec != null) {
+                ScreenLayoutSpec refreshed = spec.withDualPanePref(cfg.getDualPanePref());
+                out.put("viewport", refreshed.toJson());
+                out.put("mode", refreshed.mode);
+                out.put("dualPane", refreshed.dualPane);
+            } else {
+                out.put("mode", "unknown");
+                out.put("dualPane", false);
+            }
+        } catch (Throwable t) {
+            try {
+                out.put("ok", false);
+                out.put("action", action);
+                out.put("note", "配置工作台失败：" + t.getMessage());
+            } catch (Throwable ignored) {}
+        }
+        return out;
+    }
+
+    private static List<String> extractModuleTargets(JSONObject args) {
+        List<String> list = new ArrayList<>();
+        if (args == null) return list;
+        JSONArray arr = args.optJSONArray("modules");
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                String s = arr.optString(i, "").trim();
+                if (!s.isEmpty()) list.add(s);
+            }
+        }
+        String single = args.optString("module", "").trim();
+        if (!single.isEmpty()) {
+            for (String part : single.split("[,，、\\s]+")) {
+                String p = part.trim();
+                if (!p.isEmpty() && !list.contains(p)) list.add(p);
+            }
+        }
+        return list;
+    }
+
+    private static String joinChineseList(List<String> items) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < items.size(); i++) {
+            if (i > 0) sb.append("、");
+            sb.append(items.get(i));
+        }
+        return sb.toString();
+    }
+
     private static boolean detectAndEmitCheckpointIfNeeded(
             Context app,
             String sessionId,
@@ -1955,6 +2146,7 @@ public class CommandCoordinator {
                 || "manage_pocket_ledger".equals(toolName)
                 || "update_config".equals(toolName)
                 || "update_theme".equals(toolName)
+                || "configure_workspace".equals(toolName)
                 || "record_asset_route".equals(toolName)
                 || "request_credential_card".equals(toolName)
                 || "read_share_link".equals(toolName)) {

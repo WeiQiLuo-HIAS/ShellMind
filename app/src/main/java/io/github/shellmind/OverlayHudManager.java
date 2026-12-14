@@ -457,6 +457,7 @@ public class OverlayHudManager {
         // 顶部灵动头栏：[9柱动态声波] + 状态标题 + [⌨ 键盘] + [↗台面] + [━] + [✕]
         LinearLayout header = new LinearLayout(app);
         header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setBaselineAligned(false);
         header.setGravity(Gravity.CENTER_VERTICAL);
 
         waveView = new VoiceWaveView(app, accentInt);
@@ -633,6 +634,7 @@ public class OverlayHudManager {
         // 可选保留的文字输入栏（默认在纯语音直听态隐藏，点 [⌨键盘] 丝滑展开）
         boxKeyboardRow = new LinearLayout(app);
         boxKeyboardRow.setOrientation(LinearLayout.HORIZONTAL);
+        boxKeyboardRow.setBaselineAligned(false);
         boxKeyboardRow.setGravity(Gravity.CENTER_VERTICAL);
         boxKeyboardRow.setPadding(0, 0, 0, dp(app, 8));
         boxKeyboardRow.setVisibility(View.GONE);
@@ -683,7 +685,13 @@ public class OverlayHudManager {
         });
 
         Button btnSendText = makePillBtn(app, "发送", theme.accent, "#FFFFFF");
-        btnSendText.setLayoutParams(new LinearLayout.LayoutParams(dp(app, 62), dp(app, 36)));
+        btnSendText.setMinWidth(dp(app, 58));
+        btnSendText.setMinimumWidth(dp(app, 58));
+        btnSendText.setMinHeight(dp(app, 36));
+        btnSendText.setMinimumHeight(dp(app, 36));
+        btnSendText.setPadding(dp(app, 12), dp(app, 7), dp(app, 12), dp(app, 7));
+        btnSendText.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         btnSendText.setOnClickListener(v -> submitFromKeyboardInput(app));
 
         boxKeyboardRow.addView(etL1Input);
@@ -693,6 +701,10 @@ public class OverlayHudManager {
         // 底部灵动快捷操作条：[🎙 直听/说完了] [↩ 撤回] [⏹ 急停] [🛡 净空]
         LinearLayout actionRow = new LinearLayout(app);
         actionRow.setOrientation(LinearLayout.HORIZONTAL);
+        actionRow.setBaselineAligned(false);
+        actionRow.setGravity(Gravity.CENTER_VERTICAL);
+        actionRow.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         btnL1Listen = makePillBtn(app, "🎙 说话", theme.accent, "#FFFFFF");
         btnL1Undo = makePillBtn(app, "↩ 撤回", "#1E2434", "#FBBF24");
@@ -701,7 +713,8 @@ public class OverlayHudManager {
 
         Button[] rowBtns = {btnL1Listen, btnL1Undo, btnStop, btnShield};
         for (int i = 0; i < rowBtns.length; i++) {
-            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, dp(app, 33), i == 0 ? 1.25f : 1f);
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.MATCH_PARENT, i == 0 ? 1.25f : 1f);
             if (i < rowBtns.length - 1) blp.setMarginEnd(dp(app, 5));
             rowBtns[i].setLayoutParams(blp);
             actionRow.addView(rowBtns[i]);
@@ -990,14 +1003,20 @@ public class OverlayHudManager {
 
             LinearLayout btnRow = new LinearLayout(app);
             btnRow.setOrientation(LinearLayout.HORIZONTAL);
+            btnRow.setBaselineAligned(false);
+            btnRow.setGravity(Gravity.CENTER_VERTICAL);
+            btnRow.setLayoutParams(new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
             Button btnApprove = makePillBtn(app, "✅ 允许本次执行", "#166534", "#FFFFFF");
-            LinearLayout.LayoutParams lpA = new LinearLayout.LayoutParams(0, dp(app, 33), 1f);
+            LinearLayout.LayoutParams lpA = new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.MATCH_PARENT, 1f);
             lpA.setMarginEnd(dp(app, 6));
             btnApprove.setLayoutParams(lpA);
 
             Button btnReject = makePillBtn(app, "❌ 拒绝并拦截", "#7F1D1D", "#FFFFFF");
-            btnReject.setLayoutParams(new LinearLayout.LayoutParams(0, dp(app, 33), 1f));
+            btnReject.setLayoutParams(new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
 
             btnApprove.setOnClickListener(v -> {
                 btnApprove.setEnabled(false);
@@ -1086,7 +1105,7 @@ public class OverlayHudManager {
 
                 Button b = makePillBtn(app, oneBased + ". " + optLabel, "#1E293B", theme.accent);
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT, dp(app, 33));
+                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
                 lp.setMargins(0, dp(app, 4), 0, 0);
                 b.setLayoutParams(lp);
                 b.setOnClickListener(v -> {
@@ -1192,7 +1211,14 @@ public class OverlayHudManager {
         b.setTextSize(11.5f);
         b.setTypeface(null, Typeface.BOLD);
         b.setAllCaps(false);
-        b.setPadding(dp(ctx, 4), 0, dp(ctx, 4), 0);
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        int minH = dp(ctx, 34);
+        b.setMinHeight(minH);
+        b.setMinimumHeight(minH);
+        b.setIncludeFontPadding(false);
+        b.setGravity(Gravity.CENTER);
+        b.setPadding(dp(ctx, 6), dp(ctx, 6), dp(ctx, 6), dp(ctx, 6));
         GradientDrawable gd = new GradientDrawable();
         gd.setColor(ThemeManager.parseColorSafe(bgHex, Color.parseColor("#1E2434")));
         gd.setCornerRadius(dp(ctx, 10));

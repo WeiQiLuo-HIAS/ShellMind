@@ -1,6 +1,6 @@
 # ShellMind
 
-An Android AI assistant that needs no root, shows no ads, and keeps your data on your phone. Type or speak to control phone settings, check apps in a background screen, or link wirelessly with your PC.
+An Android AI assistant for phones and tablets that needs no root, shows no ads, and keeps your data on your device. Type or speak to control device settings, check apps in a background screen, or link wirelessly with your PC.
 
 [Try Live Web Demo (No Install)](https://weiqiluo-hias.github.io/ShellMind/) ｜ [Download Android App (.apk)](https://github.com/WeiQiLuo-HIAS/ShellMind/releases/latest) ｜ [Beginner Guide (ZH)](./docs/BEGINNER_GUIDE_ZH.md) ｜ [中文版](./README.md)
 
@@ -17,6 +17,7 @@ Right on the home screen, ShellMind tells you that you can ask it anything about
 - Check apps on a background screen: When you ask it to compare prices or look up info inside another app, it opens a small background screen without interrupting what you are doing on your main screen. Before any login, captcha, or final payment button, it pauses and hands control back to you.
 - Summarize links and short videos: Paste an article link, screenshot, or shared short-video link to get a quick summary from its text, images, or key video frames.
 - Link wirelessly to your PC: Put your phone and PC on the same Wi-Fi (or turn on your phone's hotspot for your PC), open the **PC Link** tab, and connect with a 1-tap Allow popup or a 6-digit timed code. Once linked, you can chat using your PC's AI for free without buying a phone API key, send tasks or camera photos straight to your PC preview window, approve sensitive PC actions from a phone alert, or let your PC check phone apps in the background.
+- Adapts to phones, tablets, split-screen & voice layout edits: Layout is calculated live from your current window size and real on-device text size—staying compact on phones, opening a side-by-side chat + tools workspace on landscape tablets (and falling back to a single column when large system fonts need more room), with full multi-window and external keyboard support including HarmonyOS tablets. You can also just tell the built-in AI which module to put on the right pane, hide, or reset.
 
 ## How It Compares to Built-in Phone Assistants
 
@@ -29,7 +30,7 @@ Right on the home screen, ShellMind tells you that you can ask it anything about
 
 ## Get Started in 3 Steps
 
-1. Go to **Releases** on the right and download the latest `.apk` file to install. When upgrading later, install directly over the old version without uninstalling so your chats and settings stay intact.
+1. Go to **Releases** on the right and download the latest `.apk` file to install on your Android phone or tablet (including Huawei HarmonyOS tablets). When upgrading later, install directly over the old version without uninstalling so your chats and settings stay intact.
 2. Open the app and try the flashlight or health-check starter button. If you want the floating bubble, mic input, or Do Not Disturb toggle, open **Health Check** and tap the blue shortcut buttons to open the right Android settings pages.
 3. Choose how you want AI replies:
    - Link to your PC (no phone key needed): Run the companion [DSH Desktop Workbench](https://github.com/WeiQiLuo-HIAS/dsh-exoskeleton) on your PC, open **PC Link** on your phone, tap auto-discover, and either confirm the 4-digit "Allow" popup or enter the 6-digit timed code. No QR scanner or 32-character key copying required. When you are out on cellular data, it settles to "offline" in under 2 seconds without draining battery; before gaming or banking, turn on Stealth Mode under **Quick Ops**.
@@ -51,7 +52,7 @@ Right on the home screen, ShellMind tells you that you can ask it anything about
 
 ```text
 +-----------------------------------------------------------------------+
-|                   ShellMind Android APK (v3.3.0)                      |
+|                   ShellMind Android APK (v3.4.0)                      |
 |                                                                       |
 |  [Floating Pod / MainActivity (🎙/🖼)] -> [FastNluEngine (<1ms ops)]  |
 |             |                             [AI Onboarding Card]        |
@@ -92,13 +93,16 @@ Right on the home screen, ShellMind tells you that you can ask it anything about
    - Symmetric 1-tap pairing: Direction A (`POST /companion/pair/request` + `GET /companion/pair/status` with 4-digit verify code, 60s expiry, queue cap & rate limit) and Direction B (`POST /remote/mobile/pair/request` + `GET /remote/mobile/pair/status` / `POST /remote/mobile/pair/code`), plus symmetric 6-digit timed pair codes (5-min TTL, auto-rotation after 5 wrong attempts); 32-char `hubToken` tucked inside advanced manual settings.
    - Event-driven single-source probing (`probeLiveConnectionWithAutoHeal`) with separated USB/wireless candidate lists, <2s fast-offline settlement on pure 4G cellular (preserving `127.0.0.1` USB tunnel and Tailscale `100.64.0.0/10`), zero-traffic stealth guard, and `:8953` reverse relay across all 6 business routes (`/remote/command`, `/remote/approve`, `/remote/mobile/artifact`, `/remote/dialogue`, `/remote/replies`, `/remote/state`).
    - Pinned real-time safety approval push (`/companion/progress` + `approvalId`), 3-stage `handoff_required` foreground launch & resume, atomic photo upload + `coordinatorWoken` honest receipt, strict `requestId` reply idempotency, 80 ms post-write DND double-readback check for Android 14, and built-in `SelfExplainGuide` for zero-config onboarding.
-5. **Source Build**:
+5. **Measured-Font Adaptive Layout, Tablet Multi-Window & Live Module Mounting (v3.4.0)**:
+   - `ScreenLayoutSpec.computeFromMetrics` derives tab columns, dual-pane eligibility, card grid columns, compact top-bar mode, and single-column chat max width directly from live window pixels, `density`, `fontScale`, and `TextPaint.measureText("汉")` without hardcoded device breakpoints.
+   - `WorkspaceLayoutConfig`, the `configure_workspace` tool, and native `ModuleCraneAnimator` let the assistant mount, hide, reorder modules, or toggle single/dual panes live; `UiLayoutInspector` verifies all 6 tabs for text clipping; `AndroidManifest.xml` declares `resizeableActivity="true"`, `android.max_aspect`, and keyboard/density/fontScale `configChanges` for HarmonyOS/Android tablets.
+6. **Source Build**:
    - Build from source with **JDK 17**, **Android SDK 35**, **Gradle 8.7**:
      ```bash
      gradle testDebugUnitTest assembleDebug assembleRelease --stacktrace
      ```
    - Sign release builds with your own `.jks` keystore using Android `apksigner` (signing secrets are never committed to the repository).
-6. **Engineering Notes & Pitfalls**:
+7. **Engineering Notes & Pitfalls**:
    - See [`docs/KNOWLEDGE_BASE.md`](./docs/KNOWLEDGE_BASE.md).
 
 </details>

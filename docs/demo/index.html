@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="description" content="ShellMind v3.3.0 在线交互演示：首页直接问 AI 怎么用、双向 1 步点允许连电脑、写入后真值核验与撤回、5 项一键补救与实时三态体检" />
-  <title>ShellMind v3.3.0 · 在线交互演示</title>
+  <meta name="description" content="ShellMind v3.4.0 在线交互演示：按本机窗口和字号自动排版（支持手机、平板双栏与分屏）、首页直接问 AI 怎么用、双向 1 步点允许连电脑、写入后真值核验与撤回、5 项一键补救与实时三态体检" />
+  <title>ShellMind v3.4.0 · 在线交互演示</title>
   <style>
     :root {
       --bg: #070a11;
@@ -734,8 +734,8 @@
     <div class="brand">
       <div class="brand-badge">🦴</div>
       <div>
-        <h1><span id="brandNameText" style="background:none;border:none;padding:0;margin:0;color:var(--text);font-family:var(--font-sans);font-size:18px;">ShellMind</span> <span id="brandVerBadge">v3.3.0</span></h1>
-        <p id="subtitleText">免刷机安卓手机 AI 助手 · 不懂直接问 AI · 写后核验与撤回 · 同 Wi-Fi 或热点连电脑 · 网页体验版</p>
+        <h1><span id="brandNameText" style="background:none;border:none;padding:0;margin:0;color:var(--text);font-family:var(--font-sans);font-size:18px;">ShellMind</span> <span id="brandVerBadge">v3.4.0</span></h1>
+        <p id="subtitleText">免刷机安卓手机/平板 AI 助手 · 实测字宽自适应双栏 · 不懂直接问 AI · 同 Wi-Fi 或热点连电脑 · 网页体验版</p>
       </div>
     </div>
     <div class="top-actions">
@@ -757,8 +757,8 @@
       <div class="scenario-list" id="scenarioList"></div>
 
       <div class="philosophy-box">
-        <strong id="lblPhilosophyTitle">v3.3.0 重点体验：不懂直接问 AI + 双向 1 步连电脑 + 5 项补救</strong>
-        <span id="lblPhilosophyBody">首页可直接问 AI 软件怎么用、怎么连电脑；输入框左下角自带 ↩ 撤回；亮度、勿扰与隐身操作先验权限再写后核验；连电脑后日常对话独立隔离，后台查软件遇阻弹出 5 项一键补救卡片。</span>
+        <strong id="lblPhilosophyTitle">v3.4.0 重点体验：实测字宽平板双栏 + AI 装配模块 + 双向 1 步连电脑</strong>
+        <span id="lblPhilosophyBody">按当前窗口与本机字宽实时算排版（支持华为平板多窗双栏与大字退回单栏），可直接让 AI 装卸界面模块；首页直接问 AI 怎么用、怎么连电脑，支持 ↩ 撤回与 5 项一键补救。</span>
       </div>
     </section>
 
@@ -778,7 +778,7 @@
         <div class="app-topbar">
           <div class="app-title-wrap">
             <span class="dot"></span>
-            <span id="appTitle">ShellMind v3.3.0</span>
+            <span id="appTitle">ShellMind v3.4.0</span>
           </div>
           <div class="app-top-btns">
             <button class="mini-btn" id="btnContinuousVoice" onclick="toggleContinuousVoice()">🗣 连续语音</button>
@@ -1894,7 +1894,7 @@
         s.messages = [
           {
             role: 'system',
-            meta: t('👋 ShellMind v3.3.0 · 手机 AI 助手', '👋 ShellMind v3.3.0 · Phone AI Assistant'),
+            meta: t('👋 ShellMind v3.4.0 · 手机/平板 AI 助手', '👋 ShellMind v3.4.0 · Phone & Tablet AI Assistant'),
             textZh: '不知道怎么用或怎么连电脑？随时直接在这里问我，我一步步带你点，不用记任何专业词。试完手机开关后，点输入框左下角 ↩ 还能一键撤回。',
             textEn: 'Not sure how to use the app or link your PC? Ask me right here and I will walk you through step by step. Tap bottom-left ↩ to undo toggles.',
             welcomeCard: true
@@ -2338,7 +2338,7 @@
       return JSON.stringify({
         ok: true,
         name: 'ShellMind',
-        version: '3.3.0',
+        version: '3.4.0',
         contractVersion: 2,
         port: state.companionPort,
         desktopHubPort: state.desktopHubPort,
@@ -2359,7 +2359,7 @@
         'description: Operate the user\'s paired Android device in an isolated offscreen virtual display via ShellMind\'s universal MCP endpoints.',
         '---',
         '',
-        '# ShellMind Mobile Companion (v3.3.0)',
+        '# ShellMind Mobile Companion (v3.4.0)',
         '',
         '- Active HTTP Port: `' + state.companionPort + '`',
         '- Streamable HTTP MCP: `' + baseUrl + '/mcp`',
@@ -2373,7 +2373,7 @@
       return [
         '// Target endpoint: ' + baseUrl + '/mcp',
         '--> {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}',
-        '<-- {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"ShellMind","version":"3.3.0"}}}',
+        '<-- {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"ShellMind","version":"3.4.0"}}}',
         '',
         '--> {"jsonrpc":"2.0","id":2,"method":"tools/list"}',
         '<-- {"jsonrpc":"2.0","id":2,"result":{"tools":["mobile_search","mobile_open","mobile_act","mobile_snapshot","mobile_recipe","mobile_handoff","mobile_catalog","mobile_close"]}}'
@@ -2430,8 +2430,8 @@
     function renderChromeTranslations() {
       document.getElementById('brandNameText').textContent = t('ShellMind', 'ShellMind');
       document.getElementById('subtitleText').textContent = t(
-        '免刷机安卓手机 AI 助手 · 不懂直接问 AI · 写后核验与撤回 · 同 Wi-Fi 或热点连电脑 · 网页体验版',
-        'Rootless Android AI Assistant · Ask Built-in AI · Post-Write Verification & Undo · Wi-Fi/Hotspot PC Link · Web Demo'
+        '免刷机安卓手机/平板 AI 助手 · 实测字宽自适应双栏 · 不懂直接问 AI · 同 Wi-Fi 或热点连电脑 · 网页体验版',
+        'Rootless Android Phone & Tablet AI Assistant · Font-Measured Adaptive Layout · Ask Built-in AI · PC Link · Web Demo'
       );
       document.getElementById('btnRerollPorts').textContent = t('🎲 模拟换台电脑/手机（随机端口）', '🎲 Shuffle Dynamic Ports');
       document.getElementById('linkDshRepo').textContent = t('🖥 DSH 电脑工作台 ↗', '🖥 DSH PC Workbench ↗');
@@ -2439,15 +2439,15 @@
 
       document.getElementById('lblScenarios').textContent = t('五大核心场景一键演练', '5 Interactive Scenarios');
       document.getElementById('lblPhilosophyTitle').textContent = t(
-        'v3.3.0 重点体验：不懂直接问 AI + 双向 1 步连电脑 + 5 项补救',
-        'v3.3.0 Highlights: Built-in AI Guide + 1-Tap PC Link + 5-Way Recovery'
+        'v3.4.0 重点体验：实测字宽平板双栏 + AI 装配模块 + 双向 1 步连电脑',
+        'v3.4.0 Highlights: Font-Measured Tablet Dual-Pane + AI Module Mounting + 1-Tap PC Link'
       );
       document.getElementById('lblPhilosophyBody').textContent = t(
-        '首页可直接问 AI 软件怎么用、怎么连电脑；输入框左下角自带 ↩ 撤回；亮度、勿扰与隐身操作先验权限再写后核验；连电脑后日常对话独立隔离，后台查软件遇阻弹出 5 项一键补救卡片。',
-        'Ask the built-in AI how to use or pair the app; includes bottom-left ↩ Undo; brightness, DND & stealth verify permissions and post-write state; PC link isolates daily chats with a 5-button recovery card.'
+        '按当前窗口与本机字宽实时算排版（支持华为平板多窗双栏与大字退回单栏），可直接让 AI 装卸界面模块；首页直接问 AI 怎么用、怎么连电脑，支持 ↩ 撤回与 5 项一键补救。',
+        'Derives phone/tablet/split-screen layout live from window pixels and real font width (including HarmonyOS tablet multi-window), supports live AI module mounting, built-in novice guide, ↩ undo & 5-button recovery.'
       );
 
-      document.getElementById('appTitle').textContent = t('ShellMind v3.3.0', 'ShellMind v3.3.0');
+      document.getElementById('appTitle').textContent = t('ShellMind v3.4.0', 'ShellMind v3.4.0');
       document.getElementById('btnTopPod').textContent = t('🛸 悬浮球', '🛸 Pod');
       document.getElementById('btnTopExport').textContent = t('📤 导出', '📤 Export');
       document.getElementById('btnSessions').textContent = t('☰ 会话', '☰ Sessions');
@@ -2466,16 +2466,20 @@
       document.getElementById('btnReplay').textContent = t('↻ 重放当前场景', '↻ Replay Scenario');
       document.getElementById('devSummary').textContent = t('🔧 开发者架构与源码映射（程序员点击展开）', '🔧 Developer Architecture & Module Mapping (Click to Expand)');
       document.getElementById('devBody').innerHTML = t(
-        '<strong>核心模块映射 (v3.3.0)：</strong><br>' +
+        '<strong>核心模块映射 (v3.4.0)：</strong><br>' +
+        '• <code>ScreenLayoutSpec</code> &amp; <code>WorkspaceLayoutConfig</code> &amp; <code>ModuleCraneAnimator</code>：按窗口像素与 <code>TextPaint.measureText("汉")</code> 实测字宽现算单/双栏与网格列数，支持平板多窗/外接键盘与 AI 对话实时装配模块<br>' +
+        '• <code>UiLayoutInspector</code>：全 6 页实测截断/溢出自检并生成大白话汇总，配合全 App 无固定高度文字控件防大字裁切<br>' +
         '• <code>SelfExplainGuide</code>：首页零配置离线引导与内置系统使用说明，让新手直接问 AI 完成上手<br>' +
-        '• <code>MainActivity</code>：2×3 满屏 6 标签 + 左下角 <code>↩</code> 撤回 + 全角 <code>／</code> 斜杠归一化 + <code>/export</code> 写入 Downloads 并拉起系统分享<br>' +
+        '• <code>MainActivity</code>：自适应多列标签 + 左下角 <code>↩</code> 撤回 + 全角 <code>／</code> 斜杠归一化 + <code>/export</code> 写入 Downloads 并拉起系统分享<br>' +
         '• <code>FastNluEngine</code> &amp; <code>PrivilegeExecutor</code>：亮度/勿扰/静音/隐身前置权限核验 + 写后回读真值验证（含 Android 14 勿扰 80ms 双重回读）<br>' +
         '• <code>ShellMindDoctor</code>：实时三档就绪评估（基础模式 / 副屏待激活 / 完整就绪✓），适配 Android 14/15 <code>appops</code> 6/6 授权<br>' +
         '• <code>ExoRemoteClient</code> &amp; <code>MobileCompanionServer</code>：双向对称 1 步弹窗配对、6 位限时配对码、纯 4G 2 秒快判离线、日常对话隔离与 5 项一键补救<br>' +
         '• <code>ShareLinkResolver</code> &amp; <code>BgVirtualDisplayManager</code>：<code>2×2</code> 视频关键帧拼图、<code>PUBLIC</code> 离屏副屏与 0 节点截图视觉兜底',
-        '<strong>Module Mapping (v3.3.0):</strong><br>' +
+        '<strong>Module Mapping (v3.4.0):</strong><br>' +
+        '• <code>ScreenLayoutSpec</code>, <code>WorkspaceLayoutConfig</code> &amp; <code>ModuleCraneAnimator</code>: Computes single/dual-pane &amp; grid columns live from window pixels and measured font width, with HarmonyOS/Android tablet multi-window and live AI module mounting<br>' +
+        '• <code>UiLayoutInspector</code>: All-6-tab clipping/overflow self-check in plain language alongside wrap_content responsive text controls<br>' +
         '• <code>SelfExplainGuide</code>: Built-in zero-config novice guide and system prompt handbook<br>' +
-        '• <code>MainActivity</code>: 2×3 6-tab grid + bottom-left <code>↩</code> undo + full-width <code>／</code> slash normalization + <code>/export</code> to Downloads &amp; Share Sheet<br>' +
+        '• <code>MainActivity</code>: Adaptive tab grid + bottom-left <code>↩</code> undo + full-width <code>／</code> slash normalization + <code>/export</code> to Downloads &amp; Share Sheet<br>' +
         '• <code>FastNluEngine</code> &amp; <code>PrivilegeExecutor</code>: Pre-flight permission checks + post-write readback verification for brightness, DND (80ms double-check), mute &amp; stealth<br>' +
         '• <code>ShellMindDoctor</code>: 3-stage readiness evaluation (Basic Mode / Bg Screen Pending / Full Ready ✓) with Android 14/15 <code>appops</code> 6/6 grants<br>' +
         '• <code>ExoRemoteClient</code> &amp; <code>MobileCompanionServer</code>: Symmetric 1-tap Allow pairing, 6-digit timed codes, <2s pure-4G offline settlement, isolated daily PC chat &amp; 5-button recovery<br>' +

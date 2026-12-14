@@ -753,6 +753,20 @@ public class AiRouterClient {
                                 .put("fontScale", prop("NUMBER", "字号倍率 0.85~1.30")))
                         .put("required", new JSONArray().put("purpose"))));
 
+        decls.put(new JSONObject()
+                .put("name", "configure_workspace")
+                .put("description", "按机主自然语言现场装入、收起或调整功能模块顺序，或在宽屏平板上切换单双栏与右侧默认模块（伴随顶部吊装落位动画实时生效）")
+                .put("parameters", new JSONObject().put("type", "OBJECT")
+                        .put("properties", new JSONObject()
+                                .put("action", prop("STRING", "get | mount | unmount | reorder | set_side_module | set_layout | reset"))
+                                .put("module", prop("STRING", "功能模块：exo（电脑联动）| console（快捷操作）| apps（能力清单/应用直达）| memory（备忘习惯）| doctor（体检授权），容错中文别名"))
+                                .put("modules", new JSONObject().put("type", "ARRAY")
+                                        .put("description", "可选：reorder 排序数组或批量 mount/unmount 的模块列表")
+                                        .put("items", prop("STRING", "模块 ID 或中文别名")))
+                                .put("position", prop("INTEGER", "可选：mount 时的插入位置（从 0 开始）"))
+                                .put("layout", prop("STRING", "set_layout 时的布局模式：auto | dual | single")))
+                        .put("required", new JSONArray().put("action"))));
+
         return decls;
     }
 

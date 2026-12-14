@@ -299,6 +299,7 @@ public class MarkdownRenderer {
         // Top header bar
         LinearLayout header = new LinearLayout(ctx);
         header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setBaselineAligned(false);
         header.setGravity(Gravity.CENTER_VERTICAL);
         int hp = Math.round(10 * density);
         int vp = Math.round(5 * density);

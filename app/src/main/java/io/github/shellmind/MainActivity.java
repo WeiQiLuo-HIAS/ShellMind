@@ -10,6 +10,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -19,7 +20,9 @@ import android.os.Bundle;
 import android.provider.MediaStore;
 import android.provider.Settings;
 import android.text.InputType;
+import android.text.TextPaint;
 import android.text.TextUtils;
+import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -102,17 +105,26 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             {"recipes", "🧩 应用配方"}
     };
 
-    private LinearLayout rootContainer, topBar, tabBar, harnessSessionBar, bottomBar, layoutMessages, layoutTabPanel;
+    private LinearLayout rootContainer, topBar, tabBar, mainSplitContainer, chatPane, harnessSessionBar, bottomBar, layoutMessages, layoutTabPanel;
     private LinearLayout bgProgressBanner, handoffResumeBanner, realtimeApprovalContainer;
-    private TextView tvBgProgressPill, activePendingStatusView;
+    private TextView tvBgProgressPill, activePendingStatusView, tvBrand;
     private Button btnHandoffContinue;
     private final java.util.Map<String, View> activeApprovalInlineViews = new java.util.LinkedHashMap<>();
-    private View accentBar, accentDivider;
+    private View accentBar, accentDivider, splitDivider;
     private Spinner spinnerModel;
     private Button btnMode, btnHudToggle, btnLogs, btnSettings, btnSessionList, btnNewSession, btnUndoQuick, btnAttachImage, btnVoiceInput, btnSend;
     private TextView tvSessionTitle;
-    private ScrollView scrollView;
+    private ScrollView scrollView, scrollTabPanel;
     private EditText etInput;
+
+    private WorkspaceLayoutConfig workspaceConfig;
+    private ScreenLayoutSpec currentLayoutSpec;
+    private String activeSideTab = "console";
+    private int systemBarVerticalInsetPx = 0;
+    private int lastRootWidthPx = -1;
+    private int lastRootHeightPx = -1;
+    private boolean suppressNextPanelDropAnim = false;
+    private final Runnable viewportRelayoutRunnable = this::recomputeViewportAndApply;
 
     private static volatile boolean sChatForegroundVisible = false;
     private static volatile boolean sActivityVisible = false;
@@ -205,13 +217,20 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         rootContainer = findViewById(R.id.rootContainer);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && rootContainer != null) {
             rootContainer.setOnApplyWindowInsetsListener((v, insets) -> {
+                Insets sysBars = insets.getInsets(WindowInsets.Type.systemBars());
+                systemBarVerticalInsetPx = sysBars.top + sysBars.bottom;
                 Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.ime());
                 v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
                 return WindowInsets.CONSUMED;
             });
         }
         topBar = findViewById(R.id.topBar);
+        tvBrand = findViewById(R.id.tvBrand);
         tabBar = findViewById(R.id.tabBar);
+        mainSplitContainer = findViewById(R.id.mainSplitContainer);
+        chatPane = findViewById(R.id.chatPane);
+        splitDivider = findViewById(R.id.splitDivider);
+        scrollTabPanel = findViewById(R.id.scrollTabPanel);
         harnessSessionBar = findViewById(R.id.harnessSessionBar);
         btnSessionList = findViewById(R.id.btnSessionList);
         tvSessionTitle = findViewById(R.id.tvSessionTitle);
@@ -233,6 +252,24 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         layoutTabPanel = findViewById(R.id.layoutTabPanel);
         etInput = findViewById(R.id.etInput);
 
+        workspaceConfig = WorkspaceLayoutConfig.load(this);
+        activeSideTab = resolveValidSideTabId();
+        currentLayoutSpec = computeCurrentScreenLayoutSpec();
+
+        if (rootContainer != null) {
+            rootContainer.addOnLayoutChangeListener((v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+                int w = right - left;
+                int h = bottom - top;
+                if (w <= 0 || h <= 0) return;
+                if (w != lastRootWidthPx || h != lastRootHeightPx) {
+                    lastRootWidthPx = w;
+                    lastRootHeightPx = h;
+                    v.removeCallbacks(viewportRelayoutRunnable);
+                    v.postDelayed(viewportRelayoutRunnable, 40L);
+                }
+            });
+        }
+
         setupChatOverlayBanners();
 
         if (btnSessionList != null) btnSessionList.setOnClickListener(v -> showSessionManagerDialog());
@@ -250,7 +287,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 if (EXO_SPINNER_ITEM.equals(chosen)) {
                     ConfigManager.setExoRouteMode(MainActivity.this, "prefer_exo");
                     toast("已切换为用电脑里的 AI（优先由电脑端回答）");
-                    if ("exo".equals(activeTab)) renderActiveTabPanel();
+                    if (isModuleVisible("exo")) renderActiveTabPanel();
                 } else if (ModelProfileManager.CUSTOM_SPINNER_ITEM.equals(chosen)) {
                     refreshModelSpinner();
                     showCustomModelSwitcherDialog();
@@ -260,7 +297,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                     if (ModelProfileManager.getApiKeyForSlot(MainActivity.this, "primary").isEmpty()) {
                         toastLong("提示：手机还没填模型密钥，可点右上角 ⚙ 填写，或直接选「🖥 用电脑里的 AI」连电脑用");
                     }
-                    if ("exo".equals(activeTab)) renderActiveTabPanel();
+                    if (isModuleVisible("exo")) renderActiveTabPanel();
                 }
             }
             @Override public void onNothingSelected(AdapterView<?> parent) {}
@@ -274,6 +311,8 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         currentMode = PrivilegeExecutor.detectBestMode();
         applyTheme();
         updateModeButton();
+        applyResponsiveLayoutChrome();
+        applySplitPaneLayout(false);
         rebuildTabStrip();
 
         btnMode.setOnClickListener(v -> {
@@ -345,8 +384,270 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         syncActiveRealtimeApprovalsUi();
     }
 
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (rootContainer != null) {
+            rootContainer.removeCallbacks(viewportRelayoutRunnable);
+            rootContainer.post(viewportRelayoutRunnable);
+        } else {
+            recomputeViewportAndApply();
+        }
+    }
+
     private void updateChatForegroundVisible() {
-        sChatForegroundVisible = activityVisible && "chat".equals(activeTab);
+        sChatForegroundVisible = activityVisible && isChatPaneVisible();
+    }
+
+    private boolean isDualPaneActive() {
+        return currentLayoutSpec != null && currentLayoutSpec.dualPane;
+    }
+
+    private boolean isChatPaneVisible() {
+        return isDualPaneActive() || "chat".equals(activeTab);
+    }
+
+    private boolean isModulePaneVisible() {
+        return isDualPaneActive() || !"chat".equals(activeTab);
+    }
+
+    private String getEffectiveModuleTabId() {
+        if (isDualPaneActive()) {
+            return resolveValidSideTabId();
+        }
+        return "chat".equals(activeTab) ? "" : activeTab;
+    }
+
+    private boolean isModuleVisible(String tabId) {
+        if (tabId == null || tabId.isEmpty()) return false;
+        String eff = getEffectiveModuleTabId();
+        return tabId.equals(eff);
+    }
+
+    private String resolveValidSideTabId() {
+        if (workspaceConfig == null) {
+            workspaceConfig = WorkspaceLayoutConfig.load(this);
+        }
+        String curMod = WorkspaceLayoutConfig.fromMainTabId(activeSideTab);
+        if (curMod != null && workspaceConfig.isModuleVisible(curMod)) {
+            return WorkspaceLayoutConfig.toMainTabId(curMod);
+        }
+        String prefSide = workspaceConfig.getSideModule();
+        activeSideTab = WorkspaceLayoutConfig.toMainTabId(prefSide);
+        return activeSideTab;
+    }
+
+    private ScreenLayoutSpec computeCurrentScreenLayoutSpec() {
+        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+        float density = dm.density > 0f ? dm.density : 1f;
+        float fontScale = getResources().getConfiguration().fontScale;
+        if (fontScale <= 0.1f) fontScale = 1.0f;
+
+        int wPx = (rootContainer != null && rootContainer.getWidth() > 0)
+                ? rootContainer.getWidth()
+                : dm.widthPixels;
+        View decor = getWindow() != null ? getWindow().getDecorView() : null;
+        int hPx;
+        if (decor != null && decor.getHeight() > 0) {
+            hPx = Math.max(1, decor.getHeight() - systemBarVerticalInsetPx);
+        } else if (rootContainer != null && rootContainer.getHeight() > 0) {
+            hPx = rootContainer.getHeight();
+        } else {
+            hPx = dm.heightPixels;
+        }
+
+        float measuredCharPx = measureReferenceCharWidthPx(dm, density, fontScale);
+        String pref = workspaceConfig != null
+                ? workspaceConfig.getDualPanePref()
+                : ScreenLayoutSpec.PREF_AUTO;
+        return ScreenLayoutSpec.computeFromMetrics(wPx, hPx, density, fontScale, measuredCharPx, pref);
+    }
+
+    private float measureReferenceCharWidthPx(android.util.DisplayMetrics dm, float density, float fontScale) {
+        try {
+            TextPaint paint = new TextPaint();
+            paint.setTypeface(Typeface.DEFAULT);
+            float textPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 14f, dm);
+            paint.setTextSize(textPx > 0f ? textPx : 14f * density * fontScale);
+            float measured = paint.measureText("汉");
+            if (measured > 0.5f) {
+                return measured;
+            }
+        } catch (Throwable ignored) {}
+        return 14f * density * fontScale;
+    }
+
+    private void recomputeViewportAndApply() {
+        if (isFinishing() || isDestroyed()) return;
+        ScreenLayoutSpec next = computeCurrentScreenLayoutSpec();
+        boolean bucketChanged = !next.equalsBucket(currentLayoutSpec);
+        currentLayoutSpec = next;
+        updateChatPaneMaxWidthPadding();
+        if (!bucketChanged) {
+            return;
+        }
+        applyResponsiveLayoutChrome();
+        applySplitPaneLayout(false);
+        rebuildTabStrip();
+        if (isModulePaneVisible()) {
+            renderActiveTabPanel();
+        }
+    }
+
+    private void applyResponsiveLayoutChrome() {
+        boolean compact = currentLayoutSpec != null && currentLayoutSpec.compactTopBar;
+        boolean narrow = currentLayoutSpec != null && currentLayoutSpec.narrowWidth;
+        if (topBar != null) {
+            if (compact) {
+                topBar.setPadding(dp(5), dp(3), dp(5), dp(3));
+            } else {
+                topBar.setPadding(dp(8), dp(6), dp(8), dp(6));
+            }
+        }
+        if (tabBar != null) {
+            if (compact) {
+                tabBar.setPadding(dp(5), dp(2), dp(5), dp(3));
+            } else {
+                tabBar.setPadding(dp(8), dp(4), dp(8), dp(6));
+            }
+        }
+        if (btnHudToggle != null) {
+            btnHudToggle.setVisibility(compact ? View.GONE : View.VISIBLE);
+        }
+        if (btnLogs != null) {
+            btnLogs.setVisibility(compact ? View.GONE : View.VISIBLE);
+        }
+        if (tvBrand != null) {
+            tvBrand.setVisibility(narrow ? View.GONE : View.VISIBLE);
+        }
+        updateChatPaneMaxWidthPadding();
+    }
+
+    private void updateChatPaneMaxWidthPadding() {
+        if (chatPane == null) return;
+        if (!isDualPaneActive() && currentLayoutSpec != null && currentLayoutSpec.chatMaxWidthDp > 0) {
+            int totalW = (rootContainer != null && rootContainer.getWidth() > 0)
+                    ? rootContainer.getWidth()
+                    : dp(currentLayoutSpec.widthDp);
+            int maxPx = dp(currentLayoutSpec.chatMaxWidthDp);
+            int side = Math.max(0, (totalW - maxPx) / 2);
+            chatPane.setPadding(side, 0, side, 0);
+        } else if (chatPane.getPaddingLeft() != 0 || chatPane.getPaddingRight() != 0) {
+            chatPane.setPadding(0, 0, 0, 0);
+        }
+    }
+
+    private void applySplitPaneLayout(boolean animateModulePane) {
+        if (chatPane == null || scrollTabPanel == null) return;
+        boolean dual = isDualPaneActive();
+        if (dual) {
+            activeSideTab = resolveValidSideTabId();
+            chatPane.setVisibility(View.VISIBLE);
+            chatPane.setLayoutParams(new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.MATCH_PARENT, currentLayoutSpec.leftPaneWeight));
+            if (splitDivider != null) splitDivider.setVisibility(View.VISIBLE);
+            scrollTabPanel.setVisibility(View.VISIBLE);
+            scrollTabPanel.setLayoutParams(new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.MATCH_PARENT, currentLayoutSpec.rightPaneWeight));
+            if (harnessSessionBar != null) harnessSessionBar.setVisibility(View.VISIBLE);
+            if (layoutMessages != null) layoutMessages.setVisibility(View.VISIBLE);
+            if (bottomBar != null) bottomBar.setVisibility(View.VISIBLE);
+            if (layoutTabPanel != null) layoutTabPanel.setVisibility(View.VISIBLE);
+            refreshTimelineFromDiskIfStale();
+            renderActiveTabPanel();
+            if (animateModulePane && !suppressNextPanelDropAnim
+                    && workspaceConfig != null && workspaceConfig.isCraneAnimEnabled()) {
+                ModuleCraneAnimator.playSwapDrop(layoutTabPanel, false);
+            }
+        } else {
+            if (splitDivider != null) splitDivider.setVisibility(View.GONE);
+            if ("chat".equals(activeTab)) {
+                chatPane.setVisibility(View.VISIBLE);
+                chatPane.setLayoutParams(new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+                scrollTabPanel.setVisibility(View.GONE);
+                if (harnessSessionBar != null) harnessSessionBar.setVisibility(View.VISIBLE);
+                if (layoutMessages != null) layoutMessages.setVisibility(View.VISIBLE);
+                if (bottomBar != null) bottomBar.setVisibility(View.VISIBLE);
+                refreshTimelineFromDiskIfStale();
+            } else {
+                chatPane.setVisibility(View.GONE);
+                if (bgProgressBanner != null) bgProgressBanner.setVisibility(View.GONE);
+                scrollTabPanel.setVisibility(View.VISIBLE);
+                scrollTabPanel.setLayoutParams(new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+                if (layoutTabPanel != null) layoutTabPanel.setVisibility(View.VISIBLE);
+                renderActiveTabPanel();
+                if (animateModulePane && !suppressNextPanelDropAnim
+                        && workspaceConfig != null && workspaceConfig.isCraneAnimEnabled()) {
+                    ModuleCraneAnimator.playSwapDrop(layoutTabPanel, false);
+                }
+            }
+        }
+        updateChatForegroundVisible();
+    }
+
+    /**
+     * 供 CommandCoordinator 实时热更新工作台布局并播放顶部吊装咔哒动画。
+     */
+    public void applyWorkspaceLayoutFromAi(
+            final WorkspaceLayoutConfig cfg,
+            final String highlightModuleId,
+            final String actionNote
+    ) {
+        if (cfg == null) return;
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            workspaceConfig = cfg.copy();
+            WorkspaceLayoutConfig.save(this, workspaceConfig);
+            ModuleCraneAnimator.cancelAndReset(layoutTabPanel);
+            ModuleCraneAnimator.cancelAndReset(tabBar);
+
+            currentLayoutSpec = computeCurrentScreenLayoutSpec();
+            applyResponsiveLayoutChrome();
+
+            String normHighlight = WorkspaceLayoutConfig.normalizeModuleId(highlightModuleId);
+            if (normHighlight != null && workspaceConfig.isModuleVisible(normHighlight)) {
+                String targetTab = WorkspaceLayoutConfig.toMainTabId(normHighlight);
+                activeSideTab = targetTab;
+                if (!isDualPaneActive()) {
+                    activeTab = targetTab;
+                }
+            } else {
+                activeSideTab = resolveValidSideTabId();
+                if (!isDualPaneActive() && !"chat".equals(activeTab)) {
+                    String curMod = WorkspaceLayoutConfig.fromMainTabId(activeTab);
+                    if (curMod != null && !workspaceConfig.isModuleVisible(curMod)) {
+                        activeTab = "chat";
+                    }
+                }
+            }
+
+            applySplitPaneLayout(false);
+            rebuildTabStrip();
+
+            if (workspaceConfig.isCraneAnimEnabled()) {
+                boolean withHaptic = ConfigManager.isHapticEnabled(this);
+                if (scrollTabPanel != null && scrollTabPanel.getVisibility() == View.VISIBLE && layoutTabPanel != null) {
+                    ModuleCraneAnimator.playDropAndSnap(layoutTabPanel, withHaptic);
+                } else if (tabBar != null) {
+                    ModuleCraneAnimator.playDropAndSnap(tabBar, withHaptic);
+                }
+            }
+            if (actionNote != null && !actionNote.trim().isEmpty()) {
+                toast(actionNote.trim());
+            }
+        });
+    }
+
+    @Override
+    public void onWorkspaceLayoutUpdated(WorkspaceLayoutConfig cfg, String highlightModuleId, String actionNote) {
+        applyWorkspaceLayoutFromAi(cfg, highlightModuleId, actionNote);
+    }
+
+    @Override
+    public ScreenLayoutSpec getCurrentScreenLayoutSpec() {
+        return currentLayoutSpec != null ? currentLayoutSpec : computeCurrentScreenLayoutSpec();
     }
 
     @Override
@@ -364,7 +665,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             ExoRemoteClient.registerNetworkChangeListener(getApplicationContext(), () -> runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed() || !activityVisible) return;
                 if (ConfigManager.isCleanShieldStealthActive(MainActivity.this)) return;
-                if ("exo".equals(activeTab) && activeExoProbeRunner != null) {
+                if (isModuleVisible("exo") && activeExoProbeRunner != null) {
                     activeExoProbeRunner.run();
                 }
             }));
@@ -373,7 +674,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         refreshTimelineFromDiskIfStale();
         syncActiveRealtimeApprovalsUi();
         showNextPendingIncomingPairRequestIfAny();
-        if (!"chat".equals(activeTab)) {
+        if (isModulePaneVisible()) {
             renderActiveTabPanel();
         }
     }
@@ -384,6 +685,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         sActivityVisible = false;
         updateChatForegroundVisible();
         cancelActivePairApprovalPoll();
+        if (rootContainer != null) rootContainer.removeCallbacks(viewportRelayoutRunnable);
+        ModuleCraneAnimator.cancelAndReset(layoutTabPanel);
+        ModuleCraneAnimator.cancelAndReset(tabBar);
         ExoRemoteClient.unregisterNetworkChangeListener(getApplicationContext());
         super.onPause();
     }
@@ -394,6 +698,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         sActivityVisible = false;
         updateChatForegroundVisible();
         cancelActivePairApprovalPoll();
+        if (rootContainer != null) rootContainer.removeCallbacks(viewportRelayoutRunnable);
+        ModuleCraneAnimator.cancelAndReset(layoutTabPanel);
+        ModuleCraneAnimator.cancelAndReset(tabBar);
         ExoRemoteClient.unregisterNetworkChangeListener(getApplicationContext());
         for (CountDownLatch l : pendingLatches) {
             l.countDown();
@@ -409,82 +716,223 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         super.onDestroy();
     }
 
-    // ==================== Tab 导航与 6 大随身外骨骼视图 ====================
+    // ==================== Tab 导航与自适应双栏/多列工作台 ====================
 
     private void rebuildTabStrip() {
+        if (tabBar == null) return;
         tabBar.removeAllViews();
-        for (int row = 0; row < 2; row++) {
+        if (workspaceConfig == null) {
+            workspaceConfig = WorkspaceLayoutConfig.load(this);
+        }
+        if (currentLayoutSpec == null) {
+            currentLayoutSpec = computeCurrentScreenLayoutSpec();
+        }
+
+        boolean dual = isDualPaneActive();
+        boolean compact = currentLayoutSpec.compactTopBar;
+        int cols = Math.max(1, currentLayoutSpec.tabCols);
+
+        List<String[]> items = new ArrayList<>();
+        if (!dual) {
+            items.add(new String[]{"chat", "💬 AI 对话"});
+        }
+        for (String modId : workspaceConfig.getVisibleModules()) {
+            items.add(new String[]{
+                    WorkspaceLayoutConfig.toMainTabId(modId),
+                    WorkspaceLayoutConfig.getModuleDisplayTitle(modId)
+            });
+        }
+        if (currentLayoutSpec.supportsDualPaneToggle()) {
+            items.add(new String[]{"__toggle_dual__", dual ? "▭ 单栏" : "◫ 双栏"});
+        }
+
+        String selectedTab = dual ? resolveValidSideTabId() : activeTab;
+        int total = items.size();
+        int rows = (total + cols - 1) / cols;
+
+        for (int row = 0; row < rows; row++) {
             LinearLayout rowLayout = new LinearLayout(this);
             rowLayout.setOrientation(LinearLayout.HORIZONTAL);
+            rowLayout.setBaselineAligned(false);
+            rowLayout.setGravity(Gravity.CENTER_VERTICAL);
             LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-            if (row > 0) rlp.topMargin = dp(4);
+            if (row > 0) rlp.topMargin = dp(compact ? 3 : 4);
             rowLayout.setLayoutParams(rlp);
-            for (int col = 0; col < 3; col++) {
-                int idx = row * 3 + col;
-                if (idx >= TABS.length) break;
-                final String id = TABS[idx][0];
-                boolean sel = id.equals(activeTab);
-                Button b = makeActionBtn(TABS[idx][1],
-                        sel ? theme.accent : "#181C28",
-                        sel ? "#FFFFFF" : "#CBD5E1");
-                b.setTextSize(11.5f);
-                b.setSingleLine(true);
-                b.setPadding(dp(4), 0, dp(4), 0);
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(32), 1f);
-                if (col < 2) lp.setMarginEnd(dp(4));
+
+            int rowCount = Math.min(cols, total - row * cols);
+            int slots = (rows > 1) ? cols : rowCount;
+            for (int col = 0; col < slots; col++) {
+                int idx = row * cols + col;
+                if (idx >= total) {
+                    View spacer = new View(this);
+                    LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                            0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+                    if (col < slots - 1) slp.setMarginEnd(dp(4));
+                    spacer.setLayoutParams(slp);
+                    rowLayout.addView(spacer);
+                    continue;
+                }
+                final String id = items.get(idx)[0];
+                final String label = items.get(idx)[1];
+                boolean isToggle = "__toggle_dual__".equals(id);
+                boolean sel = !isToggle && id.equals(selectedTab);
+                Button b = makeActionBtn(label,
+                        isToggle ? "#17253B" : (sel ? theme.accent : "#181C28"),
+                        isToggle ? "#38BDF8" : (sel ? "#FFFFFF" : "#CBD5E1"));
+                b.setTextSize(compact ? 11f : 11.5f);
+                applyBtnHeightSpec(b, compact ? 30 : 34, 4, compact ? 4 : 5);
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+                if (col < slots - 1) lp.setMarginEnd(dp(4));
                 b.setLayoutParams(lp);
-                b.setOnClickListener(v -> switchTab(id));
+                if (isToggle) {
+                    b.setOnClickListener(v -> toggleDualPaneFromTopBar());
+                } else {
+                    b.setOnClickListener(v -> switchTab(id));
+                }
                 rowLayout.addView(b);
             }
             tabBar.addView(rowLayout);
         }
     }
 
-    private void switchTab(String tabId) {
+    private void toggleDualPaneFromTopBar() {
+        if (workspaceConfig == null) workspaceConfig = WorkspaceLayoutConfig.load(this);
+        boolean currentlyDual = isDualPaneActive();
+        workspaceConfig.setDualPanePref(currentlyDual
+                ? ScreenLayoutSpec.PREF_SINGLE
+                : ScreenLayoutSpec.PREF_DUAL);
+        WorkspaceLayoutConfig.save(this, workspaceConfig);
+        currentLayoutSpec = computeCurrentScreenLayoutSpec();
+        applyResponsiveLayoutChrome();
+        applySplitPaneLayout(true);
+        rebuildTabStrip();
+        toast(isDualPaneActive() ? "已切换为左右双栏工作台" : "已切换为单栏视图");
+    }
+
+    private void switchTab(String rawTabId) {
+        if (rawTabId == null || rawTabId.trim().isEmpty()) return;
+        String tabId = rawTabId.trim();
+        if ("apps".equalsIgnoreCase(tabId)) {
+            tabId = "assets";
+        } else if ("tab_exo".equalsIgnoreCase(tabId)) {
+            tabId = "exo";
+        }
+
+        if (isDualPaneActive()) {
+            if ("chat".equals(tabId)) {
+                activeTab = "chat";
+                updateChatForegroundVisible();
+                refreshTimelineFromDiskIfStale();
+                return;
+            }
+            if ("exo".equals(activeSideTab) && !"exo".equals(tabId)) {
+                cancelActivePairApprovalPoll();
+            }
+            boolean changed = !tabId.equals(activeSideTab);
+            activeSideTab = tabId;
+            activeTab = tabId;
+            String mod = WorkspaceLayoutConfig.fromMainTabId(tabId);
+            if (mod != null && workspaceConfig != null && workspaceConfig.isModuleVisible(mod)) {
+                workspaceConfig.setSideModule(mod);
+                WorkspaceLayoutConfig.save(this, workspaceConfig);
+            }
+            updateChatForegroundVisible();
+            rebuildTabStrip();
+            renderActiveTabPanel();
+            if (changed && !suppressNextPanelDropAnim
+                    && workspaceConfig != null && workspaceConfig.isCraneAnimEnabled()) {
+                ModuleCraneAnimator.playSwapDrop(layoutTabPanel, false);
+            }
+            return;
+        }
+
         if ("exo".equals(activeTab) && !"exo".equals(tabId)) {
             cancelActivePairApprovalPoll();
         }
         activeTab = tabId;
         updateChatForegroundVisible();
         rebuildTabStrip();
-        if ("chat".equals(activeTab)) {
-            if (harnessSessionBar != null) harnessSessionBar.setVisibility(View.VISIBLE);
-            layoutTabPanel.setVisibility(View.GONE);
-            layoutMessages.setVisibility(View.VISIBLE);
-            bottomBar.setVisibility(View.VISIBLE);
-            refreshTimelineFromDiskIfStale();
-        } else {
-            if (harnessSessionBar != null) harnessSessionBar.setVisibility(View.GONE);
-            if (bgProgressBanner != null) bgProgressBanner.setVisibility(View.GONE);
-            layoutMessages.setVisibility(View.GONE);
-            layoutTabPanel.setVisibility(View.VISIBLE);
-            bottomBar.setVisibility(View.GONE);
-            renderActiveTabPanel();
-        }
+        applySplitPaneLayout(false);
     }
 
     private void renderActiveTabPanel() {
+        if (layoutTabPanel == null) return;
+        String tabToRender = getEffectiveModuleTabId();
+        if (tabToRender == null || tabToRender.isEmpty() || "chat".equals(tabToRender)) {
+            return;
+        }
         layoutTabPanel.removeAllViews();
-        if (getCurrentFocus() != null) {
+        if (getCurrentFocus() != null && !isDualPaneActive()) {
             getCurrentFocus().clearFocus();
         }
-        boolean allowEditFocus = "memory".equals(activeTab) || "exo".equals(activeTab);
+        boolean allowEditFocus = "memory".equals(tabToRender) || "exo".equals(tabToRender);
         layoutTabPanel.setDescendantFocusability(
                 allowEditFocus ? ViewGroup.FOCUS_BEFORE_DESCENDANTS : ViewGroup.FOCUS_BLOCK_DESCENDANTS);
 
-        if ("assets".equals(activeTab)) {
+        if ("assets".equals(tabToRender)) {
             renderCapabilitiesTab();
-        } else if ("console".equals(activeTab)) {
+        } else if ("console".equals(tabToRender)) {
             renderConsoleTab();
-        } else if ("memory".equals(activeTab)) {
+        } else if ("memory".equals(tabToRender)) {
             renderMemoryTab();
-        } else if ("exo".equals(activeTab)) {
+        } else if ("exo".equals(tabToRender)) {
             renderExoTab();
-        } else if ("doctor".equals(activeTab)) {
+        } else if ("doctor".equals(tabToRender)) {
             renderDoctorTab();
         }
-        scrollView.post(() -> scrollView.scrollTo(0, 0));
+        if (scrollTabPanel != null) {
+            scrollTabPanel.post(() -> scrollTabPanel.scrollTo(0, 0));
+        }
+    }
+
+    private int getCurrentCardCols() {
+        return currentLayoutSpec != null ? Math.max(1, currentLayoutSpec.cardCols) : 1;
+    }
+
+    /**
+     * 自适应多列卡片网格：单列时纵向直排，多列时按列等宽排布并自动随文字撑高。
+     */
+    private void addResponsiveCardGrid(LinearLayout parent, List<View> cards, int cols) {
+        if (parent == null || cards == null || cards.isEmpty()) return;
+        int safeCols = Math.max(1, cols);
+        if (safeCols == 1 || cards.size() == 1) {
+            for (View card : cards) {
+                parent.addView(card);
+            }
+            return;
+        }
+        int total = cards.size();
+        for (int i = 0; i < total; i += safeCols) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setBaselineAligned(false);
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            rlp.setMargins(0, dp(4), 0, dp(4));
+            row.setLayoutParams(rlp);
+
+            for (int c = 0; c < safeCols; c++) {
+                int idx = i + c;
+                if (idx < total) {
+                    View card = cards.get(idx);
+                    LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                            0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+                    if (c > 0) clp.setMarginStart(dp(8));
+                    card.setLayoutParams(clp);
+                    row.addView(card);
+                } else {
+                    View spacer = new View(this);
+                    LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                            0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+                    slp.setMarginStart(dp(8));
+                    spacer.setLayoutParams(slp);
+                    row.addView(spacer);
+                }
+            }
+            parent.addView(row);
+        }
     }
 
     /**
@@ -494,11 +942,16 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         LinearLayout mdCard = makeCard(theme.card, theme.border, theme.cornerRadiusDp);
         LinearLayout topRow = new LinearLayout(this);
         topRow.setOrientation(LinearLayout.HORIZONTAL);
+        topRow.setBaselineAligned(false);
         topRow.setGravity(Gravity.CENTER_VERTICAL);
         TextView tvT = makeSectionHeader("🗂 本机能力清单（自动扫描）");
         tvT.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         Button btnRescan = makeActionBtn("🔄 重扫", "#1E293B", "#38BDF8");
-        btnRescan.setLayoutParams(new LinearLayout.LayoutParams(dp(78), dp(32)));
+        applyBtnHeightSpec(btnRescan, 32, 10, 5);
+        btnRescan.setMinWidth(dp(72));
+        btnRescan.setMinimumWidth(dp(72));
+        btnRescan.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         btnRescan.setOnClickListener(v -> {
             DeviceAssetCard.rescanAndPersist(this);
             renderActiveTabPanel();
@@ -513,14 +966,16 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         filterScroll.setPadding(0, dp(8), 0, dp(4));
         LinearLayout filterRow = new LinearLayout(this);
         filterRow.setOrientation(LinearLayout.HORIZONTAL);
+        filterRow.setBaselineAligned(false);
+        filterRow.setGravity(Gravity.CENTER_VERTICAL);
         for (String[] f : ASSET_FILTERS) {
             final String fid = f[0];
             boolean sel = fid.equals(activeAssetFilter);
             Button fb = makeActionBtn(f[1], sel ? theme.accent : "#181C28", sel ? "#FFFFFF" : "#CBD5E1");
             fb.setTextSize(11.5f);
-            fb.setPadding(dp(10), 0, dp(10), 0);
+            applyBtnHeightSpec(fb, 30, 10, 5);
             LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT, dp(28));
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
             flp.setMarginEnd(dp(6));
             fb.setLayoutParams(flp);
             fb.setOnClickListener(v -> {
@@ -560,6 +1015,8 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         boolean showPortals = "all".equals(activeAssetFilter) || "portals".equals(activeAssetFilter);
         boolean showLearned = "all".equals(activeAssetFilter) || "learned".equals(activeAssetFilter);
         boolean showOem = "oem".equals(activeAssetFilter);
+        int cardCols = getCurrentCardCols();
+        List<View> quickCards = new ArrayList<>();
 
         if (showLearned) {
             JSONObject routes = root.optJSONObject("verifiedRoutes");
@@ -570,10 +1027,15 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                     JSONObject r = routes.optJSONObject(key);
                     final String spec = r != null ? r.optString("actionSpec", "").trim() : "";
                     if (key.isEmpty() || spec.isEmpty()) continue;
-                    addTryActionRow(tryCard, "🧠 " + key, () -> {
+                    Runnable action = () -> {
                         boolean ok = DeviceAssetCard.launchActionSpec(MainActivity.this, spec);
                         toast(ok ? "已执行：" + key : "未能直接打开，可在 AI 对话中执行");
-                    });
+                    };
+                    if (cardCols >= 2) {
+                        quickCards.add(makeQuickTryTile("🧠 " + key, action));
+                    } else {
+                        addTryActionRow(tryCard, "🧠 " + key, action);
+                    }
                     added++;
                 }
             }
@@ -588,10 +1050,15 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                     final String pName = p.optString("name", "").trim();
                     final String uriTpl = p.optString("uriTemplate", "").trim();
                     if (pName.isEmpty() || uriTpl.isEmpty() || uriTpl.contains("{query}")) continue;
-                    addTryActionRow(tryCard, "🚀 " + pName, () -> {
+                    Runnable action = () -> {
                         boolean ok = DeviceAssetCard.launchUriPortal(MainActivity.this, uriTpl);
                         toast(ok ? "已打开：" + pName : "未能打开：" + pName);
-                    });
+                    };
+                    if (cardCols >= 2) {
+                        quickCards.add(makeQuickTryTile("🚀 " + pName, action));
+                    } else {
+                        addTryActionRow(tryCard, "🚀 " + pName, action);
+                    }
                     added++;
                 }
             }
@@ -603,10 +1070,15 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                     final String label = (sc.optString("appLabel", "") + " · " + sc.optString("label", "")).trim();
                     final String spec = sc.optString("actionSpec", "").trim();
                     if (label.isEmpty() || spec.isEmpty()) continue;
-                    addTryActionRow(tryCard, "⚡ " + label, () -> {
+                    Runnable action = () -> {
                         boolean ok = DeviceAssetCard.launchActionSpec(MainActivity.this, spec);
                         toast(ok ? "已打开：" + label : "未能打开：" + label);
-                    });
+                    };
+                    if (cardCols >= 2) {
+                        quickCards.add(makeQuickTryTile("⚡ " + label, action));
+                    } else {
+                        addTryActionRow(tryCard, "⚡ " + label, action);
+                    }
                     added++;
                 }
             }
@@ -619,24 +1091,71 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 if (item == null || !item.optBoolean("callable", false)) continue;
                 final String role = item.optString("role", OemPrivilegeDiscovery.ROLE_AGENT_GUI);
                 final String label = item.optString("name", item.optString("pkg"));
-                addTryActionRow(tryCard, "🤖 " + label, () -> new Thread(() -> {
+                Runnable action = () -> new Thread(() -> {
                     String msg = OemPrivilegeDiscovery.invokeByRole(getApplicationContext(), role, "");
                     runOnUiThread(() -> toastLong(msg));
-                }).start());
+                }).start();
+                if (cardCols >= 2) {
+                    quickCards.add(makeQuickTryTile("🤖 " + label, action));
+                } else {
+                    addTryActionRow(tryCard, "🤖 " + label, action);
+                }
                 added++;
             }
         }
 
         if (added == 0) {
-            addTryActionRow(tryCard, "🔦 打开手电筒（支持一键撤回）", () -> runQuickLocal("打开手电筒"));
-            addTryActionRow(tryCard, "🩺 检查设备权限准备度", () -> switchTab("doctor"));
+            Runnable torchAction = () -> runQuickLocal("打开手电筒");
+            Runnable docAction = () -> switchTab("doctor");
+            if (cardCols >= 2) {
+                quickCards.add(makeQuickTryTile("🔦 打开手电筒（支持一键撤回）", torchAction));
+                quickCards.add(makeQuickTryTile("🩺 检查设备权限准备度", docAction));
+            } else {
+                addTryActionRow(tryCard, "🔦 打开手电筒（支持一键撤回）", torchAction);
+                addTryActionRow(tryCard, "🩺 检查设备权限准备度", docAction);
+            }
+        }
+        if (cardCols >= 2 && !quickCards.isEmpty()) {
+            addResponsiveCardGrid(tryCard, quickCards, cardCols);
         }
         layoutTabPanel.addView(tryCard);
+    }
+
+    private LinearLayout makeQuickTryTile(String title, Runnable onTry) {
+        LinearLayout tile = makeCard("#151926", "#273046", 10);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setBaselineAligned(false);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView tv = new TextView(this);
+        tv.setText(title);
+        tv.setTextColor(Color.parseColor("#E2E8F0"));
+        tv.setTextSize(12.2f);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        tlp.setMarginEnd(dp(6));
+        tv.setLayoutParams(tlp);
+
+        Button btnTry = makeActionBtn("试一下", "#1E293B", "#38BDF8");
+        btnTry.setTextSize(11.5f);
+        applyBtnHeightSpec(btnTry, 30, 10, 5);
+        btnTry.setMinWidth(dp(60));
+        btnTry.setMinimumWidth(dp(60));
+        btnTry.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        btnTry.setOnClickListener(v -> onTry.run());
+
+        row.addView(tv);
+        row.addView(btnTry);
+        tile.addView(row);
+        return tile;
     }
 
     private void addTryActionRow(LinearLayout parent, String title, Runnable onTry) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setBaselineAligned(false);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(0, dp(5), 0, dp(3));
 
@@ -644,15 +1163,17 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         tv.setText(title);
         tv.setTextColor(Color.parseColor("#E2E8F0"));
         tv.setTextSize(12.5f);
-        tv.setSingleLine(true);
-        tv.setEllipsize(TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         tlp.setMarginEnd(dp(8));
         tv.setLayoutParams(tlp);
 
         Button btnTry = makeActionBtn("试一下", "#1E293B", "#38BDF8");
         btnTry.setTextSize(11.5f);
-        btnTry.setLayoutParams(new LinearLayout.LayoutParams(dp(66), dp(30)));
+        applyBtnHeightSpec(btnTry, 30, 10, 5);
+        btnTry.setMinWidth(dp(64));
+        btnTry.setMinimumWidth(dp(64));
+        btnTry.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         btnTry.setOnClickListener(v -> onTry.run());
 
         row.addView(tv);
@@ -664,14 +1185,15 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         LinearLayout recipeCard = makeCard(theme.card, theme.border, theme.cornerRadiusDp);
         LinearLayout headerRow = new LinearLayout(this);
         headerRow.setOrientation(LinearLayout.HORIZONTAL);
+        headerRow.setBaselineAligned(false);
         headerRow.setGravity(Gravity.CENTER_VERTICAL);
         TextView tvTitle = makeSectionHeader("🧩 已记住的应用直达配方");
         tvTitle.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         Button btnAdd = makeActionBtn("➕ 新增/编辑配方", theme.accent, "#FFFFFF");
         btnAdd.setTextSize(11.5f);
-        btnAdd.setPadding(dp(10), 0, dp(10), 0);
+        applyBtnHeightSpec(btnAdd, 30, 10, 5);
         btnAdd.setLayoutParams(new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, dp(30)));
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         btnAdd.setOnClickListener(v -> showRecipeEditorDialog(null));
         headerRow.addView(tvTitle);
         headerRow.addView(btnAdd);
@@ -693,6 +1215,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             tvEmpty.setPadding(0, dp(4), 0, dp(4));
             recipeCard.addView(tvEmpty);
         } else {
+            List<View> recipeCards = new ArrayList<>();
             for (int i = 0; i < recipes.length(); i++) {
                 final JSONObject r = recipes.optJSONObject(i);
                 if (r == null) continue;
@@ -735,21 +1258,22 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
                 LinearLayout btnRow = new LinearLayout(this);
                 btnRow.setOrientation(LinearLayout.HORIZONTAL);
-                btnRow.setGravity(Gravity.END);
+                btnRow.setBaselineAligned(false);
+                btnRow.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
                 btnRow.setPadding(0, dp(4), 0, 0);
 
                 Button btnEdit = makeActionBtn("✏ 编辑", "#1E293B", "#38BDF8");
                 btnEdit.setTextSize(11.5f);
-                btnEdit.setPadding(dp(10), 0, dp(10), 0);
+                applyBtnHeightSpec(btnEdit, 30, 10, 5);
                 btnEdit.setLayoutParams(new LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT, dp(28)));
+                        LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
                 btnEdit.setOnClickListener(v -> showRecipeEditorDialog(r));
 
                 Button btnDel = makeActionBtn("🗑 删除", "#2D1820", "#F87171");
                 btnDel.setTextSize(11.5f);
-                btnDel.setPadding(dp(10), 0, dp(10), 0);
+                applyBtnHeightSpec(btnDel, 30, 10, 5);
                 LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT, dp(28));
+                        LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
                 dlp.setMarginStart(dp(6));
                 btnDel.setLayoutParams(dlp);
                 btnDel.setOnClickListener(v -> {
@@ -762,8 +1286,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 btnRow.addView(btnEdit);
                 btnRow.addView(btnDel);
                 itemCard.addView(btnRow);
-                recipeCard.addView(itemCard);
+                recipeCards.add(itemCard);
             }
+            addResponsiveCardGrid(recipeCard, recipeCards, getCurrentCardCols());
         }
         layoutTabPanel.addView(recipeCard);
     }
@@ -911,6 +1436,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
         LinearLayout contRow = new LinearLayout(this);
         contRow.setOrientation(LinearLayout.HORIZONTAL);
+        contRow.setBaselineAligned(false);
         contRow.setGravity(Gravity.CENTER_VERTICAL);
         contRow.setPadding(0, dp(10), 0, dp(2));
 
@@ -954,7 +1480,8 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         tvHwTip.setPadding(0, dp(6), 0, 0);
         ctrlCard.addView(tvHwTip);
 
-        layoutTabPanel.addView(ctrlCard);
+        List<View> consoleCards = new ArrayList<>();
+        consoleCards.add(ctrlCard);
 
         // 动态跨品牌 OEM 特权协同调试区（日常由 AI 对话自动调度）
         LinearLayout oemCard = makeCard(theme.card, "#C084FC", theme.cornerRadiusDp);
@@ -983,6 +1510,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
                 LinearLayout oRow = new LinearLayout(this);
                 oRow.setOrientation(LinearLayout.HORIZONTAL);
+                oRow.setBaselineAligned(false);
                 oRow.setGravity(Gravity.CENTER_VERTICAL);
                 oRow.setPadding(0, dp(4), 0, dp(4));
 
@@ -995,7 +1523,11 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
                 if (callable) {
                     Button btnInvoke = makeActionBtn("试一下", "#1F2238", "#C084FC");
-                    btnInvoke.setLayoutParams(new LinearLayout.LayoutParams(dp(64), dp(32)));
+                    applyBtnHeightSpec(btnInvoke, 32, 10, 5);
+                    btnInvoke.setMinWidth(dp(64));
+                    btnInvoke.setMinimumWidth(dp(64));
+                    btnInvoke.setLayoutParams(new LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
                     btnInvoke.setOnClickListener(v -> new Thread(() -> {
                         String msg = OemPrivilegeDiscovery.invokeByRole(getApplicationContext(), role, "");
                         runOnUiThread(() -> Toast.makeText(getApplicationContext(), msg, Toast.LENGTH_LONG).show());
@@ -1005,7 +1537,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 oemCard.addView(oRow);
             }
         }
-        layoutTabPanel.addView(oemCard);
+        consoleCards.add(oemCard);
 
         // 后台小屏幕与权限共享
         LinearLayout shzCard = makeCard(theme.card, "#38BDF8", theme.cornerRadiusDp);
@@ -1044,8 +1576,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         shzCard.addView(reviveRow);
 
         Button btnPurePhonePairConsole = makeActionBtn("📱 纯手机 6 位码配对无线调试（免电脑首次激活）", "#162A22", "#4ADE80");
+        applyBtnHeightSpec(btnPurePhonePairConsole, 38, 10, 7);
         LinearLayout.LayoutParams pplp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(36));
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         pplp.setMargins(0, 0, 0, dp(8));
         btnPurePhonePairConsole.setLayoutParams(pplp);
         btnPurePhonePairConsole.setOnClickListener(v -> startWirelessAdbPairingWithPermissionCheck());
@@ -1056,6 +1589,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             if ("io.github.shellmind".equals(client.packageName)) continue;
             LinearLayout cRow = new LinearLayout(this);
             cRow.setOrientation(LinearLayout.HORIZONTAL);
+            cRow.setBaselineAligned(false);
             cRow.setGravity(Gravity.CENTER_VERTICAL);
             cRow.setPadding(0, dp(4), 0, dp(4));
 
@@ -1074,7 +1608,8 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             cRow.addView(swC);
             shzCard.addView(cRow);
         }
-        layoutTabPanel.addView(shzCard);
+        consoleCards.add(shzCard);
+        addResponsiveCardGrid(layoutTabPanel, consoleCards, getCurrentCardCols());
     }
 
     /**
@@ -1087,6 +1622,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
         LinearLayout addRow = new LinearLayout(this);
         addRow.setOrientation(LinearLayout.HORIZONTAL);
+        addRow.setBaselineAligned(false);
         addRow.setGravity(Gravity.CENTER_VERTICAL);
         addRow.setPadding(0, dp(8), 0, dp(6));
         EditText etPkt = makeStyledEdit("", "随手记个取件码或待办…", false);
@@ -1098,7 +1634,11 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         elp.setMarginEnd(dp(6));
         etPkt.setLayoutParams(elp);
         Button btnAddPkt = makeActionBtn("+ 记下来", theme.accent, "#FFFFFF");
-        btnAddPkt.setLayoutParams(new LinearLayout.LayoutParams(dp(84), dp(40)));
+        applyBtnHeightSpec(btnAddPkt, 40, 12, 8);
+        btnAddPkt.setMinWidth(dp(78));
+        btnAddPkt.setMinimumWidth(dp(78));
+        btnAddPkt.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         btnAddPkt.setOnClickListener(v -> {
             String txt = etPkt.getText().toString().trim();
             if (!txt.isEmpty()) {
@@ -1142,6 +1682,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
                 LinearLayout itemRow = new LinearLayout(this);
                 itemRow.setOrientation(LinearLayout.HORIZONTAL);
+                itemRow.setBaselineAligned(false);
                 itemRow.setGravity(Gravity.CENTER_VERTICAL);
                 itemRow.setPadding(0, dp(5), 0, dp(5));
 
@@ -1155,14 +1696,22 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
                 Button btnEdit = makeActionBtn("✏ 编辑", "#1E293B", "#38BDF8");
                 btnEdit.setTextSize(11.5f);
-                LinearLayout.LayoutParams editLp = new LinearLayout.LayoutParams(dp(58), dp(32));
+                applyBtnHeightSpec(btnEdit, 32, 8, 5);
+                btnEdit.setMinWidth(dp(56));
+                btnEdit.setMinimumWidth(dp(56));
+                LinearLayout.LayoutParams editLp = new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
                 editLp.setMarginEnd(dp(4));
                 btnEdit.setLayoutParams(editLp);
                 btnEdit.setOnClickListener(v -> showEditPocketItemDialog(itemIdLong, topic, note));
 
                 Button btnDone = makeActionBtn("✓ 划掉", "#1B2E25", "#4ADE80");
                 btnDone.setTextSize(11.5f);
-                btnDone.setLayoutParams(new LinearLayout.LayoutParams(dp(58), dp(32)));
+                applyBtnHeightSpec(btnDone, 32, 8, 5);
+                btnDone.setMinWidth(dp(56));
+                btnDone.setMinimumWidth(dp(56));
+                btnDone.setLayoutParams(new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
                 btnDone.setOnClickListener(v -> {
                     DualMemoryVault.markPocketDone(this, rawIdStr);
                     renderActiveTabPanel();
@@ -1182,6 +1731,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
         LinearLayout searchRow = new LinearLayout(this);
         searchRow.setOrientation(LinearLayout.HORIZONTAL);
+        searchRow.setBaselineAligned(false);
         searchRow.setGravity(Gravity.CENTER_VERTICAL);
         searchRow.setPadding(0, dp(8), 0, dp(6));
         EditText etFts = makeStyledEdit("", "输入关键词搜备忘…", false);
@@ -1193,7 +1743,11 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         slp.setMarginEnd(dp(6));
         etFts.setLayoutParams(slp);
         Button btnSearch = makeActionBtn("搜索", "#1E293B", "#38BDF8");
-        btnSearch.setLayoutParams(new LinearLayout.LayoutParams(dp(74), dp(40)));
+        applyBtnHeightSpec(btnSearch, 40, 12, 8);
+        btnSearch.setMinWidth(dp(68));
+        btnSearch.setMinimumWidth(dp(68));
+        btnSearch.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         TextView tvSearchRes = new TextView(this);
         tvSearchRes.setTextColor(Color.parseColor("#CBD5E1"));
         tvSearchRes.setTextSize(12f);
@@ -1238,8 +1792,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         memCard.addView(etUserMd);
 
         Button btnSaveMd = makeActionBtn("💾 保存习惯设置", theme.accent, "#FFFFFF");
+        applyBtnHeightSpec(btnSaveMd, 38, 10, 7);
         LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(38));
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         mlp.setMargins(0, dp(8), 0, 0);
         btnSaveMd.setLayoutParams(mlp);
         btnSaveMd.setOnClickListener(v -> {
@@ -1366,8 +1921,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         // 主入口 1：请求电脑右下角弹窗 1 步点允许（推荐）
         Button btnReqDesktopApprove = makeActionBtn("🔗 请求电脑弹窗确认连接（推荐 · 1 步搞定）", theme.accent, "#FFFFFF");
         btnReqDesktopApprove.setTextSize(12.2f);
+        applyBtnHeightSpec(btnReqDesktopApprove, 40, 10, 8);
         LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(40));
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         rlp.setMargins(0, 0, 0, dp(8));
         btnReqDesktopApprove.setLayoutParams(rlp);
         btnReqDesktopApprove.setOnClickListener(v -> startDirectionBApprovalFlow(targetUrlHint));
@@ -1376,8 +1932,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         // 主入口 2：输入电脑的 6 位限时配对码（调用 pairWithDesktopCode，绝不写入 32 位密钥框）
         Button btnEnterDesktopCode = makeActionBtn("🔢 输入电脑的 6 位限时配对码", "#172536", "#38BDF8");
         btnEnterDesktopCode.setTextSize(12.2f);
+        applyBtnHeightSpec(btnEnterDesktopCode, 38, 10, 7);
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(38));
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         clp.setMargins(0, 0, 0, dp(10));
         btnEnterDesktopCode.setLayoutParams(clp);
         btnEnterDesktopCode.setOnClickListener(v -> showEnterDesktopSixDigitCodeDialog(targetUrlHint));
@@ -1400,6 +1957,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
         LinearLayout codeRow = new LinearLayout(this);
         codeRow.setOrientation(LinearLayout.HORIZONTAL);
+        codeRow.setBaselineAligned(false);
         codeRow.setGravity(Gravity.CENTER_VERTICAL);
 
         final TextView tvBigCode = new TextView(this);
@@ -1412,7 +1970,11 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
         Button btnRefreshCode = makeActionBtn("刷新码", "#1E293B", "#38BDF8");
         btnRefreshCode.setTextSize(11.8f);
-        btnRefreshCode.setLayoutParams(new LinearLayout.LayoutParams(dp(72), dp(34)));
+        applyBtnHeightSpec(btnRefreshCode, 34, 10, 6);
+        btnRefreshCode.setMinWidth(dp(68));
+        btnRefreshCode.setMinimumWidth(dp(68));
+        btnRefreshCode.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         btnRefreshCode.setOnClickListener(v -> {
             String nextCode = ConfigManager.regenerateHubPairCode(MainActivity.this);
             tvBigCode.setText(nextCode);
@@ -1692,13 +2254,17 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
         LinearLayout scanActionRow = new LinearLayout(this);
         scanActionRow.setOrientation(LinearLayout.HORIZONTAL);
+        scanActionRow.setBaselineAligned(false);
+        scanActionRow.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams srlp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         srlp.setMargins(0, 0, 0, dp(8));
         scanActionRow.setLayoutParams(srlp);
 
         final Button btnAutoFind = makeActionBtn("📡 自动搜寻电脑", theme.accent, "#FFFFFF");
-        LinearLayout.LayoutParams aflp = new LinearLayout.LayoutParams(0, dp(40), 1.05f);
+        applyBtnHeightSpec(btnAutoFind, 40, 8, 7);
+        LinearLayout.LayoutParams aflp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 1.05f);
         aflp.setMarginEnd(dp(6));
         btnAutoFind.setLayoutParams(aflp);
         btnAutoFind.setOnClickListener(v -> {
@@ -1745,7 +2311,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         });
 
         Button btnAskAiUnpaired = makeActionBtn("💬 怎么连？问 AI", "#13293D", "#7DD3FC");
-        btnAskAiUnpaired.setLayoutParams(new LinearLayout.LayoutParams(0, dp(40), 1f));
+        applyBtnHeightSpec(btnAskAiUnpaired, 40, 8, 7);
+        btnAskAiUnpaired.setLayoutParams(new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
         btnAskAiUnpaired.setOnClickListener(v -> askAiHowToConnectPc());
 
         scanActionRow.addView(btnAutoFind);
@@ -1758,8 +2326,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
         Button btnCopyAiCard = makeActionBtn("📋 复制一句话，连电脑上的任意 AI（Claude / Cursor / 反重力等）", "#172536", "#38BDF8");
         btnCopyAiCard.setTextSize(12f);
+        applyBtnHeightSpec(btnCopyAiCard, 40, 10, 8);
         LinearLayout.LayoutParams aclp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(40));
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         aclp.setMargins(0, dp(8), 0, dp(6));
         btnCopyAiCard.setLayoutParams(aclp);
         btnCopyAiCard.setOnClickListener(v -> {
@@ -1774,8 +2343,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
         Button btnImportClip = makeActionBtn("📥 从剪贴板导入配对信息", "#1A2233", "#E2E8F0");
         btnImportClip.setTextSize(12f);
+        applyBtnHeightSpec(btnImportClip, 38, 10, 7);
         LinearLayout.LayoutParams islp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(38));
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         islp.setMargins(0, 0, 0, dp(8));
         btnImportClip.setLayoutParams(islp);
         btnImportClip.setOnClickListener(v -> openImportPairingDialog());
@@ -1786,8 +2356,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 (exoManualDrawerExpanded ? "▴ " : "▾ ") + "🔧 高级手动设置（开发者用）",
                 "#141824", "#94A3B8");
         btnToggleManual.setTextSize(11.5f);
+        applyBtnHeightSpec(btnToggleManual, 34, 10, 6);
         btnToggleManual.setLayoutParams(new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(34)));
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         btnToggleManual.setOnClickListener(v -> {
             exoManualDrawerExpanded = !exoManualDrawerExpanded;
             renderActiveTabPanel();
@@ -1831,6 +2402,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         // Live status banner starts neutral ("🔄 正在核实电脑连接…") until real single-source probe completes
         final LinearLayout headerStrip = makeCard("#131A26", "#38BDF8", theme.cornerRadiusDp);
         headerStrip.setOrientation(LinearLayout.HORIZONTAL);
+        headerStrip.setBaselineAligned(false);
         headerStrip.setGravity(Gravity.CENTER_VERTICAL);
         headerStrip.setPadding(dp(12), dp(8), dp(10), dp(8));
 
@@ -1843,9 +2415,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
         final Button btnConnSettings = makeActionBtn(exoSettingsOpen ? "✕ 收起" : "⚙ 连接设置", "#1E293B", "#E2E8F0");
         btnConnSettings.setTextSize(11.5f);
-        btnConnSettings.setPadding(dp(10), 0, dp(10), 0);
+        applyBtnHeightSpec(btnConnSettings, 30, 10, 5);
         btnConnSettings.setLayoutParams(new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, dp(30)));
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         headerStrip.addView(tvConnected);
         headerStrip.addView(btnConnSettings);
         layoutTabPanel.addView(headerStrip);
@@ -1874,12 +2446,20 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
         LinearLayout offBtnRow = new LinearLayout(this);
         offBtnRow.setOrientation(LinearLayout.HORIZONTAL);
+        offBtnRow.setBaselineAligned(false);
+        offBtnRow.setGravity(Gravity.CENTER_VERTICAL);
+        offBtnRow.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         Button btnRediscoverProminent = makeActionBtn("🔄 再搜一次", theme.accent, "#FFFFFF");
-        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(0, dp(40), 1f);
+        applyBtnHeightSpec(btnRediscoverProminent, 40, 8, 7);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
         rlp.setMarginEnd(dp(6));
         btnRediscoverProminent.setLayoutParams(rlp);
         Button btnAskAiOffline = makeActionBtn("💬 怎么连？问 AI", "#13293D", "#7DD3FC");
-        btnAskAiOffline.setLayoutParams(new LinearLayout.LayoutParams(0, dp(40), 1.1f));
+        applyBtnHeightSpec(btnAskAiOffline, 40, 8, 7);
+        btnAskAiOffline.setLayoutParams(new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 1.1f));
         btnAskAiOffline.setOnClickListener(v -> askAiHowToConnectPc());
         offBtnRow.addView(btnRediscoverProminent);
         offBtnRow.addView(btnAskAiOffline);
@@ -1887,8 +2467,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
         Button btnImportOff = makeActionBtn("📥 从剪贴板导入配对信息", "#1E293B", "#E2E8F0");
         btnImportOff.setTextSize(12f);
+        applyBtnHeightSpec(btnImportOff, 36, 10, 7);
         LinearLayout.LayoutParams iolp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(36));
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         iolp.setMargins(0, dp(6), 0, 0);
         btnImportOff.setLayoutParams(iolp);
         btnImportOff.setOnClickListener(v -> openImportPairingDialog());
@@ -2134,6 +2715,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
             LinearLayout pairBar = new LinearLayout(this);
             pairBar.setOrientation(LinearLayout.HORIZONTAL);
+            pairBar.setBaselineAligned(false);
             pairBar.setGravity(Gravity.CENTER_VERTICAL);
             pairBar.setPadding(0, dp(2), 0, dp(6));
             final TextView tvCodeInline = new TextView(this);
@@ -2145,7 +2727,11 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
             Button btnReCode = makeActionBtn("刷新码", "#1E293B", "#38BDF8");
             btnReCode.setTextSize(11f);
-            btnReCode.setLayoutParams(new LinearLayout.LayoutParams(dp(64), dp(28)));
+            applyBtnHeightSpec(btnReCode, 30, 10, 5);
+            btnReCode.setMinWidth(dp(60));
+            btnReCode.setMinimumWidth(dp(60));
+            btnReCode.setLayoutParams(new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
             btnReCode.setOnClickListener(v -> {
                 String nc = ConfigManager.regenerateHubPairCode(MainActivity.this);
                 tvCodeInline.setText("本机 6 位限时码：" + nc);
@@ -2181,8 +2767,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 (exoDevManualExpanded ? "▴ " : "▾ ") + "🔧 高级手动设置（开发者用）",
                 "#141824", "#94A3B8");
         btnDevToggle.setTextSize(11.5f);
+        applyBtnHeightSpec(btnDevToggle, 34, 10, 6);
         btnDevToggle.setLayoutParams(new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(34)));
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         btnDevToggle.setOnClickListener(v -> {
             exoDevManualExpanded = !exoDevManualExpanded;
             devFields.setVisibility(exoDevManualExpanded ? View.VISIBLE : View.GONE);
@@ -2193,8 +2780,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
         Button btnGetExo = makeActionBtn("🌐 获取电脑端协同工作台 ↗", "#182234", "#38BDF8");
         btnGetExo.setTextSize(11.5f);
+        applyBtnHeightSpec(btnGetExo, 34, 10, 6);
         LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(34));
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         glp.setMargins(0, dp(8), 0, 0);
         btnGetExo.setLayoutParams(glp);
         btnGetExo.setOnClickListener(v -> {
@@ -2222,6 +2810,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
         LinearLayout inputRow = new LinearLayout(this);
         inputRow.setOrientation(LinearLayout.HORIZONTAL);
+        inputRow.setBaselineAligned(false);
         inputRow.setGravity(Gravity.CENTER_VERTICAL);
         inputRow.setPadding(0, 0, 0, dp(8));
 
@@ -2242,7 +2831,11 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
         final Button btnMicRemote = makeActionBtn("🎙", "#182420", "#4ADE80");
         btnMicRemote.setTextSize(15f);
-        btnMicRemote.setLayoutParams(new LinearLayout.LayoutParams(dp(40), dp(40)));
+        applyBtnHeightSpec(btnMicRemote, 40, 8, 6);
+        btnMicRemote.setMinWidth(dp(40));
+        btnMicRemote.setMinimumWidth(dp(40));
+        btnMicRemote.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         inputRow.addView(etRemote);
         inputRow.addView(btnMicRemote);
         card.addView(inputRow);
@@ -2251,6 +2844,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         final LinearLayout dynBox = makeCard("#0E1420", "#22304A", 10);
         LinearLayout dynHeader = new LinearLayout(this);
         dynHeader.setOrientation(LinearLayout.HORIZONTAL);
+        dynHeader.setBaselineAligned(false);
         dynHeader.setGravity(Gravity.CENTER_VERTICAL);
 
         TextView tvDynTitle = new TextView(this);
@@ -2262,9 +2856,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
         Button btnRefreshDyn = makeActionBtn("🔄 刷新动态", "#182234", "#38BDF8");
         btnRefreshDyn.setTextSize(11f);
-        btnRefreshDyn.setPadding(dp(10), 0, dp(10), 0);
+        applyBtnHeightSpec(btnRefreshDyn, 30, 10, 5);
         btnRefreshDyn.setLayoutParams(new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, dp(28)));
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         dynHeader.addView(tvDynTitle);
         dynHeader.addView(btnRefreshDyn);
         dynBox.addView(dynHeader);
@@ -2405,8 +2999,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         } else {
             Button btnEnableBg = makeActionBtn("👉 去开启后台小屏幕（后台查软件不打断当前屏幕）", "#291E12", "#FBBF24");
             btnEnableBg.setTextSize(12f);
+            applyBtnHeightSpec(btnEnableBg, 38, 10, 7);
             btnEnableBg.setLayoutParams(new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, dp(38)));
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
             btnEnableBg.setOnClickListener(v -> {
                 switchTab("console");
                 toastLong("请前往「🎛 快捷操作」点击「本机无线调试唤醒」或「纯手机 6 位码配对」开启后台小屏幕");
@@ -2447,8 +3042,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 (exoAdvancedDrawerOpen ? "▴ 收起进阶控制" : "▾ 展开进阶控制：找电脑特定角色单聊 / 算力档位 / 连接设置"),
                 "#141824", "#94A3B8");
         btnToggleAdv.setTextSize(11.5f);
+        applyBtnHeightSpec(btnToggleAdv, 36, 10, 7);
         LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(36));
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         tlp.setMargins(0, dp(4), 0, dp(6));
         btnToggleAdv.setLayoutParams(tlp);
         btnToggleAdv.setOnClickListener(v -> {
@@ -2516,8 +3112,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 etTicketId.getVisibility() == View.VISIBLE ? "▴ 隐藏可选工单编号" : "▸ 指定工单编号（可选）",
                 "#151822", "#64748B");
         btnShowTicket.setTextSize(11f);
+        applyBtnHeightSpec(btnShowTicket, 30, 10, 5);
         LinearLayout.LayoutParams stlp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, dp(28));
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         stlp.setMargins(0, dp(6), 0, dp(4));
         btnShowTicket.setLayoutParams(stlp);
         btnShowTicket.setOnClickListener(v -> {
@@ -2614,8 +3211,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
             Button btnRetryWake = makeActionBtn("🔄 重试通知电脑助手", "#B45309", "#FFFFFF");
             btnRetryWake.setTextSize(12f);
+            applyBtnHeightSpec(btnRetryWake, 36, 10, 6);
             btnRetryWake.setLayoutParams(new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, dp(34)));
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
             btnRetryWake.setOnClickListener(v -> {
                 btnRetryWake.setEnabled(false);
                 btnRetryWake.setText("⏳ 正在重试通知电脑助手…");
@@ -2675,15 +3273,23 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
             LinearLayout btnRow = new LinearLayout(this);
             btnRow.setOrientation(LinearLayout.HORIZONTAL);
+            btnRow.setBaselineAligned(false);
+            btnRow.setGravity(Gravity.CENTER_VERTICAL);
+            btnRow.setLayoutParams(new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
             Button btnApprove = makeActionBtn("✅ 允许本次执行", "#166534", "#FFFFFF");
             btnApprove.setTextSize(11.5f);
-            LinearLayout.LayoutParams lpA = new LinearLayout.LayoutParams(0, dp(34), 1f);
+            applyBtnHeightSpec(btnApprove, 36, 8, 6);
+            LinearLayout.LayoutParams lpA = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
             lpA.setMarginEnd(dp(6));
             btnApprove.setLayoutParams(lpA);
 
             Button btnReject = makeActionBtn("❌ 拒绝并拦截", "#7F1D1D", "#FFFFFF");
             btnReject.setTextSize(11.5f);
-            btnReject.setLayoutParams(new LinearLayout.LayoutParams(0, dp(34), 1f));
+            applyBtnHeightSpec(btnReject, 36, 8, 6);
+            btnReject.setLayoutParams(new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
 
             btnApprove.setOnClickListener(v -> {
                 btnApprove.setEnabled(false);
@@ -2775,8 +3381,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                             : String.valueOf(rawOpt);
                     Button b = makeActionBtn("✅ 点选拍板：" + oneBased + ". " + optLabel, "#166534", "#FFFFFF");
                     b.setTextSize(12f);
+                    applyBtnHeightSpec(b, 36, 10, 7);
                     LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.MATCH_PARENT, dp(36));
+                            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
                     blp.setMargins(0, dp(4), 0, 0);
                     b.setLayoutParams(blp);
                     b.setOnClickListener(v -> {
@@ -3358,14 +3965,16 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         hs.setPadding(0, dp(4), 0, dp(4));
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setBaselineAligned(false);
+        row.setGravity(Gravity.CENTER_VERTICAL);
         for (String[] opt : options) {
             final String val = opt[0];
             boolean sel = val.equalsIgnoreCase(currentValue);
             Button b = makeActionBtn(opt[1], sel ? theme.accent : "#181C28", sel ? "#FFFFFF" : "#CBD5E1");
             b.setTextSize(11.5f);
-            b.setPadding(dp(10), 0, dp(10), 0);
+            applyBtnHeightSpec(b, 32, 10, 6);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT, dp(30));
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
             lp.setMarginEnd(dp(6));
             b.setLayoutParams(lp);
             b.setOnClickListener(v -> callback.onSelect(val));
@@ -3527,16 +4136,18 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         permGuideBox.addView(permRow3);
 
         Button btnPurePhonePairDoc = makeActionBtn("📱 纯手机 6 位码配对无线调试（免电脑首次激活）", "#162A22", "#4ADE80");
+        applyBtnHeightSpec(btnPurePhonePairDoc, 38, 10, 7);
         LinearLayout.LayoutParams ppDocLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(36));
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         ppDocLp.setMargins(0, dp(6), 0, 0);
         btnPurePhonePairDoc.setLayoutParams(ppDocLp);
         btnPurePhonePairDoc.setOnClickListener(v -> startWirelessAdbPairingWithPermissionCheck());
         permGuideBox.addView(btnPurePhonePairDoc);
 
         Button btnCopyAdbGrant = makeActionBtn("📋 复制完整电脑授权命令（Android 14/15 通用）", "#172536", "#38BDF8");
+        applyBtnHeightSpec(btnCopyAdbGrant, 38, 10, 7);
         LinearLayout.LayoutParams adbLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(36));
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         adbLp.setMargins(0, dp(6), 0, 0);
         btnCopyAdbGrant.setLayoutParams(adbLp);
         btnCopyAdbGrant.setOnClickListener(v -> {
@@ -3598,6 +4209,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
         LinearLayout nicheRow = new LinearLayout(this);
         nicheRow.setOrientation(LinearLayout.HORIZONTAL);
+        nicheRow.setBaselineAligned(false);
         nicheRow.setGravity(Gravity.CENTER_VERTICAL);
         nicheRow.setPadding(0, dp(6), 0, dp(6));
 
@@ -3690,6 +4302,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             final String pid = part[0];
             LinearLayout pRow = new LinearLayout(this);
             pRow.setOrientation(LinearLayout.HORIZONTAL);
+            pRow.setBaselineAligned(false);
             pRow.setGravity(Gravity.CENTER_VERTICAL);
             pRow.setPadding(0, dp(6), 0, dp(6));
 
@@ -3723,7 +4336,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         LinearLayout ioRow = new LinearLayout(this);
         ioRow.setOrientation(LinearLayout.HORIZONTAL);
         ioRow.setPadding(0, dp(10), 0, 0);
-        addFlexBtn(ioRow, "📤 导出备份配置（不含密钥）", "#1E293B", "#38BDF8", v -> {
+        addFlexBtn(ioRow, "📤 导出配置备份", "#1E293B", "#38BDF8", v -> {
             String json = ConfigManager.exportSanitizedJson(this).toString();
             ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
             if (cm != null) {
@@ -3774,6 +4387,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
             LinearLayout top = new LinearLayout(this);
             top.setOrientation(LinearLayout.HORIZONTAL);
+            top.setBaselineAligned(false);
             top.setGravity(Gravity.CENTER_VERTICAL);
 
             TextView tvTitle = new TextView(this);
@@ -3890,12 +4504,13 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
     }
 
     private void addPermHelperBtn(LinearLayout row, String label, View.OnClickListener listener) {
+        row.setBaselineAligned(false);
+        row.setGravity(Gravity.CENTER_VERTICAL);
         Button b = makeActionBtn(label, "#172536", "#38BDF8");
         b.setTextSize(11.5f);
-        b.setPadding(dp(8), dp(6), dp(8), dp(6));
-        b.setMinimumHeight(dp(38));
+        applyBtnHeightSpec(b, 38, 8, 6);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
         if (row.getChildCount() > 0) lp.setMarginStart(dp(6));
         b.setLayoutParams(lp);
         b.setOnClickListener(listener);
@@ -3937,9 +4552,13 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
     }
 
     private void addFlexBtn(LinearLayout row, String label, String bgHex, String fgHex, View.OnClickListener listener) {
+        row.setBaselineAligned(false);
+        row.setGravity(Gravity.CENTER_VERTICAL);
         Button b = makeActionBtn(label, bgHex, fgHex);
         b.setTextSize(11.5f);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(36), 1f);
+        applyBtnHeightSpec(b, 38, 8, 6);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
         if (row.getChildCount() > 0) lp.setMarginStart(dp(6));
         b.setLayoutParams(lp);
         b.setOnClickListener(listener);
@@ -3975,8 +4594,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         card.addView(sub);
 
         Button btnNoviceAsk = makeActionBtn("💬 " + SelfExplainGuide.WELCOME_NOVICE_PROMPT, "#13293D", "#7DD3FC");
+        applyBtnHeightSpec(btnNoviceAsk, 40, 10, 8);
         LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(40));
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         nlp.setMargins(0, dp(6), 0, dp(2));
         btnNoviceAsk.setLayoutParams(nlp);
         btnNoviceAsk.setOnClickListener(v -> CommandCoordinator.dispatchAsync(
@@ -3992,8 +4612,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
         for (String[] item : starters) {
             Button b = makeActionBtn(item[0], "#1D2230", "#38BDF8");
+            applyBtnHeightSpec(b, 38, 10, 7);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, dp(38));
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
             lp.setMargins(0, dp(7), 0, 0);
             b.setLayoutParams(lp);
             b.setOnClickListener(v -> {
@@ -4320,7 +4941,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         labels.add("📷 现场拍照（发给 AI）");
         labels.add("🖼 从相册选择图片 / 截图");
         labels.add("📸 立即抓取当前画面");
-        labels.add("📐 检查当前页面显示有没有遮挡");
+        labels.add("📐 检查全部 6 个页面显示有没有遮挡");
         labels.add("🧠 让电脑端全力深度思考回答");
         if (pendingImageJpegB64 != null) {
             labels.add("❌ 清除已附加的图片");
@@ -4354,12 +4975,24 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                             });
                         }).start();
                     } else if (which == 3) {
-                        switchTab("chat");
-                        new Thread(() -> {
-                            JSONObject rep = UiLayoutInspector.inspectCurrentActivityJson(MainActivity.this);
-                            runOnUiThread(() -> addBubble("📐 UI 几何排版自检",
-                                    "```json\n" + rep.toString() + "\n```", false));
-                        }).start();
+                        final String initialTab = activeTab;
+                        suppressNextPanelDropAnim = true;
+                        Toast.makeText(getApplicationContext(), "正在逐页检查全部 6 个页面显示…", Toast.LENGTH_SHORT).show();
+                        UiLayoutInspector.inspectAllTabsSummary(
+                                MainActivity.this,
+                                TABS,
+                                initialTab,
+                                tabId -> switchTab(tabId),
+                                () -> {
+                                    suppressNextPanelDropAnim = false;
+                                    if (!"chat".equals(activeTab)) {
+                                        switchTab("chat");
+                                    }
+                                },
+                                (humanSummary, reports) -> {
+                                    suppressNextPanelDropAnim = false;
+                                    addBubble("📐 页面显示自检", humanSummary, false);
+                                });
                     } else if (which == 4) {
                         String cur = etInput.getText().toString().trim();
                         etInput.setText("");
@@ -4466,7 +5099,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 if (startVoiceAfterRecordPerm) {
                     startVoiceAfterRecordPerm = false;
                     startChatVoiceCapture(false);
-                } else if ("doctor".equals(activeTab)) {
+                } else if (isModuleVisible("doctor")) {
                     renderActiveTabPanel();
                 }
             } else {
@@ -4526,8 +5159,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         EditText etK = makeStyledEdit("", "模型密钥（留空则继续用原来的密钥）", true);
 
         Button btnGetKey = makeActionBtn(activeKeyLink[0], "#1E293B", "#38BDF8");
+        applyBtnHeightSpec(btnGetKey, 36, 10, 6);
         LinearLayout.LayoutParams gkLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(34));
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         gkLp.setMargins(0, dp(6), 0, 0);
         btnGetKey.setLayoutParams(gkLp);
         btnGetKey.setOnClickListener(v -> {
@@ -4547,10 +5181,13 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         hs.setPadding(0, dp(8), 0, dp(4));
         LinearLayout chips = new LinearLayout(this);
         chips.setOrientation(LinearLayout.HORIZONTAL);
+        chips.setBaselineAligned(false);
+        chips.setGravity(Gravity.CENTER_VERTICAL);
         for (String[] tpl : ModelProfileManager.PROVIDER_TEMPLATES) {
             Button cb = makeActionBtn(tpl[1], "#1E293B", "#CBD5E1");
+            applyBtnHeightSpec(cb, 32, 10, 6);
             LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT, dp(30));
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
             clp.setMarginEnd(dp(6));
             cb.setLayoutParams(clp);
             cb.setOnClickListener(v -> {
@@ -4578,8 +5215,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         box.addView(etMdl);
 
         Button btnFetch = makeActionBtn("🔍 查看可用的模型列表", "#182234", "#38BDF8");
+        applyBtnHeightSpec(btnFetch, 36, 10, 6);
         LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(34));
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         flp.setMargins(0, dp(6), 0, 0);
         btnFetch.setLayoutParams(flp);
         btnFetch.setOnClickListener(v -> {
@@ -4723,7 +5361,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                             ? (" · " + stepText.trim())
                             : ((appName != null && !appName.trim().isEmpty()) ? (" · " + appName.trim()) : "");
                     tvBgProgressPill.setText("🖥 电脑正在后台副屏帮你查信息（不影响当前屏幕）" + extra);
-                    bgProgressBanner.setVisibility("chat".equals(activeTab) ? View.VISIBLE : View.GONE);
+                    bgProgressBanner.setVisibility(isChatPaneVisible() ? View.VISIBLE : View.GONE);
                 } else {
                     bgProgressBanner.setVisibility(View.GONE);
                 }
@@ -4732,7 +5370,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 String line = (backgroundAppActive ? "🖥 " : "⏳ ") + stepText.trim();
                 if (activePendingStatusView != null && activePendingStatusView.getParent() == layoutMessages) {
                     activePendingStatusView.setText(line);
-                } else if ("chat".equals(activeTab)) {
+                } else if (isChatPaneVisible()) {
                     activePendingStatusView = addSystemNote(line, true);
                 }
             }
@@ -4744,7 +5382,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         if (req == null || req.approvalId.isEmpty()) return;
         runOnUiThread(() -> {
             renderRealtimeApprovalBannerCard(req);
-            if ("exo".equals(activeTab)) {
+            if (isModuleVisible("exo")) {
                 String updatedSummary = formatHumanExoDynamics(lastExoProbeStatus);
                 exoLastDynSummary = updatedSummary;
                 if (activeExoDynSummaryView != null) {
@@ -4770,7 +5408,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             if (realtimeApprovalContainer != null && activeApprovalInlineViews.isEmpty()) {
                 realtimeApprovalContainer.setVisibility(View.GONE);
             }
-            if ("exo".equals(activeTab)) {
+            if (isModuleVisible("exo")) {
                 String updatedSummary = formatHumanExoDynamics(lastExoProbeStatus);
                 exoLastDynSummary = updatedSummary;
                 if (activeExoDynSummaryView != null) {
@@ -4848,16 +5486,24 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
         LinearLayout btnRow = new LinearLayout(this);
         btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnRow.setBaselineAligned(false);
+        btnRow.setGravity(Gravity.CENTER_VERTICAL);
+        btnRow.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         final Button btnApprove = makeActionBtn("✅ 允许本次执行", "#166534", "#FFFFFF");
         btnApprove.setTextSize(12f);
-        LinearLayout.LayoutParams lpA = new LinearLayout.LayoutParams(0, dp(36), 1f);
+        applyBtnHeightSpec(btnApprove, 38, 8, 6);
+        LinearLayout.LayoutParams lpA = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
         lpA.setMarginEnd(dp(6));
         btnApprove.setLayoutParams(lpA);
 
         final Button btnReject = makeActionBtn("❌ 拒绝并拦截", "#7F1D1D", "#FFFFFF");
         btnReject.setTextSize(12f);
-        btnReject.setLayoutParams(new LinearLayout.LayoutParams(0, dp(36), 1f));
+        applyBtnHeightSpec(btnReject, 38, 8, 6);
+        btnReject.setLayoutParams(new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
 
         final String effectivePrompt = !req.originalPrompt.isEmpty() ? req.originalPrompt : lastTrackedUserPrompt;
         btnApprove.setOnClickListener(v -> {
@@ -4969,7 +5615,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         runOnUiThread(() -> {
             refreshModelSpinner();
             updateModeButton();
-            if (!"chat".equals(activeTab)) renderActiveTabPanel();
+            if (isModulePaneVisible()) renderActiveTabPanel();
         });
     }
 
@@ -5051,11 +5697,14 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             hs.setHorizontalScrollBarEnabled(false);
             LinearLayout chips = new LinearLayout(this);
             chips.setOrientation(LinearLayout.HORIZONTAL);
+            chips.setBaselineAligned(false);
+            chips.setGravity(Gravity.CENTER_VERTICAL);
             chips.setPadding(0, dp(4), 0, dp(6));
             for (String[] tpl : ModelProfileManager.PROVIDER_TEMPLATES) {
                 Button cb = makeActionBtn(tpl[1], "#1E293B", "#CBD5E1");
+                applyBtnHeightSpec(cb, 32, 10, 6);
                 LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT, dp(30));
+                        LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
                 clp.setMarginEnd(dp(6));
                 cb.setLayoutParams(clp);
                 cb.setOnClickListener(v -> {
@@ -5072,10 +5721,16 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             card.addView(etUrl);
             LinearLayout mLpRow = new LinearLayout(this);
             mLpRow.setOrientation(LinearLayout.HORIZONTAL);
+            mLpRow.setBaselineAligned(false);
+            mLpRow.setGravity(Gravity.CENTER_VERTICAL);
             mLpRow.setPadding(0, dp(6), 0, dp(6));
             etModel.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
             Button btnFetch = makeActionBtn("🔍 拉取", "#1E293B", "#38BDF8");
-            LinearLayout.LayoutParams fLp = new LinearLayout.LayoutParams(dp(72), dp(36));
+            applyBtnHeightSpec(btnFetch, 36, 10, 6);
+            btnFetch.setMinWidth(dp(68));
+            btnFetch.setMinimumWidth(dp(68));
+            LinearLayout.LayoutParams fLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
             fLp.setMarginStart(dp(6));
             btnFetch.setLayoutParams(fLp);
             mLpRow.addView(etModel);
@@ -5084,9 +5739,15 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
             LinearLayout kRow = new LinearLayout(this);
             kRow.setOrientation(LinearLayout.HORIZONTAL);
+            kRow.setBaselineAligned(false);
+            kRow.setGravity(Gravity.CENTER_VERTICAL);
             etKey.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
             Button btnPaste = makeActionBtn("📋 粘贴", "#1E293B", "#CBD5E1");
-            LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(dp(72), dp(36));
+            applyBtnHeightSpec(btnPaste, 36, 10, 6);
+            btnPaste.setMinWidth(dp(68));
+            btnPaste.setMinimumWidth(dp(68));
+            LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
             pLp.setMarginStart(dp(6));
             btnPaste.setLayoutParams(pLp);
             kRow.addView(etKey);
@@ -5132,13 +5793,21 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
             LinearLayout btnRow = new LinearLayout(this);
             btnRow.setOrientation(LinearLayout.HORIZONTAL);
+            btnRow.setBaselineAligned(false);
+            btnRow.setGravity(Gravity.CENTER_VERTICAL);
             btnRow.setPadding(0, dp(10), 0, 0);
+            btnRow.setLayoutParams(new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
             Button btnSave = makeActionBtn("✅ 本地测通并保存", "#166534", "#FFFFFF");
             Button btnCancel = makeActionBtn("暂不配置", "#252936", "#CBD5E1");
-            LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(0, dp(38), 1.4f);
+            applyBtnHeightSpec(btnSave, 38, 8, 6);
+            applyBtnHeightSpec(btnCancel, 38, 8, 6);
+            LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.MATCH_PARENT, 1.4f);
             sLp.setMarginEnd(dp(8));
             btnSave.setLayoutParams(sLp);
-            btnCancel.setLayoutParams(new LinearLayout.LayoutParams(0, dp(38), 1f));
+            btnCancel.setLayoutParams(new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
 
             btnSave.setOnClickListener(v -> {
                 String u = etUrl.getText().toString().trim();
@@ -5207,6 +5876,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         bottomBar.setBackgroundColor(surfaceColor);
         accentBar.setBackgroundColor(accentColor);
         accentDivider.setBackgroundColor(accentColor);
+        if (splitDivider != null) {
+            splitDivider.setBackgroundColor(ThemeManager.parseColorSafe(theme.border, Color.parseColor("#262C3D")));
+        }
         btnLogs.setTextColor(accentColor);
 
         Window win = getWindow();
@@ -5280,8 +5952,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         spThink.setAdapter(thinkAdapter);
         spThink.setBackgroundResource(R.drawable.bg_spinner_input);
         spThink.setPopupBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.parseColor("#191C26")));
+        spThink.setMinimumHeight(dp(42));
         spThink.setLayoutParams(new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(42)));
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         String curPolicy = ConfigManager.getThinkingPolicy(this);
         for (int i = 0; i < thinkPolicies.length; i++) {
             if (thinkPolicies[i].equalsIgnoreCase(curPolicy)) spThink.setSelection(i);
@@ -5299,8 +5972,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         spTheme.setAdapter(themeAdapter);
         spTheme.setBackgroundResource(R.drawable.bg_spinner_input);
         spTheme.setPopupBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.parseColor("#191C26")));
+        spTheme.setMinimumHeight(dp(42));
         spTheme.setLayoutParams(new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(42)));
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         int savedPreset = prefs().getInt("theme_preset", 0);
         spTheme.setSelection(savedPreset >= 0 && savedPreset < ThemeManager.PRESET_NAMES.length
                 ? savedPreset : ThemeManager.PRESET_NAMES.length);
@@ -5316,8 +5990,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
         Button btnAdvThemeToggle = makeActionBtn("🎨 高级自定义外观参数（开发者）", "#181C28", "#94A3B8");
         btnAdvThemeToggle.setTextSize(11.5f);
+        applyBtnHeightSpec(btnAdvThemeToggle, 36, 10, 6);
         LinearLayout.LayoutParams advLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(34));
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         advLp.setMargins(0, dp(10), 0, dp(4));
         btnAdvThemeToggle.setLayoutParams(advLp);
         btnAdvThemeToggle.setOnClickListener(v -> {
@@ -5327,6 +6002,25 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         });
         box.addView(btnAdvThemeToggle);
         box.addView(etThemeJson);
+
+        box.addView(makeFieldLabel("界面布局与快捷工具"));
+        LinearLayout quickToolsRow = new LinearLayout(this);
+        quickToolsRow.setOrientation(LinearLayout.HORIZONTAL);
+        quickToolsRow.setPadding(0, dp(2), 0, dp(4));
+        addFlexBtn(quickToolsRow, "🪟 开关悬浮球", "#1E2538", "#FBBF24", v -> {
+            if (!Settings.canDrawOverlays(this)) {
+                openOverlayPermissionSettings();
+                return;
+            }
+            OverlayHudManager.toggleHud(this);
+            toast(OverlayHudManager.isShowingAny() ? "正在收起悬浮球" : "已开启悬浮球");
+        });
+        addFlexBtn(quickToolsRow, "📋 查看日志", "#1E2538", "#F87171", v -> showAuditLogs());
+        addFlexBtn(quickToolsRow, "🧩 恢复默认布局", "#17253B", "#38BDF8", v -> {
+            WorkspaceLayoutConfig resetCfg = WorkspaceLayoutConfig.defaults();
+            applyWorkspaceLayoutFromAi(resetCfg, resetCfg.getSideModule(), "已恢复默认界面布局");
+        });
+        box.addView(quickToolsRow);
 
         final String initialJson = theme.toJsonString().trim();
 
@@ -5424,14 +6118,22 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setBaselineAligned(false);
+            row.setGravity(Gravity.CENTER_VERTICAL);
             row.setPadding(0, dp(10), 0, 0);
+            row.setLayoutParams(new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
             Button ok = makeActionBtn("允许执行", theme.accent, "#FFFFFF");
             Button no = makeActionBtn("拒绝执行", "#252936", "#CBD5E1");
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(40), 1f);
+            applyBtnHeightSpec(ok, 40, 8, 7);
+            applyBtnHeightSpec(no, 40, 8, 7);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
             lp.setMarginEnd(dp(8));
             ok.setLayoutParams(lp);
-            no.setLayoutParams(new LinearLayout.LayoutParams(0, dp(40), 1f));
+            no.setLayoutParams(new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
 
             ok.setOnClickListener(v -> { layoutMessages.removeView(card); result.set(true); latch.countDown(); });
             no.setOnClickListener(v -> { layoutMessages.removeView(card); result.set(false); latch.countDown(); });
@@ -5496,12 +6198,14 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
     }
 
     private void setupChatOverlayBanners() {
-        if (rootContainer == null || scrollView == null) return;
-        int insertIdx = rootContainer.indexOfChild(scrollView);
-        if (insertIdx < 0) insertIdx = rootContainer.getChildCount();
+        LinearLayout bannerHost = chatPane != null ? chatPane : rootContainer;
+        if (bannerHost == null || scrollView == null) return;
+        int insertIdx = bannerHost.indexOfChild(scrollView);
+        if (insertIdx < 0) insertIdx = bannerHost.getChildCount();
 
         bgProgressBanner = new LinearLayout(this);
         bgProgressBanner.setOrientation(LinearLayout.HORIZONTAL);
+        bgProgressBanner.setBaselineAligned(false);
         bgProgressBanner.setGravity(Gravity.CENTER_VERTICAL);
         bgProgressBanner.setPadding(dp(12), dp(6), dp(12), dp(6));
         GradientDrawable bgPill = new GradientDrawable();
@@ -5521,10 +6225,11 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         tvBgProgressPill.setTextSize(12f);
         tvBgProgressPill.setTypeface(null, Typeface.BOLD);
         bgProgressBanner.addView(tvBgProgressPill);
-        rootContainer.addView(bgProgressBanner, insertIdx);
+        bannerHost.addView(bgProgressBanner, insertIdx);
 
         handoffResumeBanner = new LinearLayout(this);
         handoffResumeBanner.setOrientation(LinearLayout.HORIZONTAL);
+        handoffResumeBanner.setBaselineAligned(false);
         handoffResumeBanner.setGravity(Gravity.CENTER_VERTICAL);
         handoffResumeBanner.setPadding(dp(10), dp(6), dp(10), dp(6));
         GradientDrawable hPill = new GradientDrawable();
@@ -5548,9 +6253,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
         btnHandoffContinue = makeActionBtn("✅ 我已弄好，让电脑继续", "#F59E0B", "#0B0F19");
         btnHandoffContinue.setTextSize(11.5f);
-        btnHandoffContinue.setPadding(dp(10), dp(4), dp(10), dp(4));
+        applyBtnHeightSpec(btnHandoffContinue, 32, 10, 5);
         btnHandoffContinue.setLayoutParams(new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, dp(30)));
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         btnHandoffContinue.setOnClickListener(v -> {
             handoffResumeBanner.setVisibility(View.GONE);
             String promptToResume = !pendingHandoffResumePrompt.isEmpty()
@@ -5566,12 +6271,12 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                     true);
         });
         handoffResumeBanner.addView(btnHandoffContinue);
-        rootContainer.addView(handoffResumeBanner, insertIdx + 1);
+        bannerHost.addView(handoffResumeBanner, insertIdx + 1);
 
         realtimeApprovalContainer = new LinearLayout(this);
         realtimeApprovalContainer.setOrientation(LinearLayout.VERTICAL);
         realtimeApprovalContainer.setVisibility(View.GONE);
-        rootContainer.addView(realtimeApprovalContainer, insertIdx + 2);
+        bannerHost.addView(realtimeApprovalContainer, insertIdx + 2);
         syncActiveRealtimeApprovalsUi();
     }
 
@@ -5678,17 +6383,28 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
         LinearLayout quickRow = new LinearLayout(this);
         quickRow.setOrientation(LinearLayout.HORIZONTAL);
+        quickRow.setBaselineAligned(false);
+        quickRow.setGravity(Gravity.CENTER_VERTICAL);
         quickRow.setPadding(0, 0, 0, dp(10));
+        quickRow.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         Button btnRename = makeActionBtn("✏ 重命名", "#1E293B", "#E2E8F0");
         Button btnCompact = makeActionBtn("🗜 精简上下文", "#162A3A", "#38BDF8");
         Button btnDelete = makeActionBtn("🗑 删除当前", "#2D1820", "#F87171");
 
-        LinearLayout.LayoutParams q1 = new LinearLayout.LayoutParams(0, dp(34), 1f);
+        applyBtnHeightSpec(btnRename, 36, 6, 6);
+        applyBtnHeightSpec(btnCompact, 36, 6, 6);
+        applyBtnHeightSpec(btnDelete, 36, 6, 6);
+
+        LinearLayout.LayoutParams q1 = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
         q1.setMarginEnd(dp(6));
-        LinearLayout.LayoutParams q2 = new LinearLayout.LayoutParams(0, dp(34), 1.25f);
+        LinearLayout.LayoutParams q2 = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 1.25f);
         q2.setMarginEnd(dp(6));
-        LinearLayout.LayoutParams q3 = new LinearLayout.LayoutParams(0, dp(34), 1f);
+        LinearLayout.LayoutParams q3 = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
         btnRename.setLayoutParams(q1);
         btnCompact.setLayoutParams(q2);
         btnDelete.setLayoutParams(q3);
@@ -5703,8 +6419,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
         Button btnExportMd = makeActionBtn("📤 导出并分享对话", "#182234", "#38BDF8");
         btnExportMd.setTextSize(12f);
+        applyBtnHeightSpec(btnExportMd, 38, 10, 7);
         LinearLayout.LayoutParams exLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(36));
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         exLp.setMargins(0, 0, 0, dp(10));
         btnExportMd.setLayoutParams(exLp);
         btnExportMd.setOnClickListener(v -> {
@@ -5841,8 +6558,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
         final String finalPrompt = resumePrompt;
         Button btnResume = makeActionBtn("▶ 我处理完了，继续执行", "#F59E0B", "#0B0F19");
+        applyBtnHeightSpec(btnResume, 38, 10, 7);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(38));
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         btnResume.setLayoutParams(lp);
         btnResume.setOnClickListener(v -> runCommandWithCurrentContext(finalPrompt));
         card.addView(btnResume);
@@ -6040,6 +6758,8 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         for (int i = 0; i < ordered.size(); i += 2) {
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setBaselineAligned(false);
+            row.setGravity(Gravity.CENTER_VERTICAL);
             LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
             rlp.setMargins(0, dp(3), 0, dp(3));
@@ -6047,21 +6767,23 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
             Button left = ordered.get(i);
             left.setTextSize(11.5f);
-            left.setPadding(dp(8), dp(6), dp(8), dp(6));
+            applyBtnHeightSpec(left, 38, 8, 6);
             if (i + 1 < ordered.size()) {
-                LinearLayout.LayoutParams lLp = new LinearLayout.LayoutParams(0, dp(36), 1f);
+                LinearLayout.LayoutParams lLp = new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
                 lLp.setMarginEnd(dp(6));
                 left.setLayoutParams(lLp);
                 row.addView(left);
 
                 Button right = ordered.get(i + 1);
                 right.setTextSize(11.5f);
-                right.setPadding(dp(8), dp(6), dp(8), dp(6));
-                right.setLayoutParams(new LinearLayout.LayoutParams(0, dp(36), 1f));
+                applyBtnHeightSpec(right, 38, 8, 6);
+                right.setLayoutParams(new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
                 row.addView(right);
             } else {
                 left.setLayoutParams(new LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT, dp(36)));
+                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
                 row.addView(left);
             }
             card.addView(row);
@@ -6156,14 +6878,15 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         if (!isUser) {
             LinearLayout actionRow = new LinearLayout(this);
             actionRow.setOrientation(LinearLayout.HORIZONTAL);
-            actionRow.setGravity(Gravity.END);
+            actionRow.setBaselineAligned(false);
+            actionRow.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
             actionRow.setPadding(0, dp(6), 0, 0);
 
             Button btnCopy = makeActionBtn("📋 复制", "#181C28", "#94A3B8");
             btnCopy.setTextSize(11f);
-            btnCopy.setPadding(dp(10), dp(2), dp(10), dp(2));
+            applyBtnHeightSpec(btnCopy, 28, 10, 4);
             btnCopy.setLayoutParams(new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT, dp(26)));
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
             btnCopy.setOnClickListener(v -> {
                 ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
                 if (cm != null) {
@@ -6176,9 +6899,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             if (ConfigManager.isPartEnabled(this, "exo-remote")) {
                 Button btnEscalate = makeActionBtn("让电脑仔细想一想", "#231936", "#E879F9");
                 btnEscalate.setTextSize(11f);
-                btnEscalate.setPadding(dp(10), dp(2), dp(10), dp(2));
+                applyBtnHeightSpec(btnEscalate, 28, 10, 4);
                 LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT, dp(26));
+                        LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
                 elp.setMarginStart(dp(6));
                 btnEscalate.setLayoutParams(elp);
                 btnEscalate.setOnClickListener(v -> {
@@ -6226,6 +6949,13 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         return box;
     }
 
+    private void applyBtnHeightSpec(Button b, int minHeightDp, int padHDp, int padVDp) {
+        int mh = dp(minHeightDp);
+        b.setMinHeight(mh);
+        b.setMinimumHeight(mh);
+        b.setPadding(dp(padHDp), dp(padVDp), dp(padHDp), dp(padVDp));
+    }
+
     private Button makeActionBtn(String text, String bgHex, String fgHex) {
         Button b = new Button(this);
         b.setText(text);
@@ -6233,13 +6963,14 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         b.setTextSize(12.5f);
         b.setTypeface(null, Typeface.BOLD);
         b.setAllCaps(false);
-        b.setMinHeight(0);
-        b.setMinimumHeight(0);
+        int defaultMinH = dp(36);
+        b.setMinHeight(defaultMinH);
+        b.setMinimumHeight(defaultMinH);
         b.setMinWidth(0);
         b.setMinimumWidth(0);
         b.setIncludeFontPadding(false);
         b.setGravity(Gravity.CENTER);
-        b.setPadding(dp(10), dp(2), dp(10), dp(2));
+        b.setPadding(dp(10), dp(6), dp(10), dp(6));
         GradientDrawable gd = new GradientDrawable();
         gd.setColor(ThemeManager.parseColorSafe(bgHex, Color.parseColor("#1F2433")));
         gd.setCornerRadius(dp(8));

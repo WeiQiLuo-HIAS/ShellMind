@@ -150,6 +150,10 @@ public class OnboardingWizard {
 
         LinearLayout keyBtnRow = new LinearLayout(activity);
         keyBtnRow.setOrientation(LinearLayout.HORIZONTAL);
+        keyBtnRow.setBaselineAligned(false);
+        keyBtnRow.setGravity(Gravity.CENTER_VERTICAL);
+        keyBtnRow.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         Button btnGetKey = makeBtn(activity, activeKeyLink[0], "#1E293B", "#38BDF8", density);
         Button btnPasteKey = makeBtn(activity, "📋 粘贴密钥", "#1E293B", "#F3F4F6", density);
 
@@ -157,11 +161,18 @@ public class OnboardingWizard {
         tplScroll.setHorizontalScrollBarEnabled(false);
         LinearLayout tplRow = new LinearLayout(activity);
         tplRow.setOrientation(LinearLayout.HORIZONTAL);
+        tplRow.setBaselineAligned(false);
+        tplRow.setGravity(Gravity.CENTER_VERTICAL);
         tplRow.setPadding(0, Math.round(6 * density), 0, Math.round(4 * density));
         for (String[] tpl : ModelProfileManager.PROVIDER_TEMPLATES) {
             Button tb = makeBtn(activity, tpl[1], "#1E293B", "#CBD5E1", density);
+            int minChipH = Math.round(34 * density);
+            tb.setMinHeight(minChipH);
+            tb.setMinimumHeight(minChipH);
+            tb.setPadding(Math.round(10 * density), Math.round(6 * density),
+                    Math.round(10 * density), Math.round(6 * density));
             LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT, Math.round(32 * density));
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
             tlp.setMarginEnd(Math.round(6 * density));
             tb.setLayoutParams(tlp);
             tb.setOnClickListener(v -> {
@@ -186,10 +197,12 @@ public class OnboardingWizard {
         root.addView(etBase);
         root.addView(etModel);
 
-        LinearLayout.LayoutParams rowLeft = new LinearLayout.LayoutParams(0, Math.round(36 * density), 1.3f);
+        LinearLayout.LayoutParams rowLeft = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.MATCH_PARENT, 1.3f);
         rowLeft.setMargins(0, Math.round(6 * density), Math.round(6 * density), Math.round(6 * density));
         btnGetKey.setLayoutParams(rowLeft);
-        LinearLayout.LayoutParams rowRight = new LinearLayout.LayoutParams(0, Math.round(36 * density), 1f);
+        LinearLayout.LayoutParams rowRight = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.MATCH_PARENT, 1f);
         rowRight.setMargins(0, Math.round(6 * density), 0, Math.round(6 * density));
         btnPasteKey.setLayoutParams(rowRight);
         keyBtnRow.addView(btnGetKey);
@@ -426,19 +439,20 @@ public class OnboardingWizard {
         b.setTextColor(Color.parseColor(fgHex));
         b.setTextSize(12.5f);
         b.setAllCaps(false);
-        b.setMinHeight(0);
-        b.setMinimumHeight(0);
+        int minH = Math.round(38 * d);
+        b.setMinHeight(minH);
+        b.setMinimumHeight(minH);
         b.setMinWidth(0);
         b.setMinimumWidth(0);
         b.setIncludeFontPadding(false);
         b.setGravity(Gravity.CENTER);
-        b.setPadding(Math.round(10 * d), Math.round(2 * d), Math.round(10 * d), Math.round(2 * d));
+        b.setPadding(Math.round(10 * d), Math.round(7 * d), Math.round(10 * d), Math.round(7 * d));
         GradientDrawable gd = new GradientDrawable();
         gd.setColor(Color.parseColor(bgHex));
         gd.setCornerRadius(Math.round(8 * d));
         b.setBackground(gd);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, Math.round(38 * d));
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         lp.setMargins(0, Math.round(6 * d), 0, Math.round(4 * d));
         b.setLayoutParams(lp);
         return b;

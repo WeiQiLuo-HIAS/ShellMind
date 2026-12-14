@@ -1,6 +1,6 @@
 # ShellMind
 
-一个装在安卓手机里的 AI 助手：免刷机、无广告、不上传个人隐私，平时可以打字或说话帮你控手机、查信息，也能无线连上电脑互相配合。
+一个装在安卓手机和平板里的 AI 助手：免刷机、无广告、不上传个人隐私，平时可以打字或说话帮你控手机、查信息，也能无线连上电脑互相配合。
 
 [在线网页体验（不用安装）](https://weiqiluo-hias.github.io/ShellMind/) ｜ [下载安卓安装包（.apk）](https://github.com/WeiQiLuo-HIAS/ShellMind/releases/latest) ｜ [新手图文教程](./docs/BEGINNER_GUIDE_ZH.md) ｜ [English](./README_EN.md)
 
@@ -17,6 +17,7 @@
 - 后台小屏幕帮查软件：需要比价或翻看手机里的应用时，它会在后台小屏幕（在后台查软件，不打断当前屏幕）里查好并把结果带回来；遇到登录、验证码或最终付款页面时一定会停下来交给你本人操作，绝不私自付款。
 - 看懂文章和短视频链接：把分享链接或截图发给它，它会自动提取正文、图片或短视频的关键画面，帮你整理出重点。
 - 无线连上电脑，借用电脑里的 AI 和传图：手机和电脑连同一个 Wi-Fi，或者用手机开热点给电脑连，切到顶部的「电脑联动」页就能连上。连上之后，手机可以免费直接用电脑里的 AI 聊天、远程给电脑发指令、随手拍照片传到电脑预览窗口；电脑端也能让手机在后台小屏幕查软件，遇到电脑需要高风险操作时，手机还会弹出实时审批提醒交给你点允许或拒绝。
+- 手机、平板与分屏自动排版，还能直接让 AI 装卸界面模块：软件会按你设备当前的窗口大小和系统字号实时算排版——手机竖屏保持紧凑易点，平板横屏自动切成左对话右功能的双栏工作台（开大字体时会自动退回单栏不挤字），大屏下卡片自动分多列排布，支持华为平板智慧多窗、自由小窗和外接磁吸键盘。随时可以对 AI 说「把能力清单和快捷操作装到右边」「把备忘先收起来」或「恢复默认界面」，它会当场帮你调好排版。
 
 ## 和手机自带语音助手有什么不同
 
@@ -29,7 +30,7 @@
 
 ## 3 步开始用
 
-1. 去右侧「Releases」下载最新的 `.apk` 安装到安卓手机。以后升级新版直接覆盖安装即可，不用先卸载，聊天记录和设置都会保留。
+1. 去右侧「Releases」下载最新的 `.apk` 安装到安卓手机或平板（含华为平板）。以后升级新版直接覆盖安装即可，不用先卸载，聊天记录和设置都会保留。
 2. 打开 App 后，可以先点首页的「打开手电筒」或「一键体检」试试基础功能；缺悬浮球、麦克风或勿扰控制权限时，去顶部「体检授权」点对应蓝色按钮即可直接跳到手机设置页打开。
 3. 想要 AI 聊天，有两条路任选：
    - 连电脑免费用：打开电脑上的配套工作台 [DSH 电脑工作台](https://github.com/WeiQiLuo-HIAS/dsh-exoskeleton)，在手机顶部点「电脑联动」，自动搜寻电脑后点「请求电脑弹窗确认连接」（核对 4 位验证码在电脑上点「允许」），或互输 6 位限时配对码即可连上。不用扫码，也不用抄长串密钥。外出只用 4G 时 2 秒内就会如实提示未连接，不卡顿不耗电；玩游戏或开银行软件前可以在「快捷操作」里一键开启防检测隐身模式。
@@ -64,13 +65,16 @@
    - `ExoRemoteClient` 支持事件驱动单源探活（`probeLiveConnectionWithAutoHeal` 复用单源 `statePayload`，有线/无线候选地址分离保存，纯 4G 蜂窝无热点时快跳过私网 IP 并在 2 秒内确认离线，保留 `127.0.0.1` 与 Tailscale 快速探测）；热点遇 Windows 防火墙时，全部 6 条核心路由（`/remote/command`、`/remote/approve`、`/remote/mobile/artifact`、`/remote/dialogue`、`/remote/replies`、`/remote/state`）自动走反向中继。
    - 实时安全审批推送（`/companion/progress` 携带 `approvalId` 驱动置顶横幅、紧急通知与审批卡片）、三段式 `handoff_required` 拉起前台与续跑、拍照上传并校验 `coordinatorWoken` 诚实回执、`requestId` 同步/推送/轮询幂等去重、`FastNluEngine` 勿扰模式 `80ms` 写入后双重回读、以及 `SelfExplainGuide` 内置新手零配置引导。
    - `SelfAdbReviver` 实现 Android 524 字节小端序 RSA + 纯 Java TLS 1.3 无线 ADB 自唤醒 `uid=2000`；`ExoBridgeReceiver` 提供受 `DUMP` 权限保护的无界面静默唤醒。
-5. **从源码编译**：
+5. **实测字宽现算自适应布局、平板双栏与 AI 实时模块装配（v3.4.0）**：
+   - `ScreenLayoutSpec.computeFromMetrics` 不写死设备档位阈值，直接结合实时窗口像素、`DisplayMetrics.density`、`Configuration.fontScale` 与 `TextPaint.measureText("汉")` 实测字符宽度推导导航列数、`dualPane`、`cardCols`、`compactTopBar` 与宽屏单栏阅读限宽，大字体或更宽厂商字形下自动退回单栏不挤字。
+   - `WorkspaceLayoutConfig` + `configure_workspace` 工具 + `ModuleCraneAnimator` 纯原生属性动画，支持对话实时装卸、重排模块与切换单/双栏；`UiLayoutInspector` 支持全 6 页实测截断自检；`AndroidManifest.xml` 声明 `resizeableActivity="true"`、`android.max_aspect` 与外接键盘/字号/密度不重建配置，适配 HarmonyOS/Android 平板多窗。
+6. **从源码编译**：
    - 环境要求：JDK 17、Android SDK 35、Gradle 8.7：
      ```bash
      gradle testDebugUnitTest assembleDebug assembleRelease --stacktrace
      ```
    - 如需构建正式签名 APK，请通过 Gradle 属性或 `apksigner` 传入自己的 `.jks` 签名证书（仓库不包含个人证书与密钥）。
-6. **工程实践与避坑手册**：
+7. **工程实践与避坑手册**：
    - 详见 [`docs/KNOWLEDGE_BASE.md`](./docs/KNOWLEDGE_BASE.md)。
 
 </details>
