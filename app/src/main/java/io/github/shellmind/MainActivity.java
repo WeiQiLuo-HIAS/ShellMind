@@ -1482,9 +1482,10 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                     }
                     if (!isFinishing() && !isDestroyed()) {
                         new AlertDialog.Builder(MainActivity.this)
-                                .setTitle("暂未发现同网络电脑")
+                                .setTitle("还没找到电脑")
                                 .setMessage(guidance)
                                 .setPositiveButton("知道了", null)
+                                .setNeutralButton("💬 怎么连？问 AI", (d, w) -> askAiHowToConnectPc())
                                 .show();
                     }
                 });
@@ -1583,9 +1584,10 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 runOnUiThread(() -> {
                     if (!isFinishing() && !isDestroyed()) {
                         new AlertDialog.Builder(MainActivity.this)
-                                .setTitle("暂未发现同网络电脑")
+                                .setTitle("还没找到电脑")
                                 .setMessage(guidance)
                                 .setPositiveButton("知道了", null)
+                                .setNeutralButton("💬 怎么连？问 AI", (d, w) -> askAiHowToConnectPc())
                                 .show();
                     }
                 });
@@ -1665,6 +1667,12 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         });
     }
 
+    private void askAiHowToConnectPc() {
+        switchTab("chat");
+        CommandCoordinator.dispatchLocalNoviceHelpAsync(
+                this, SelfExplainGuide.CONNECT_PC_HELP_PROMPT);
+    }
+
     private void renderExoUnpairedState() {
         LinearLayout card = makeCard(theme.card, theme.accent, theme.cornerRadiusDp);
         card.addView(makeSectionHeader("🔗 第 1 步：10 秒无线连上你的电脑（同 Wi-Fi 或手机开热点）"));
@@ -1677,15 +1685,21 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         card.addView(tvSub);
 
         final TextView tvScanStatus = new TextView(this);
-        tvScanStatus.setText("准备就绪：先点下方搜寻同网络电脑，或直接选择下方 1 步连接方式");
+        tvScanStatus.setText("准备就绪：点左侧搜寻电脑，不会连点右侧直接问 AI");
         tvScanStatus.setTextColor(Color.parseColor("#94A3B8"));
         tvScanStatus.setTextSize(11.8f);
         tvScanStatus.setPadding(0, 0, 0, dp(8));
 
-        Button btnAutoFind = makeActionBtn("📡 自动搜寻电脑", theme.accent, "#FFFFFF");
-        LinearLayout.LayoutParams aflp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(40));
-        aflp.setMargins(0, 0, 0, dp(8));
+        LinearLayout scanActionRow = new LinearLayout(this);
+        scanActionRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams srlp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        srlp.setMargins(0, 0, 0, dp(8));
+        scanActionRow.setLayoutParams(srlp);
+
+        final Button btnAutoFind = makeActionBtn("📡 自动搜寻电脑", theme.accent, "#FFFFFF");
+        LinearLayout.LayoutParams aflp = new LinearLayout.LayoutParams(0, dp(40), 1.05f);
+        aflp.setMarginEnd(dp(6));
         btnAutoFind.setLayoutParams(aflp);
         btnAutoFind.setOnClickListener(v -> {
             if (ConfigManager.isCleanShieldStealthActive(MainActivity.this)) {
@@ -1721,6 +1735,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                         toastLong(tip);
                         return;
                     }
+                    btnAutoFind.setText("🔄 再搜一次");
                     String tip = ExoRemoteClient.buildScanNotFoundGuidance(isHotspot);
                     tvScanStatus.setText(tip);
                     tvScanStatus.setTextColor(Color.parseColor("#FBBF24"));
@@ -1728,7 +1743,14 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 });
             }).start();
         });
-        card.addView(btnAutoFind);
+
+        Button btnAskAiUnpaired = makeActionBtn("💬 怎么连？问 AI", "#13293D", "#7DD3FC");
+        btnAskAiUnpaired.setLayoutParams(new LinearLayout.LayoutParams(0, dp(40), 1f));
+        btnAskAiUnpaired.setOnClickListener(v -> askAiHowToConnectPc());
+
+        scanActionRow.addView(btnAutoFind);
+        scanActionRow.addView(btnAskAiUnpaired);
+        card.addView(scanActionRow);
         card.addView(tvScanStatus);
 
         // 清爽聚焦 2 个零门槛主入口 + 本机 6 位限时码
@@ -1844,7 +1866,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         final LinearLayout offlineRecoveryCard = makeCard("#181C24", "#475569", theme.cornerRadiusDp);
         offlineRecoveryCard.setVisibility(View.GONE);
         final TextView tvOfflineTip = new TextView(this);
-        tvOfflineTip.setText("切换了 Wi-Fi、拔掉数据线或开了手机热点？点此一键自动找回");
+        tvOfflineTip.setText("还没找到电脑。连同一 Wi-Fi、开热点或插数据线都能连，不会弄直接问 AI 就行。");
         tvOfflineTip.setTextColor(Color.parseColor("#CBD5E1"));
         tvOfflineTip.setTextSize(12f);
         tvOfflineTip.setPadding(0, 0, 0, dp(8));
@@ -1852,16 +1874,25 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
         LinearLayout offBtnRow = new LinearLayout(this);
         offBtnRow.setOrientation(LinearLayout.HORIZONTAL);
-        Button btnRediscoverProminent = makeActionBtn("📡 自动搜寻电脑", theme.accent, "#FFFFFF");
-        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(0, dp(40), 1.4f);
+        Button btnRediscoverProminent = makeActionBtn("🔄 再搜一次", theme.accent, "#FFFFFF");
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(0, dp(40), 1f);
         rlp.setMarginEnd(dp(6));
         btnRediscoverProminent.setLayoutParams(rlp);
-        Button btnImportOff = makeActionBtn("📥 剪贴板导入", "#1E293B", "#E2E8F0");
-        btnImportOff.setLayoutParams(new LinearLayout.LayoutParams(0, dp(40), 1f));
-        btnImportOff.setOnClickListener(v -> openImportPairingDialog());
+        Button btnAskAiOffline = makeActionBtn("💬 怎么连？问 AI", "#13293D", "#7DD3FC");
+        btnAskAiOffline.setLayoutParams(new LinearLayout.LayoutParams(0, dp(40), 1.1f));
+        btnAskAiOffline.setOnClickListener(v -> askAiHowToConnectPc());
         offBtnRow.addView(btnRediscoverProminent);
-        offBtnRow.addView(btnImportOff);
+        offBtnRow.addView(btnAskAiOffline);
         offlineRecoveryCard.addView(offBtnRow);
+
+        Button btnImportOff = makeActionBtn("📥 从剪贴板导入配对信息", "#1E293B", "#E2E8F0");
+        btnImportOff.setTextSize(12f);
+        LinearLayout.LayoutParams iolp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(36));
+        iolp.setMargins(0, dp(6), 0, 0);
+        btnImportOff.setLayoutParams(iolp);
+        btnImportOff.setOnClickListener(v -> openImportPairingDialog());
+        offlineRecoveryCard.addView(btnImportOff);
         layoutTabPanel.addView(offlineRecoveryCard);
 
         final LinearLayout cfgCard = makeCard(theme.card, "#38BDF8", theme.cornerRadiusDp);
@@ -1988,10 +2019,10 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                                 ? ExoRemoteClient.buildScanNotFoundGuidance(isHotspot)
                                 : ("⚪ 电脑当前未连接"
                                         + (lastOnline.isEmpty() ? "" : ("（" + lastOnline + "）"))
-                                        + "。切换了 Wi-Fi、拔掉数据线或开了手机热点？点上方「📡 自动搜寻电脑」一键找回。");
+                                        + "。连同一 Wi-Fi、开热点或插数据线都能连，不会弄直接问 AI 就行。");
                         tvOfflineTip.setText(rediscoverFirst
                                 ? guidance
-                                : "切换了 Wi-Fi、拔掉数据线或开了手机热点？点此一键自动找回");
+                                : "还没找到电脑。连同一 Wi-Fi、开热点或插数据线都能连，不会弄直接问 AI 就行。");
                         exoLastDynSummary = guidance;
                         if (activeExoDynSummaryView != null) activeExoDynSummaryView.setText(guidance);
                         if (activeExoPendingQuestionsBox != null) {

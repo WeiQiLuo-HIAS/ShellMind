@@ -836,6 +836,16 @@ public class CommandCoordinator {
                 ctx, clean, null, null, false, false, true, "📱 [改由手机本机后台查] " + clean);
     }
 
+    /**
+     * 用于从「电脑联动」未连上引导页发起的新手提问：跳过已离线的电脑路由，
+     * 有手机本地密钥时直接由本机在线 AI 回答，未填密钥时立刻触发离线分步引导。
+     */
+    public static void dispatchLocalNoviceHelpAsync(Context ctx, String question) {
+        if (ctx == null || question == null || question.trim().isEmpty()) return;
+        String clean = question.trim();
+        dispatchMultimodalInternal(ctx, clean, null, null, false, false, true, clean);
+    }
+
     public static void dispatchRecoveryToExoAsync(
             Context ctx,
             String originalPrompt,
@@ -1073,6 +1083,18 @@ public class CommandCoordinator {
                 exoFailDetail = dr.replyMarkdown != null ? dr.replyMarkdown : "";
                 boolean hasStructuredBlocker = !dr.failureKind.isEmpty() || !dr.approvalId.isEmpty();
                 if (hasStructuredBlocker || "prefer_exo".equals(routeMode) || forceEscalateMainBrain) {
+                    if (apiKey.isEmpty() && !hasImage && !hasAudio
+                            && (dr.approvalId == null || dr.approvalId.isEmpty())) {
+                        String offlineGuide = SelfExplainGuide.tryBuildOfflineGuideReply(text);
+                        if (offlineGuide != null && !offlineGuide.isEmpty()) {
+                            appendTextPairToHistory(text, offlineGuide);
+                            HarnessSessionStore.saveLlmHistory(app, sessionId, snapshotHistory());
+                            OverlayHudManager.updateStatus(app, "💡 随身新手引导", "已为你整理好上手步骤");
+                            emitAssistantMessage(app, sessionId, offlineGuide, "随身新手引导");
+                            HarnessSessionStore.updateStatus(app, sessionId, HarnessSessionStore.STATUS_IDLE, null);
+                            return;
+                        }
+                    }
                     String humanReason = firstNonEmptyStr(
                             dr.humanReason,
                             simplifyFailoverReason(exoFailDetail),
@@ -1095,6 +1117,18 @@ public class CommandCoordinator {
             }
 
             if (apiKey.isEmpty()) {
+                if (!hasImage && !hasAudio
+                        && (failedDr == null || failedDr.approvalId == null || failedDr.approvalId.isEmpty())) {
+                    String offlineGuide = SelfExplainGuide.tryBuildOfflineGuideReply(text);
+                    if (offlineGuide != null && !offlineGuide.isEmpty()) {
+                        appendTextPairToHistory(text, offlineGuide);
+                        HarnessSessionStore.saveLlmHistory(app, sessionId, snapshotHistory());
+                        OverlayHudManager.updateStatus(app, "💡 随身新手引导", "已为你整理好上手步骤");
+                        emitAssistantMessage(app, sessionId, offlineGuide, "随身新手引导");
+                        HarnessSessionStore.updateStatus(app, sessionId, HarnessSessionStore.STATUS_IDLE, null);
+                        return;
+                    }
+                }
                 if (failedDr != null || !exoFailDetail.isEmpty()) {
                     String humanReason = firstNonEmptyStr(
                             failedDr != null ? failedDr.humanReason : "",
@@ -1115,17 +1149,6 @@ public class CommandCoordinator {
                     emitFailureCard(app, sessionId, meta);
                     OverlayHudManager.updateStatus(app, "⚠ 电脑端未走完", humanReason);
                     return;
-                }
-                if (!hasImage && !hasAudio) {
-                    String offlineGuide = SelfExplainGuide.tryBuildOfflineGuideReply(text);
-                    if (offlineGuide != null && !offlineGuide.isEmpty()) {
-                        appendTextPairToHistory(text, offlineGuide);
-                        HarnessSessionStore.saveLlmHistory(app, sessionId, snapshotHistory());
-                        OverlayHudManager.updateStatus(app, "💡 随身新手引导", "已为你整理好上手步骤");
-                        emitAssistantMessage(app, sessionId, offlineGuide, "随身新手引导");
-                        HarnessSessionStore.updateStatus(app, sessionId, HarnessSessionStore.STATUS_IDLE, null);
-                        return;
-                    }
                 }
                 String warn;
                 if ("local_only".equals(routeMode)) {

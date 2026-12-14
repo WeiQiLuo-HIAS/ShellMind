@@ -84,6 +84,33 @@ public class ShellMindBatch3SelfExplainTest {
     }
 
     @Test
+    public void connectPcHelpQuestionHitsOfflineGuideWithPlainStepsAndNoHype() throws Exception {
+        String reply = SelfExplainGuide.tryBuildOfflineGuideReply("手机连不上电脑，怎么连？");
+        assertNotNull("Connect-PC help prompt must hit offline guide", reply);
+        assertTrue("Should explain same Wi-Fi flow", reply.contains("情况 1") && reply.contains("Wi-Fi"));
+        assertTrue("Should explain phone hotspot flow", reply.contains("情况 2") && reply.contains("热点") && reply.contains("查找手机"));
+        assertTrue("Should explain USB-only flow with USB tethering or asking desktop AI",
+                reply.contains("情况 3") && reply.contains("数据线")
+                        && reply.contains("USB 网络共享") && reply.contains("帮我连手机"));
+        assertFalse("Should not contain heavy markdown bold formatting", reply.contains("**"));
+        assertFalse("Should not contain exclamation marks", reply.contains("！") || reply.contains("!"));
+        assertNoJargon("Connect-PC offline guide", reply);
+        assertNoAiHype("Connect-PC offline guide", reply);
+
+        String shortTip = ExoRemoteClient.buildScanNotFoundGuidance(false);
+        assertTrue("Default scan-not-found guidance should be short and plain", shortTip.length() <= 60);
+        assertTrue(shortTip.contains("问 AI"));
+        assertNoJargon("Default scan-not-found guidance", shortTip);
+        assertNoAiHype("Default scan-not-found guidance", shortTip);
+
+        String mainSrc = readJavaSource("MainActivity.java");
+        assertTrue("MainActivity must expose Ask-AI button on connect card",
+                mainSrc.contains("💬 怎么连？问 AI"));
+        assertTrue("MainActivity must dispatch CONNECT_PC_HELP_PROMPT",
+                mainSrc.contains("SelfExplainGuide.CONNECT_PC_HELP_PROMPT"));
+    }
+
+    @Test
     public void selfExplainGuideHasZeroAiHypeBuzzwords() {
         assertNoAiHype("WELCOME_NOVICE_HINT", SelfExplainGuide.WELCOME_NOVICE_HINT);
         assertNoAiHype("WELCOME_NOVICE_PROMPT", SelfExplainGuide.WELCOME_NOVICE_PROMPT);

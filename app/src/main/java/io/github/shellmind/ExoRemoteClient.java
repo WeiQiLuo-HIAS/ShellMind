@@ -1248,9 +1248,9 @@ public class ExoRemoteClient {
 
     static String buildScanNotFoundGuidance(boolean isHotspotActive) {
         if (isHotspotActive) {
-            return "💡 手机开热点时，Windows 防火墙常会拦住手机连电脑。推荐直接在电脑工作台点「查找手机」几秒反向连上；或者把电脑当前热点网络设为「专用网络」后再搜。";
+            return "手机开热点时，Windows 防火墙常会拦住连接。建议在电脑工作台点「查找手机」反向连上，或把热点网络设为「专用网络」后再搜，不会弄直接问 AI 就行。";
         }
-        return "🟡 暂未搜寻到同网络电脑，请确认手机和电脑连在同一 Wi-Fi 或手机热点，也可在电脑端点击「查找手机」或展开下方高级手动设置。";
+        return "还没找到电脑。连同一 Wi-Fi、开热点或插数据线都能连，不会弄直接问 AI 就行。";
     }
 
     static List<Integer> collectFallbackProbePorts(String savedUrl, String savedCandidatesCsv) {
