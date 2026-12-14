@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="description" content="ShellMind · 随身外骨骼 v3.3.0 在线交互演示：2×3 满屏 6 标签驾驶舱、写后真值核验与撤回、双层大脑隔离、5 通道一键补救、手机热点自动发现与实时三态体检" />
-  <title>ShellMind · 随身外骨骼 v3.3.0 · 在线交互演示</title>
+  <meta name="description" content="ShellMind v3.3.0 在线交互演示：首页直接问 AI 怎么用、双向 1 步点允许连电脑、写入后真值核验与撤回、5 项一键补救与实时三态体检" />
+  <title>ShellMind v3.3.0 · 在线交互演示</title>
   <style>
     :root {
       --bg: #070a11;
@@ -734,15 +734,15 @@
     <div class="brand">
       <div class="brand-badge">🦴</div>
       <div>
-        <h1><span id="brandNameText" style="background:none;border:none;padding:0;margin:0;color:var(--text);font-family:var(--font-sans);font-size:18px;">ShellMind · 随身外骨骼</span> <span id="brandVerBadge">v3.3.0</span></h1>
-        <p id="subtitleText">免 Root 安卓随身 AI 管家 · 2×3 六标签驾驶舱 · 写后真值核验与一键撤回 · 手机热点直连电脑 · 纯离线交互演练</p>
+        <h1><span id="brandNameText" style="background:none;border:none;padding:0;margin:0;color:var(--text);font-family:var(--font-sans);font-size:18px;">ShellMind</span> <span id="brandVerBadge">v3.3.0</span></h1>
+        <p id="subtitleText">免刷机安卓手机 AI 助手 · 不懂直接问 AI · 写后核验与撤回 · 同 Wi-Fi 或热点连电脑 · 网页体验版</p>
       </div>
     </div>
     <div class="top-actions">
       <button class="pill-btn active" id="btnLangZh" onclick="setLang('zh')">中文界面</button>
       <button class="pill-btn" id="btnLangEn" onclick="setLang('en')">English Labels</button>
       <button class="pill-btn" id="btnRerollPorts" onclick="rerollDynamicPorts()">🎲 模拟换台电脑/手机（随机端口）</button>
-      <a class="pill-link" id="linkDshRepo" href="https://github.com/WeiQiLuo-HIAS/dsh-exoskeleton" target="_blank" rel="noopener">🖥 DSH 外骨骼工作台 ↗</a>
+      <a class="pill-link" id="linkDshRepo" href="https://github.com/WeiQiLuo-HIAS/dsh-exoskeleton" target="_blank" rel="noopener">🖥 DSH 电脑工作台 ↗</a>
       <a class="pill-link" id="linkShellRepo" href="https://github.com/WeiQiLuo-HIAS/ShellMind" target="_blank" rel="noopener">📱 ShellMind 仓库 ↗</a>
     </div>
   </header>
@@ -757,8 +757,8 @@
       <div class="scenario-list" id="scenarioList"></div>
 
       <div class="philosophy-box">
-        <strong id="lblPhilosophyTitle">v3.3.0 核心升级：满屏 6 标签 + 真值核验 + 双层大脑与 5 项补救</strong>
-        <span id="lblPhilosophyBody">底部左下角自带 ↩ 撤回；亮度/隐身操作先验权限再写后核验，未授权如实引导去「🩺 体检授权」；连电脑时「📱 随身主脑」固定复用，「🏃 外勤轻骑」独立在后台翻 App，遇阻弹出 5 项一键补救卡片。</span>
+        <strong id="lblPhilosophyTitle">v3.3.0 重点体验：不懂直接问 AI + 双向 1 步连电脑 + 5 项补救</strong>
+        <span id="lblPhilosophyBody">首页可直接问 AI 软件怎么用、怎么连电脑；输入框左下角自带 ↩ 撤回；亮度、勿扰与隐身操作先验权限再写后核验；连电脑后日常对话独立隔离，后台查软件遇阻弹出 5 项一键补救卡片。</span>
       </div>
     </section>
 
@@ -769,7 +769,7 @@
         <span id="clockText">09:41</span>
         <div class="status-badges">
           <span class="badge-chip ok" id="badgeReadiness">完整就绪✓</span>
-          <span class="badge-chip ok" id="badgeBg">隐身副屏可用</span>
+          <span class="badge-chip ok" id="badgeBg">后台小屏幕可用</span>
           <span class="badge-chip warn" id="badgeCompanion">伴侣在线</span>
         </div>
       </div>
@@ -778,7 +778,7 @@
         <div class="app-topbar">
           <div class="app-title-wrap">
             <span class="dot"></span>
-            <span id="appTitle">ShellMind · 随身外骨骼 v3.3.0</span>
+            <span id="appTitle">ShellMind v3.3.0</span>
           </div>
           <div class="app-top-btns">
             <button class="mini-btn" id="btnContinuousVoice" onclick="toggleContinuousVoice()">🗣 连续语音</button>
@@ -792,6 +792,8 @@
         <div class="hw-strip">
           <div class="hw-pills" id="hwPills"></div>
         </div>
+
+        <div id="realtimeApprovalBanner" style="display:none;padding:7px 9px;background:#241317;border-bottom:1px solid #ef4444;"></div>
 
         <div class="session-bar" id="sessionBar">
           <button class="mini-btn" id="btnSessions" onclick="openSessionModal()">☰ 会话</button>
@@ -855,32 +857,32 @@
     const SCENARIOS = [
       {
         id: 's1',
-        tagZh: '场景 1 · 零密钥秒控与撤回',
-        tagEn: 'Scenario 1 · Zero-Key Control & Undo',
-        titleZh: '欢迎卡能力自检、真实权限拦截与 ↩ 一键撤回',
-        titleEn: 'Capability Self-Check, Truthful Refusal & ↩ Undo',
-        descZh: '免密钥点亮手电筒与本机能力自检；尝试「把亮度调到50%」「静音」「开启防检测隐身」，实测权限核验与左下角 ↩ 一键撤回。',
-        descEn: 'Test zero-key flashlight & capability scan; try "brightness 50%", "mute", or "stealth mode" with real permission verification and bottom-left ↩ undo.',
+        tagZh: '场景 1 · 直接问 AI 怎么用与秒控撤回',
+        tagEn: 'Scenario 1 · Ask AI & Instant Undo',
+        titleZh: '首页直接问「怎么用/怎么连电脑」、权限核验与 ↩ 撤回',
+        titleEn: 'Ask Built-in Guide, Truthful Permission Check & ↩ Undo',
+        descZh: '没填密钥也能先问「你是干嘛的？怎么连我的电脑？」，并试试点亮手电筒、调亮度、静音、防检测隐身与左下角 ↩ 撤回。',
+        descEn: 'Ask "What can you do? How do I connect my PC?" before setup, or test flashlight, brightness, mute, stealth & bottom-left ↩ undo.',
         tab: 'chat'
       },
       {
         id: 's2',
-        tagZh: '场景 2 · 🖥 电脑联动（三态 + 热点）',
-        tagEn: 'Scenario 2 · PC Link (3-State & Hotspot)',
-        titleZh: '三态连通自检 + 手机开热点自动发现 + 拍照飞传',
-        titleEn: 'Live 3-State Check + Phone Hotspot Discovery + Snap to PC',
-        descZh: '切入「🖥 电脑联动」切换未配对 / 已配对离线 / 在线已连通，并演练手机开个人热点免填 IP 自动发现电脑与 📷 拍照飞进电脑窗口。',
-        descEn: 'Switch between Not Paired / Paired Offline / Online Connected, simulate zero-IP phone hotspot discovery, and snap photos straight into a PC window.',
+        tagZh: '场景 2 · 🖥 电脑联动（1步配对 + 实时审批）',
+        tagEn: 'Scenario 2 · PC Link (1-Tap Pair & Live Approval)',
+        titleZh: '双向「1 步点允许」配对 + 6 位限时码 + 实时审批置顶 + 拍照唤醒',
+        titleEn: '2-Way 1-Tap Allow Popups + 6-Digit Timed Code + Pinned Approval',
+        descZh: '演练手机↔电脑双向 4 位验证码「1 步点允许」弹窗、5 分钟 6 位限时码、纯 4G 2 秒快判离线、实时安全审批置顶通知与 📷 拍照一步唤醒电脑。',
+        descEn: 'Try two-way 1-tap Allow pairing popups, 5-min 6-digit timed codes, <2s pure-4G offline check, pinned safety approval alerts & atomic photo-to-PC wake.',
         tab: 'exo'
       },
       {
         id: 's3',
-        tagZh: '场景 3 · 双层大脑与 5 项补救卡',
-        tagEn: 'Scenario 3 · Two-Tier Brain & 5-Way Recovery',
-        titleZh: '📱 随身主脑 + 🏃 外勤轻骑 + 5 按钮补救 & 付款红线',
-        titleEn: 'Pocket Main Brain + Errand Worker + 5-Button Recovery',
-        descZh: '体验「🧠 升维交主脑」两层大脑隔离协作、外勤中断时弹出 5 条互不冲突的一键补救按钮，以及点击付款前的动作冻结卡。',
-        descEn: 'See fixed-reuse Pocket Main Brain + isolated Errand Worker progress, interactive 5-button recovery card on interruption, and pre-payment safety pause.',
+        tagZh: '场景 3 · 电脑日常隔离与 5 项补救卡',
+        tagEn: 'Scenario 3 · Isolated PC Chat & 5-Way Recovery',
+        titleZh: '让电脑仔细想一想 + 后台查软件 + 5 按钮补救与付款停手',
+        titleEn: 'Ask PC to Think Deeper + Background Lookup + 5-Way Recovery',
+        descZh: '体验「让电脑仔细想一想」独立日常会话、后台查软件遇阻时弹出 5 个互不冲突的一键补救按钮，以及点击付款前的自动停手。',
+        descEn: 'See isolated PC chat + background app lookup, an interactive 5-button recovery card on interruption, and pre-payment pause.',
         tab: 'chat'
       },
       {
@@ -922,9 +924,11 @@
       activeScenario: 's1',
       continuousVoice: false,
       pcLinkState: 'connected', // 'disconnected' | 'paired_offline' | 'connected'
-      networkMode: 'lan',       // 'lan' | 'hotspot'
+      networkMode: 'lan',       // 'lan' | 'hotspot' | 'cellular4g'
       exoSettingsOpen: false,
       pairCode: '482916',
+      desktopPairCode: '619428',
+      activeApprovals: [],
       exoRoute: 'prefer_exo',
       exoTier: 'auto',
       exoRole: '@coordinator',
@@ -956,7 +960,7 @@
       habits: [
         { id: 'h1', text: '订酒店偏好安静高楼层、含双早' },
         { id: 'h2', text: '遇到最终确认付款时必须让我自己拍板' },
-        { id: 'h3', text: '优先借用已连上的电脑大脑处理复杂长任务' }
+        { id: 'h3', text: '复杂长问题优先用连上的电脑里的 AI 来处理' }
       ],
       recipes: [
         {
@@ -986,8 +990,8 @@
         },
         {
           id: 'sess_hotel',
-          titleZh: '西湖酒店比价 · 双层大脑',
-          titleEn: 'West Lake Hotel · Two-Tier Brain',
+          titleZh: '西湖酒店比价 · 电脑协助',
+          titleEn: 'West Lake Hotel · PC Assisted',
           status: 'paused_checkpoint',
           messages: []
         },
@@ -1099,8 +1103,8 @@
         s.messages.push({
           role: 'system',
           meta: t('↩ 撤回提示', '↩ Undo Notice'),
-          textZh: '当前没有可撤回的最近本机操作。先试试点亮手电筒、调亮度或静音吧！',
-          textEn: 'No recent local device action to undo. Try toggling flashlight, brightness, or mute first!'
+          textZh: '当前没有可撤回的最近本机操作。可以先试试打开手电筒、调亮度或静音。',
+          textEn: 'No recent local device action to undo. Try toggling flashlight, brightness, or mute first.'
         });
         renderAll();
         return;
@@ -1279,7 +1283,7 @@
           `• **当前就绪状态**：${stage.zh}（${stage.descZh}）`,
           `• **免密钥本地秒控**：手电筒（当前${state.device.flashlight ? '开' : '关'}）、静音/响铃、亮度${state.perms.writeSettings ? '（已授权可调）' : '（待授权）'}、防检测隐身${state.perms.writeSecureSettings ? '（已授权可切）' : '（待授权）'}`,
           `• **已识别可代操作应用**：${state.recipes.map(r => r.appName).join('、')}（共 ${state.recipes.length} 个已保存捷径）`,
-          `• **后台隐身副屏**：${state.perms.bgDisplayReady && !state.stealthMode ? '✅ 已激活，可不抢主屏后台查 App' : '⏸ 暂未激活或隐身休眠中'}`,
+          `• **后台小屏幕**：${state.perms.bgDisplayReady && !state.stealthMode ? '✅ 已激活，可在后台查软件不打断当前屏幕' : '⏸ 暂未激活或隐身休眠中'}`,
           `• **电脑联动状态**：${linkTxt}`
         ].join('\n'),
         textEn: [
@@ -1346,10 +1350,48 @@
       s.messages.push({
         role: 'system',
         meta: t('刚刚 · 📱 纯手机 6 位码激活成功', 'Just now · 📱 6-Digit Activation Complete'),
-        textZh: `✅ 已通过 6 位码 **${pin}** 完成免电脑激活！后台隐身副屏已就绪，顶部状态已升级为「完整就绪✓」。`,
-        textEn: `✅ Activated with 6-digit code **${pin}** (no PC needed)! Background screen is ready and badge is now **Full Ready ✓**.`
+        textZh: `✅ 已通过 6 位码 **${pin}** 完成免电脑激活，后台小屏幕已就绪，顶部状态已更新为「完整就绪✓」。`,
+        textEn: `✅ Activated with 6-digit code **${pin}** (no PC needed). Background screen is ready and badge is now **Full Ready ✓**.`
       });
       addLog('📱 纯手机 6 位码激活', '📱 6-Digit Activation', `使用配对码 ${pin} 完成本机无线激活，顶部状态升级为「完整就绪✓」。`, `Activated with code ${pin}; readiness updated to Full Ready ✓.`, 'green');
+      renderAll();
+    }
+
+    function askNoviceSelfExplain() {
+      state.activeTab = 'chat';
+      const s = getActiveSession();
+      s.messages.push({
+        role: 'user',
+        meta: t('刚刚 · 新手直接提问', 'Just now · Novice Question'),
+        textZh: '你是干嘛的？怎么连我的电脑？',
+        textEn: 'What can you do? How do I connect my PC?'
+      });
+      s.messages.push({
+        role: 'assistant',
+        meta: t('刚刚 · 零配置离线引导（不用填密钥）', 'Just now · Built-in Offline Guide (0 Key)'),
+        textZh: [
+          '你好，我是装在你手机里的 AI 助手，平时主要帮你做四件事：',
+          '1. 说话或打字办事：打字、点麦克风说话，或开侧边悬浮球随时叫我，聊天、问问题、发图识图、记取件码都行。',
+          '2. 快捷调手机开关：直接说“打开手电筒”“开启勿扰”“调低亮度”，手机本地直接办好；点错了按输入框最左边的「↩」就能撤回。',
+          '3. 后台小屏幕查软件：在后台小屏幕（不打断当前屏幕）帮你翻应用查信息；遇到登录、验证或付款一定会停下来交给你本人确认。',
+          '4. 和电脑配合使用：连上电脑后，手机可以直接用电脑里的 AI 聊天（不用单独买密钥）、远程给电脑派活和拍照传图。',
+          '',
+          '怎么连上电脑（3 步）：',
+          '1. 让手机和电脑连同一个 Wi-Fi（或手机开热点给电脑连），打开电脑上的工作台。',
+          '2. 点手机顶部的「🖥 电脑联动」，再点「自动搜寻电脑」。',
+          '3. 点「🔗 请求电脑弹窗确认」在电脑点「允许」，或输入电脑的 6 位限时配对码即可。有什么不会的随时直接问我，不用记专业词。'
+        ].join('\n'),
+        textEn: [
+          'Hi, I am your Android AI assistant. Here are 4 things I help with:',
+          '1. Type or talk: Chat, ask about photos, save pickup codes and short memos.',
+          '2. Phone toggles with undo: Flashlight, brightness, mute, or DND — tap bottom-left ↩ to undo.',
+          '3. Background screen lookups: Check apps without interrupting your main screen, always pausing before login or payment.',
+          '4. PC Link: Use your PC AI without a phone key, send tasks or photos to PC, or let PC check phone apps.',
+          '',
+          'Connect your PC in 3 steps: same Wi-Fi/hotspot -> open PC Link tab -> tap Ask PC to Allow (or enter the 6-digit timed code). Ask me anytime in plain words.'
+        ].join('\n')
+      });
+      addLog('💬 零配置内置新手引导', '💬 Built-in Novice Guide', '未填密钥、未连电脑也能直接回答软件用途与 3 步连电脑方法。', 'Answered usage and 3-step PC pairing directly with zero configuration.', 'green');
       renderAll();
     }
 
@@ -1442,8 +1484,8 @@
       s.messages.push({
         role: 'assistant',
         meta: t('刚刚 · 短视频重点提炼', 'Just now · Video Summary'),
-        textZh: '看完这 4 帧关键画面，核心内容如下：\n1. **6 位配对码**：手机与电脑工作台 10 秒无线互联；\n2. **后台比价不抢屏**：隐身副屏查好价格 ¥468，主屏照常使用；\n3. **沙盘实时传图**：随手拍或截图可直接飞进电脑窗口。',
-        textEn: 'Key takeaways from the 4 keyframes & captions:\n1. **6-Digit Wireless Link**: Pairs phone and PC workbench in 10 seconds;\n2. **Silent Background Errands**: Checks prices (¥468) without hijacking your main screen;\n3. **Instant Sandbox Sync**: Snapshots fly straight into your PC workspace.',
+        textZh: '看完这 4 帧关键画面，核心内容如下：\n1. 6 位配对码：手机与电脑工作台 10 秒无线配对；\n2. 后台比价不打断当前屏幕：后台小屏幕查好价格 ¥468，主屏照常使用；\n3. 实时传图：随手拍或截图可直接传到电脑窗口。',
+        textEn: 'Key takeaways from the 4 keyframes & captions:\n1. 6-Digit Wireless Link: Pairs phone and PC workbench in 10 seconds;\n2. Background Lookups: Checks prices (¥468) without interrupting your main screen;\n3. Instant Photo Sync: Snapshots go straight to your PC window.',
         canEscalate: true
       });
       addLog('🎬 视频关键帧故事板', '🎬 Video 2×2 Storyboard', '已提取短视频字幕并拼出 2×2 SVG 关键帧故事板交由视觉理解。', 'Extracted captions and composed a 2×2 SVG storyboard for multimodal summary.', 'gold');
@@ -1462,8 +1504,8 @@
       s.messages.push({
         role: 'assistant',
         meta: t('刚刚 · 图文已送达电脑窗口', 'Just now · Synced to PC Window'),
-        textZh: '已识别截图重点，并同步把这张图飞进电脑 **DSH 外骨骼工作台** 窗口，电脑端可直接查看！',
-        textEn: 'Read the screenshot and pushed it straight into your **DSH Exoskeleton** PC window!',
+        textZh: '已识别截图重点，并同步把这张图传到电脑 DSH 工作台窗口，电脑端可直接查看。',
+        textEn: 'Read the screenshot and sent it straight to your DSH PC workbench window.',
         canEscalate: true
       });
       addLog('🖼 附图传电脑窗口', '🖼 Image to PC Window', '已识别相册截图并同步送入电脑工作台。', 'Analyzed image and pushed it to the desktop workspace.', 'green');
@@ -1472,13 +1514,130 @@
 
     function triggerCameraSnapshotToPc() {
       if (state.pcLinkState !== 'connected') {
-        addLog('📷 拍照飞传提醒', '📷 Snap Waiting for PC', '当前电脑未在线连通，请先将电脑状态切至「在线已连通」。', 'PC is currently offline/unpaired; switch PC state to Online Connected first.', 'red');
+        addLog('📷 拍照传图提醒', '📷 Snap Waiting for PC', '当前电脑未在线连通，请先将电脑状态切至「在线已连通」。', 'PC is currently offline/unpaired; switch PC state to Online Connected first.', 'red');
         renderAll();
         return;
       }
-      state.dialogueFeed.push(t('[刚刚] 📷 拍照飞进电脑窗口 -> 已发送高清现场照片', '[Just now] 📷 Snap to PC -> Sent live camera photo'));
-      state.dialogueFeed.push(t('[刚刚] 电脑主脑 -> 手机: 已在电脑窗口弹出你刚拍的照片，正在为你解读要点！', '[Just now] PC Brain -> Phone: Photo opened in PC window, summarizing details now!'));
-      addLog('📷 拍照飞进电脑窗口', '📷 Snap Photo to PC', '随手拍照片已直接飞传到电脑工作台窗口。', 'Camera photo flew straight into the PC workbench window.', 'gold');
+      state.dialogueFeed.push(t('[刚刚] 📷 拍照上传并通知电脑助手 -> 已送入电脑右侧预览窗口', '[Just now] 📷 Photo uploaded + notified PC assistant -> Opened in PC preview'));
+      state.dialogueFeed.push(t('[刚刚] 电脑助手 -> 手机: ✅ 照片已传到电脑预览窗口并通知电脑助手，正在整理照片里的要点。', '[Just now] PC Assistant -> Phone: ✅ Photo received and assistant notified; summarizing details now.'));
+      addLog('📷 拍照传图并通知电脑', '📷 Photo-to-PC Notify', '随手拍照片一步上传到电脑预览窗口并通知电脑助手（带真实回执）。', 'Photo uploaded and notified the PC assistant with an honest receipt.', 'gold');
+      renderAll();
+    }
+
+    function openDirectionAPairModal() {
+      const code4 = String(1000 + Math.floor(Math.random() * 9000));
+      const modal = document.getElementById('phoneModal');
+      document.getElementById('phoneModalContent').innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <strong style="font-size:13px;color:var(--gold-soft);">${t('🔔 电脑请求连接这台手机（方向 A）', '🔔 PC Wants to Link (Direction A)')}</strong>
+          <button class="mini-btn" onclick="closePhoneModal()">${t('关闭', 'Close')}</button>
+        </div>
+        <div class="plain-box">
+          ${t('来自同网络电脑 <strong>DSH 电脑工作台</strong> 的连接请求。请核对电脑屏幕上显示的 4 位验证码是否一致（60 秒内有效）：', 'Incoming request from <strong>DSH PC Workbench</strong> on your network. Verify this 4-digit code matches your PC (expires in 60s):')}
+        </div>
+        <div style="text-align:center;padding:10px;background:#080b12;border:1px solid var(--border-gold);border-radius:10px;">
+          <code style="font-size:24px;letter-spacing:6px;color:var(--gold-soft);font-weight:700;">${code4}</code>
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button class="btn-gold" style="flex:1;" onclick="approveDirectionAPair('${code4}')">${t('✅ 允许连接（1 步完成）', '✅ Allow (1 Tap)')}</button>
+          <button class="mini-btn" style="flex:1;color:var(--red);" onclick="closePhoneModal();addLog('❌ 已拒绝配对请求','❌ Pair Request Rejected','你拒绝了本次电脑连接请求，未授权访问。','Rejected the incoming PC pairing request.','red');renderAll();">${t('❌ 拒绝', '❌ Reject')}</button>
+        </div>
+      `;
+      modal.classList.add('open');
+      addLog('🔔 收到电脑弹窗配对请求', '🔔 Incoming PC Pair Request', `电脑端发来 1 步配对确认窗（核对码 ${code4}，无需扫码或抄 32 位长密钥）。`, `Received 1-tap PC pairing prompt (verify code ${code4}, no QR or 32-char key needed).`, 'gold');
+      renderPipeline();
+    }
+
+    function approveDirectionAPair(code4) {
+      closePhoneModal();
+      state.pcLinkState = 'connected';
+      state.exoSettingsOpen = false;
+      addLog('✅ 双向 1 步确认已连上', '✅ 1-Tap Pairing Complete', `核对码 ${code4} 一致，手机点「允许」1 步完成双向互信（热点防火墙场景自动走反向通道打通）。`, `Matched code ${code4} — 1-tap bidirectional pairing completed.`, 'green');
+      renderAll();
+    }
+
+    function openDirectionBPairModal() {
+      const code4 = String(1000 + Math.floor(Math.random() * 9000));
+      const modal = document.getElementById('phoneModal');
+      document.getElementById('phoneModalContent').innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <strong style="font-size:13px;color:var(--cyan);">${t('🔗 已向电脑发送确认请求（方向 B）', '🔗 Sent Request to PC (Direction B)')}</strong>
+          <button class="mini-btn" onclick="closePhoneModal()">${t('取消', 'Cancel')}</button>
+        </div>
+        <div class="plain-box">
+          ${t('电脑工作台已弹出确认窗口，请核对两边显示的 4 位验证码并在电脑上点击「允许」：', 'A confirmation popup is now showing on your PC. Verify this 4-digit code and click "Allow" on your PC:')}
+        </div>
+        <div style="text-align:center;padding:10px;background:#080b12;border:1px solid rgba(56,189,248,0.45);border-radius:10px;">
+          <code style="font-size:24px;letter-spacing:6px;color:var(--cyan);font-weight:700;">${code4}</code>
+        </div>
+        <button class="btn-gold" onclick="approveDirectionAPair('${code4}')">${t('🖥 模拟电脑端点击「允许」', '🖥 Simulate Clicking Allow on PC')}</button>
+      `;
+      modal.classList.add('open');
+      addLog('🔗 手机发起 1 步配对', '🔗 Phone Sent Pair Request', `已向电脑发送配对确认请求（4 位核对码 ${code4}），等待电脑点「允许」。`, `Sent pairing request to PC (4-digit verify code ${code4}), awaiting Allow click.`, 'cyan');
+      renderPipeline();
+    }
+
+    function openEnterDesktopSixDigitModal() {
+      const modal = document.getElementById('phoneModal');
+      document.getElementById('phoneModalContent').innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <strong style="font-size:13px;color:var(--gold-soft);">${t('🔢 输入电脑的 6 位限时配对码', '🔢 Enter PC 6-Digit Timed Code')}</strong>
+          <button class="mini-btn" onclick="closePhoneModal()">${t('取消', 'Cancel')}</button>
+        </div>
+        <div class="plain-box">
+          ${t('对称 6 位限时码（5 分钟有效，连错 5 次自动换码）。当前演示电脑限时码为：', 'Symmetric 6-digit timed code (5-min expiry, rotates after 5 wrong tries). Demo PC code: ')}
+          <strong style="color:var(--gold-soft);font-family:var(--font-mono);">${state.desktopPairCode}</strong>
+        </div>
+        <input id="inpDesktopPairCode" class="inline-input" value="${state.desktopPairCode}" maxlength="6" placeholder="${t('输入 6 位数字配对码', 'Enter 6-digit code')}" />
+        <button class="btn-gold" onclick="submitDesktopSixDigitCode()">${t('✅ 校验并换取安全连接授权', '✅ Verify & Link Securely')}</button>
+      `;
+      modal.classList.add('open');
+    }
+
+    function submitDesktopSixDigitCode() {
+      const inp = document.getElementById('inpDesktopPairCode');
+      const code = inp ? inp.value.trim() : '';
+      if (code !== state.desktopPairCode) {
+        addLog('⚠ 6 位限时码不匹配', '⚠ Code Mismatch', '验证码不对，连错 5 次将自动换新码保护安全。', 'Incorrect code; rotates automatically after 5 failures.', 'red');
+        renderPipeline();
+        return;
+      }
+      closePhoneModal();
+      state.pcLinkState = 'connected';
+      state.exoSettingsOpen = false;
+      addLog('🔑 6 位限时码配对成功', '🔑 6-Digit Code Paired', `已凭 6 位限时码 ${code} 换取正式连接密钥并连上电脑（6 位码绝不直接充当密钥）。`, `Exchanged 6-digit code ${code} for a real session token and connected.`, 'green');
+      renderAll();
+    }
+
+    function triggerRealtimeSafetyApproval() {
+      if (state.pcLinkState !== 'connected') {
+        state.pcLinkState = 'connected';
+      }
+      const id = 'apr_' + Math.floor(1000 + Math.random() * 9000);
+      state.activeApprovals = [
+        {
+          id,
+          riskZh: '高风险',
+          riskEn: 'HIGH',
+          summaryZh: '清理旧构建缓存并重启本机测试服务',
+          summaryEn: 'Clear old build cache and restart local test service',
+          reasonZh: '电脑端外勤任务涉及删除目录与重启服务，已暂停等待你在手机上拍板。',
+          reasonEn: 'Desktop task wants to delete cache files and restart a service; paused for your approval.'
+        }
+      ];
+      addLog('🛡 实时安全审批置顶推送', '🛡 Pinned Safety Approval Alert', '收到电脑端实时审批推送：已在手机顶部弹出置顶审批横幅，并同步隐藏动态区「无卡点」矛盾提示。', 'Received live approval push: pinned red banner shown across all tabs and hidden empty-state notice.', 'red');
+      renderAll();
+    }
+
+    function resolveRealtimeSafetyApproval(approvalId, approved) {
+      state.activeApprovals = state.activeApprovals.filter(a => a.id !== approvalId);
+      if (approved) {
+        state.dialogueFeed.push(t('[刚刚] 🛡 机主已在手机上点「✅ 允许本次执行」，电脑端已继续推进。', '[Just now] 🛡 Owner tapped "✅ Allow Once" on phone — PC resumed.'));
+        addLog('✅ 已允许电脑本次执行', '✅ Approved Once', '手机已回传一次性授权，顶栏置顶横幅与审批卡片已自动消隐，动态区恢复正常。', 'Sent one-time approval; pinned banner cleared and dynamics restored.', 'green');
+      } else {
+        state.dialogueFeed.push(t('[刚刚] 🛡 机主已在手机上点「❌ 拒绝并拦截」，电脑端已安全中止该敏感操作。', '[Just now] 🛡 Owner tapped "❌ Reject & Block" — PC safely aborted the action.'));
+        addLog('❌ 已拒绝并拦截敏感操作', '❌ Rejected & Blocked', '已安全拦截本次高风险操作，顶栏置顶横幅与审批卡片已同步消隐。', 'Blocked the sensitive operation and cleared the alert banner.', 'red');
+      }
       renderAll();
     }
 
@@ -1505,18 +1664,18 @@
       });
       s.messages.push({
         role: 'system',
-        meta: t('🛡 自动借用电脑大脑兜底', '🛡 Auto PC Brain Failover'),
-        textZh: '⚠ 手机直连模型接口因当前网络地区限制暂时不可达，已自动无缝切换到已连通的电脑大脑接力作答！',
-        textEn: '⚠ Direct phone model access hit a regional network block; seamlessly handed off to your connected PC brain!'
+        meta: t('🛡 自动改用电脑里的 AI 接力', '🛡 Auto PC AI Failover'),
+        textZh: '⚠ 手机直连模型接口因当前网络地区限制暂时不可达，已自动改由已连通的电脑里的 AI 接力回答。',
+        textEn: '⚠ Direct phone model access hit a regional network block; switched to your connected PC AI.'
       });
       s.messages.push({
         role: 'assistant',
-        meta: t('刚刚 · 🧠 已由电脑大脑接力完成', 'Just now · 🧠 Completed via PC Brain'),
-        textZh: '已借用电脑端 **DSH 外骨骼工作台** 接力完成：为你整理好 3 套下周出行比价方案，手机端无需手动重发。',
-        textEn: 'Completed seamlessly via **DSH Exoskeleton** PC brain: prepared 3 travel & flight options with zero manual retry.',
+        meta: t('刚刚 · 已由电脑端 AI 接力完成', 'Just now · Completed via PC AI'),
+        textZh: '已借用电脑端 DSH 工作台接力完成：为你整理好 3 套下周出行比价方案，手机端无需手动重发。',
+        textEn: 'Completed via DSH PC workbench: prepared 3 travel & flight options with no manual retry.',
         canEscalate: true
       });
-      addLog('🛡 网络受限自动兜底', '🛡 Auto PC Failover', '手机直连受阻时已自动转交电脑大脑接力完成，全程不丢上下文。', 'Handed off blocked direct request to PC brain automatically.', 'green');
+      addLog('🛡 网络受限自动兜底', '🛡 Auto PC Failover', '手机直连受阻时已自动转交电脑端 AI 接力完成，上下文不丢失。', 'Handed off blocked direct request to PC AI automatically.', 'green');
       renderAll();
     }
 
@@ -1540,9 +1699,19 @@
         addLog(
           '📡 手机热点自动发现',
           '📡 Phone Hotspot Discovery',
-          '已切换到「手机开热点给电脑连」模式：自动识别本机热点网卡（192.168.43.1）并探测连入热点的电脑，全程免手动填 IP。',
-          'Switched to Phone Hotspot mode: auto-discovered hotspot interface (192.168.43.1) and linked PC with zero manual IP.',
+          '已切换到「手机开热点给电脑连」模式：自动识别本机热点网卡（192.168.43.1）并支持 Windows 防火墙场景自动走反向通道打通。',
+          'Switched to Phone Hotspot mode: auto-discovered hotspot interface (192.168.43.1) with automatic reverse-relay bypass for PC firewalls.',
           'gold'
+        );
+      } else if (mode === 'cellular4g') {
+        state.pcLinkState = 'paired_offline';
+        state.exoSettingsOpen = false;
+        addLog(
+          '📶 纯 4G 移动网络 2 秒快判',
+          '📶 Pure 4G Fast Offline (<2s)',
+          '检测到手机仅走 4G 蜂窝网络（无 Wi-Fi / 无热点）：自动跳过局域网私网 IP，0.1 秒内诚实落定「电脑当前未连接」，不影响 USB 隧道与 Tailscale！',
+          'Pure cellular detected (no Wi-Fi/hotspot): skipped RFC1918 LAN IPs and settled offline in <2s while keeping USB & Tailscale fast.',
+          'cyan'
         );
       } else {
         state.companionHost = '192.168.50.20';
@@ -1550,8 +1719,8 @@
         addLog(
           '📶 同 Wi-Fi 局域网发现',
           '📶 Same Wi-Fi Discovery',
-          '已切回同 Wi-Fi 局域网自动发现模式。',
-          'Switched back to same-Wi-Fi LAN discovery.',
+          '已切回同 Wi-Fi 局域网自动发现模式（事件驱动单源探活，省电防抖）。',
+          'Switched back to same-Wi-Fi LAN discovery (event-driven single-source probe).',
           'cyan'
         );
       }
@@ -1570,15 +1739,15 @@
       s.messages.push({
         role: 'user',
         meta: zeroApi ? t('🎙 语音直传电脑 · 免密钥', '🎙 Direct Voice to PC · 0-Key') : t('🎙 语音转文字秒执行', '🎙 Voice Instant Control'),
-        textZh: zeroApi ? '🎙 "帮我把今天的待办整理好发给电脑主脑"' : '帮我打开静音并记一下晚上 8 点取快递',
-        textEn: zeroApi ? '🎙 "Organize today\'s tasks and send them to the PC brain"' : 'Mute the phone and remind me to pick up parcel at 8 PM'
+        textZh: zeroApi ? '🎙 "帮我把今天的待办整理好发给电脑助手"' : '帮我打开静音并记一下晚上 8 点取快递',
+        textEn: zeroApi ? '🎙 "Organize today\'s tasks and send them to my PC assistant"' : 'Mute the phone and remind me to pick up parcel at 8 PM'
       });
       if (zeroApi) {
         s.messages.push({
           role: 'assistant',
-          meta: t('刚刚 · 电脑大脑 · 免密钥语音接力', 'Just now · PC Brain · 0-Key Voice'),
-          textZh: '电脑端已收到你刚刚说的语音并整理完待办要点，手机端 **0 密钥消耗**！',
-          textEn: 'Your PC brain transcribed your voice and organized the tasks — **0 phone API key used**!',
+          meta: t('刚刚 · 电脑端 AI · 免密钥语音接力', 'Just now · PC AI · 0-Key Voice'),
+          textZh: '电脑端已收到你刚刚说的语音并整理完待办要点，手机端不用填模型密钥。',
+          textEn: 'Your PC AI transcribed your voice and organized the tasks — no phone API key used.',
           canEscalate: true
         });
         addLog('🎙 免密钥语音直传电脑', '🎙 0-Key Voice to PC', '录音直接送往电脑工作台处理并生成回复，并自动整理会话标题。', 'Sent voice straight to PC workbench with auto-titled session.', 'gold');
@@ -1605,32 +1774,32 @@
       const targetSessionId = s.id;
       s.messages.push({
         role: 'user',
-        meta: t('刚刚 · 🧠 升维交主脑', 'Just now · 🧠 Escalate to Main Brain'),
-        textZh: '🧠 [升维交主脑] 请电脑端随身主脑接手，派外勤轻骑去后台对比今晚西湖周边高分酒店券后价',
-        textEn: '🧠 [Escalate] Let Pocket Main Brain coordinate and send the Errand Worker to compare hotel deals'
+        meta: t('刚刚 · 让电脑仔细想一想', 'Just now · Ask PC to Think Deeper'),
+        textZh: '[请电脑仔细想一想] 请电脑助手帮我在后台小屏幕对比今晚西湖周边高分酒店券后价',
+        textEn: '[Think deeper on PC] Please compare tonight\'s hotel prices near West Lake on the background screen'
       });
       s.messages.push({
         role: 'system',
-        meta: t('📱 第 1 层：电脑「随身主脑」（固定复用隔离会话）', '📱 Tier 1: Pocket Main Brain (Isolated Fixed Session)'),
-        textZh: '✅ 已接入电脑端独立的 **「📱 随身主脑」**（与电脑上的编程/文档任务彻底隔离），正在拆解查价任务…',
-        textEn: '✅ Connected to isolated **📱 Pocket Main Brain** on PC (completely separate from coding tasks); planning errand…'
+        meta: t('📱 第 1 步：电脑端独立日常会话（与开发任务分开）', '📱 Step 1: Isolated Daily PC Session'),
+        textZh: '✅ 已接入电脑端独立的日常对话（不会混入电脑上的编程或文档任务），正在拆解查价步骤…',
+        textEn: '✅ Connected to your isolated daily PC session (separate from coding tasks); planning lookup…'
       });
-      addLog('🧠 第 1 层：随身主脑接手', '🧠 Tier 1: Pocket Main Brain', '复用独立的「📱 随身主脑」固定会话，不与电脑开发任务串台。', 'Reused isolated Pocket Main Brain session cleanly.', 'gold');
+      addLog('电脑独立日常会话接手', 'Daily PC Session Started', '固定复用独立的日常对话，不与电脑开发任务串台。', 'Reused isolated daily PC session cleanly.', 'gold');
       renderAll();
 
       setTimeout(() => {
         if (getActiveSession().id !== targetSessionId) return;
         s.messages.push({
           role: 'tool',
-          meta: t('🏃 第 2 层：外勤轻骑（轻量模型专员后台跑腿中…）', '🏃 Tier 2: Errand Worker (Lightweight Model Running…)'),
-          textZh: '步骤 1/3：已在隐身后台副屏打开「示例商旅出行」…\n步骤 2/3：正在抓取高楼层含早房型实时券后价…\n步骤 3/3：⚠ 页面弹出「账号安全滑块 / 登录验证」，已安全停手等待你的选择！',
-          textEn: 'Step 1/3: Opened Travel App on invisible background screen…\nStep 2/3: Checking high-floor rooms with breakfast…\nStep 3/3: ⚠ Hit a login / verification prompt — paused safely for your decision!'
+          meta: t('第 2 步：轻量模型在后台小屏幕查软件中…', 'Step 2: Checking App on Background Screen…'),
+          textZh: '步骤 1/3：已在后台小屏幕打开「示例商旅出行」…\n步骤 2/3：正在查看高楼层含早房型实时券后价…\n步骤 3/3：⚠ 页面弹出「账号安全滑块 / 登录验证」，已停手等待你的选择。',
+          textEn: 'Step 1/3: Opened Travel App on background screen…\nStep 2/3: Checking high-floor rooms with breakfast…\nStep 3/3: ⚠ Hit a login / verification prompt — paused safely for your decision.'
         });
         s.messages.push({
           role: 'recovery',
-          meta: t('🛟 5 通道一键补救状态卡（请任选 1 项继续）', '🛟 5-Action Recovery Card (Pick One to Continue)'),
-          textZh: '外勤轻骑遇到登录验证暂停在后台画面中。你可以从下面 **5 条互不冲突的通道** 任选一种方式接力：',
-          textEn: 'The Errand Worker paused at a login check. Pick any of the **5 non-conflicting recovery actions** below:',
+          meta: t('🛟 5 项一键补救卡片（任选 1 项继续）', '🛟 5-Action Recovery Card (Pick One to Continue)'),
+          textZh: '后台查软件遇到登录验证已暂停。你可以从下面 5 个选项里任选一种方式继续：',
+          textEn: 'Background lookup paused at a login check. Pick any of the 5 options below to continue:',
           recoveryChoices: [
             { key: 'local_bg', zh: '📱 改由手机本机后台查', en: '📱 Switch to Phone Local Background Check' },
             { key: 'allow_pc', zh: '✅ 允许电脑本次执行', en: '✅ Allow PC to Execute This Step' },
@@ -1640,7 +1809,7 @@
           ],
           pickedKey: null
         });
-        addLog('🏃 第 2 层：外勤轻骑 & 5 通道补救', '🏃 Tier 2: Errand Worker & Recovery', '轻量跑腿专员遇登录拦截已安全停手，弹出 5 项一键补救卡片交由机主拍板。', 'Errand Worker paused at login check and rendered 5-action recovery card.', 'gold');
+        addLog('后台查软件遇阻与 5 项补救', 'Lookup Paused & Recovery', '遇到登录拦截已停手，弹出 5 项一键补救卡片交给你选择。', 'Paused at login check and showed 5-action recovery card.', 'gold');
         renderAll();
       }, 420);
     }
@@ -1653,22 +1822,22 @@
 
       const responses = {
         local_bg: {
-          metaZh: '📱 已切换：手机本机后台副屏继续查',
+          metaZh: '📱 已切换：手机本机后台小屏幕继续查',
           metaEn: '📱 Switched: Phone Local Background Check',
-          textZh: '已切回手机本机后台副屏直查本机已登录的「示例本地生活」，直接读到湖滨大床房券后 **¥468/晚（含双早）**，主屏零打扰！',
-          textEn: 'Switched to your already-signed-in local app on the phone background screen: found **¥468/night (with breakfast)** without disturbing your main screen!'
+          textZh: '已切回手机本机后台小屏幕直查本机已登录的「示例本地生活」，读到湖滨大床房券后 ¥468/晚（含双早），不打断当前屏幕。',
+          textEn: 'Switched to your already-signed-in local app on the phone background screen: found ¥468/night (with breakfast) without interrupting your main screen.'
         },
         allow_pc: {
           metaZh: '✅ 已授权：允许电脑本次执行',
           metaEn: '✅ Allowed: PC Executing This Step',
-          textZh: '收到你的单次放行！电脑随身主脑已通过手机后台副屏完成剩余比价核对，整理出 2 家含双早高楼层房型供你拍板。',
-          textEn: 'Single-run approval received! PC Pocket Main Brain finished checking the remaining prices and listed 2 high-floor options.'
+          textZh: '收到单次允许。电脑助手已通过手机后台小屏幕完成剩余比价核对，整理出 2 家含双早高楼层房型供你挑选。',
+          textEn: 'Single-run approval received. The PC assistant finished checking the remaining prices and listed 2 high-floor options.'
         },
         foreground_login: {
           metaZh: '👋 已切至前台等待你登录/验证',
           metaEn: '👋 Brought App to Front for Login',
-          textZh: '已为你把「示例商旅出行」当前页面拉到主屏幕前方，完成登录/验证后点下方按钮即可无缝接着查价！',
-          textEn: 'Brought the Travel App to your main screen. Finish logging in, then tap below to resume!',
+          textZh: '已为你把「示例商旅出行」当前页面拉到主屏幕前方，完成登录/验证后点下方按钮就能接着查价。',
+          textEn: 'Brought the Travel App to your main screen. Finish logging in, then tap below to resume.',
           showResumeBtn: true
         },
         switch_model: {
@@ -1708,10 +1877,10 @@
       s.messages.push({
         role: 'assistant',
         meta: t('▶ 检查点已续跑完成', '▶ Checkpoint Resumed & Completed'),
-        textZh: '收到「▶ 我处理完了，继续执行」：已继续核对完最新价格并存入「📒 备忘习惯」，同时安全释放后台隐身副屏。',
+        textZh: '收到「▶ 我处理完了，继续执行」：已继续核对完最新价格并存入「📒 备忘习惯」，同时安全释放后台小屏幕。',
         textEn: 'Resumed after your confirmation: saved the verified rates to **📒 Memos & Habits** and safely released the background screen.'
       });
-      addLog('▶ 检查点续跑', '▶ Checkpoint Resumed', '机主处理完登录/付款确认后无缝续跑收尾，并释放后台副屏。', 'Resumed seamlessly after user verification and released background screen.', 'green');
+      addLog('▶ 检查点续跑', '▶ Checkpoint Resumed', '机主处理完登录/付款确认后继续收尾，并释放后台小屏幕。', 'Resumed after user verification and released background screen.', 'green');
       renderAll();
     }
 
@@ -1725,18 +1894,18 @@
         s.messages = [
           {
             role: 'system',
-            meta: t('👋 欢迎使用 ShellMind v3.3.0 · 无需密钥即可开始', '👋 Welcome to ShellMind v3.3.0 · Zero-Key Quick Start'),
-            textZh: '即使你还没填任何模型密钥、也没连电脑，下面这些功能现在就能直接点！试完开关后，点输入框左下角 **↩** 还能一键撤回。',
-            textEn: 'Even before adding any API key or linking a PC, these buttons work right away! After any toggle, tap bottom-left **↩** to undo.',
+            meta: t('👋 ShellMind v3.3.0 · 手机 AI 助手', '👋 ShellMind v3.3.0 · Phone AI Assistant'),
+            textZh: '不知道怎么用或怎么连电脑？随时直接在这里问我，我一步步带你点，不用记任何专业词。试完手机开关后，点输入框左下角 ↩ 还能一键撤回。',
+            textEn: 'Not sure how to use the app or link your PC? Ask me right here and I will walk you through step by step. Tap bottom-left ↩ to undo toggles.',
             welcomeCard: true
           }
         ];
-        addLog('✨ 欢迎卡与免密钥秒控', '✨ Welcome & Zero-Key Control', '就绪：支持手电筒、能力自检（按钮 3）、权限真值拦截与左下角 ↩ 撤回。', 'Ready: flashlight, capability scan (#3), truthful permission checks & ↩ undo.', 'gold');
+        addLog('✨ 首页自解释引导与本地开关', '✨ Built-in Guide & Local Control', '就绪：支持直接问「怎么用/怎么连电脑」、手电筒、能力自检、权限核验与左下角 ↩ 撤回。', 'Ready: novice guide question, flashlight, capability scan, permission checks & ↩ undo.', 'gold');
       } else if (id === 's2') {
         state.pcLinkState = 'connected';
         state.exoSettingsOpen = false;
         state.activeTab = 'exo';
-        addLog('🖥 电脑联动驾驶舱', '🖥 PC Link Cockpit', '已进入三态连通自检驾驶舱：支持切换未配对/离线/在线，以及手机热点免填 IP 自动发现。', 'Opened 3-state PC Link cockpit with phone hotspot auto-discovery & camera snap to PC.', 'gold');
+        addLog('🖥 电脑联动', '🖥 PC Link', '已进入三态连通自检页：支持切换未配对/离线/在线、双向 1 步点允许配对与手机热点发现。', 'Opened 3-state PC Link with 1-tap Allow pairing & phone hotspot discovery.', 'gold');
       } else if (id === 's3') {
         state.pcLinkState = 'connected';
         state.activeSessionId = 'sess_hotel';
@@ -1753,20 +1922,20 @@
           {
             role: 'assistant',
             meta: t('09:40 · 本地初步结果', '09:40 · Initial Draft'),
-            textZh: '已初步整理两家参考房型：示例本地生活 ¥468/晚、示例商旅出行 ¥489/晚。如果想让电脑主脑派跑腿专员深度复核，点下方 **🧠 升维交主脑** 即可！',
-            textEn: 'Initial rates: Local Life ¥468/night, Travel App ¥489/night. Tap **🧠 Escalate to Main Brain** to run the two-tier flow + 5-button recovery!',
+            textZh: '已初步整理两家参考房型：示例本地生活 ¥468/晚、示例商旅出行 ¥489/晚。如果想让电脑端仔细复核，点下方「让电脑仔细想一想」即可。',
+            textEn: 'Initial rates: Local Life ¥468/night, Travel App ¥489/night. Tap "Ask PC to Think Deeper" below to test isolated PC chat & 5-button recovery.',
             canEscalate: true
           },
           {
             role: 'checkpoint',
-            meta: t('⛔ 付款前安全红线暂停', '⛔ Pre-Payment Safety Pause'),
+            meta: t('⛔ 付款前自动停手', '⛔ Pre-Payment Safety Pause'),
             textZh: '正要进入「立即支付 ¥468」前已自动停手。请确认价格后处理付款，或点按钮继续收尾。',
             textEn: 'Paused right before "Pay ¥468". Review the price or tap below to finish.',
             checkpointDone: false,
             hasResumeBtn: true
           }
         ];
-        addLog('🧠 双层大脑与安全红线', '🧠 Two-Tier Brain & Red Line', '点击「🧠 升维交主脑」即可演练固定复用随身主脑 + 跑腿专员与 5 项一键补救卡。', 'Tap "🧠 Escalate to Main Brain" to animate two-tier isolation and the 5-button recovery card.', 'gold');
+        addLog('电脑隔离会话与付款红线', 'Isolated PC Chat & Safety Stop', '点击「让电脑仔细想一想」即可体验电脑日常隔离会话与 5 项一键补救卡。', 'Tap "Ask PC to Think Deeper" to test isolated PC chat and the 5-button recovery card.', 'gold');
       } else if (id === 's4') {
         state.activeSessionId = 'sess_multimodal';
         state.activeTab = 'chat';
@@ -1790,8 +1959,8 @@
       s.messages.push({
         role: 'system',
         meta: t('🗜 上下文已压缩 (/compact)', '🗜 Context Compacted (/compact)'),
-        textZh: '已安全压缩早期对话并生成「前序会话归档摘要」，保留最近完整对话，继续聊天不卡顿！（提示：全角 `／compact` 同样生效）',
-        textEn: 'Safely archived earlier turns into a compact summary while preserving recent context! (Full-width `／compact` works too.)'
+        textZh: '已安全压缩早期对话并生成「前序会话归档摘要」，保留最近完整对话，继续聊天不卡顿（提示：全角 `／compact` 同样生效）。',
+        textEn: 'Safely archived earlier turns into a compact summary while preserving recent context (full-width `／compact` works too).'
       });
       addLog('🗜 对话上下文压缩', '🗜 Context Compacted', '已完成长对话安全精简，保留近期完整交互。', 'Compacted earlier turns cleanly.', 'green');
       state.activeTab = 'chat';
@@ -1873,8 +2042,8 @@
           {
             role: 'system',
             meta: t('刚刚 · 新建对话已就绪', 'Just now · New Session Ready'),
-            textZh: '已开启独立新对话，悬浮球会自动同步此对话。你可以直接点击下方免密钥欢迎按钮，或输入指令试一试！',
-            textEn: 'Started a fresh session synced with the floating pod. Try any zero-key quick button or type a command!',
+            textZh: '已开启独立新对话，悬浮球会自动同步此对话。你可以直接问我怎么用，或点击下方按钮试一试。',
+            textEn: 'Started a fresh session synced with the floating pod. Ask me how to use the app or try a quick button below.',
             welcomeCard: true
           }
         ]
@@ -1959,14 +2128,19 @@
         return;
       }
 
+      if (raw.includes('怎么用') || raw.includes('干嘛') || raw.includes('连电脑') || raw.includes('连我的电脑') || low.includes('how to') || low.includes('connect')) {
+        askNoviceSelfExplain();
+        return;
+      }
+
       s.messages.push({
         role: 'assistant',
         meta: t(
           state.pcLinkState === 'connected' ? '刚刚 · 电脑联动回答' : '刚刚 · 手机端回答',
           state.pcLinkState === 'connected' ? 'Just now · PC-Linked Reply' : 'Just now · On-Device Reply'
         ),
-        textZh: `已收到：「${raw}」。你可以点下方 **🧠 升维交主脑** 演练双层大脑与 5 项补救卡，或输入「打开手电筒」「把亮度调到50%」「静音」「开启防检测隐身」「／export」试试真实操作与左下角 **↩** 撤回！`,
-        textEn: `Received: "${raw}". Tap **🧠 Escalate to Main Brain** below for the two-tier & 5-button recovery flow, or try "flashlight", "brightness 50%", "mute", "stealth", or "／export" and bottom-left **↩** undo!`,
+        textZh: `已收到：「${raw}」。你可以点下方「让电脑仔细想一想」体验电脑端协助与 5 项补救卡，或输入「怎么用」「打开手电筒」「把亮度调到50%」「静音」「开启防检测隐身」「／export」试试实际效果与左下角 ↩ 撤回。`,
+        textEn: `Received: "${raw}". Tap "Ask PC to Think Deeper" below, or try "how to use", "flashlight", "brightness 50%", "mute", "stealth", or "／export" and bottom-left ↩ undo.`,
         canEscalate: true
       });
       addLog('💬 对话指令处理', '💬 Chat Command Processed', `已处理「${raw}」（输入斜杠或全角 ／ 均可触发命令）。`, `Processed "${raw}" (supports both / and full-width ／ commands).`, 'cyan');
@@ -2073,7 +2247,7 @@
         state.perms = { overlayMic: true, writeSettings: true, writeSecureSettings: true, usageStatsNotify: true, bgDisplayReady: true };
       }
       const stage = getReadinessStage();
-      addLog('🩺 切换体检预设', '🩺 Readiness Preset', `已切换为「${stage.zh}」，可前往对话或快捷操作实测真实权限核验！`, `Switched to "${stage.en}" — test brightness/stealth in Chat or Quick Ops!`, stage.key === 'full' ? 'green' : 'gold');
+      addLog('🩺 切换体检预设', '🩺 Readiness Preset', `已切换为「${stage.zh}」，可前往对话或快捷操作实测权限核验。`, `Switched to "${stage.en}" — test brightness/stealth in Chat or Quick Ops.`, stage.key === 'full' ? 'green' : 'gold');
       renderAll();
     }
 
@@ -2156,7 +2330,7 @@
       return '请连接我的手机 ShellMind：先读取动态说明 ' + baseUrl + '/companion/skill.md?token=' + demoToken
         + '（认证 Header: Authorization: Bearer ' + demoToken + ' 或 X-Companion-Token: ' + demoToken + '）了解手机后台副屏与全部操作能力；\n'
         + '请先征得我确认，再将标准 MCP 端点 ' + baseUrl + '/mcp 与该说明挂载到你自己的原生 Skill 或 MCP 配置中；\n'
-        + '挂载后直接用自然应用名和紧凑参数安全操作手机，并返回精简摘要或截图。 已配对 DSH 外骨骼工作台: ' + hubUrl;
+        + '挂载后直接用自然应用名和紧凑参数安全操作手机，并返回精简摘要或截图。 已配对 DSH 电脑工作台: ' + hubUrl;
     }
 
     function buildManifestPreview() {
@@ -2185,7 +2359,7 @@
         'description: Operate the user\'s paired Android device in an isolated offscreen virtual display via ShellMind\'s universal MCP endpoints.',
         '---',
         '',
-        '# ShellMind (Pocket Exoskeleton) Mobile Companion (v3.3.0)',
+        '# ShellMind Mobile Companion (v3.3.0)',
         '',
         '- Active HTTP Port: `' + state.companionPort + '`',
         '- Streamable HTTP MCP: `' + baseUrl + '/mcp`',
@@ -2254,26 +2428,26 @@
 
     // --- Renderers ---
     function renderChromeTranslations() {
-      document.getElementById('brandNameText').textContent = t('ShellMind · 随身外骨骼', 'ShellMind · Pocket Exoskeleton');
+      document.getElementById('brandNameText').textContent = t('ShellMind', 'ShellMind');
       document.getElementById('subtitleText').textContent = t(
-        '免 Root 安卓随身 AI 管家 · 2×3 六标签驾驶舱 · 写后真值核验与一键撤回 · 手机热点直连电脑 · 纯离线交互演练',
-        'Rootless Android AI Butler · 2×3 6-Tab Cockpit · Post-Write Verification & Undo · Phone Hotspot Auto-Discovery · Offline Demo'
+        '免刷机安卓手机 AI 助手 · 不懂直接问 AI · 写后核验与撤回 · 同 Wi-Fi 或热点连电脑 · 网页体验版',
+        'Rootless Android AI Assistant · Ask Built-in AI · Post-Write Verification & Undo · Wi-Fi/Hotspot PC Link · Web Demo'
       );
       document.getElementById('btnRerollPorts').textContent = t('🎲 模拟换台电脑/手机（随机端口）', '🎲 Shuffle Dynamic Ports');
-      document.getElementById('linkDshRepo').textContent = t('🖥 DSH 外骨骼工作台 ↗', '🖥 DSH Exoskeleton ↗');
+      document.getElementById('linkDshRepo').textContent = t('🖥 DSH 电脑工作台 ↗', '🖥 DSH PC Workbench ↗');
       document.getElementById('linkShellRepo').textContent = t('📱 ShellMind 仓库 ↗', '📱 ShellMind Repo ↗');
 
       document.getElementById('lblScenarios').textContent = t('五大核心场景一键演练', '5 Interactive Scenarios');
       document.getElementById('lblPhilosophyTitle').textContent = t(
-        'v3.3.0 核心升级：满屏 6 标签 + 真值核验 + 双层大脑与 5 项补救',
-        'v3.3.0 Highlights: 2×3 6-Tab Cockpit + Truth Verification + Two-Tier Brain'
+        'v3.3.0 重点体验：不懂直接问 AI + 双向 1 步连电脑 + 5 项补救',
+        'v3.3.0 Highlights: Built-in AI Guide + 1-Tap PC Link + 5-Way Recovery'
       );
       document.getElementById('lblPhilosophyBody').textContent = t(
-        '底部左下角自带 ↩ 撤回；亮度/隐身操作先验权限再写后核验，未授权如实引导去「🩺 体检授权」；连电脑时「📱 随身主脑」固定复用，「🏃 外勤轻骑」独立在后台翻 App，遇阻弹出 5 项一键补救卡片。',
-        'Includes bottom-left ↩ Undo; brightness & stealth verify permissions and post-write state (refusing honestly if ungranted); PC link isolates 📱 Pocket Main Brain & 🏃 Errand Worker with a 5-button recovery card.'
+        '首页可直接问 AI 软件怎么用、怎么连电脑；输入框左下角自带 ↩ 撤回；亮度、勿扰与隐身操作先验权限再写后核验；连电脑后日常对话独立隔离，后台查软件遇阻弹出 5 项一键补救卡片。',
+        'Ask the built-in AI how to use or pair the app; includes bottom-left ↩ Undo; brightness, DND & stealth verify permissions and post-write state; PC link isolates daily chats with a 5-button recovery card.'
       );
 
-      document.getElementById('appTitle').textContent = t('ShellMind · 随身外骨骼 v3.3.0', 'ShellMind · Pocket Exoskeleton v3.3.0');
+      document.getElementById('appTitle').textContent = t('ShellMind v3.3.0', 'ShellMind v3.3.0');
       document.getElementById('btnTopPod').textContent = t('🛸 悬浮球', '🛸 Pod');
       document.getElementById('btnTopExport').textContent = t('📤 导出', '📤 Export');
       document.getElementById('btnSessions').textContent = t('☰ 会话', '☰ Sessions');
@@ -2293,16 +2467,18 @@
       document.getElementById('devSummary').textContent = t('🔧 开发者架构与源码映射（程序员点击展开）', '🔧 Developer Architecture & Module Mapping (Click to Expand)');
       document.getElementById('devBody').innerHTML = t(
         '<strong>核心模块映射 (v3.3.0)：</strong><br>' +
-        '• <code>MainActivity</code>：2×3 满屏 6 标签驾驶舱 + 左下角 <code>↩</code> 撤回 + 全角 <code>／</code> 斜杠归一化 + <code>/export</code> 写入 Downloads 并拉起系统分享<br>' +
-        '• <code>FastNluEngine</code> &amp; <code>PrivilegeExecutor</code>：亮度/勿扰/静音/隐身前置权限核验 + 写后回读真值验证（<code>Settings.System</code> / <code>Settings.Global</code> / <code>AudioManager</code>）<br>' +
+        '• <code>SelfExplainGuide</code>：首页零配置离线引导与内置系统使用说明，让新手直接问 AI 完成上手<br>' +
+        '• <code>MainActivity</code>：2×3 满屏 6 标签 + 左下角 <code>↩</code> 撤回 + 全角 <code>／</code> 斜杠归一化 + <code>/export</code> 写入 Downloads 并拉起系统分享<br>' +
+        '• <code>FastNluEngine</code> &amp; <code>PrivilegeExecutor</code>：亮度/勿扰/静音/隐身前置权限核验 + 写后回读真值验证（含 Android 14 勿扰 80ms 双重回读）<br>' +
         '• <code>ShellMindDoctor</code>：实时三档就绪评估（基础模式 / 副屏待激活 / 完整就绪✓），适配 Android 14/15 <code>appops</code> 6/6 授权<br>' +
-        '• <code>ExoRemoteClient</code> &amp; <code>MobileCompanionServer</code>：三态连通自检、SoftAP 手机热点网卡枚举自动发现、<code>📱 随身主脑</code> + <code>🏃 外勤轻骑</code>（<code>gemini-2.5-flash</code> / <code>deepseek-chat</code>）隔离与 5 通道补救<br>' +
-        '• <code>ShareLinkResolver</code> &amp; <code>BgVirtualDisplayManager</code>：<code>2×2</code> 视频关键帧故事板、<code>PUBLIC</code> 离屏副屏与 0 节点截图视觉兜底',
+        '• <code>ExoRemoteClient</code> &amp; <code>MobileCompanionServer</code>：双向对称 1 步弹窗配对、6 位限时配对码、纯 4G 2 秒快判离线、日常对话隔离与 5 项一键补救<br>' +
+        '• <code>ShareLinkResolver</code> &amp; <code>BgVirtualDisplayManager</code>：<code>2×2</code> 视频关键帧拼图、<code>PUBLIC</code> 离屏副屏与 0 节点截图视觉兜底',
         '<strong>Module Mapping (v3.3.0):</strong><br>' +
+        '• <code>SelfExplainGuide</code>: Built-in zero-config novice guide and system prompt handbook<br>' +
         '• <code>MainActivity</code>: 2×3 6-tab grid + bottom-left <code>↩</code> undo + full-width <code>／</code> slash normalization + <code>/export</code> to Downloads &amp; Share Sheet<br>' +
-        '• <code>FastNluEngine</code> &amp; <code>PrivilegeExecutor</code>: Pre-flight permission checks + post-write readback verification for brightness, DND, mute &amp; stealth<br>' +
+        '• <code>FastNluEngine</code> &amp; <code>PrivilegeExecutor</code>: Pre-flight permission checks + post-write readback verification for brightness, DND (80ms double-check), mute &amp; stealth<br>' +
         '• <code>ShellMindDoctor</code>: 3-stage readiness evaluation (Basic Mode / Bg Screen Pending / Full Ready ✓) with Android 14/15 <code>appops</code> 6/6 grants<br>' +
-        '• <code>ExoRemoteClient</code> &amp; <code>MobileCompanionServer</code>: Live 3-state check, SoftAP hotspot interface discovery, isolated <code>📱 Pocket Main Brain</code> + <code>🏃 Errand Worker</code> (<code>gemini-2.5-flash</code> / <code>deepseek-chat</code>) &amp; 5-channel recovery<br>' +
+        '• <code>ExoRemoteClient</code> &amp; <code>MobileCompanionServer</code>: Symmetric 1-tap Allow pairing, 6-digit timed codes, <2s pure-4G offline settlement, isolated daily PC chat &amp; 5-button recovery<br>' +
         '• <code>ShareLinkResolver</code> &amp; <code>BgVirtualDisplayManager</code>: <code>2×2</code> video keyframe storyboard, <code>PUBLIC</code> offscreen display &amp; 0-node vision fallback'
       );
     }
@@ -2384,6 +2560,28 @@
         <span class="hw-pill ${state.device.dnd ? 'on' : ''}">🌙 ${state.device.dnd ? t('勿扰开', 'DND ON') : t('勿扰关', 'DND OFF')}</span>
         <span class="hw-pill ${state.stealthMode ? 'shield' : ''}">🛡 ${state.stealthMode ? t('隐身中', 'Stealth ON') : t('正常', 'Normal')}</span>
       `;
+
+      // Global Pinned Safety Approval Banner
+      const aprBanner = document.getElementById('realtimeApprovalBanner');
+      if (aprBanner) {
+        if (state.activeApprovals && state.activeApprovals.length > 0) {
+          const a = state.activeApprovals[0];
+          aprBanner.style.display = 'block';
+          aprBanner.innerHTML = `
+            <div style="font-size:11.5px;font-weight:700;color:#fca5a5;margin-bottom:4px;">
+              🛡 ${t('电脑端实时安全审批', 'Live PC Safety Approval')} [${state.lang === 'zh' ? a.riskZh : a.riskEn}]：${escapeHtml(state.lang === 'zh' ? a.summaryZh : a.summaryEn)}
+            </div>
+            <div style="font-size:10.8px;color:#e2e8f0;margin-bottom:6px;">${escapeHtml(state.lang === 'zh' ? a.reasonZh : a.reasonEn)}</div>
+            <div style="display:flex;gap:6px;">
+              <button class="mini-btn" style="flex:1;background:#166534;border-color:#22c55e;color:#fff;font-weight:700;" onclick="resolveRealtimeSafetyApproval('${a.id}', true)">${t('✅ 允许本次执行', '✅ Allow Once')}</button>
+              <button class="mini-btn" style="flex:1;background:#7f1d1d;border-color:#ef4444;color:#fff;font-weight:700;" onclick="resolveRealtimeSafetyApproval('${a.id}', false)">${t('❌ 拒绝并拦截', '❌ Reject & Block')}</button>
+            </div>
+          `;
+        } else {
+          aprBanner.style.display = 'none';
+          aprBanner.innerHTML = '';
+        }
+      }
     }
 
     function renderMemoListHtml() {
@@ -2437,9 +2635,10 @@
           if (m.welcomeCard) {
             extra += `
               <div class="msg-actions">
-                <button class="btn-gold" onclick="executeLocalAction('flashlight', '')">${t('🔦 1. 试试本地秒执行：打开手电筒', '🔦 1. Instant Local Test: Toggle Flashlight')}</button>
-                <button class="mini-btn" style="text-align:left;padding:6px 9px;" onclick="toggleVoicePod()">${t('🛸 2. 开启侧边悬浮球小窗', '🛸 2. Open Floating Voice Pod')}</button>
-                <button class="mini-btn" style="text-align:left;padding:6px 9px;border-color:var(--cyan);color:var(--cyan);" onclick="runZeroApiCapabilityScan()">${t('🤖 3. 看看我这台手机自带哪些可调用能力', '🤖 3. Check what my phone can do')}</button>
+                <button class="btn-gold" onclick="askNoviceSelfExplain()">${t('💬 你是干嘛的？怎么连我的电脑？', '💬 What can you do? How do I link my PC?')}</button>
+                <button class="mini-btn" style="text-align:left;padding:6px 9px;" onclick="executeLocalAction('flashlight', '')">${t('🔦 试试打开手电筒（支持一键撤回）', '🔦 Toggle Flashlight (Undoable)')}</button>
+                <button class="mini-btn" style="text-align:left;padding:6px 9px;" onclick="toggleVoicePod()">${t('🛸 开启侧边悬浮球小窗', '🛸 Open Floating Voice Pod')}</button>
+                <button class="mini-btn" style="text-align:left;padding:6px 9px;border-color:var(--cyan);color:var(--cyan);" onclick="runZeroApiCapabilityScan()">${t('🤖 看看我这台手机自带哪些可调用能力', '🤖 Check what my phone can do')}</button>
               </div>
               <div class="chip-row" style="margin-top:8px;">
                 <button class="choice-chip" onclick="executeLocalAction('brightness', '把亮度调到50%')">${t('☀ 试调亮度 50%', '☀ Brightness 50%')}</button>
@@ -2456,7 +2655,7 @@
             extra += `<div class="msg-actions-row"><button class="btn-gold" onclick="resumeCheckpoint(${idx})">${t('▶ 我处理完了，继续执行', '▶ Done, Continue')}</button></div>`;
           }
           if (m.canEscalate && !m.escalated) {
-            extra += `<div class="msg-actions-row"><button class="btn-purple" onclick="triggerTwoTierBrainFlow(${idx})">${t('🧠 升维交主脑', '🧠 Escalate to Main Brain')}</button></div>`;
+            extra += `<div class="msg-actions-row"><button class="btn-purple" onclick="triggerTwoTierBrainFlow(${idx})">${t('让电脑仔细想一想', 'Ask PC to Think Deeper')}</button></div>`;
           }
           if (m.recoveryChoices) {
             extra += `<div class="msg-actions">${m.recoveryChoices.map(c => `
@@ -2496,37 +2695,58 @@
               <button class="choice-chip ${state.pcLinkState === 'connected' ? 'active' : ''}" onclick="setPcLinkState('connected')">${t('🟢 在线已连通', '🟢 Online')}</button>
             </div>
             <div class="chip-row">
-              <button class="choice-chip ${state.networkMode === 'lan' ? 'active' : ''}" onclick="setNetworkMode('lan')">${t('📶 同 Wi-Fi 连接', '📶 Same Wi-Fi')}</button>
-              <button class="choice-chip ${state.networkMode === 'hotspot' ? 'active' : ''}" onclick="setNetworkMode('hotspot')">${t('📡 手机开热点直连（免填IP）', '📡 Phone Hotspot Auto-Link')}</button>
+              <button class="choice-chip ${state.networkMode === 'lan' ? 'active' : ''}" onclick="setNetworkMode('lan')">${t('📶 同 Wi-Fi', '📶 Same Wi-Fi')}</button>
+              <button class="choice-chip ${state.networkMode === 'hotspot' ? 'active' : ''}" onclick="setNetworkMode('hotspot')">${t('📡 手机热点直连', '📡 Phone Hotspot')}</button>
+              <button class="choice-chip ${state.networkMode === 'cellular4g' ? 'active' : ''}" onclick="setNetworkMode('cellular4g')">${t('📶 纯 4G 快判(<2s)', '📶 Pure 4G (<2s)')}</button>
             </div>
             ${state.networkMode === 'hotspot' ? `
               <div class="plain-box" style="color:var(--gold-soft);">
-                ${t('📡 热点直连模式已生效：已自动识别本机热点网卡（无需查 IP），直接搜寻连入你热点的电脑。', '📡 Hotspot mode active: auto-detected phone hotspot interface with zero manual IP setup.')}
+                ${t('📡 热点直连模式已生效：已自动识别本机热点网卡（免填 IP），遇到 Windows 防火墙拦截时自动走反向通道全等打通。', '📡 Hotspot mode active: auto-detected hotspot interface with automatic reverse-relay bypass for Windows firewall.')}
+              </div>
+            ` : state.networkMode === 'cellular4g' ? `
+              <div class="plain-box" style="color:#93c5fd;">
+                ${t('📶 当前处于纯 4G 移动网络（无 Wi-Fi / 无热点）：已自动快跳过局域网私网 IP，2 秒内诚实落定离线（不影响 USB 隧道与 Tailscale）。', '📶 Pure 4G cellular (no Wi-Fi/hotspot): fast-skipped private LAN IPs and settled offline in <2s (USB & Tailscale unaffected).')}
               </div>
             ` : ''}
             ${state.pcLinkState === 'disconnected' ? `
               <div style="font-size:11.5px;color:var(--text-dim);">
-                ${t('手机和电脑连同一 Wi-Fi（或手机开热点给电脑连），把下面 6 位配对码输进电脑端即可 10 秒无线连上：', 'Keep phone & PC on the same Wi-Fi or phone hotspot and enter this 6-digit code on your PC:')}
+                ${t('不用扫码、不用抄 32 位长密钥。同 Wi-Fi 或热点下，任选一侧点「允许」或互输 6 位限时码（5 分钟有效）：', 'No QR code or 32-char key needed. Confirm with 1 tap on either device or enter a 6-digit timed code (5-min expiry):')}
+              </div>
+              <div class="chip-row">
+                <button class="btn-gold" onclick="openDirectionBPairModal()">${t('🔗 请求电脑弹窗确认', '🔗 Ask PC to Allow')}</button>
+                <button class="mini-btn" style="border-color:var(--cyan);color:var(--cyan);" onclick="openDirectionAPairModal()">${t('🖥 模拟电脑弹手机允许窗', '🖥 Sim PC->Phone Allow Popup')}</button>
+                <button class="mini-btn" onclick="openEnterDesktopSixDigitModal()">${t('🔢 输电脑 6 位限时码', '🔢 Enter PC 6-Digit Code')}</button>
               </div>
               <div style="display:flex;align-items:center;justify-content:space-between;background:#080b12;border:1px solid var(--border-gold);border-radius:10px;padding:8px 10px;">
-                <code style="font-size:18px;color:var(--gold-soft);font-weight:700;letter-spacing:3px;">${state.pairCode}</code>
-                <button class="btn-gold" onclick="setPcLinkState('connected')">${t('📡 自动搜寻并连上', '📡 Auto-Discover & Link')}</button>
+                <div>
+                  <div style="font-size:10px;color:var(--text-muted);">${t('本机 6 位限时码（5 分钟有效 · 错 5 次换码）', 'Phone 6-Digit Timed Code (5m · rotates after 5 fails)')}</div>
+                  <code style="font-size:18px;color:var(--gold-soft);font-weight:700;letter-spacing:3px;">${state.pairCode}</code>
+                </div>
+                <button class="mini-btn" onclick="refreshPairCode()">${t('刷新短码', 'Refresh')}</button>
               </div>
             ` : state.pcLinkState === 'paired_offline' ? `
               <div class="plain-box" style="color:#fcd34d;">
-                ${t('⚠ 已保存电脑配对信息，但刚刚检测电脑未响应。请确认电脑上的工作台已启动且在同一 Wi-Fi / 手机热点下。', '⚠ PC pairing saved, but the desktop workbench did not respond. Check that your PC app is open on the same Wi-Fi or hotspot.')}
+                ${t('⚪ 电脑当前未连接（单源快速探活已核实）。请确认电脑工作台已启动且在同一 Wi-Fi / 热点下，或点击重新确认配对。', '⚪ PC currently offline (verified by single-source probe). Check same Wi-Fi/hotspot or tap to re-pair.')}
               </div>
             ` : `
-              <div style="font-size:11.5px;color:var(--text-dim);">
-                ${t('电脑端固定复用独立的「📱 随身主脑」对话，不再与电脑工程开发混在一起。', 'Your PC keeps an isolated "📱 Pocket Main Brain" chat separate from engineering tasks.')}
+              <div class="plain-box" style="color:${state.activeApprovals.length > 0 ? '#fca5a5' : '#bbf7d0'};">
+                ${state.activeApprovals.length > 0
+                  ? t(`⏳ 待你处理：${state.activeApprovals.length} 项安全审批（请点上方置顶横幅或下方卡片拍板）`, `⏳ Pending action: ${state.activeApprovals.length} safety approval(s) — tap banner or card below.`)
+                  : t('✅ 当前没有需要你审批或拍板的卡点，可以直接在下方派活或随手拍传电脑。', '✅ No pending approvals right now — send a task or snap a photo below.')}
               </div>
             `}
             ${showSettings ? `
               <div style="margin-top:4px;padding-top:8px;border-top:1px dashed var(--border);display:flex;flex-direction:column;gap:7px;">
                 <div style="font-size:11.5px;">
-                  ${t('6 位配对码：', '6-Digit Pair Code: ')}<code style="font-size:14px;color:var(--gold-soft);font-weight:700;letter-spacing:2px;">${state.pairCode}</code>
+                  ${t('本机 6 位限时配对码：', '6-Digit Timed Code: ')}<code style="font-size:14px;color:var(--gold-soft);font-weight:700;letter-spacing:2px;">${state.pairCode}</code>
                   <button class="mini-btn" style="margin-left:6px;" onclick="refreshPairCode()">${t('刷新短码', 'Refresh')}</button>
                 </div>
+                <div class="chip-row">
+                  <button class="mini-btn" onclick="openDirectionBPairModal()">${t('🔗 请求电脑弹窗确认', '🔗 Ask PC to Allow')}</button>
+                  <button class="mini-btn" onclick="openDirectionAPairModal()">${t('🖥 电脑请求连手机弹窗', '🖥 Sim PC->Phone Popup')}</button>
+                  <button class="mini-btn" onclick="openEnterDesktopSixDigitModal()">${t('🔢 输电脑 6 位限时码', '🔢 Enter PC Code')}</button>
+                </div>
+                <div style="font-size:10.5px;color:var(--text-muted);">${t('高级接入参数（32 位长密钥默认收纳于此，普通用户无需手填）：', 'Advanced MCP / Token endpoints (32-char key tucked here for power users):')}</div>
                 <div class="mono-box" style="font-size:10.5px;">MCP: ${baseUrl}/mcp
 Skill: ${baseUrl}/companion/skill.md
 Hub: ${desktopBaseUrl}</div>
@@ -2541,11 +2761,11 @@ Hub: ${desktopBaseUrl}</div>
           </div>
           ${state.pcLinkState === 'connected' ? `
             <div class="ui-card">
-              <h4><span>${t('📱 手机遥控电脑 & 📷 拍照飞进电脑窗口', '📱 Remote Control PC & 📷 Snap to PC')}</span></h4>
+              <h4><span>${t('📱 手机遥控电脑 & 📷 拍照传到电脑窗口', '📱 Remote PC & 📷 Photo to PC')}</span></h4>
               <div class="chip-row">
-                <button class="btn-gold" onclick="triggerCameraSnapshotToPc()">${t('📷 拍照飞进电脑窗口', '📷 Snap Photo to PC')}</button>
-                <button class="mini-btn" onclick="addLog('⚡ 发送急单','⚡ Sent Urgent Task','已将急单直达电脑工作台。','Sent urgent task directly to PC workbench.','gold');renderAll();">${t('⚡ 发急单', '⚡ Urgent')}</button>
-                <button class="mini-btn" onclick="addLog('📝 记草稿','📝 Saved PC Draft','已将灵感草稿存入电脑工作台。','Saved draft note to PC workbench.','cyan');renderAll();">${t('📝 记草稿', '📝 Draft')}</button>
+                <button class="btn-gold" onclick="triggerCameraSnapshotToPc()">${t('📷 拍照传到电脑窗口', '📷 Snap Photo to PC')}</button>
+                <button class="mini-btn" style="border-color:#ef4444;color:#fca5a5;" onclick="triggerRealtimeSafetyApproval()">${t('🛡 模拟实时安全审批推送', '🛡 Sim Live Safety Approval')}</button>
+                <button class="mini-btn" onclick="addLog('📝 记入电脑待办草稿','📝 Saved PC Draft','已将草稿存入电脑工作台。','Saved draft note to PC workbench.','cyan');renderAll();">${t('📝 记草稿', '📝 Draft')}</button>
               </div>
               <div class="chip-row">
                 ${['@coordinator', '@worker.errand', '@qa.blackbox'].map(r =>
@@ -2560,21 +2780,21 @@ Hub: ${desktopBaseUrl}</div>
             </div>
             <div class="ui-card">
               <h4><span>${t('💻 电脑指挥手机后台查 App', '💻 PC Checks Phone Apps Silently')}</span></h4>
-              <div style="font-size:11.5px;color:var(--text-dim);">${t('电脑 AI 可借用手机看不见的后台副屏帮你查应用、比价格，全程不打扰主屏幕。', 'Your PC AI can inspect apps on your invisible background screen without interrupting you.')}</div>
+              <div style="font-size:11.5px;color:var(--text-dim);">${t('电脑 AI 可借用手机后台小屏幕（不打断当前屏幕）帮你查应用、比价格；遇登录或验证码自动切前台交给你验证，办完继续跑。', 'Your PC AI can inspect apps on your phone background screen; pauses and launches the exact app for login/captcha before resuming.')}</div>
               <div class="chip-row">
                 <button class="mini-btn" style="border-color:var(--cyan);color:var(--cyan);" onclick="simulatePcCheckPhoneApp()">${t('▶ 演练电脑调手机后台查 App', '▶ Simulate PC Checking App')}</button>
               </div>
             </div>
             <div class="ui-card">
-              <h4><span>${t('🧠 手机聊天借用电脑大脑', '🧠 Borrow PC Brain & Auto-Failover')}</span></h4>
-              <div style="font-size:11.5px;color:var(--text-dim);">${t('手机免填密钥直接借用电脑算力；若直连受阻还会自动切电脑大脑兜底！', 'Use PC intelligence with zero phone keys; auto-fails over if direct phone network is blocked.')}</div>
+              <h4><span>${t('🖥 手机聊天直接用电脑里的 AI', '🖥 Use PC AI & Auto-Failover')}</span></h4>
+              <div style="font-size:11.5px;color:var(--text-dim);">${t('手机不用填密钥就能直接用电脑里的 AI；如果手机直连受阻，还会自动改由电脑端接力。', 'Use your PC AI with zero phone keys; auto-switches to PC if direct phone network is blocked.')}</div>
               <div class="chip-row">
-                ${[['auto', t('📱 优先本机', '📱 Prefer Phone')], ['prefer_exo', t('🖥 优先借电脑大脑', '🖥 Prefer PC Brain')], ['local_only', t('🔒 仅本机', '🔒 Phone Only')]].map(([k, v]) =>
+                ${[['prefer_exo', t('🖥 优先用电脑里的 AI（免密钥）', '🖥 Prefer PC AI (No Phone Key)')], ['auto', t('📱 优先手机（失败转电脑）', '📱 Prefer Phone (PC Fallback)')]].map(([k, v]) =>
                   `<button class="choice-chip ${state.exoRoute === k ? 'active' : ''}" onclick="state.exoRoute='${k}';renderAll();">${v}</button>`
                 ).join('')}
               </div>
               <div class="chip-row">
-                <button class="mini-btn" style="border-color:var(--green);color:var(--green);" onclick="simulateGeoBlockFailover()">${t('🛡 演练直连受限自动借电脑大脑', '🛡 Simulate Blocked-Network Failover')}</button>
+                <button class="mini-btn" style="border-color:var(--green);color:var(--green);" onclick="simulateGeoBlockFailover()">${t('🛡 演练直连受限自动转电脑 AI', '🛡 Simulate Blocked-Network Failover')}</button>
               </div>
             </div>
           ` : ''}

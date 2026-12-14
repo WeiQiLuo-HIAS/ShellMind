@@ -255,8 +255,20 @@ public class ShellMindV31Test {
             assertEquals(server.getPort(), manifest.getInt("port"));
             assertEquals("/mcp", manifest.getString("mcpPath"));
             assertEquals("/companion/skill.md", manifest.getString("skillPath"));
-            assertTrue(manifest.getJSONObject("ops").has("bg_catalog"));
-            assertTrue(manifest.getJSONObject("ops").has("bg_search"));
+            JSONArray opsArr = manifest.getJSONArray("ops");
+            assertTrue(opsArr.length() >= 8);
+            boolean hasMobileSearch = false;
+            boolean hasMobileCatalog = false;
+            for (int i = 0; i < opsArr.length(); i++) {
+                JSONObject item = opsArr.getJSONObject(i);
+                String n = item.optString("name", "");
+                if ("mobile_search".equals(n)) hasMobileSearch = true;
+                if ("mobile_catalog".equals(n)) hasMobileCatalog = true;
+            }
+            assertTrue(hasMobileSearch);
+            assertTrue(hasMobileCatalog);
+            assertTrue(manifest.getJSONObject("opsMap").has("bg_catalog"));
+            assertTrue(manifest.getJSONObject("opsMap").has("bg_search"));
             assertEquals(0, manifest.getJSONArray("recentApps").length());
             assertZeroLeakText("manifest", manifestResp.body);
 

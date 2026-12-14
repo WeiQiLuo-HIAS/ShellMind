@@ -6,10 +6,15 @@ import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.net.Uri;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
+import android.net.wifi.WifiManager;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.PowerManager;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -35,6 +40,7 @@ import java.net.Socket;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Enumeration;
@@ -82,11 +88,21 @@ public class ExoRemoteClient {
     private static volatile boolean lastDiscoveryNeedsAuth = false;
     private static volatile String lastDiscoveredHubUrl = "";
     private static final AtomicBoolean workerLoopStarted = new AtomicBoolean(false);
+    private static volatile Thread mobileWorkerThread;
+    private static volatile ConnectivityManager.NetworkCallback activeNetworkCallback;
+    private static volatile ConnectivityManager activeNetworkCm;
+    private static volatile Runnable pendingNetworkChangeRunnable;
+    private static volatile Handler networkDebounceHandler;
+    private static final SecureRandom PAIR_RNG = new SecureRandom();
     private static final Set<String> ACTIVE_REPLY_WATCHERS = ConcurrentHashMap.newKeySet();
     private static final Pattern IPV4_PATTERN = Pattern.compile("\\b((?:\\d{1,3}\\.){3}\\d{1,3})\\b");
 
     public static boolean isLastDiscoveryNeedsAuth() {
         return lastDiscoveryNeedsAuth;
+    }
+
+    public static String getLastDiscoveredHubUrl() {
+        return lastDiscoveredHubUrl != null ? lastDiscoveredHubUrl : "";
     }
 
     public static class LocalLanInterface {
@@ -108,12 +124,66 @@ public class ExoRemoteClient {
         public final String hubUrl;
         public final String desktopName;
         public final String summary;
+        public final ProbeStatus probeStatus;
+        public final JSONObject statePayload;
+        public final boolean viaReverseRelay;
 
         public LiveConnectionProbe(String status, String hubUrl, String desktopName, String summary) {
+            this(status, hubUrl, desktopName, summary, null, false);
+        }
+
+        public LiveConnectionProbe(
+                String status,
+                String hubUrl,
+                String desktopName,
+                String summary,
+                ProbeStatus probeStatus,
+                boolean viaReverseRelay
+        ) {
             this.status = status != null ? status : "OFFLINE";
             this.hubUrl = hubUrl != null ? hubUrl : "";
             this.desktopName = desktopName != null ? desktopName : "";
             this.summary = summary != null ? summary : "";
+            this.probeStatus = probeStatus;
+            this.statePayload = probeStatus != null ? probeStatus.statePayload : null;
+            this.viaReverseRelay = viaReverseRelay;
+        }
+    }
+
+    public static class DesktopPairResult {
+        public final boolean ok;
+        public final String status; // "approved", "rejected", "expired", "cancelled", "error"
+        public final String requestId;
+        public final String verifyCode;
+        public final String hubUrl;
+        public final String hubToken;
+        public final String desktopName;
+        public final List<String> hubUrls;
+        public final int httpCode;
+        public final String error;
+
+        public DesktopPairResult(
+                boolean ok,
+                String status,
+                String requestId,
+                String verifyCode,
+                String hubUrl,
+                String hubToken,
+                String desktopName,
+                List<String> hubUrls,
+                int httpCode,
+                String error
+        ) {
+            this.ok = ok;
+            this.status = status != null ? status : (ok ? "approved" : "error");
+            this.requestId = requestId != null ? requestId : "";
+            this.verifyCode = verifyCode != null ? verifyCode : "";
+            this.hubUrl = hubUrl != null ? hubUrl : "";
+            this.hubToken = hubToken != null ? hubToken : "";
+            this.desktopName = desktopName != null ? desktopName : "";
+            this.hubUrls = hubUrls != null ? hubUrls : Collections.emptyList();
+            this.httpCode = httpCode;
+            this.error = error != null ? error : "";
         }
     }
 
@@ -144,6 +214,7 @@ public class ExoRemoteClient {
         public boolean escalateToMainBrain;
         public String mobileSessionId;
         public String mobileSessionTitle;
+        public String contextModeOverride;
         public boolean preferFallbackFlash;
         public boolean skipMobileTools;
         public boolean userApprovedOnce;
@@ -156,6 +227,81 @@ public class ExoRemoteClient {
             this.mobileSessionId = mobileSessionId;
             this.mobileSessionTitle = mobileSessionTitle;
         }
+    }
+
+    public static class RemoteStateSnapshot {
+        public final long latestSeq;
+        public final String workspaceName;
+        public final int backlog;
+        public final int inProgress;
+        public final int inReview;
+        public final int done;
+        public final int busyWorkers;
+        public final boolean hasBoardSummary;
+        public final List<JSONObject> activeTickets;
+        public final List<JSONObject> pendingQuestions;
+        public final List<JSONObject> pendingApprovals;
+        public final List<JSONObject> recentEvents;
+
+        public RemoteStateSnapshot(
+                long latestSeq,
+                String workspaceName,
+                int backlog,
+                int inProgress,
+                int inReview,
+                int done,
+                int busyWorkers,
+                boolean hasBoardSummary,
+                List<JSONObject> activeTickets,
+                List<JSONObject> pendingQuestions,
+                List<JSONObject> pendingApprovals,
+                List<JSONObject> recentEvents
+        ) {
+            this.latestSeq = latestSeq;
+            this.workspaceName = workspaceName != null ? workspaceName : "";
+            this.backlog = backlog;
+            this.inProgress = inProgress;
+            this.inReview = inReview;
+            this.done = done;
+            this.busyWorkers = busyWorkers;
+            this.hasBoardSummary = hasBoardSummary;
+            this.activeTickets = activeTickets != null ? activeTickets : Collections.emptyList();
+            this.pendingQuestions = pendingQuestions != null ? pendingQuestions : Collections.emptyList();
+            this.pendingApprovals = pendingApprovals != null ? pendingApprovals : Collections.emptyList();
+            this.recentEvents = recentEvents != null ? recentEvents : Collections.emptyList();
+        }
+    }
+
+    public static class PhotoUploadWakeResult {
+        public final boolean uploadOk;
+        public final boolean coordinatorWoken;
+        public final JSONObject artifactResp;
+        public final JSONObject wakeResp;
+        public final String wakePrompt;
+        public final String wakeError;
+        public final String displayMessage;
+
+        public PhotoUploadWakeResult(
+                boolean uploadOk,
+                boolean coordinatorWoken,
+                JSONObject artifactResp,
+                JSONObject wakeResp,
+                String wakePrompt,
+                String wakeError,
+                String displayMessage
+        ) {
+            this.uploadOk = uploadOk;
+            this.coordinatorWoken = coordinatorWoken;
+            this.artifactResp = artifactResp;
+            this.wakeResp = wakeResp;
+            this.wakePrompt = wakePrompt != null ? wakePrompt : "";
+            this.wakeError = wakeError != null ? wakeError : "";
+            this.displayMessage = displayMessage != null ? displayMessage : "";
+        }
+    }
+
+    public interface ApprovalActionCallback {
+        void onApprovalResult(JSONObject resp, boolean expiredOrMissing);
     }
 
     public static class DelegateResult {
@@ -267,6 +413,145 @@ public class ExoRemoteClient {
 
     static boolean isPrivateLanOrLoopbackHost(String host) {
         return isLocalOrVirtualLanHost(host);
+    }
+
+    static volatile Boolean testCellularOnlyOverride = null;
+    static volatile boolean testDisableLocalhostDefaultPortsDiscovery = false;
+
+    static String extractHostFromUrlOrHost(String urlOrHost) {
+        if (urlOrHost == null) return "";
+        String s = urlOrHost.trim();
+        if (s.isEmpty()) return "";
+        if (s.contains("://")) {
+            try {
+                String h = new URL(s).getHost();
+                return h != null ? h.trim() : "";
+            } catch (Throwable ignored) {
+                return "";
+            }
+        }
+        int slash = s.indexOf('/');
+        if (slash >= 0) s = s.substring(0, slash);
+        if (s.startsWith("[")) {
+            int close = s.indexOf(']');
+            return close > 1 ? s.substring(1, close) : s;
+        }
+        int colon = s.indexOf(':');
+        if (colon > 0 && s.indexOf(':', colon + 1) < 0) {
+            s = s.substring(0, colon);
+        }
+        return s.trim();
+    }
+
+    static boolean isTailscaleOrLoopbackHost(String urlOrHost) {
+        String h = extractHostFromUrlOrHost(urlOrHost).toLowerCase(java.util.Locale.ROOT);
+        if (h.isEmpty()) return false;
+        if (h.endsWith(".")) h = h.substring(0, h.length() - 1);
+        if ("localhost".equals(h) || "127.0.0.1".equals(h) || "::1".equals(h)) return true;
+        if (h.endsWith(".ts.net")) return true;
+        String[] parts = h.split("\\.");
+        if (parts.length == 4) {
+            try {
+                int a = Integer.parseInt(parts[0]);
+                int b = Integer.parseInt(parts[1]);
+                int c = Integer.parseInt(parts[2]);
+                int d = Integer.parseInt(parts[3]);
+                if (a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255) return false;
+                if (a == 127) return true;
+                if (a == 100 && b >= 64 && b <= 127) return true;
+            } catch (NumberFormatException ignored) {}
+        }
+        return false;
+    }
+
+    /**
+     * 仅匹配局域网私网地址（192.168.0.0/16、10.0.0.0/8、172.16.0.0/12、169.254.0.0/16、.local/.lan/.home），
+     * 明确排除 127.0.0.1 USB 隧道与 Tailscale 100.64.0.0/10 (.ts.net)。
+     */
+    static boolean isRfc1918PrivateLanHost(String urlOrHost) {
+        String h = extractHostFromUrlOrHost(urlOrHost).toLowerCase(java.util.Locale.ROOT);
+        if (h.isEmpty()) return false;
+        int zoneIdx = h.indexOf('%');
+        if (zoneIdx > 0) h = h.substring(0, zoneIdx);
+        if (h.endsWith(".")) h = h.substring(0, h.length() - 1);
+        if (isTailscaleOrLoopbackHost(h)) return false;
+        if (h.contains(":")) {
+            return h.startsWith("fc") || h.startsWith("fd") || h.startsWith("fe80:");
+        }
+        if (h.endsWith(".local") || h.endsWith(".lan") || h.endsWith(".home")) {
+            return true;
+        }
+        String[] parts = h.split("\\.");
+        if (parts.length != 4) return false;
+        try {
+            int a = Integer.parseInt(parts[0]);
+            int b = Integer.parseInt(parts[1]);
+            int c = Integer.parseInt(parts[2]);
+            int d = Integer.parseInt(parts[3]);
+            if (a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255) return false;
+            if (a == 10) return true;
+            if (a == 192 && b == 168) return true;
+            if (a == 172 && b >= 16 && b <= 31) return true;
+            if (a == 169 && b == 254) return true;
+        } catch (NumberFormatException ignored) {
+            return false;
+        }
+        return false;
+    }
+
+    static boolean shouldFastSkipLanProbe(boolean cellularOnlyNoHotspot, String urlOrHost) {
+        return cellularOnlyNoHotspot && isRfc1918PrivateLanHost(urlOrHost);
+    }
+
+    static boolean isCellularOnlyWithoutLanOrHotspot(Context ctx) {
+        Boolean override = testCellularOnlyOverride;
+        if (override != null) return override;
+        if (ctx == null) return false;
+        try {
+            ConnectivityManager cm = (ConnectivityManager) ctx.getApplicationContext()
+                    .getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return false;
+            boolean hasCellular = false;
+            boolean hasPhysicalLan = false;
+            Network active = null;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                active = cm.getActiveNetwork();
+            }
+            if (active != null) {
+                NetworkCapabilities anc = cm.getNetworkCapabilities(active);
+                if (anc != null) {
+                    if (anc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                            || anc.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                            || anc.hasTransport(NetworkCapabilities.TRANSPORT_USB)) {
+                        hasPhysicalLan = true;
+                    }
+                    if (anc.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                        hasCellular = true;
+                    }
+                }
+            }
+            Network[] all = cm.getAllNetworks();
+            if (all != null) {
+                for (Network net : all) {
+                    if (net == null) continue;
+                    NetworkCapabilities nc = cm.getNetworkCapabilities(net);
+                    if (nc == null) continue;
+                    if (nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                            || nc.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                            || nc.hasTransport(NetworkCapabilities.TRANSPORT_USB)) {
+                        hasPhysicalLan = true;
+                    }
+                    if (nc.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                        hasCellular = true;
+                    }
+                }
+            }
+            if (!hasCellular || hasPhysicalLan) return false;
+            if (isMobileHotspotActive(ctx)) return false;
+            return listActiveLocalLanInterfaces().isEmpty();
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     static boolean isLocalOrVirtualLanHost(String host) {
@@ -787,6 +1072,7 @@ public class ExoRemoteClient {
             String resolvedReqId = (requestId != null && !requestId.trim().isEmpty())
                     ? requestId.trim() : UUID.randomUUID().toString();
             payload.put("path", "/remote/command");
+            payload.put("method", "POST");
             payload.put("text", cmd);
             payload.put("command", cmd);
             payload.put("channel", "shellmind");
@@ -823,20 +1109,48 @@ public class ExoRemoteClient {
             try {
                 if (android.os.Build.MODEL != null) payload.put("senderId", android.os.Build.MODEL);
             } catch (Throwable ignored) {}
-            payload.put("idempotencyKey", (idempotencyKey != null && !idempotencyKey.isEmpty())
-                    ? idempotencyKey : ("cmd:" + UUID.randomUUID().toString().substring(0, 12)));
+            payload.put("idempotencyKey", (idempotencyKey != null && !idempotencyKey.trim().isEmpty())
+                    ? idempotencyKey.trim() : ("cmd:" + UUID.randomUUID().toString()));
         } catch (Throwable ignored) {}
         return payload;
     }
 
     static List<String> parseHubDiscoveryReply(String jsonBody, String senderIp) {
+        return parseHubDiscoveryReply(jsonBody, senderIp, null);
+    }
+
+    static List<String> parseHubDiscoveryReply(String jsonBody, String senderIp, String localDeviceId) {
         Set<String> out = new LinkedHashSet<>();
         if (jsonBody == null || jsonBody.trim().isEmpty()) return new ArrayList<>();
         try {
             JSONObject obj = new JSONObject(jsonBody.trim());
-            int lanPort = obj.optInt("lanPort", obj.optInt("port", -1));
-            JSONArray urlsArr = obj.optJSONArray("urls");
-            if (urlsArr == null) urlsArr = obj.optJSONArray("hubUrls");
+            String role = obj.optString("role", "").trim().toLowerCase(java.util.Locale.ROOT);
+            // 严格过滤非 desktop-hub 角色（如 mobile-companion），彻底杜绝手机自回声冒充电脑
+            if (!role.isEmpty() && !"desktop-hub".equals(role)) {
+                return new ArrayList<>();
+            }
+            String replyDeviceId = obj.optString("deviceId", "").trim();
+            if (localDeviceId != null && !localDeviceId.trim().isEmpty()
+                    && !replyDeviceId.isEmpty()
+                    && localDeviceId.trim().equalsIgnoreCase(replyDeviceId)) {
+                return new ArrayList<>();
+            }
+            if (role.isEmpty()) {
+                String svc = obj.optString("service", "").trim().toLowerCase(java.util.Locale.ROOT);
+                if ("shellmind-mobile".equals(svc)) {
+                    return new ArrayList<>();
+                }
+                boolean hasDesktopHint = obj.has("hubPort") || obj.has("apiBase")
+                        || obj.has("lanPort") || obj.has("hubUrl") || obj.has("hubUrls");
+                // 兼容无 role 字段但显式含 hubPort/apiBase/lanPort/hubUrl(s) 的旧工作台；拒绝无桌面标记的伴侣回包
+                if (!hasDesktopHint) {
+                    return new ArrayList<>();
+                }
+            }
+
+            int lanPort = obj.optInt("hubPort", obj.optInt("lanPort", obj.optInt("port", -1)));
+            JSONArray urlsArr = obj.optJSONArray("hubUrls");
+            if (urlsArr == null) urlsArr = obj.optJSONArray("urls");
             if (urlsArr != null) {
                 for (int i = 0; i < urlsArr.length(); i++) {
                     String raw = urlsArr.optString(i, "").trim();
@@ -849,7 +1163,7 @@ public class ExoRemoteClient {
                 }
             }
             String singleUrl = obj.optString("apiBase",
-                    obj.optString("url", obj.optString("hubUrl", ""))).trim();
+                    obj.optString("hubUrl", obj.optString("url", ""))).trim();
             if (!singleUrl.isEmpty()) {
                 String norm = normalizeExoBaseUrl(singleUrl);
                 if (norm.startsWith("http://") || norm.startsWith("https://")) {
@@ -865,30 +1179,78 @@ public class ExoRemoteClient {
 
     static void mergeAndSaveCandidateUrls(Context ctx, List<String> newUrls) {
         if (ctx == null || newUrls == null || newUrls.isEmpty()) return;
-        Set<String> merged = new LinkedHashSet<>();
+        List<String> normalized = new ArrayList<>();
         for (String u : newUrls) {
             if (u != null && !u.trim().isEmpty()) {
                 String norm = normalizeExoBaseUrl(u);
-                if (!norm.isEmpty()) merged.add(norm);
-            }
-        }
-        String existing = ConfigManager.getHubCandidates(ctx);
-        if (!existing.isEmpty()) {
-            for (String u : existing.split(",")) {
-                if (u != null && !u.trim().isEmpty()) {
-                    String norm = normalizeExoBaseUrl(u);
-                    if (!norm.isEmpty()) merged.add(norm);
+                if (!norm.isEmpty() && !normalized.contains(norm)) {
+                    normalized.add(norm);
                 }
             }
         }
-        if (!merged.isEmpty()) {
-            StringBuilder csv = new StringBuilder();
-            for (String u : merged) {
-                if (csv.length() > 0) csv.append(',');
-                csv.append(u);
-            }
-            ConfigManager.saveHubCandidates(ctx, csv.toString());
+        if (!normalized.isEmpty()) {
+            ConfigManager.mergeHubCandidatesSeparated(ctx, normalized);
         }
+    }
+
+    static String resolveLocalDeviceId(Context ctx) {
+        String name = resolveLocalDeviceName();
+        if (ctx == null) return "shellmind-android";
+        String id = "";
+        try {
+            id = android.provider.Settings.Secure.getString(
+                    ctx.getContentResolver(), android.provider.Settings.Secure.ANDROID_ID);
+        } catch (Throwable ignored) {}
+        if (id == null || id.trim().isEmpty()) {
+            id = "shellmind-" + Math.abs(name.hashCode());
+        }
+        return id.trim();
+    }
+
+    static String resolveLocalDeviceName() {
+        try {
+            if (Build.MODEL != null && !Build.MODEL.trim().isEmpty()) {
+                return Build.MODEL.trim();
+            }
+        } catch (Throwable ignored) {}
+        return "Android-Phone";
+    }
+
+    public static boolean isMobileHotspotActive(Context ctx) {
+        if (ctx != null) {
+            try {
+                WifiManager wm = (WifiManager) ctx.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                if (wm != null) {
+                    java.lang.reflect.Method m = wm.getClass().getDeclaredMethod("isWifiApEnabled");
+                    m.setAccessible(true);
+                    Object res = m.invoke(wm);
+                    if (res instanceof Boolean && ((Boolean) res)) {
+                        return true;
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        for (LocalLanInterface iface : listActiveLocalLanInterfaces()) {
+            String n = iface.name != null ? iface.name.toLowerCase(java.util.Locale.ROOT) : "";
+            if (n.startsWith("ap") || n.startsWith("swlan") || n.startsWith("softap")
+                    || "wlan1".equals(n) || n.startsWith("tether")) {
+                return true;
+            }
+            if (ctx != null && iface.inet4 != null) {
+                String ip = iface.inet4.getHostAddress();
+                if (ip != null && !hasPhysicalConnectivityNetworkForHost(ctx, ip)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    static String buildScanNotFoundGuidance(boolean isHotspotActive) {
+        if (isHotspotActive) {
+            return "💡 手机开热点时，Windows 防火墙常会拦住手机连电脑。推荐直接在电脑工作台点「查找手机」几秒反向连上；或者把电脑当前热点网络设为「专用网络」后再搜。";
+        }
+        return "🟡 暂未搜寻到同网络电脑，请确认手机和电脑连在同一 Wi-Fi 或手机热点，也可在电脑端点击「查找手机」或展开下方高级手动设置。";
     }
 
     static List<Integer> collectFallbackProbePorts(String savedUrl, String savedCandidatesCsv) {
@@ -962,12 +1324,39 @@ public class ExoRemoteClient {
         return new ArrayList<>(addrs);
     }
 
+    private static List<String> filterOutSelfCompanionUrls(List<String> urls, Set<String> selfIps) {
+        if (urls == null || urls.isEmpty()) return Collections.emptyList();
+        int selfCompanionPort = MobileCompanionServer.getActivePort();
+        List<String> filtered = new ArrayList<>(urls.size());
+        for (String raw : urls) {
+            if (raw == null || raw.trim().isEmpty()) continue;
+            try {
+                URL u = new URL(raw);
+                int p = u.getPort();
+                String h = u.getHost();
+                if (selfCompanionPort > 0 && p == selfCompanionPort
+                        && h != null && (selfIps.contains(h) || "127.0.0.1".equals(h))) {
+                    continue;
+                }
+            } catch (Throwable ignored) {}
+            filtered.add(raw);
+        }
+        return filtered;
+    }
+
     private static List<String> discoverHubViaUdpBroadcast(Context ctx) {
         final Set<String> found = Collections.synchronizedSet(new LinkedHashSet<>());
+        final String localDeviceId = resolveLocalDeviceId(ctx);
         List<LocalLanInterface> ifaces = listActiveLocalLanInterfaces();
+        final Set<String> selfIps = new LinkedHashSet<>();
+        for (LocalLanInterface iface : ifaces) {
+            if (iface.inet4 != null && iface.inet4.getHostAddress() != null) {
+                selfIps.add(iface.inet4.getHostAddress());
+            }
+        }
+        // 仅广播找电脑的 FIND_HUB 报文，绝不发找手机的 DISCOVER，避免触发任何手机伴侣自回声
         final byte[][] probes = new byte[][]{
-                UDP_PROBE_FIND_HUB.getBytes(StandardCharsets.UTF_8),
-                UDP_PROBE_DISCOVER.getBytes(StandardCharsets.UTF_8)
+                UDP_PROBE_FIND_HUB.getBytes(StandardCharsets.UTF_8)
         };
         if (ifaces.isEmpty()) {
             DatagramSocket ds = null;
@@ -992,7 +1381,8 @@ public class ExoRemoteClient {
                         ds.receive(pkt);
                         String body = new String(pkt.getData(), pkt.getOffset(), pkt.getLength(), StandardCharsets.UTF_8);
                         String senderIp = pkt.getAddress() != null ? pkt.getAddress().getHostAddress() : "";
-                        found.addAll(parseHubDiscoveryReply(body, senderIp));
+                        found.addAll(filterOutSelfCompanionUrls(
+                                parseHubDiscoveryReply(body, senderIp, localDeviceId), selfIps));
                     } catch (Throwable timeoutOrErr) {
                         if (System.currentTimeMillis() >= deadline) break;
                     }
@@ -1042,7 +1432,8 @@ public class ExoRemoteClient {
                             ds.receive(pkt);
                             String body = new String(pkt.getData(), pkt.getOffset(), pkt.getLength(), StandardCharsets.UTF_8);
                             String senderIp = pkt.getAddress() != null ? pkt.getAddress().getHostAddress() : "";
-                            found.addAll(parseHubDiscoveryReply(body, senderIp));
+                            found.addAll(filterOutSelfCompanionUrls(
+                                    parseHubDiscoveryReply(body, senderIp, localDeviceId), selfIps));
                         } catch (Throwable timeoutOrErr) {
                             if (System.currentTimeMillis() >= deadline) break;
                         }
@@ -1131,30 +1522,36 @@ public class ExoRemoteClient {
     public static String discoverDesktopExoUrl(Context ctx) {
         if (ctx == null) return "未找到有效上下文";
         captureAppContext(ctx);
+        if (ConfigManager.isCleanShieldStealthActive(ctx)) {
+            return "🛡 防检测隐身模式已开启，已暂停网络探测";
+        }
         lastDiscoveryNeedsAuth = false;
         lastDiscoveredHubUrl = "";
         String token = ConfigManager.getHubToken(ctx);
+        boolean cellularOnly = isCellularOnlyWithoutLanOrHotspot(ctx);
         Set<String> fastCandidates = new LinkedHashSet<>();
         Set<String> explicitSavedBases = new LinkedHashSet<>();
 
         // 0. 优先动态探测：按所有物理 LAN / SoftAP 网卡绑定的 UDP 广播 + mDNS (_dsh-exoskeleton._tcp.) 自动发现动态端口
-        List<String> dynamicDiscovered = new ArrayList<>();
-        dynamicDiscovered.addAll(discoverHubViaUdpBroadcast(ctx));
-        dynamicDiscovered.addAll(discoverHubViaNsd(ctx));
-        if (!dynamicDiscovered.isEmpty()) {
-            mergeAndSaveCandidateUrls(ctx, dynamicDiscovered);
-            for (String u : dynamicDiscovered) {
-                String clean = trimSlash(u);
-                if (!clean.isEmpty()) {
-                    fastCandidates.add(clean);
-                    explicitSavedBases.add(clean);
+        // 纯 4G/蜂窝网络（无 Wi-Fi 且未开热点）下跳过耗时的局域网广播与 mDNS，仅快探 127.0.0.1 USB 隧道与 Tailscale/公网候选
+        if (!cellularOnly) {
+            List<String> dynamicDiscovered = new ArrayList<>();
+            dynamicDiscovered.addAll(discoverHubViaUdpBroadcast(ctx));
+            dynamicDiscovered.addAll(discoverHubViaNsd(ctx));
+            if (!dynamicDiscovered.isEmpty()) {
+                for (String u : dynamicDiscovered) {
+                    String clean = trimSlash(u);
+                    if (!clean.isEmpty()) {
+                        fastCandidates.add(clean);
+                        explicitSavedBases.add(clean);
+                    }
                 }
             }
         }
 
         String rawSaved = ConfigManager.getHubUrl(ctx);
         String saved = trimSlash(rawSaved);
-        if (!saved.isEmpty()) {
+        if (!saved.isEmpty() && !shouldFastSkipLanProbe(cellularOnly, saved)) {
             fastCandidates.add(saved);
             explicitSavedBases.add(saved);
         }
@@ -1163,7 +1560,7 @@ public class ExoRemoteClient {
         if (!savedCandidates.isEmpty()) {
             for (String u : savedCandidates.split(",")) {
                 String clean = trimSlash(u.trim());
-                if (!clean.isEmpty()) {
+                if (!clean.isEmpty() && !shouldFastSkipLanProbe(cellularOnly, clean)) {
                     fastCandidates.add(clean);
                     explicitSavedBases.add(clean);
                 }
@@ -1173,27 +1570,33 @@ public class ExoRemoteClient {
         List<Integer> fallbackPorts = collectFallbackProbePorts(rawSaved, savedCandidates);
 
         // 1. USB adb reverse 回环地址全端口组快速探测（覆盖动态滚动端口 8952 + 8955..8962 + 已学端口）
-        for (int port : fallbackPorts) {
-            fastCandidates.add("http://127.0.0.1:" + port + "/api/workbench-v2");
-        }
-
-        // 2. 手机热点/Wi-Fi 邻居 ARP 秒级扫描（优先 via uid=2000 突破非 root 应用对 ip neigh 的权限限制）
-        String arpProc = readFileTextQuietly("/proc/net/arp");
-        PrivilegeExecutor.Mode m = PrivilegeExecutor.detectBestMode();
-        String ipNeighOut = (m == PrivilegeExecutor.Mode.SHIZUKU || m == PrivilegeExecutor.Mode.ROOT)
-                ? PrivilegeExecutor.execute(m, "ip neigh 2>/dev/null")
-                : ShellUserService.runLocalProcess(new String[]{"/system/bin/sh", "-c", "ip neigh 2>/dev/null"}, 2);
-        List<String> neighborIps = parseNeighborIpsFromArpAndIpNeigh(arpProc, ipNeighOut);
-        for (String ip : neighborIps) {
+        if (!testDisableLocalhostDefaultPortsDiscovery) {
             for (int port : fallbackPorts) {
-                fastCandidates.add("http://" + ip + ":" + port + "/api/workbench-v2");
+                fastCandidates.add("http://127.0.0.1:" + port + "/api/workbench-v2");
             }
         }
 
-        ProbeHit hit = probeFirstReachableHit(ctx, new ArrayList<>(fastCandidates), token, explicitSavedBases, 1800L);
+        List<String> neighborIps = Collections.emptyList();
+        if (!cellularOnly) {
+            // 2. 手机热点/Wi-Fi 邻居 ARP 秒级扫描（优先 via uid=2000 突破非 root 应用对 ip neigh 的权限限制）
+            String arpProc = readFileTextQuietly("/proc/net/arp");
+            PrivilegeExecutor.Mode m = PrivilegeExecutor.detectBestMode();
+            String ipNeighOut = (m == PrivilegeExecutor.Mode.SHIZUKU || m == PrivilegeExecutor.Mode.ROOT)
+                    ? PrivilegeExecutor.execute(m, "ip neigh 2>/dev/null")
+                    : ShellUserService.runLocalProcess(new String[]{"/system/bin/sh", "-c", "ip neigh 2>/dev/null"}, 2);
+            neighborIps = parseNeighborIpsFromArpAndIpNeigh(arpProc, ipNeighOut);
+            for (String ip : neighborIps) {
+                for (int port : fallbackPorts) {
+                    fastCandidates.add("http://" + ip + ":" + port + "/api/workbench-v2");
+                }
+            }
+        }
 
-        // 3. 优先对所有活跃 LAN / SoftAP /24 子网扫描主端口 8952（避免备用端口挤占时间预算）
-        if (hit == null) {
+        ProbeHit hit = probeFirstReachableHit(
+                ctx, new ArrayList<>(fastCandidates), token, explicitSavedBases, cellularOnly ? 900L : 1800L);
+
+        // 3. 优先对所有活跃 LAN / SoftAP /24 子网扫描主端口 8952（纯 4G 蜂窝态直接跳过，避免无意义扫网段）
+        if (hit == null && !cellularOnly) {
             List<String> allSubnetIps = enumerateLocalSubnetCandidates(600);
             List<String> primaryPortBases = new ArrayList<>(allSubnetIps.size());
             for (String ip : allSubnetIps) {
@@ -1203,7 +1606,7 @@ public class ExoRemoteClient {
         }
 
         // 4. 若主端口 8952 全部 /24 子网均未命中，再扫描备用端口 8955..8962（网关与优先地址）
-        if (hit == null) {
+        if (hit == null && !cellularOnly) {
             Set<String> fallbackBases = new LinkedHashSet<>();
             List<String> priorityIps = enumerateLocalSubnetCandidates(180);
             for (int port : fallbackPorts) {
@@ -1220,20 +1623,19 @@ public class ExoRemoteClient {
 
         if (hit != null && hit.base != null && !hit.base.isEmpty()) {
             lastDiscoveredHubUrl = hit.base;
-            mergeAndSaveCandidateUrls(ctx, Collections.singletonList(hit.base));
             if (hit.isAuthRequired() || (token.isEmpty() && !hit.isAuthorized())) {
                 lastDiscoveryNeedsAuth = true;
-                if (!token.isEmpty()) {
-                    ConfigManager.saveExoPairing(ctx, hit.base, null, null);
-                }
-                return "✅ 已发现电脑端（" + hit.base + "，需输入 6 位配对码完成授权）";
+                return "🟠 已发现电脑端（" + hit.base + "，需确认配对完成授权）";
             }
             lastDiscoveryNeedsAuth = false;
+            mergeAndSaveCandidateUrls(ctx, Collections.singletonList(hit.base));
             ConfigManager.saveExoPairing(ctx, hit.base, null, null);
-            startOrEnsureMobileWorkerLoop(ctx);
-            return "✅ 已自动发现桌面外骨骼并切换至: " + hit.base;
+            if (!ConfigManager.isCleanShieldStealthActive(ctx)) {
+                startOrEnsureMobileWorkerLoop(ctx);
+            }
+            return "✅ 已自动找到电脑工作台并切换到: " + hit.base;
         }
-        return "⚠ 暂未扫到在线桌面外骨骼。请确认电脑已启动 dsh-exoskeleton 且手机与电脑连着同一 Wi-Fi、手机热点或 USB 数据线。";
+        return "⚠ 暂未扫到在线的电脑工作台。请确认电脑已打开配套工作台，且手机和电脑连着同一 Wi-Fi、手机热点或 USB 数据线。";
     }
 
     private static ProbeHit probeFirstReachableHit(
@@ -1286,7 +1688,7 @@ public class ExoRemoteClient {
             if (stateCode == 401 || stateCode == 403) {
                 return new ProbeHit(base, stateCode);
             }
-            return new ProbeHit(base, (token == null || token.isEmpty()) ? 401 : 200);
+            return new ProbeHit(base, 401);
         }
         if (pingCode == 401 || pingCode == 403) {
             return new ProbeHit(base, pingCode);
@@ -1348,13 +1750,13 @@ public class ExoRemoteClient {
                 Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
                 while (ifaces != null && ifaces.hasMoreElements()) {
                     NetworkInterface nif = ifaces.nextElement();
-                    if (!nif.isUp() || nif.isLoopback()) continue;
+                    if (!nif.isUp() || nif.isLoopback() || isSkippedVirtualOrCellularIface(nif.getName())) continue;
                     Enumeration<InetAddress> addrs = nif.getInetAddresses();
                     while (addrs.hasMoreElements()) {
                         InetAddress addr = addrs.nextElement();
                         if (!(addr instanceof Inet4Address)) continue;
                         String ip = addr.getHostAddress();
-                        if (!isLocalOrVirtualLanHost(ip)) continue;
+                        if (!isRfc1918PrivateLanHost(ip)) continue;
                         int lastDot = ip.lastIndexOf('.');
                         if (lastDot <= 0) continue;
                         subnets.add(new String[]{ip.substring(0, lastDot + 1), ip.substring(lastDot + 1)});
@@ -1386,64 +1788,567 @@ public class ExoRemoteClient {
         }
     }
 
+    public static String generateVerifyCode4() {
+        return String.valueOf(1000 + PAIR_RNG.nextInt(9000));
+    }
+
+    public static DesktopPairResult requestDesktopPairApproval(Context ctx, String baseUrl, String verifyCode) {
+        return requestDesktopPairApproval(ctx, baseUrl, verifyCode, null, null, 1500L, 60_000L);
+    }
+
+    public static DesktopPairResult requestDesktopPairApproval(
+            Context ctx,
+            String baseUrl,
+            String verifyCode,
+            AtomicBoolean cancelFlag,
+            java.util.function.Consumer<String> onPendingCodeCallback
+    ) {
+        return requestDesktopPairApproval(ctx, baseUrl, verifyCode, cancelFlag, onPendingCodeCallback, 1500L, 60_000L);
+    }
+
+    static DesktopPairResult requestDesktopPairApproval(
+            Context ctx,
+            String baseUrl,
+            String verifyCode,
+            AtomicBoolean cancelFlag,
+            java.util.function.Consumer<String> onPendingCodeCallback,
+            long pollIntervalMs,
+            long maxWaitMs
+    ) {
+        captureAppContext(ctx);
+        if (ctx != null && ConfigManager.isCleanShieldStealthActive(ctx)) {
+            return new DesktopPairResult(false, "error", "", "", "", "", "", null, -1,
+                    "防检测隐身模式已开启，请先退出隐身后再配对");
+        }
+        String base = normalizeExoBaseUrl(baseUrl);
+        if (base.isEmpty()) {
+            return new DesktopPairResult(false, "error", "", "", "", "", "", null, -1,
+                    "未找到电脑端地址，请先点击自动搜寻电脑");
+        }
+        String resolvedVerifyCode = (verifyCode != null && verifyCode.trim().matches("^\\d{4}$"))
+                ? verifyCode.trim()
+                : generateVerifyCode4();
+        String requestId = UUID.randomUUID().toString();
+        String deviceId = resolveLocalDeviceId(ctx);
+        String deviceName = resolveLocalDeviceName();
+        int activePort = MobileCompanionServer.getActivePort();
+        int companionPort = activePort > 0 ? activePort : MobileCompanionServer.DEFAULT_HTTP_PORT;
+        JSONArray companionUrls = MobileCompanionServer.collectCompanionUrls(companionPort);
+
+        JSONObject reqBody = new JSONObject();
+        try {
+            reqBody.put("requestId", requestId);
+            reqBody.put("deviceId", deviceId);
+            reqBody.put("deviceName", deviceName);
+            reqBody.put("verifyCode", resolvedVerifyCode);
+            reqBody.put("companionPort", companionPort);
+            reqBody.put("companionUrls", companionUrls);
+        } catch (Throwable ignored) {}
+
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("Content-Type", "application/json; charset=UTF-8");
+        headers.put("x-workbench-remote", "1");
+
+        String effectiveReqId = requestId;
+        String effectiveCode = resolvedVerifyCode;
+        try {
+            HttpWireResponse initResp = executeHttpRequest(
+                    ctx, base + "/remote/mobile/pair/request", "POST", headers,
+                    reqBody.toString().getBytes(StandardCharsets.UTF_8), 2500, 5000);
+            JSONObject initJson = parseJsonSafe(initResp.body);
+            if (initResp.code < 200 || initResp.code >= 300
+                    || (initJson != null && initJson.has("ok") && !initJson.optBoolean("ok", true))) {
+                String err = initJson != null
+                        ? firstNonEmpty(initJson.optString("error", ""), initJson.optString("message", ""), "HTTP " + initResp.code)
+                        : ("HTTP " + initResp.code);
+                return new DesktopPairResult(false, "error", effectiveReqId, effectiveCode, base, "", "", null, initResp.code, err);
+            }
+            if (initJson != null) {
+                String serverReqId = initJson.optString("requestId", "").trim();
+                if (!serverReqId.isEmpty()) effectiveReqId = serverReqId;
+                String serverCode = initJson.optString("verifyCode", "").trim();
+                if (!serverCode.isEmpty()) effectiveCode = serverCode;
+                String initStatus = initJson.optString("status", "").trim().toLowerCase(java.util.Locale.ROOT);
+                if ("approved".equals(initStatus)) {
+                    return finalizeDesktopPairResponse(ctx, base, effectiveReqId, effectiveCode, initResp.code, initJson, null);
+                }
+            }
+        } catch (Throwable err) {
+            return new DesktopPairResult(false, "error", effectiveReqId, effectiveCode, base, "", "", null, -1,
+                    err.getMessage() != null ? err.getMessage() : "无法连接电脑发起配对请求");
+        }
+
+        if (onPendingCodeCallback != null) {
+            try {
+                onPendingCodeCallback.accept(effectiveCode);
+            } catch (Throwable ignored) {}
+        }
+
+        long safePollMs = Math.max(20L, pollIntervalMs);
+        long safeMaxMs = Math.max(safePollMs, maxWaitMs);
+        long deadline = System.currentTimeMillis() + safeMaxMs;
+        String statusUrl = base + "/remote/mobile/pair/status?requestId=" + encodeQueryParam(effectiveReqId);
+
+        while (System.currentTimeMillis() < deadline) {
+            if (cancelFlag != null && cancelFlag.get()) {
+                return new DesktopPairResult(false, "cancelled", effectiveReqId, effectiveCode, base, "", "", null, 0, "已取消等待");
+            }
+            long sleepUntil = Math.min(deadline, System.currentTimeMillis() + safePollMs);
+            while (System.currentTimeMillis() < sleepUntil) {
+                if (cancelFlag != null && cancelFlag.get()) {
+                    return new DesktopPairResult(false, "cancelled", effectiveReqId, effectiveCode, base, "", "", null, 0, "已取消等待");
+                }
+                long slice = Math.min(150L, sleepUntil - System.currentTimeMillis());
+                if (slice <= 0) break;
+                try {
+                    Thread.sleep(slice);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return new DesktopPairResult(false, "cancelled", effectiveReqId, effectiveCode, base, "", "", null, 0, "已取消等待");
+                }
+            }
+            if (cancelFlag != null && cancelFlag.get()) {
+                return new DesktopPairResult(false, "cancelled", effectiveReqId, effectiveCode, base, "", "", null, 0, "已取消等待");
+            }
+            try {
+                HttpWireResponse pollResp = executeHttpRequest(ctx, statusUrl, "GET", null, null, 1800, 3000);
+                JSONObject pollJson = parseJsonSafe(pollResp.body);
+                if (pollJson == null) {
+                    if (pollResp.code == 404 || pollResp.code == 410) {
+                        return new DesktopPairResult(false, "expired", effectiveReqId, effectiveCode, base, "", "", null, pollResp.code, "配对请求已超时失效");
+                    }
+                    continue;
+                }
+                String st = pollJson.optString("status", "").trim().toLowerCase(java.util.Locale.ROOT);
+                if ("approved".equals(st)) {
+                    return finalizeDesktopPairResponse(ctx, base, effectiveReqId, effectiveCode, pollResp.code, pollJson, null);
+                }
+                if ("rejected".equals(st)) {
+                    return new DesktopPairResult(false, "rejected", effectiveReqId, effectiveCode, base, "", "", null, pollResp.code, "电脑端已拒绝本次连接");
+                }
+                if ("expired".equals(st)) {
+                    return new DesktopPairResult(false, "expired", effectiveReqId, effectiveCode, base, "", "", null, pollResp.code, "等待确认已超时");
+                }
+            } catch (Throwable ignored) {}
+        }
+        return new DesktopPairResult(false, "expired", effectiveReqId, effectiveCode, base, "", "", null, 0, "等待电脑确认已超时（60 秒）");
+    }
+
+    public static DesktopPairResult pairWithDesktopCode(Context ctx, String baseUrl, String sixDigitCode) {
+        captureAppContext(ctx);
+        if (ctx != null && ConfigManager.isCleanShieldStealthActive(ctx)) {
+            return new DesktopPairResult(false, "error", "", "", "", "", "", null, -1,
+                    "防检测隐身模式已开启，请先退出隐身后再配对");
+        }
+        String cleanCode = sixDigitCode != null ? sixDigitCode.replaceAll("\\s+", "") : "";
+        if (!cleanCode.matches("^\\d{6}$")) {
+            return new DesktopPairResult(false, "error", "", "", "", "", "", null, 400,
+                    "请输入电脑屏幕上显示的 6 位数字配对码");
+        }
+        String base = normalizeExoBaseUrl(baseUrl);
+        if (base.isEmpty()) {
+            return new DesktopPairResult(false, "error", "", "", "", "", "", null, -1,
+                    "未找到电脑端地址，请先点击自动搜寻电脑");
+        }
+
+        String deviceId = resolveLocalDeviceId(ctx);
+        String deviceName = resolveLocalDeviceName();
+        int activePort = MobileCompanionServer.getActivePort();
+        int companionPort = activePort > 0 ? activePort : MobileCompanionServer.DEFAULT_HTTP_PORT;
+        JSONArray companionUrls = MobileCompanionServer.collectCompanionUrls(companionPort);
+
+        JSONObject reqBody = new JSONObject();
+        try {
+            reqBody.put("pairingCode", cleanCode);
+            reqBody.put("deviceId", deviceId);
+            reqBody.put("deviceName", deviceName);
+            reqBody.put("companionPort", companionPort);
+            reqBody.put("companionUrls", companionUrls);
+        } catch (Throwable ignored) {}
+
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("Content-Type", "application/json; charset=UTF-8");
+        headers.put("x-workbench-remote", "1");
+
+        try {
+            HttpWireResponse resp = executeHttpRequest(
+                    ctx, base + "/remote/mobile/pair/code", "POST", headers,
+                    reqBody.toString().getBytes(StandardCharsets.UTF_8), 2500, 6000);
+            JSONObject json = parseJsonSafe(resp.body);
+            if (resp.code < 200 || resp.code >= 300
+                    || json == null
+                    || (json.has("ok") && !json.optBoolean("ok", false))) {
+                String err = json != null
+                        ? firstNonEmpty(json.optString("error", ""), json.optString("message", ""), "HTTP " + resp.code)
+                        : ("HTTP " + resp.code);
+                return new DesktopPairResult(false, "error", "", "", base, "", "", null, resp.code, err);
+            }
+            return finalizeDesktopPairResponse(ctx, base, "", "", resp.code, json, cleanCode);
+        } catch (Throwable err) {
+            return new DesktopPairResult(false, "error", "", "", base, "", "", null, -1,
+                    err.getMessage() != null ? err.getMessage() : "连接电脑校验配对码失败");
+        }
+    }
+
+    private static DesktopPairResult finalizeDesktopPairResponse(
+            Context ctx,
+            String fallbackBase,
+            String requestId,
+            String verifyCode,
+            int httpCode,
+            JSONObject json,
+            String forbiddenRawCode
+    ) {
+        JSONObject dataObj = json != null ? json.optJSONObject("data") : null;
+        String hubToken = firstNonEmpty(
+                json != null ? json.optString("hubToken", "") : "",
+                json != null ? json.optString("token", "") : "",
+                json != null ? json.optString("bearerToken", "") : "",
+                dataObj != null ? dataObj.optString("hubToken", "") : "",
+                dataObj != null ? dataObj.optString("token", "") : "");
+        if (hubToken.isEmpty()
+                || (forbiddenRawCode != null && !forbiddenRawCode.isEmpty() && forbiddenRawCode.equals(hubToken))
+                || hubToken.matches("^\\d{6}$")) {
+            return new DesktopPairResult(false, "error", requestId, verifyCode, fallbackBase, "", "", null, httpCode,
+                    "电脑端未返回有效的配对访问密钥");
+        }
+
+        String rawPrimary = firstNonEmpty(
+                json != null ? json.optString("hubUrl", "") : "",
+                json != null ? json.optString("apiBase", "") : "",
+                json != null ? json.optString("url", "") : "",
+                dataObj != null ? dataObj.optString("hubUrl", "") : "",
+                dataObj != null ? dataObj.optString("apiBase", "") : "");
+        String primaryUrl = !rawPrimary.isEmpty() ? normalizeExoBaseUrl(rawPrimary) : "";
+
+        Set<String> allUrls = new LinkedHashSet<>();
+        if (!fallbackBase.isEmpty()) allUrls.add(fallbackBase);
+        if (!primaryUrl.isEmpty()) allUrls.add(primaryUrl);
+        for (String key : new String[]{"hubUrls", "candidateUrls", "urls"}) {
+            JSONArray arr = json != null ? json.optJSONArray(key) : null;
+            if (arr == null && dataObj != null) arr = dataObj.optJSONArray(key);
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    String norm = normalizeExoBaseUrl(arr.optString(i, ""));
+                    if (!norm.isEmpty()) allUrls.add(norm);
+                }
+            }
+        }
+        String effectiveBase = !fallbackBase.isEmpty()
+                ? fallbackBase
+                : (!primaryUrl.isEmpty() ? primaryUrl : (allUrls.isEmpty() ? "" : allUrls.iterator().next()));
+        String desktopName = firstNonEmpty(
+                json != null ? json.optString("desktopName", "") : "",
+                json != null ? json.optString("hostName", "") : "",
+                json != null ? json.optString("name", "") : "",
+                dataObj != null ? dataObj.optString("desktopName", "") : "");
+        String workspaceDir = firstNonEmpty(
+                json != null ? json.optString("workspaceDir", "") : "",
+                json != null ? json.optString("workspace", "") : "",
+                dataObj != null ? dataObj.optString("workspaceDir", "") : "");
+
+        List<String> urlList = new ArrayList<>(allUrls);
+        if (ctx != null) {
+            if (!urlList.isEmpty()) {
+                mergeAndSaveCandidateUrls(ctx, urlList);
+            }
+            ConfigManager.saveHubConfig(ctx, effectiveBase, hubToken, workspaceDir.isEmpty() ? null : workspaceDir,
+                    desktopName.isEmpty() ? null : desktopName);
+            ConfigManager.setHubLastOnlineAt(ctx, System.currentTimeMillis());
+            lastDiscoveryNeedsAuth = false;
+            lastDiscoveredHubUrl = effectiveBase;
+            if (!ConfigManager.isCleanShieldStealthActive(ctx)) {
+                startOrEnsureMobileWorkerLoop(ctx);
+            }
+            CommandCoordinator.notifyConfigUpdated();
+        }
+        return new DesktopPairResult(true, "approved", requestId, verifyCode, effectiveBase, hubToken,
+                desktopName, urlList, httpCode, "");
+    }
+
+    private static JSONObject parseJsonSafe(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return null;
+        try {
+            return new JSONObject(raw.trim());
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    public static synchronized void registerNetworkChangeListener(Context ctx, Runnable onNetworkChanged) {
+        if (ctx == null || onNetworkChanged == null) return;
+        Context app = ctx.getApplicationContext();
+        captureAppContext(app);
+        if (!ConfigManager.isPartEnabled(app, "exo-remote") || ConfigManager.isCleanShieldStealthActive(app)) {
+            unregisterNetworkChangeListener(app);
+            return;
+        }
+        unregisterNetworkChangeListener(app);
+        try {
+            ConnectivityManager cm = (ConnectivityManager) app.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return;
+            final Handler handler = new Handler(Looper.getMainLooper());
+            networkDebounceHandler = handler;
+            final long registeredAtMs = System.currentTimeMillis();
+            final String[] lastSignature = {""};
+
+            final Runnable dispatchDebounced = () -> {
+                if (ConfigManager.isCleanShieldStealthActive(app)
+                        || !ConfigManager.isPartEnabled(app, "exo-remote")) {
+                    return;
+                }
+                if (System.currentTimeMillis() - registeredAtMs < 1000L) {
+                    return;
+                }
+                Runnable prev = pendingNetworkChangeRunnable;
+                if (prev != null) {
+                    handler.removeCallbacks(prev);
+                }
+                Runnable next = () -> {
+                    if (ConfigManager.isCleanShieldStealthActive(app)
+                            || !ConfigManager.isPartEnabled(app, "exo-remote")) {
+                        return;
+                    }
+                    try {
+                        onNetworkChanged.run();
+                    } catch (Throwable ignored) {}
+                };
+                pendingNetworkChangeRunnable = next;
+                handler.postDelayed(next, 800L);
+            };
+
+            ConnectivityManager.NetworkCallback cb = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    dispatchDebounced.run();
+                }
+
+                @Override
+                public void onLost(Network network) {
+                    dispatchDebounced.run();
+                }
+
+                @Override
+                public void onCapabilitiesChanged(Network network, NetworkCapabilities nc) {
+                    if (nc == null) return;
+                    String sig = (nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ? "W" : "")
+                            + (nc.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ? "C" : "")
+                            + (nc.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ? "E" : "")
+                            + (nc.hasTransport(NetworkCapabilities.TRANSPORT_USB) ? "U" : "")
+                            + (nc.hasTransport(NetworkCapabilities.TRANSPORT_VPN) ? "V" : "");
+                    if (!sig.equals(lastSignature[0])) {
+                        boolean hadPrev = !lastSignature[0].isEmpty();
+                        lastSignature[0] = sig;
+                        if (hadPrev) {
+                            dispatchDebounced.run();
+                        }
+                    }
+                }
+
+                @Override
+                public void onLinkPropertiesChanged(Network network, LinkProperties lp) {
+                    if (lp == null) return;
+                    dispatchDebounced.run();
+                }
+            };
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                cm.registerDefaultNetworkCallback(cb);
+            } else {
+                cm.registerNetworkCallback(new NetworkRequest.Builder().build(), cb);
+            }
+            activeNetworkCallback = cb;
+            activeNetworkCm = cm;
+        } catch (Throwable ignored) {}
+    }
+
+    public static synchronized void unregisterNetworkChangeListener(Context ctx) {
+        try {
+            if (networkDebounceHandler != null && pendingNetworkChangeRunnable != null) {
+                networkDebounceHandler.removeCallbacks(pendingNetworkChangeRunnable);
+            }
+            pendingNetworkChangeRunnable = null;
+        } catch (Throwable ignored) {}
+        ConnectivityManager.NetworkCallback cb = activeNetworkCallback;
+        ConnectivityManager cm = activeNetworkCm;
+        activeNetworkCallback = null;
+        activeNetworkCm = null;
+        if (cb != null) {
+            try {
+                if (cm == null && ctx != null) {
+                    cm = (ConnectivityManager) ctx.getApplicationContext().getSystemService(Context.CONNECTIVITY_SERVICE);
+                }
+                if (cm != null) {
+                    cm.unregisterNetworkCallback(cb);
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    public static synchronized void stopBackgroundNetworkActivity(Context ctx) {
+        unregisterNetworkChangeListener(ctx);
+        workerLoopStarted.set(false);
+        Thread t = mobileWorkerThread;
+        mobileWorkerThread = null;
+        if (t != null) {
+            try {
+                t.interrupt();
+            } catch (Throwable ignored) {}
+        }
+        MobileCompanionServer.stopQuietly();
+    }
+
+    private static boolean isDeviceInteractive(Context ctx) {
+        if (ctx == null) return true;
+        try {
+            PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+            return pm == null || pm.isInteractive();
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
     public static LiveConnectionProbe probeLiveConnectionWithAutoHeal(Context ctx) {
         captureAppContext(ctx);
         if (ctx == null) {
             return new LiveConnectionProbe("UNPAIRED", "", "", "尚未初始化上下文");
         }
+        if (ConfigManager.isCleanShieldStealthActive(ctx)) {
+            return new LiveConnectionProbe("OFFLINE", "", ConfigManager.getHubDesktopName(ctx),
+                    "🛡 防检测隐身模式已开启（已暂停所有网络探测，0 流量）");
+        }
         String token = ConfigManager.getHubToken(ctx);
         boolean hasToken = !token.isEmpty();
         String savedUrl = trimSlash(ConfigManager.getHubUrl(ctx));
-        String desktopName = ConfigManager.prefs(ctx).getString("hub_desktop_name", "").trim();
+        String desktopName = ConfigManager.getHubDesktopName(ctx);
         String ws = ConfigManager.getHubWorkspace(ctx);
+        boolean cellularOnly = isCellularOnlyWithoutLanOrHotspot(ctx);
+        int probeConnMs = cellularOnly ? 900 : 1000;
+        int probeReadMs = cellularOnly ? 1200 : 2200;
 
-        if (!savedUrl.isEmpty()) {
-            ProbeStatus direct = fetchRemoteStateOnce(ctx, savedUrl, token, ws);
+        // 1. 优先尝试当前主地址（纯 4G 无热点态直接快跳过局域网私网 IP，保留 127.0.0.1 USB 隧道与 Tailscale 快速探测）
+        if (!savedUrl.isEmpty() && !shouldFastSkipLanProbe(cellularOnly, savedUrl)) {
+            ProbeStatus direct = fetchRemoteStateOnce(ctx, savedUrl, token, ws, probeConnMs, probeReadMs);
             if (direct.httpCode == 404 && !ws.isEmpty()) {
                 ConfigManager.saveHubConfig(ctx, null, null, "", null);
-                direct = fetchRemoteStateOnce(ctx, savedUrl, token, "");
+                ws = "";
+                direct = fetchRemoteStateOnce(ctx, savedUrl, token, "", probeConnMs, probeReadMs);
             }
             if (direct.authorized) {
                 String dn = extractDesktopName(direct.statePayload, desktopName);
+                if (!dn.isEmpty()) ConfigManager.setHubDesktopName(ctx, dn);
+                ConfigManager.setHubLastOnlineAt(ctx, System.currentTimeMillis());
                 return new LiveConnectionProbe("ONLINE", savedUrl, dn,
-                        "电脑无线联动在线已连接" + (dn.isEmpty() ? "" : "（" + dn + "）"));
+                        "电脑无线联动在线已连接" + (dn.isEmpty() ? "" : "（" + dn + "）"),
+                        direct, false);
             }
             if (direct.httpCode == 401 || direct.httpCode == 403) {
+                lastDiscoveryNeedsAuth = true;
+                lastDiscoveredHubUrl = savedUrl;
                 return new LiveConnectionProbe("AUTH_REQUIRED", savedUrl, desktopName,
-                        "已发现电脑端（" + savedUrl + "），等待输入 6 位配对码完成授权");
+                        "已发现电脑端（" + savedUrl + "），等待确认配对完成授权", direct, false);
+            }
+        }
+
+        // 2. 敲不通主地址时，1 秒快速降级尝试已分离保存的其余无线/热点及有线候选地址（互不覆盖）
+        String secondaryAuthUrl = "";
+        ProbeStatus secondaryAuthProbe = null;
+        if (hasToken) {
+            List<String> otherCandidates = ConfigManager.getAllSeparatedHubCandidates(ctx);
+            for (String cand : otherCandidates) {
+                String normCand = trimSlash(cand);
+                if (normCand.isEmpty() || normCand.equals(savedUrl)) continue;
+                if (shouldFastSkipLanProbe(cellularOnly, normCand)) continue;
+                ProbeStatus candProbe = fetchRemoteStateOnce(
+                        ctx, normCand, token, ws, cellularOnly ? 900 : 1000, cellularOnly ? 1200 : 1500);
+                if (candProbe.httpCode == 404 && !ws.isEmpty()) {
+                    ConfigManager.saveHubConfig(ctx, null, null, "", null);
+                    ws = "";
+                    candProbe = fetchRemoteStateOnce(
+                            ctx, normCand, token, "", cellularOnly ? 900 : 1000, cellularOnly ? 1200 : 1500);
+                }
+                if (candProbe.authorized) {
+                    ConfigManager.saveExoPairing(ctx, normCand, null, null);
+                    String dn = extractDesktopName(candProbe.statePayload, desktopName);
+                    if (!dn.isEmpty()) ConfigManager.setHubDesktopName(ctx, dn);
+                    ConfigManager.setHubLastOnlineAt(ctx, System.currentTimeMillis());
+                    return new LiveConnectionProbe("ONLINE", normCand, dn,
+                            "已自动切换至可用电脑连接" + (dn.isEmpty() ? "" : "（" + dn + "）"),
+                            candProbe, false);
+                }
+                if ((candProbe.httpCode == 401 || candProbe.httpCode == 403) && secondaryAuthUrl.isEmpty()) {
+                    secondaryAuthUrl = normCand;
+                    secondaryAuthProbe = candProbe;
+                }
             }
         }
 
         if (!hasToken) {
-            if (lastDiscoveryNeedsAuth && !lastDiscoveredHubUrl.isEmpty()) {
-                ProbeStatus discProbe = fetchRemoteStateOnce(ctx, lastDiscoveredHubUrl, token, "");
+            if (lastDiscoveryNeedsAuth && !lastDiscoveredHubUrl.isEmpty()
+                    && !shouldFastSkipLanProbe(cellularOnly, lastDiscoveredHubUrl)) {
+                ProbeStatus discProbe = fetchRemoteStateOnce(
+                        ctx, lastDiscoveredHubUrl, token, "", cellularOnly ? 900 : 1000, cellularOnly ? 1200 : 1800);
                 if (discProbe.httpCode == 401 || discProbe.httpCode == 403) {
                     return new LiveConnectionProbe("AUTH_REQUIRED", lastDiscoveredHubUrl, desktopName,
-                            "已发现电脑端（" + lastDiscoveredHubUrl + "），等待输入 6 位配对码完成授权");
+                            "已发现电脑端（" + lastDiscoveredHubUrl + "），等待确认配对完成授权", discProbe, false);
                 }
             }
             return new LiveConnectionProbe("UNPAIRED", "", desktopName,
-                    "尚未与电脑端配对（点「扫码/配对」或输入 6 位配对码即可连接）");
+                    "尚未与电脑端配对（点击自动搜寻、1 步弹窗确认或输入 6 位限时配对码即可连接）");
         }
 
+        // 3. 所有历史候选均不通，现场重搜（纯 4G 蜂窝态仅快探 127.0.0.1 USB 隧道与 Tailscale，不扫局域网）
         String disc = discoverDesktopExoUrl(ctx);
         String newUrl = trimSlash(ConfigManager.getHubUrl(ctx));
-        if (lastDiscoveryNeedsAuth) {
-            String authUrl = !lastDiscoveredHubUrl.isEmpty() ? lastDiscoveredHubUrl : newUrl;
-            return new LiveConnectionProbe("AUTH_REQUIRED", authUrl, desktopName,
-                    "已发现电脑端（" + authUrl + "），需输入 6 位配对码完成授权");
-        }
         if (!newUrl.isEmpty() && disc.startsWith("✅")) {
-            ProbeStatus healed = fetchRemoteStateOnce(ctx, newUrl, token, ConfigManager.getHubWorkspace(ctx));
+            ProbeStatus healed = fetchRemoteStateOnce(
+                    ctx, newUrl, token, ConfigManager.getHubWorkspace(ctx),
+                    cellularOnly ? 900 : 1200, cellularOnly ? 1200 : 2500);
             if (healed.authorized) {
                 String dn = extractDesktopName(healed.statePayload, desktopName);
+                if (!dn.isEmpty()) ConfigManager.setHubDesktopName(ctx, dn);
+                ConfigManager.setHubLastOnlineAt(ctx, System.currentTimeMillis());
                 return new LiveConnectionProbe("ONLINE", newUrl, dn,
-                        "已自动切换至可用电脑连接" + (dn.isEmpty() ? "" : "（" + dn + "）"));
+                        "已自动切换至可用电脑连接" + (dn.isEmpty() ? "" : "（" + dn + "）"),
+                        healed, false);
             }
             if (healed.httpCode == 401 || healed.httpCode == 403) {
                 return new LiveConnectionProbe("AUTH_REQUIRED", newUrl, desktopName,
-                        "已发现电脑端（" + newUrl + "），需输入 6 位配对码完成授权");
+                        "已发现电脑端（" + newUrl + "），需确认配对完成授权", healed, false);
             }
+        }
+
+        // 4. 直连全部被防火墙拦截时（如热点撞 Windows Public 防火墙），优先经 :8953 反向中继拉取 /remote/state
+        // 纯 4G 无热点态若近期无电脑接入过反向通道，直接跳过 4.5s 等待确保 2 秒内诚实落定离线
+        boolean allowReverseProbe = MobileCompanionServer.isRunning()
+                && (!cellularOnly || MobileCompanionServer.hasRecentDesktopContact(60_000L));
+        if (allowReverseProbe) {
+            ProbeStatus rev = fetchRemoteStateViaReverseRelay(ctx, ConfigManager.getHubWorkspace(ctx));
+            if (rev != null && rev.authorized) {
+                String dn = extractDesktopName(rev.statePayload, desktopName);
+                if (!dn.isEmpty()) ConfigManager.setHubDesktopName(ctx, dn);
+                ConfigManager.setHubLastOnlineAt(ctx, System.currentTimeMillis());
+                return new LiveConnectionProbe("ONLINE", !newUrl.isEmpty() ? newUrl : savedUrl, dn,
+                        "已通过反向通道连接电脑" + (dn.isEmpty() ? "" : "（" + dn + "）"),
+                        rev, true);
+            }
+            if (rev != null && (rev.httpCode == 401 || rev.httpCode == 403)) {
+                return new LiveConnectionProbe("AUTH_REQUIRED", !newUrl.isEmpty() ? newUrl : savedUrl, desktopName,
+                        "已通过反向通道连接电脑，需确认配对完成授权", rev, true);
+            }
+        }
+
+        if (!secondaryAuthUrl.isEmpty()) {
+            lastDiscoveryNeedsAuth = true;
+            lastDiscoveredHubUrl = secondaryAuthUrl;
+            return new LiveConnectionProbe("AUTH_REQUIRED", secondaryAuthUrl, desktopName,
+                    "已发现电脑端（" + secondaryAuthUrl + "），等待确认配对完成授权", secondaryAuthProbe, false);
+        }
+
+        if (lastDiscoveryNeedsAuth) {
+            String authUrl = !lastDiscoveredHubUrl.isEmpty() ? lastDiscoveredHubUrl : newUrl;
+            return new LiveConnectionProbe("AUTH_REQUIRED", authUrl, desktopName,
+                    "已发现电脑端（" + authUrl + "），需确认配对完成授权");
         }
 
         return new LiveConnectionProbe("OFFLINE", !newUrl.isEmpty() ? newUrl : savedUrl, desktopName,
@@ -1452,45 +2357,150 @@ public class ExoRemoteClient {
 
     private static String extractDesktopName(JSONObject statePayload, String fallback) {
         if (statePayload != null) {
+            JSONObject board = statePayload.optJSONObject("board");
             String dn = firstNonEmpty(
                     statePayload.optString("desktopName", ""),
                     statePayload.optString("hostName", ""),
-                    statePayload.optString("machineName", ""));
+                    statePayload.optString("machineName", ""),
+                    board != null ? board.optString("desktopName", "") : "");
             if (!dn.isEmpty()) return dn;
         }
         return fallback != null ? fallback : "";
+    }
+
+    static JSONObject buildFetchRemoteStateRelayPayload(long sinceSeq, String workspaceDir) {
+        long safeSeq = Math.max(0L, sinceSeq);
+        String relPath = appendWorkspaceQuery("/remote/state?sinceSeq=" + safeSeq, workspaceDir);
+        JSONObject relayPayload = new JSONObject();
+        try {
+            relayPayload.put("path", relPath);
+            relayPayload.put("method", "GET");
+            relayPayload.put("sinceSeq", safeSeq);
+            if (workspaceDir != null && !workspaceDir.trim().isEmpty()) {
+                relayPayload.put("workspaceDir", workspaceDir.trim());
+            }
+        } catch (Throwable ignored) {}
+        return relayPayload;
+    }
+
+    static ProbeStatus parseReverseStateResponse(Context ctx, JSONObject revResp) {
+        if (revResp == null) return null;
+        JSONObject normalized = normalizeReverseDialogueResponse(revResp);
+        if (normalized == null) return null;
+        int code = normalized.optInt("httpCode", 200);
+        if (code == 401 || code == 403) {
+            return new ProbeStatus(true, false, code,
+                    "桌面端在线（反向通道已通，等待更新配对密钥）", null);
+        }
+        if (normalized.optBoolean("ok", false) && code >= 200 && code < 300) {
+            long seq = extractStateLatestSeq(normalized, lastSeq);
+            if (seq > lastSeq) lastSeq = seq;
+            if (ctx != null) {
+                List<JSONObject> approvals = extractPendingApprovals(normalized);
+                if (!approvals.isEmpty()) {
+                    OverlayHudManager.renderExoApproval(ctx, approvals.get(0));
+                }
+                JSONObject activeQ = extractOpenQuestion(normalized);
+                if (activeQ != null) {
+                    OverlayHudManager.renderExoQuestion(ctx, activeQ);
+                }
+            }
+            return new ProbeStatus(true, true, code,
+                    "桌面端经反向通道在线已连接 (seq=" + lastSeq + ")", normalized);
+        }
+        return new ProbeStatus(true, false, code,
+                "桌面端反向通道返回 HTTP " + code + ": " + normalized.optString("error", ""), normalized);
+    }
+
+    static ProbeStatus fetchRemoteStateViaReverseRelay(Context ctx, String ws) {
+        if (!MobileCompanionServer.isRunning()) return null;
+        if (ctx != null && ConfigManager.isCleanShieldStealthActive(ctx)) return null;
+        if (ctx != null && ConfigManager.getHubToken(ctx).isEmpty()) return null;
+        JSONObject relayPayload = buildFetchRemoteStateRelayPayload(lastSeq, ws);
+        JSONObject revResp = MobileCompanionServer.enqueueReverseCommandAndAwait(relayPayload, 4500L);
+        ProbeStatus first = parseReverseStateResponse(ctx, revResp);
+        if (first != null && first.httpCode == 404 && ws != null && !ws.trim().isEmpty()) {
+            if (ctx != null) {
+                ConfigManager.saveHubConfig(ctx, null, null, "", null);
+            }
+            JSONObject retryPayload = buildFetchRemoteStateRelayPayload(lastSeq, "");
+            JSONObject retryResp = MobileCompanionServer.enqueueReverseCommandAndAwait(retryPayload, 4500L);
+            ProbeStatus retry = parseReverseStateResponse(ctx, retryResp);
+            if (retry != null) return retry;
+        }
+        return first;
     }
 
     public static ProbeStatus probeAndFetchState(Context ctx, boolean resetSeq) {
         captureAppContext(ctx);
         if (ctx == null) {
             return new ProbeStatus(false, false, 0,
-                    "尚未配对桌面端（可在「桌面外骨骼」自动搜寻动态端口或导入配对）", null);
+                    "尚未配对桌面端（可在「电脑联动」自动搜寻或 1 步确认连接）", null);
         }
         if (!ConfigManager.isPartEnabled(ctx, "exo-remote")) {
-            return new ProbeStatus(false, false, 0, "桌面外骨骼远控开关已关闭", null);
+            return new ProbeStatus(false, false, 0, "电脑无线联动开关已关闭", null);
+        }
+        if (ConfigManager.isCleanShieldStealthActive(ctx)) {
+            return new ProbeStatus(false, false, 0, "🛡 防检测隐身模式已开启，已暂停网络探测", null);
         }
         if (resetSeq) lastSeq = 0;
         String base = trimSlash(ConfigManager.getHubUrl(ctx));
         String token = ConfigManager.getHubToken(ctx);
+        String ws = ConfigManager.getHubWorkspace(ctx);
+        boolean cellularOnly = isCellularOnlyWithoutLanOrHotspot(ctx);
+        boolean allowReverseWhenNeeded = !token.isEmpty() && MobileCompanionServer.isRunning()
+                && (!cellularOnly || MobileCompanionServer.hasRecentDesktopContact(60_000L));
         if (base.isEmpty()) {
-            if (lastDiscoveryNeedsAuth && !lastDiscoveredHubUrl.isEmpty()) {
-                return fetchRemoteStateOnce(ctx, lastDiscoveredHubUrl, token, "");
+            if (allowReverseWhenNeeded) {
+                ProbeStatus rev = fetchRemoteStateViaReverseRelay(ctx, ws);
+                if (rev != null) return rev;
+            }
+            if (lastDiscoveryNeedsAuth && !lastDiscoveredHubUrl.isEmpty()
+                    && !shouldFastSkipLanProbe(cellularOnly, lastDiscoveredHubUrl)) {
+                return fetchRemoteStateOnce(ctx, lastDiscoveredHubUrl, token, "",
+                        cellularOnly ? 900 : 1500, cellularOnly ? 1200 : 3500);
             }
             return new ProbeStatus(false, false, 0,
-                    "尚未配对桌面端（可在「桌面外骨骼」自动搜寻动态端口或导入配对）", null);
+                    "尚未配对桌面端（可在「电脑联动」自动搜寻或 1 步确认连接）", null);
         }
-        String ws = ConfigManager.getHubWorkspace(ctx);
 
-        ProbeStatus first = fetchRemoteStateOnce(ctx, base, token, ws);
-        if (first.httpCode == 404 && !ws.isEmpty()) {
-            ConfigManager.saveHubConfig(ctx, null, null, "", null);
-            return fetchRemoteStateOnce(ctx, base, token, "");
+        ProbeStatus first;
+        if (shouldFastSkipLanProbe(cellularOnly, base)) {
+            first = new ProbeStatus(false, false, -1,
+                    "当前仅使用移动网络且未连同一局域网/热点，暂未连上电脑", null);
+        } else {
+            first = fetchRemoteStateOnce(ctx, base, token, ws,
+                    cellularOnly ? 900 : 1500, cellularOnly ? 1200 : 3500);
+            if (first.httpCode == 404 && !ws.isEmpty()) {
+                ConfigManager.saveHubConfig(ctx, null, null, "", null);
+                first = fetchRemoteStateOnce(ctx, base, token, "",
+                        cellularOnly ? 900 : 1500, cellularOnly ? 1200 : 3500);
+            }
+        }
+        if (first.authorized) {
+            ConfigManager.setHubLastOnlineAt(ctx, System.currentTimeMillis());
+            return first;
+        }
+        boolean allowReverse = (!first.reachable || first.httpCode == 404 || first.httpCode >= 500)
+                && allowReverseWhenNeeded;
+        if (allowReverse) {
+            ProbeStatus rev = fetchRemoteStateViaReverseRelay(ctx, ConfigManager.getHubWorkspace(ctx));
+            if (rev != null) {
+                if (rev.authorized) {
+                    ConfigManager.setHubLastOnlineAt(ctx, System.currentTimeMillis());
+                }
+                return rev;
+            }
         }
         return first;
     }
 
     private static ProbeStatus fetchRemoteStateOnce(Context ctx, String base, String token, String ws) {
+        return fetchRemoteStateOnce(ctx, base, token, ws, 1500, 3500);
+    }
+
+    private static ProbeStatus fetchRemoteStateOnce(
+            Context ctx, String base, String token, String ws, int connectTimeoutMs, int readTimeoutMs) {
         StringBuilder urlSb = new StringBuilder(base)
                 .append("/remote/state?sinceSeq=").append(lastSeq);
         if (ws != null && !ws.isEmpty()) {
@@ -1502,18 +2512,25 @@ public class ExoRemoteClient {
             if (token != null && !token.isEmpty()) {
                 headers.put("Authorization", "Bearer " + token);
             }
-            HttpWireResponse resp = executeHttpRequest(ctx, urlSb.toString(), "GET", headers, null, 1500, 3500);
+            HttpWireResponse resp = executeHttpRequest(
+                    ctx, urlSb.toString(), "GET", headers, null, connectTimeoutMs, readTimeoutMs);
             int code = resp.code;
             String body = resp.body;
 
             if (code >= 200 && code < 300) {
                 JSONObject json = body.isEmpty() ? new JSONObject() : new JSONObject(body);
-                long seq = json.optLong("seq", lastSeq);
+                long seq = extractStateLatestSeq(json, lastSeq);
                 if (seq > lastSeq) lastSeq = seq;
 
-                JSONObject activeQ = extractOpenQuestion(json);
-                if (activeQ != null && ctx != null) {
-                    OverlayHudManager.renderExoQuestion(ctx, activeQ);
+                if (ctx != null) {
+                    List<JSONObject> approvals = extractPendingApprovals(json);
+                    if (!approvals.isEmpty()) {
+                        OverlayHudManager.renderExoApproval(ctx, approvals.get(0));
+                    }
+                    JSONObject activeQ = extractOpenQuestion(json);
+                    if (activeQ != null) {
+                        OverlayHudManager.renderExoQuestion(ctx, activeQ);
+                    }
                 }
                 return new ProbeStatus(true, true, code,
                         "桌面端 dsh-exoskeleton 在线已连接 (seq=" + lastSeq + ")", json);
@@ -1527,7 +2544,7 @@ public class ExoRemoteClient {
             return new ProbeStatus(true, false, code, "桌面端返回 HTTP " + code + ": " + body, null);
         } catch (Throwable e) {
             return new ProbeStatus(false, false, -1,
-                    "未连上桌面外骨骼 (" + base + ": " + e.getMessage() + ")", null);
+                    "未连上电脑工作台 (" + base + ": " + e.getMessage() + ")", null);
         }
     }
 
@@ -1581,6 +2598,17 @@ public class ExoRemoteClient {
         return delegatePromptWithOptions(ctx, prompt, opts);
     }
 
+    public static DelegateResult delegateEngineeringCommandToExo(
+            Context ctx,
+            String prompt,
+            String mobileSessionId,
+            String mobileSessionTitle
+    ) {
+        DelegateOptions opts = new DelegateOptions(false, mobileSessionId, mobileSessionTitle);
+        opts.contextModeOverride = "engineering";
+        return delegatePromptWithOptions(ctx, prompt, opts);
+    }
+
     public static DelegateResult delegatePromptWithOptions(
             Context ctx,
             String prompt,
@@ -1595,7 +2623,9 @@ public class ExoRemoteClient {
         if (safeOpts.preferFallbackFlash && !safeOpts.escalateToMainBrain) {
             tier = "flash";
         }
-        String contextMode = (ctx != null) ? ConfigManager.getExoContextMode(ctx) : "life";
+        String contextMode = (safeOpts.contextModeOverride != null && !safeOpts.contextModeOverride.trim().isEmpty())
+                ? safeOpts.contextModeOverride.trim()
+                : ((ctx != null) ? ConfigManager.getExoContextMode(ctx) : "life");
         return sendContractCommandInternal(
                 ctx, prompt, contextMode, tier, safeOpts.escalateToMainBrain, false, null,
                 safeOpts.mobileSessionId, safeOpts.mobileSessionTitle, safeOpts);
@@ -1630,6 +2660,9 @@ public class ExoRemoteClient {
             return new DelegateResult(false, "空远控命令", tier);
         }
         final String requestId = UUID.randomUUID().toString();
+        final String effectiveIdemKey = (idempotencyKey != null && !idempotencyKey.trim().isEmpty())
+                ? idempotencyKey.trim()
+                : ("cmd:" + UUID.randomUUID().toString());
         String base = trimSlash(ConfigManager.getHubUrl(ctx));
         if (base.isEmpty()) {
             String disc = discoverDesktopExoUrl(ctx);
@@ -1640,20 +2673,24 @@ public class ExoRemoteClient {
         if (base.isEmpty()) {
             if (MobileCompanionServer.isRunning()) {
                 JSONObject payload = buildContractV2CommandPayload(
-                        command, contextMode, tier, escalateToMainBrain, stripL1DraftAdvice, idempotencyKey,
+                        command, contextMode, tier, escalateToMainBrain, stripL1DraftAdvice, effectiveIdemKey,
                         false, requestId, mobileSessionId, mobileSessionTitle, 8000, options);
+                String curWs = ConfigManager.getHubWorkspace(ctx);
+                if (!curWs.isEmpty()) {
+                    try { payload.put("workspaceDir", curWs); } catch (Throwable ignored) {}
+                }
                 DelegateResult rev = tryReverseRelay(payload, command, tier, escalateToMainBrain);
                 if (rev != null) {
                     return rev;
                 }
             }
-            return new DelegateResult(false, "❌ 尚未配对桌面端（请先自动搜寻或导入桌面外骨骼配对信息）", tier);
+            return new DelegateResult(false, "❌ 尚未配对电脑（请先在「电脑联动」自动搜寻或确认配对）", tier);
         }
         String token = ConfigManager.getHubToken(ctx);
         String ws = ConfigManager.getHubWorkspace(ctx);
 
         DelegateResult firstAttempt = postCommandToBase(ctx, base, token, ws, command,
-                contextMode, tier, escalateToMainBrain, stripL1DraftAdvice, idempotencyKey,
+                contextMode, tier, escalateToMainBrain, stripL1DraftAdvice, effectiveIdemKey,
                 requestId, mobileSessionId, mobileSessionTitle, false, options);
         if (firstAttempt.accepted) {
             return firstAttempt;
@@ -1671,7 +2708,7 @@ public class ExoRemoteClient {
                 String newBase = trimSlash(ConfigManager.getHubUrl(ctx));
                 String freshWs = ConfigManager.getHubWorkspace(ctx);
                 DelegateResult retry = postCommandToBase(ctx, newBase, token, freshWs, command,
-                        contextMode, tier, escalateToMainBrain, stripL1DraftAdvice, idempotencyKey,
+                        contextMode, tier, escalateToMainBrain, stripL1DraftAdvice, effectiveIdemKey,
                         requestId, mobileSessionId, mobileSessionTitle, false, options);
                 if (retry.accepted) {
                     return retry;
@@ -1680,8 +2717,12 @@ public class ExoRemoteClient {
             }
             if (MobileCompanionServer.isRunning()) {
                 JSONObject payload = buildContractV2CommandPayload(
-                        command, contextMode, tier, escalateToMainBrain, stripL1DraftAdvice, idempotencyKey,
+                        command, contextMode, tier, escalateToMainBrain, stripL1DraftAdvice, effectiveIdemKey,
                         false, requestId, mobileSessionId, mobileSessionTitle, 8000, options);
+                String freshWs = ConfigManager.getHubWorkspace(ctx);
+                if (!freshWs.isEmpty()) {
+                    try { payload.put("workspaceDir", freshWs); } catch (Throwable ignored) {}
+                }
                 DelegateResult rev = tryReverseRelay(payload, command, tier, escalateToMainBrain);
                 if (rev != null) {
                     return rev;
@@ -1735,14 +2776,20 @@ public class ExoRemoteClient {
         boolean okFlag = true;
         String status = "";
         if (obj != null) {
-            respTier = obj.optString("effectiveTier", obj.optString("tier", tier));
+            String topTier = firstNonEmpty(
+                    obj.optString("effectiveTier", ""),
+                    obj.optString("tier", ""));
             JSONObject dataObj = obj.optJSONObject("data");
-            if (dataObj != null) {
-                String dataTier = dataObj.optString("effectiveTier", dataObj.optString("tier", "")).trim();
-                if (!dataTier.isEmpty() && (respTier == null || respTier.isEmpty()
-                        || "remote".equalsIgnoreCase(respTier) || "route".equalsIgnoreCase(respTier))) {
-                    respTier = dataTier;
-                }
+            String dataTier = dataObj != null
+                    ? firstNonEmpty(dataObj.optString("effectiveTier", ""), dataObj.optString("tier", ""))
+                    : "";
+            if (!dataTier.isEmpty() && (topTier.isEmpty()
+                    || "remote".equalsIgnoreCase(topTier)
+                    || "route".equalsIgnoreCase(topTier)
+                    || "auto".equalsIgnoreCase(topTier))) {
+                respTier = dataTier;
+            } else if (!topTier.isEmpty()) {
+                respTier = topTier;
             }
             okFlag = !obj.has("ok") || obj.optBoolean("ok", true);
             status = firstNonEmpty(
@@ -1775,9 +2822,7 @@ public class ExoRemoteClient {
                     obj.optString("error", ""),
                     dataObj != null ? dataObj.optString("humanReason", "") : "",
                     dataObj != null ? dataObj.optString("error", "") : "");
-            handoffPackage = firstNonEmpty(
-                    obj.optString("handoffPackage", ""),
-                    dataObj != null ? dataObj.optString("handoffPackage", "") : "");
+            handoffPackage = extractHandoffPackage(sAppContext, obj, dataObj);
             approvalId = firstNonEmpty(
                     obj.optString("approvalId", ""),
                     dataObj != null ? dataObj.optString("approvalId", "") : "");
@@ -1794,10 +2839,7 @@ public class ExoRemoteClient {
         }
         boolean isFailure = !okFlag || "error".equals(status) || "input_required".equals(status);
         if (isFailure) {
-            if ("input_required".equals(status) && failureKind.isEmpty()) {
-                failureKind = !approvalId.isEmpty() ? "permission_or_approval"
-                        : (!handoffPackage.isEmpty() ? "handoff_human" : "input_required");
-            }
+            failureKind = CommandCoordinator.normalizeFailureKind(failureKind, approvalId, handoffPackage);
             String errText = !humanReason.isEmpty() ? humanReason : (!shown.isEmpty() ? shown : "电脑端未能完成执行");
             return new DelegateResult(false, errText, respTier, 200,
                     false, requestId, desktopSessionId, desktopSessionScope, desktopModel,
@@ -1806,21 +2848,91 @@ public class ExoRemoteClient {
         boolean isRealAiReply = !pending && ("life".equals(desktopSessionScope) || hasPendingField);
         String finalMarkdown;
         if (pending) {
-            finalMarkdown = !shown.isEmpty() ? shown : "⏳ 电脑端独立大脑正在思考中…";
+            finalMarkdown = !shown.isEmpty() ? shown : "⏳ 电脑端 AI 正在思考中…";
         } else if (isRealAiReply) {
             finalMarkdown = !shown.isEmpty() ? shown : "已完成";
         } else {
             String preview = summarizeCommandPreview(command);
             String prefix = escalateToMainBrain
-                    ? "✅ 已升维并发送至桌面外骨骼高智商主脑：\n"
+                    ? "✅ 已发送给电脑端仔细思考：\n"
                     : (!preview.isEmpty()
-                            ? ("✅ 桌面外骨骼已接收 `" + preview + "`：\n")
-                            : "✅ 桌面外骨骼已接收指令：\n");
+                            ? ("✅ 电脑工作台已接收 `" + preview + "`：\n")
+                            : "✅ 电脑工作台已接收指令：\n");
             finalMarkdown = shown.isEmpty() ? prefix + "OK" : (prefix + shown);
         }
         return new DelegateResult(true, finalMarkdown, respTier, 200,
                 pending, requestId, desktopSessionId, desktopSessionScope, desktopModel,
                 failureKind, stepReached, humanReason, handoffPackage, approvalId);
+    }
+
+    static DelegateResult parseReverseRelayResult(
+            String command, String tier, boolean escalateToMainBrain, JSONObject revResp) {
+        if (revResp == null) return null;
+        JSONObject dataObj = revResp.optJSONObject("data");
+        String err = firstNonEmpty(
+                revResp.optString("error", ""),
+                dataObj != null ? dataObj.optString("error", "") : "");
+        Object rawOuterStatus = revResp.opt("status");
+        String outerStatusStr = (rawOuterStatus instanceof String) ? ((String) rawOuterStatus).trim() : "";
+        int httpStatus = (rawOuterStatus instanceof Number) ? ((Number) rawOuterStatus).intValue() : 200;
+        String dataStatusStr = dataObj != null ? dataObj.optString("status", "").trim() : "";
+        boolean outerOk = !revResp.has("ok") || revResp.optBoolean("ok", true);
+        boolean dataOk = dataObj == null || !dataObj.has("ok") || dataObj.optBoolean("ok", true);
+
+        boolean isFailure = !err.isEmpty()
+                || !outerOk
+                || !dataOk
+                || httpStatus >= 400
+                || "error".equalsIgnoreCase(outerStatusStr)
+                || "failed".equalsIgnoreCase(outerStatusStr)
+                || "input_required".equalsIgnoreCase(outerStatusStr)
+                || "error".equalsIgnoreCase(dataStatusStr)
+                || "failed".equalsIgnoreCase(dataStatusStr)
+                || "input_required".equalsIgnoreCase(dataStatusStr);
+        if (isFailure) {
+            String reqId = firstNonEmpty(
+                    revResp.optString("requestId", ""),
+                    dataObj != null ? dataObj.optString("requestId", "") : "");
+            String sessId = firstNonEmpty(
+                    revResp.optString("sessionId", ""),
+                    dataObj != null ? dataObj.optString("sessionId", "") : "");
+            String sessScope = firstNonEmpty(
+                    revResp.optString("sessionScope", ""),
+                    dataObj != null ? dataObj.optString("sessionScope", "") : "");
+            String model = firstNonEmpty(
+                    revResp.optString("model", ""),
+                    dataObj != null ? dataObj.optString("model", "") : "");
+            String stepReached = firstNonEmpty(
+                    revResp.optString("stepReached", ""),
+                    dataObj != null ? dataObj.optString("stepReached", "") : "");
+            String approvalId = firstNonEmpty(
+                    revResp.optString("approvalId", ""),
+                    dataObj != null ? dataObj.optString("approvalId", "") : "");
+            String handoffPkg = extractHandoffPackage(sAppContext, revResp, dataObj);
+            String rawFailureKind = firstNonEmpty(
+                    revResp.optString("failureKind", ""),
+                    dataObj != null ? dataObj.optString("failureKind", "") : "");
+            String normalizedKind = CommandCoordinator.normalizeFailureKind(rawFailureKind, approvalId, handoffPkg);
+            String detail = firstNonEmpty(
+                    revResp.optString("humanReason", ""),
+                    dataObj != null ? dataObj.optString("humanReason", "") : "",
+                    err,
+                    revResp.optString("reply", ""),
+                    dataObj != null ? dataObj.optString("reply", "") : "",
+                    dataObj != null ? dataObj.optString("message", "") : "",
+                    dataStatusStr,
+                    outerStatusStr);
+            return new DelegateResult(false,
+                    "⚠ 电脑工作台反向通道返回错误: " + (detail.isEmpty() ? "unknown" : detail),
+                    tier, httpStatus,
+                    false, reqId, sessId, sessScope, model,
+                    normalizedKind,
+                    stepReached,
+                    detail,
+                    handoffPkg,
+                    approvalId);
+        }
+        return formatCommandSuccess(command, tier, escalateToMainBrain, revResp, "");
     }
 
     private static DelegateResult tryReverseRelay(
@@ -1830,24 +2942,7 @@ public class ExoRemoteClient {
             if (payload != null) payload.put("waitMs", 8000);
         } catch (Throwable ignored) {}
         JSONObject revResp = MobileCompanionServer.enqueueReverseCommandAndAwait(payload, 16000L);
-        if (revResp == null) return null;
-        String err = revResp.optString("error", "").trim();
-        String status = revResp.optString("status", "").trim();
-        int httpStatus = revResp.optInt("status", 200);
-        boolean okFlag = !revResp.has("ok") || revResp.optBoolean("ok", true);
-        if (!err.isEmpty() || !okFlag || httpStatus >= 400
-                || "error".equalsIgnoreCase(status) || "failed".equalsIgnoreCase(status)) {
-            String detail = !err.isEmpty() ? err : revResp.optString("reply", status);
-            return new DelegateResult(false,
-                    "⚠ 桌面外骨骼反向通道返回错误: " + (detail.isEmpty() ? "unknown" : detail), tier, httpStatus,
-                    false, revResp.optString("requestId", ""), "", "", "",
-                    revResp.optString("failureKind", ""),
-                    revResp.optString("stepReached", ""),
-                    revResp.optString("humanReason", detail),
-                    revResp.optString("handoffPackage", ""),
-                    revResp.optString("approvalId", ""));
-        }
-        return formatCommandSuccess(command, tier, escalateToMainBrain, revResp, "");
+        return parseReverseRelayResult(command, tier, escalateToMainBrain, revResp);
     }
 
     private static DelegateResult postCommandToBase(
@@ -1930,32 +3025,49 @@ public class ExoRemoteClient {
                 errObj = new JSONObject(body);
             } catch (Throwable ignored) {}
             if (errObj != null) {
+                JSONObject errData = errObj.optJSONObject("data");
+                String errApprovalId = firstNonEmpty(
+                        errObj.optString("approvalId", ""),
+                        errData != null ? errData.optString("approvalId", "") : "");
+                String errHandoffPkg = extractHandoffPackage(sAppContext, errObj, errData);
+                String rawKind = firstNonEmpty(
+                        errObj.optString("failureKind", ""),
+                        errData != null ? errData.optString("failureKind", "") : "");
+                String normKind = CommandCoordinator.normalizeFailureKind(rawKind, errApprovalId, errHandoffPkg);
                 return new DelegateResult(
                         false,
-                        "⚠ 桌面外骨骼返回 HTTP " + code + ": " + body,
+                        "⚠ 电脑工作台返回 HTTP " + code + ": " + body,
                         tier,
                         code,
                         false,
-                        firstNonEmpty(errObj.optString("requestId", ""), requestId),
-                        errObj.optString("sessionId", ""),
-                        errObj.optString("sessionScope", ""),
-                        errObj.optString("model", ""),
-                        errObj.optString("failureKind", ""),
-                        errObj.optString("stepReached", ""),
-                        firstNonEmpty(errObj.optString("humanReason", ""), errObj.optString("error", "")),
-                        errObj.optString("handoffPackage", ""),
-                        errObj.optString("approvalId", "")
+                        firstNonEmpty(errObj.optString("requestId", ""),
+                                errData != null ? errData.optString("requestId", "") : "", requestId),
+                        firstNonEmpty(errObj.optString("sessionId", ""),
+                                errData != null ? errData.optString("sessionId", "") : ""),
+                        firstNonEmpty(errObj.optString("sessionScope", ""),
+                                errData != null ? errData.optString("sessionScope", "") : ""),
+                        firstNonEmpty(errObj.optString("model", ""),
+                                errData != null ? errData.optString("model", "") : ""),
+                        normKind,
+                        firstNonEmpty(errObj.optString("stepReached", ""),
+                                errData != null ? errData.optString("stepReached", "") : ""),
+                        firstNonEmpty(errObj.optString("humanReason", ""),
+                                errData != null ? errData.optString("humanReason", "") : "",
+                                errObj.optString("error", ""),
+                                errData != null ? errData.optString("error", "") : ""),
+                        errHandoffPkg,
+                        errApprovalId
                 );
             }
-            return new DelegateResult(false, "⚠ 桌面外骨骼返回 HTTP " + code + ": " + body, tier, code);
+            return new DelegateResult(false, "⚠ 电脑工作台返回 HTTP " + code + ": " + body, tier, code);
         } catch (IOException ioe) {
             if (allowReverseRelay && MobileCompanionServer.isRunning()) {
                 DelegateResult rev = tryReverseRelay(payload, command, tier, escalateToMainBrain);
                 if (rev != null) return rev;
             }
-            return new DelegateResult(false, "❌ 桌面外骨骼连接失败: " + ioe.getMessage(), tier, -1);
+            return new DelegateResult(false, "❌ 电脑工作台连接失败: " + ioe.getMessage(), tier, -1);
         } catch (Throwable e) {
-            return new DelegateResult(false, "❌ 桌面外骨骼连接失败: " + e.getMessage(), tier, -1);
+            return new DelegateResult(false, "❌ 电脑工作台连接失败: " + e.getMessage(), tier, -1);
         }
     }
 
@@ -1963,6 +3075,7 @@ public class ExoRemoteClient {
         captureAppContext(ctx);
         if (ctx == null || !ConfigManager.isPartEnabled(ctx, "exo-remote")) return;
         final Context app = ctx.getApplicationContext();
+        if (ConfigManager.isCleanShieldStealthActive(app)) return;
         MobileCompanionServer.ensureStarted(app);
         String token = ConfigManager.getHubToken(ctx);
         if (token.isEmpty()) return;
@@ -1971,11 +3084,19 @@ public class ExoRemoteClient {
         Thread t = new Thread(() -> {
             int backoffMs = 4000;
             int consecutiveNetFailures = 0;
-            while (ConfigManager.isPartEnabled(app, "exo-remote")) {
+            while (workerLoopStarted.get()
+                    && ConfigManager.isPartEnabled(app, "exo-remote")
+                    && !ConfigManager.isCleanShieldStealthActive(app)) {
                 try {
                     String tkn = ConfigManager.getHubToken(app);
                     if (tkn.isEmpty()) {
-                        Thread.sleep(10000);
+                        Thread.sleep(15000);
+                        continue;
+                    }
+                    // 后台锁屏 0 高频心跳：非前台或锁屏且伴侣被动服务已就绪时，不做主动定时轮询与局域网扫街
+                    if ((!isDeviceInteractive(app) || !MainActivity.isActivityVisible())
+                            && MobileCompanionServer.isRunning()) {
+                        Thread.sleep(30000);
                         continue;
                     }
                     int pollState = pollAndExecuteOnce(app);
@@ -1984,37 +3105,41 @@ public class ExoRemoteClient {
                         backoffMs = (pollState == POLL_OK_HANDLED) ? 300 : 3500;
                     } else if (pollState == POLL_AUTH_FAIL) {
                         consecutiveNetFailures = 0;
-                        backoffMs = 8000;
+                        backoffMs = 12000;
                     } else {
                         consecutiveNetFailures++;
-                        if (consecutiveNetFailures >= 2) {
+                        if (consecutiveNetFailures >= 2 && MainActivity.isActivityVisible()) {
                             try {
                                 discoverDesktopExoUrl(app);
                             } catch (Throwable ignored) {}
                             consecutiveNetFailures = 0;
                         }
                         backoffMs = (pollState == POLL_HTTP_404)
-                                ? 10000
-                                : Math.min(20000, backoffMs + 4000);
+                                ? 15000
+                                : Math.min(30000, backoffMs + 5000);
                     }
                     Thread.sleep(backoffMs);
                 } catch (InterruptedException ie) {
                     break;
                 } catch (Throwable err) {
                     consecutiveNetFailures++;
-                    if (consecutiveNetFailures >= 2) {
+                    if (consecutiveNetFailures >= 2 && MainActivity.isActivityVisible()) {
                         try {
                             discoverDesktopExoUrl(app);
                         } catch (Throwable ignored) {}
                         consecutiveNetFailures = 0;
                     }
-                    backoffMs = Math.min(20000, backoffMs + 4000);
+                    backoffMs = Math.min(30000, backoffMs + 5000);
                     try { Thread.sleep(backoffMs); } catch (InterruptedException ignored) { break; }
                 }
             }
             workerLoopStarted.set(false);
+            if (mobileWorkerThread == Thread.currentThread()) {
+                mobileWorkerThread = null;
+            }
         }, "sm_exo_mobile_worker");
         t.setDaemon(true);
+        mobileWorkerThread = t;
         t.start();
     }
 
@@ -2157,6 +3282,9 @@ public class ExoRemoteClient {
         JSONObject body = new JSONObject();
         try {
             body.put("mimeType", cleanMime);
+            body.put("idempotencyKey", "art:" + UUID.randomUUID().toString());
+            String ws = ConfigManager.getHubWorkspace(ctx);
+            if (!ws.isEmpty()) body.put("workspaceDir", ws);
             if (!cleanName.isEmpty()) {
                 body.put("filename", cleanName);
                 body.put("label", cleanName);
@@ -2183,6 +3311,31 @@ public class ExoRemoteClient {
             String note,
             String html
     ) {
+        return uploadMobileArtifactInternal(ctx, imageJpegB64, label, ticketId, note, html, false, "");
+    }
+
+    public static JSONObject uploadMobileArtifactAndWake(
+            Context ctx,
+            String imageJpegB64,
+            String label,
+            String ticketId,
+            String note,
+            boolean wakeCoordinator,
+            String wakeText
+    ) {
+        return uploadMobileArtifactInternal(ctx, imageJpegB64, label, ticketId, note, null, wakeCoordinator, wakeText);
+    }
+
+    private static JSONObject uploadMobileArtifactInternal(
+            Context ctx,
+            String imageJpegB64,
+            String label,
+            String ticketId,
+            String note,
+            String html,
+            boolean wakeCoordinator,
+            String wakeText
+    ) {
         captureAppContext(ctx);
         String img = stripDataUriPrefix(imageJpegB64);
         String htmlStr = html != null ? html.trim() : "";
@@ -2196,19 +3349,111 @@ public class ExoRemoteClient {
         JSONObject body = new JSONObject();
         try {
             body.put("imageJpegB64", img);
+            body.put("idempotencyKey", "art:" + UUID.randomUUID().toString());
             if (!img.isEmpty()) {
                 body.put("mimeType", "image/jpeg");
             }
+            String ws = ConfigManager.getHubWorkspace(ctx);
+            if (!ws.isEmpty()) body.put("workspaceDir", ws);
             if (label != null && !label.trim().isEmpty()) body.put("label", label.trim());
             if (ticketId != null && !ticketId.trim().isEmpty()) body.put("ticketId", ticketId.trim());
             if (note != null && !note.trim().isEmpty()) body.put("note", note.trim());
             if (!htmlStr.isEmpty()) body.put("html", htmlStr);
+            if (wakeCoordinator) {
+                String cleanWake = (wakeText != null && !wakeText.trim().isEmpty())
+                        ? wakeText.trim()
+                        : ((note != null && !note.trim().isEmpty())
+                                ? note.trim()
+                                : "我刚用手机传了一张照片进预览窗口，请查看并处理");
+                body.put("wakeCoordinator", true);
+                body.put("wakeText", cleanWake);
+                body.put("wakeTarget", "@coordinator");
+            }
         } catch (Throwable ignored) {}
 
         return postArtifactBody(ctx, body);
     }
 
+    static PhotoUploadWakeResult evaluatePhotoUploadWake(
+            JSONObject artResp,
+            String wakePrompt,
+            java.util.function.Supplier<JSONObject> legacyDialogueFallback
+    ) {
+        boolean uploadOk = artResp != null && artResp.optBoolean("ok", false);
+        if (!uploadOk) {
+            String err = artResp != null
+                    ? firstNonEmpty(artResp.optString("error", ""), "HTTP " + artResp.optInt("httpCode", -1))
+                    : "请检查电脑连接";
+            return new PhotoUploadWakeResult(
+                    false, false, artResp, null, wakePrompt, err, "⚠ 传图失败: " + err);
+        }
+
+        if (artResp.has("coordinatorWoken")) {
+            boolean woken = artResp.optBoolean("coordinatorWoken", false);
+            if (woken) {
+                return new PhotoUploadWakeResult(
+                        true, true, artResp, null, wakePrompt, "",
+                        "✅ 照片已传到电脑预览窗口并通知电脑助手");
+            }
+            String wakeErr = firstNonEmpty(
+                    artResp.optString("wakeError", ""),
+                    artResp.optString("error", ""),
+                    "电脑端暂未通知电脑助手");
+            return new PhotoUploadWakeResult(
+                    true, false, artResp, null, wakePrompt, wakeErr,
+                    "⚠ 照片已传到电脑预览窗口，但暂未通知电脑助手（" + wakeErr + "）");
+        }
+
+        // 兼容不支持原子唤醒的旧版工作台：再调 /remote/dialogue 并严格校验 ok === true
+        JSONObject wakeResp = legacyDialogueFallback != null ? legacyDialogueFallback.get() : null;
+        boolean wakeOk = wakeResp != null && wakeResp.optBoolean("ok", false);
+        if (wakeOk) {
+            return new PhotoUploadWakeResult(
+                    true, true, artResp, wakeResp, wakePrompt, "",
+                    "✅ 照片已传到电脑预览窗口并通知电脑助手");
+        }
+        String wakeErr = wakeResp != null
+                ? firstNonEmpty(wakeResp.optString("error", ""),
+                        wakeResp.optString("reply", ""),
+                        "HTTP " + wakeResp.optInt("httpCode", -1))
+                : "未收到唤醒确认";
+        return new PhotoUploadWakeResult(
+                true, false, artResp, wakeResp, wakePrompt, wakeErr,
+                "⚠ 照片已传到电脑预览窗口，但暂未通知电脑助手（" + wakeErr + "）");
+    }
+
+    public static PhotoUploadWakeResult uploadPhotoAndWakeCoordinator(
+            Context ctx,
+            String imageJpegB64,
+            String label,
+            String note
+    ) {
+        String cleanNote = note != null ? note.trim() : "";
+        String baseWakeText = cleanNote.isEmpty()
+                ? "我刚用手机传了一张照片进预览窗口，请查看并处理"
+                : cleanNote;
+        JSONObject art = uploadMobileArtifactAndWake(
+                ctx,
+                imageJpegB64,
+                label,
+                "",
+                cleanNote.isEmpty() ? label : cleanNote,
+                true,
+                baseWakeText);
+        String wakePrompt = CommandCoordinator.appendArtifactReference(
+                baseWakeText,
+                art,
+                "手机现场传图附件");
+        return evaluatePhotoUploadWake(art, wakePrompt, () ->
+                sendRoleDialogue(ctx, "@coordinator", wakePrompt, "", false));
+    }
+
     private static JSONObject postArtifactBody(Context ctx, JSONObject body) {
+        if (body != null && !body.has("idempotencyKey")) {
+            try {
+                body.put("idempotencyKey", "art:" + UUID.randomUUID().toString());
+            } catch (Throwable ignored) {}
+        }
         String base = trimSlash(ConfigManager.getHubUrl(ctx));
         if (base.isEmpty()) {
             String disc = discoverDesktopExoUrl(ctx);
@@ -2225,17 +3470,41 @@ public class ExoRemoteClient {
         }
         String token = ConfigManager.getHubToken(ctx);
         String ws = ConfigManager.getHubWorkspace(ctx);
+        JSONObject directResp = null;
         try {
-            return postArtifactOnceWithWorkspaceHeal(ctx, base, token, ws, body);
+            directResp = postArtifactOnceWithWorkspaceHeal(ctx, base, token, ws, body);
+            int code = directResp.optInt("httpCode", 200);
+            if (code >= 200 && code < 300) {
+                return directResp;
+            }
+            if (code != 404 && code < 500) {
+                return directResp;
+            }
+            // HTTP 404 / 5xx 允许平滑降级走反向中继
+            JSONObject revOnHttpErr = tryReverseArtifactRelay(body, ConfigManager.getHubWorkspace(ctx));
+            if (revOnHttpErr != null) {
+                return revOnHttpErr;
+            }
+            return directResp;
         } catch (IOException firstIoErr) {
             String disc = discoverDesktopExoUrl(ctx);
             if (disc.startsWith("✅")) {
                 String newBase = trimSlash(ConfigManager.getHubUrl(ctx));
                 String freshWs = ConfigManager.getHubWorkspace(ctx);
                 try {
-                    return postArtifactOnceWithWorkspaceHeal(ctx, newBase, token, freshWs, body);
+                    JSONObject retryRes = postArtifactOnceWithWorkspaceHeal(ctx, newBase, token, freshWs, body);
+                    int retryCode = retryRes.optInt("httpCode", 200);
+                    if (retryCode >= 200 && retryCode < 300) {
+                        return retryRes;
+                    }
+                    if (retryCode != 404 && retryCode < 500) {
+                        return retryRes;
+                    }
+                    JSONObject rev = tryReverseArtifactRelay(body, ConfigManager.getHubWorkspace(ctx));
+                    if (rev != null) return rev;
+                    return retryRes;
                 } catch (IOException retryIoErr) {
-                    JSONObject rev = tryReverseArtifactRelay(body);
+                    JSONObject rev = tryReverseArtifactRelay(body, ConfigManager.getHubWorkspace(ctx));
                     if (rev != null) {
                         return rev;
                     }
@@ -2246,7 +3515,7 @@ public class ExoRemoteClient {
                     return buildDialogueErrorJson(errMsg);
                 }
             }
-            JSONObject rev = tryReverseArtifactRelay(body);
+            JSONObject rev = tryReverseArtifactRelay(body, ConfigManager.getHubWorkspace(ctx));
             if (rev != null) {
                 return rev;
             }
@@ -2272,15 +3541,41 @@ public class ExoRemoteClient {
         return res;
     }
 
-    private static JSONObject tryReverseArtifactRelay(JSONObject body) {
-        if (!MobileCompanionServer.isRunning() || body == null) return null;
+    static JSONObject buildArtifactReverseRelayPayload(JSONObject body, String workspaceDir) {
+        String effectiveWs = (workspaceDir != null && !workspaceDir.trim().isEmpty())
+                ? workspaceDir.trim()
+                : (body != null ? body.optString("workspaceDir", "").trim() : "");
+        String relPath = appendWorkspaceQuery("/remote/mobile/artifact", effectiveWs);
         JSONObject relayPayload = new JSONObject();
         try {
-            relayPayload.put("path", "/remote/mobile/artifact");
+            relayPayload.put("path", relPath);
             relayPayload.put("method", "POST");
             relayPayload.put("body", body);
+            if (!effectiveWs.isEmpty()) {
+                relayPayload.put("workspaceDir", effectiveWs);
+            }
+            if (body != null) {
+                for (String k : new String[]{
+                        "idempotencyKey", "mimeType", "filename", "label", "note", "ticketId",
+                        "wakeCoordinator", "wakeText", "wakeTarget"
+                }) {
+                    if (body.has(k)) {
+                        relayPayload.put(k, body.opt(k));
+                    }
+                }
+            }
         } catch (Throwable ignored) {}
-        JSONObject revResp = MobileCompanionServer.enqueueReverseCommandAndAwait(relayPayload, 12000L);
+        return relayPayload;
+    }
+
+    private static JSONObject tryReverseArtifactRelay(JSONObject body) {
+        return tryReverseArtifactRelay(body, body != null ? body.optString("workspaceDir", "") : "");
+    }
+
+    private static JSONObject tryReverseArtifactRelay(JSONObject body, String ws) {
+        if (!MobileCompanionServer.isRunning() || body == null) return null;
+        JSONObject relayPayload = buildArtifactReverseRelayPayload(body, ws);
+        JSONObject revResp = MobileCompanionServer.enqueueReverseCommandAndAwait(relayPayload, 16000L);
         return normalizeReverseDialogueResponse(revResp);
     }
 
@@ -2303,6 +3598,34 @@ public class ExoRemoteClient {
         return parseDialogueResponse(resp);
     }
 
+    static String appendWorkspaceQuery(String relPath, String workspaceDir) {
+        if (relPath == null || relPath.isEmpty()) return "";
+        String cleanWs = workspaceDir != null ? workspaceDir.trim() : "";
+        if (cleanWs.isEmpty() || relPath.contains("workspaceDir=")) return relPath;
+        return relPath + (relPath.contains("?") ? "&" : "?") + "workspaceDir=" + encodeQueryParam(cleanWs);
+    }
+
+    static String stripWorkspaceQuery(String relPath) {
+        if (relPath == null || !relPath.contains("workspaceDir=")) return relPath;
+        String cleaned = relPath.replaceAll("([?&])workspaceDir=[^&]*&?", "$1");
+        if (cleaned.endsWith("?") || cleaned.endsWith("&")) {
+            cleaned = cleaned.substring(0, cleaned.length() - 1);
+        }
+        return cleaned;
+    }
+
+    static String buildRoleDialogueGetPath(String target, String ticketId, int limit, String workspaceDir) {
+        int clampLimit = Math.max(1, Math.min(200, limit <= 0 ? 50 : limit));
+        StringBuilder pathSb = new StringBuilder("/remote/dialogue?limit=").append(clampLimit);
+        if (target != null && !target.trim().isEmpty()) {
+            pathSb.append("&target=").append(encodeQueryParam(target.trim()));
+        }
+        if (ticketId != null && !ticketId.trim().isEmpty()) {
+            pathSb.append("&ticketId=").append(encodeQueryParam(ticketId.trim()));
+        }
+        return appendWorkspaceQuery(pathSb.toString(), workspaceDir);
+    }
+
     public static JSONObject sendRoleDialogue(
             Context ctx,
             String target,
@@ -2317,28 +3640,36 @@ public class ExoRemoteClient {
 
         String cleanTarget = target != null ? target.trim() : "";
         String cleanTicket = ticketId != null ? ticketId.trim() : "";
+        String ws = ConfigManager.getHubWorkspace(ctx);
+        String idemKey = "dlg:" + UUID.randomUUID().toString();
+        String relPath = appendWorkspaceQuery("/remote/dialogue", ws);
+
         JSONObject bodyPayload = new JSONObject();
         try {
             bodyPayload.put("target", cleanTarget);
             bodyPayload.put("message", msg);
             if (!cleanTicket.isEmpty()) bodyPayload.put("ticketId", cleanTicket);
+            if (!ws.isEmpty()) bodyPayload.put("workspaceDir", ws);
             bodyPayload.put("urgent", urgent);
             bodyPayload.put("actor", "shellmind");
+            bodyPayload.put("idempotencyKey", idemKey);
         } catch (Throwable ignored) {}
 
         JSONObject relayPayload = new JSONObject();
         try {
-            relayPayload.put("path", "/dialogue");
+            relayPayload.put("path", relPath);
             relayPayload.put("method", "POST");
             relayPayload.put("body", bodyPayload);
             relayPayload.put("target", cleanTarget);
             relayPayload.put("message", msg);
             if (!cleanTicket.isEmpty()) relayPayload.put("ticketId", cleanTicket);
+            if (!ws.isEmpty()) relayPayload.put("workspaceDir", ws);
             relayPayload.put("urgent", urgent);
             relayPayload.put("actor", "shellmind");
+            relayPayload.put("idempotencyKey", idemKey);
         } catch (Throwable ignored) {}
 
-        return executeDialogueWithFallback(ctx, "POST", "/dialogue", bodyPayload, relayPayload);
+        return executeDialogueWithFallback(ctx, "POST", relPath, bodyPayload, relayPayload);
     }
 
     public static JSONObject fetchRoleDialogue(
@@ -2350,23 +3681,58 @@ public class ExoRemoteClient {
         captureAppContext(ctx);
         if (ctx == null) return buildDialogueErrorJson("missing_context");
 
-        int clampLimit = Math.max(1, Math.min(200, limit <= 0 ? 50 : limit));
-        StringBuilder pathSb = new StringBuilder("/dialogue?limit=").append(clampLimit);
-        if (target != null && !target.trim().isEmpty()) {
-            pathSb.append("&target=").append(Uri.encode(target.trim()));
-        }
-        if (ticketId != null && !ticketId.trim().isEmpty()) {
-            pathSb.append("&ticketId=").append(Uri.encode(ticketId.trim()));
-        }
-        String relPath = pathSb.toString();
+        String ws = ConfigManager.getHubWorkspace(ctx);
+        String relPath = buildRoleDialogueGetPath(target, ticketId, limit, ws);
 
         JSONObject relayPayload = new JSONObject();
         try {
             relayPayload.put("path", relPath);
             relayPayload.put("method", "GET");
+            if (!ws.isEmpty()) relayPayload.put("workspaceDir", ws);
         } catch (Throwable ignored) {}
 
         return executeDialogueWithFallback(ctx, "GET", relPath, null, relayPayload);
+    }
+
+    static JSONObject buildApprovePayload(String approvalId, boolean approved, String idempotencyKey) {
+        String cleanId = approvalId != null ? approvalId.trim() : "";
+        String decision = approved ? "approve" : "reject";
+        String idem = (idempotencyKey != null && !idempotencyKey.trim().isEmpty())
+                ? idempotencyKey.trim()
+                : ("apr:" + UUID.randomUUID().toString());
+        JSONObject bodyPayload = new JSONObject();
+        try {
+            bodyPayload.put("approvalId", cleanId);
+            bodyPayload.put("decision", decision);
+            bodyPayload.put("approved", approved);
+            bodyPayload.put("idempotencyKey", idem);
+        } catch (Throwable ignored) {}
+        return bodyPayload;
+    }
+
+    public static boolean isApprovalExpiredOrMissing(JSONObject resp) {
+        if (resp == null) return false;
+        if (resp.optBoolean("expired", false)) return true;
+        if (resp.has("found") && !resp.optBoolean("found", true)) return true;
+        JSONObject dataObj = resp.optJSONObject("data");
+        if (dataObj != null) {
+            if (dataObj.optBoolean("expired", false)) return true;
+            if (dataObj.has("found") && !dataObj.optBoolean("found", true)) return true;
+        }
+        int code = resp.optInt("httpCode", 200);
+        if (code == 404 || code == 410) return true;
+        String combined = (resp.optString("status", "") + " "
+                + resp.optString("error", "") + " "
+                + resp.optString("code", "") + " "
+                + resp.optString("message", "") + " "
+                + (dataObj != null ? (dataObj.optString("status", "") + " " + dataObj.optString("error", "")) : ""))
+                .toLowerCase(java.util.Locale.ROOT);
+        return combined.contains("expired")
+                || combined.contains("not_found")
+                || combined.contains("not found")
+                || combined.contains("已过期")
+                || combined.contains("超时")
+                || combined.contains("不存在");
     }
 
     public static JSONObject approveRemoteAction(Context ctx, String approvalId, boolean approved) {
@@ -2375,13 +3741,9 @@ public class ExoRemoteClient {
         String cleanId = approvalId != null ? approvalId.trim() : "";
         if (cleanId.isEmpty()) return buildDialogueErrorJson("missing_approval_id");
         String decision = approved ? "approve" : "reject";
+        String idemKey = "apr:" + UUID.randomUUID().toString();
 
-        JSONObject bodyPayload = new JSONObject();
-        try {
-            bodyPayload.put("approvalId", cleanId);
-            bodyPayload.put("decision", decision);
-            bodyPayload.put("approved", approved);
-        } catch (Throwable ignored) {}
+        JSONObject bodyPayload = buildApprovePayload(cleanId, approved, idemKey);
 
         JSONObject relayPayload = new JSONObject();
         try {
@@ -2391,29 +3753,57 @@ public class ExoRemoteClient {
             relayPayload.put("approvalId", cleanId);
             relayPayload.put("decision", decision);
             relayPayload.put("approved", approved);
+            relayPayload.put("idempotencyKey", idemKey);
         } catch (Throwable ignored) {}
 
         return executeDialogueWithFallback(ctx, "POST", "/remote/approve", bodyPayload, relayPayload);
     }
 
     public static void approveRemoteActionAsync(Context ctx, String approvalId, boolean approved) {
+        approveRemoteActionAsync(ctx, approvalId, approved, null);
+    }
+
+    public static void approveRemoteActionAsync(
+            Context ctx, String approvalId, boolean approved, ApprovalActionCallback callback) {
         if (ctx == null || approvalId == null || approvalId.trim().isEmpty()) return;
         final Context appCtx = ctx.getApplicationContext();
         final String cleanId = approvalId.trim();
         Thread t = new Thread(() -> {
             JSONObject resp = approveRemoteAction(appCtx, cleanId, approved);
-            boolean ok = resp != null && resp.optBoolean("ok", false);
+            boolean expired = isApprovalExpiredOrMissing(resp);
+            boolean ok = resp != null && resp.optBoolean("ok", false) && !expired;
             if (ok) {
+                CommandCoordinator.dismissApprovalAlert(appCtx, cleanId, approved);
                 OverlayHudManager.updateStatus(appCtx,
-                        approved ? "✅ 已批准电脑执行" : "🚫 已拒绝电脑执行",
-                        "电脑端将继续处理…");
+                        approved ? "✅ 已批准电脑执行" : "🚫 已拒绝并拦截执行",
+                        approved ? "电脑端将继续处理…" : "已拦截本次高危操作");
+            } else if (expired) {
+                CommandCoordinator.dismissApprovalAlert(appCtx, cleanId, approved);
+                OverlayHudManager.updateStatus(appCtx, "⏱ 审批已超时", "正在自动处理或清理过期审批…");
             } else {
                 String err = resp != null ? resp.optString("error", "请求未成功") : "请求未成功";
                 OverlayHudManager.updateStatus(appCtx, "⚠ 审批发送异常", err);
             }
+            if (callback != null) {
+                try {
+                    callback.onApprovalResult(resp, expired);
+                } catch (Throwable ignored) {}
+            }
         }, "sm_exo_approve_" + cleanId.substring(0, Math.min(8, cleanId.length())));
         t.setDaemon(true);
         t.start();
+    }
+
+    static JSONObject buildFetchRemoteReplyRelayPayload(String requestId) {
+        String cleanReqId = requestId != null ? requestId.trim() : "";
+        String relPath = "/remote/replies?requestId=" + encodeQueryParam(cleanReqId);
+        JSONObject relayPayload = new JSONObject();
+        try {
+            relayPayload.put("path", relPath);
+            relayPayload.put("method", "GET");
+            relayPayload.put("requestId", cleanReqId);
+        } catch (Throwable ignored) {}
+        return relayPayload;
     }
 
     public static JSONObject fetchRemoteReply(Context ctx, String requestId) {
@@ -2423,12 +3813,7 @@ public class ExoRemoteClient {
         if (cleanReqId.isEmpty()) return buildDialogueErrorJson("missing_request_id");
 
         String relPath = "/remote/replies?requestId=" + encodeQueryParam(cleanReqId);
-        JSONObject relayPayload = new JSONObject();
-        try {
-            relayPayload.put("path", "/remote/replies");
-            relayPayload.put("method", "GET");
-            relayPayload.put("requestId", cleanReqId);
-        } catch (Throwable ignored) {}
+        JSONObject relayPayload = buildFetchRemoteReplyRelayPayload(cleanReqId);
 
         return executeDialogueWithFallback(ctx, "GET", relPath, null, relayPayload);
     }
@@ -2485,8 +3870,13 @@ public class ExoRemoteClient {
                                 src.optString("stepText", ""),
                                 resp.optString("progressText", ""),
                                 resp.optString("stepText", ""));
-                        if (!progressText.isEmpty() && !progressText.equals(lastProgressStep)) {
-                            lastProgressStep = progressText;
+                        String pendingApprovalId = firstNonEmpty(
+                                src.optString("approvalId", ""),
+                                resp.optString("approvalId", ""));
+                        String progressKey = progressText + "|" + pendingApprovalId;
+                        if ((!progressText.isEmpty() || !pendingApprovalId.isEmpty())
+                                && !progressKey.equals(lastProgressStep)) {
+                            lastProgressStep = progressKey;
                             String mobileSessionId = firstNonEmpty(
                                     src.optString("mobileSessionId", ""),
                                     resp.optString("mobileSessionId", ""));
@@ -2496,8 +3886,24 @@ public class ExoRemoteClient {
                             String appName = firstNonEmpty(
                                     src.optString("appName", ""),
                                     resp.optString("appName", ""));
+                            String approvalSummary = firstNonEmpty(
+                                    src.optString("approvalSummary", ""),
+                                    resp.optString("approvalSummary", ""),
+                                    progressText);
+                            String humanReason = firstNonEmpty(
+                                    src.optString("humanReason", ""),
+                                    resp.optString("humanReason", ""),
+                                    approvalSummary);
+                            String riskLevel = firstNonEmpty(
+                                    src.optString("riskLevel", ""),
+                                    resp.optString("riskLevel", ""));
+                            String stepReached = firstNonEmpty(
+                                    src.optString("stepReached", ""),
+                                    resp.optString("stepReached", ""),
+                                    progressText);
                             CommandCoordinator.onDesktopProgress(
-                                    appCtx, cleanReqId, mobileSessionId, progressText, backgroundAppActive, appName);
+                                    appCtx, cleanReqId, mobileSessionId, progressText, backgroundAppActive, appName,
+                                    pendingApprovalId, approvalSummary, humanReason, riskLevel, stepReached);
                         }
                     } else if ("done".equals(status) || "error".equals(status) || "input_required".equals(status)) {
                         boolean replyOk = "done".equals(status) && src.optBoolean("ok", true);
@@ -2533,18 +3939,15 @@ public class ExoRemoteClient {
                         String humanReason = firstNonEmpty(
                                 src.optString("humanReason", ""),
                                 resp.optString("humanReason", ""));
-                        String handoffPackage = firstNonEmpty(
-                                src.optString("handoffPackage", ""),
-                                resp.optString("handoffPackage", ""));
+                        String handoffPackage = extractHandoffPackage(appCtx, src, resp);
                         String approvalId = firstNonEmpty(
                                 src.optString("approvalId", ""),
                                 resp.optString("approvalId", ""));
-                        if ("input_required".equals(status)) {
-                            if (failureKind.isEmpty()) {
-                                failureKind = !approvalId.isEmpty() ? "permission_or_approval"
-                                        : (!handoffPackage.isEmpty() ? "handoff_human" : "input_required");
-                            }
-                            if (reply.isEmpty() && humanReason.isEmpty()) {
+                        if (!replyOk || "input_required".equals(status) || "error".equals(status)
+                                || !failureKind.isEmpty() || !approvalId.isEmpty()) {
+                            failureKind = CommandCoordinator.normalizeFailureKind(
+                                    failureKind, approvalId, handoffPackage);
+                            if ("input_required".equals(status) && reply.isEmpty() && humanReason.isEmpty()) {
                                 reply = !error.isEmpty() ? error : "电脑端需要您进一步确认或接手，请选择下方通道处理。";
                             }
                         }
@@ -2588,26 +3991,73 @@ public class ExoRemoteClient {
             return buildDialogueErrorJson("not_paired_with_desktop");
         }
         String token = ConfigManager.getHubToken(ctx);
+        JSONObject directResp = null;
+        Throwable firstErr = null;
         try {
-            return requestDialogueOnce(base + relPath, method, token, postBody);
-        } catch (Throwable firstErr) {
+            directResp = requestDialogueOnce(base + relPath, method, token, postBody);
+            if (directResp.optInt("httpCode", 0) == 404 && relPath.contains("workspaceDir=")) {
+                String strippedPath = stripWorkspaceQuery(relPath);
+                if (ctx != null) {
+                    ConfigManager.saveHubConfig(ctx, null, null, "", null);
+                }
+                JSONObject cleanedBody = postBody;
+                if (postBody != null && postBody.has("workspaceDir")) {
+                    try {
+                        cleanedBody = new JSONObject(postBody.toString());
+                        cleanedBody.remove("workspaceDir");
+                    } catch (Throwable ignored) {}
+                }
+                directResp = requestDialogueOnce(base + strippedPath, method, token, cleanedBody);
+                if (relayPayload != null) {
+                    try {
+                        relayPayload.put("path", strippedPath);
+                        relayPayload.remove("workspaceDir");
+                    } catch (Throwable ignored) {}
+                }
+            }
+            int code = directResp.optInt("httpCode", 200);
+            if (code >= 200 && code < 300) {
+                return directResp;
+            }
+            // Allow graceful reverse-relay fallback on HTTP 404 or 5xx (or client transport failure)
+            if (code != 404 && code < 500) {
+                return directResp;
+            }
+        } catch (Throwable err) {
+            firstErr = err;
+        }
+
+        if (firstErr != null || (directResp != null && directResp.optInt("httpCode", 0) >= 500)) {
             String disc = discoverDesktopExoUrl(ctx);
             if (disc.startsWith("✅")) {
                 String newBase = trimSlash(ConfigManager.getHubUrl(ctx));
-                try {
-                    return requestDialogueOnce(newBase + relPath, method, token, postBody);
-                } catch (Throwable ignored) {}
-            }
-            if (MobileCompanionServer.isRunning() && relayPayload != null) {
-                JSONObject revResp = MobileCompanionServer.enqueueReverseCommandAndAwait(relayPayload, 10000L);
-                JSONObject normalized = normalizeReverseDialogueResponse(revResp);
-                if (normalized != null) {
-                    return normalized;
+                if (!newBase.isEmpty() && !newBase.equals(base)) {
+                    try {
+                        JSONObject retryResp = requestDialogueOnce(newBase + relPath, method, token, postBody);
+                        int retryCode = retryResp.optInt("httpCode", 200);
+                        if (retryCode >= 200 && retryCode < 300) {
+                            return retryResp;
+                        }
+                        directResp = retryResp;
+                    } catch (Throwable ignored) {}
                 }
             }
-            String errMsg = firstErr.getMessage() != null ? firstErr.getMessage() : firstErr.getClass().getSimpleName();
-            return buildDialogueErrorJson(errMsg);
         }
+
+        if (MobileCompanionServer.isRunning() && relayPayload != null) {
+            JSONObject revResp = MobileCompanionServer.enqueueReverseCommandAndAwait(relayPayload, 10000L);
+            JSONObject normalized = normalizeReverseDialogueResponse(revResp);
+            if (normalized != null) {
+                return normalized;
+            }
+        }
+        if (directResp != null) {
+            return directResp;
+        }
+        String errMsg = (firstErr != null && firstErr.getMessage() != null)
+                ? firstErr.getMessage()
+                : (firstErr != null ? firstErr.getClass().getSimpleName() : "request_failed");
+        return buildDialogueErrorJson(errMsg);
     }
 
     private static JSONObject requestDialogueOnce(
@@ -2634,12 +4084,16 @@ public class ExoRemoteClient {
 
     static JSONObject normalizeReverseDialogueResponse(JSONObject revResp) {
         if (revResp == null) return null;
-        boolean ok = !revResp.has("ok") || revResp.optBoolean("ok", true);
-        int status = revResp.optInt("status", ok ? 200 : 500);
-        if (status >= 400) ok = false;
+        JSONObject dataObj = revResp.optJSONObject("data");
+        boolean outerOk = !revResp.has("ok") || revResp.optBoolean("ok", true);
+        boolean dataOk = dataObj == null || !dataObj.has("ok") || dataObj.optBoolean("ok", true);
+        Object rawStatus = revResp.opt("status");
+        int status = (rawStatus instanceof Number)
+                ? ((Number) rawStatus).intValue()
+                : (outerOk && dataOk ? 200 : 500);
+        boolean ok = outerOk && dataOk && status < 400;
 
         JSONObject out = new JSONObject();
-        JSONObject dataObj = revResp.optJSONObject("data");
         if (dataObj != null) {
             java.util.Iterator<String> it = dataObj.keys();
             while (it.hasNext()) {
@@ -2649,31 +4103,29 @@ public class ExoRemoteClient {
                 } catch (Throwable ignored) {}
             }
         }
+        // 全字段零丢失透传顶层业务字段（跳过中继信封内部字段 reqId/data 与数字态 HTTP status）
+        java.util.Iterator<String> topKeys = revResp.keys();
+        while (topKeys.hasNext()) {
+            String k = topKeys.next();
+            if ("data".equals(k) || "reqId".equals(k) || "ok".equals(k)) continue;
+            if ("status".equals(k) && !(revResp.opt(k) instanceof String)) continue;
+            if (!out.has(k)) {
+                try {
+                    out.put(k, revResp.get(k));
+                } catch (Throwable ignored) {}
+            }
+        }
         try {
             out.put("ok", ok);
             out.put("httpCode", status);
             out.put("viaReverseRelay", true);
-            if (revResp.has("reply") && !out.has("reply")) {
-                out.put("reply", revResp.optString("reply", ""));
-            }
-            for (String k : new String[]{
-                    "artifactPath", "path", "previewUrl", "url", "id", "assetId",
-                    "entryFile", "imageFile", "audioFile",
-                    "item", "items", "requestId", "mobileSessionId", "sessionId",
-                    "sessionScope", "model", "tier", "effectiveTier", "pending", "error",
-                    "progressText", "stepText", "backgroundAppActive", "appName",
-                    "failureKind", "stepReached", "humanReason", "handoffPackage", "approvalId"
-            }) {
-                if (revResp.has(k) && !out.has(k)) {
-                    out.put(k, revResp.get(k));
-                }
-            }
-            Object rawStatus = revResp.opt("status");
-            if (rawStatus instanceof String && !out.has("status")) {
-                out.put("status", rawStatus);
-            }
             if (!ok && !out.has("error")) {
-                String errTxt = revResp.optString("error", revResp.optString("reply", "HTTP " + status));
+                String errTxt = firstNonEmpty(
+                        revResp.optString("error", ""),
+                        dataObj != null ? dataObj.optString("error", "") : "",
+                        revResp.optString("reply", ""),
+                        dataObj != null ? dataObj.optString("reply", "") : "",
+                        "HTTP " + status);
                 out.put("error", errTxt);
             }
         } catch (Throwable ignored) {}
@@ -2718,24 +4170,175 @@ public class ExoRemoteClient {
         return out;
     }
 
+    static long extractStateLatestSeq(JSONObject state, long fallbackSeq) {
+        if (state == null) return fallbackSeq;
+        if (state.has("latestSeq") && !state.isNull("latestSeq")) {
+            return state.optLong("latestSeq", fallbackSeq);
+        }
+        JSONObject board = state.optJSONObject("board");
+        if (board != null && board.has("latestSeq") && !board.isNull("latestSeq")) {
+            return board.optLong("latestSeq", fallbackSeq);
+        }
+        if (state.has("seq") && !state.isNull("seq")) {
+            return state.optLong("seq", fallbackSeq);
+        }
+        return fallbackSeq;
+    }
+
+    static String extractEventKind(JSONObject ev) {
+        if (ev == null) return "";
+        return firstNonEmpty(
+                ev.optString("kind", ""),
+                ev.optString("topic", ""),
+                ev.optString("type", ""));
+    }
+
+    private static int readCountOrArrayLength(JSONObject obj, String key, int fallback) {
+        if (obj == null || key == null || !obj.has(key) || obj.isNull(key)) return fallback;
+        Object raw = obj.opt(key);
+        if (raw instanceof Number) return Math.max(0, ((Number) raw).intValue());
+        if (raw instanceof JSONArray) return ((JSONArray) raw).length();
+        if (raw instanceof String) {
+            try {
+                return Math.max(0, Integer.parseInt(((String) raw).trim()));
+            } catch (Throwable ignored) {}
+        }
+        return fallback;
+    }
+
+    public static List<JSONObject> extractPendingApprovals(JSONObject state) {
+        List<JSONObject> out = new ArrayList<>();
+        if (state == null) return out;
+        Set<String> seenIds = new LinkedHashSet<>();
+        JSONObject board = state.optJSONObject("board");
+        JSONArray[] sources = new JSONArray[]{
+                state.optJSONArray("pendingApprovals"),
+                board != null ? board.optJSONArray("pendingApprovals") : null,
+                state.optJSONArray("approvals")
+        };
+        for (JSONArray arr : sources) {
+            if (arr == null) continue;
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject item = arr.optJSONObject(i);
+                if (item == null) continue;
+                String status = item.optString("status", "").trim().toLowerCase(java.util.Locale.ROOT);
+                if ("approved".equals(status) || "rejected".equals(status)
+                        || "expired".equals(status) || "resolved".equals(status)
+                        || "closed".equals(status) || "decided".equals(status)) {
+                    continue;
+                }
+                String aid = firstNonEmpty(item.optString("approvalId", ""), item.optString("id", ""));
+                if (aid.isEmpty()) continue;
+                if (seenIds.add(aid)) {
+                    out.add(item);
+                }
+            }
+        }
+        return out;
+    }
+
+    public static RemoteStateSnapshot parseRemoteState(JSONObject state) {
+        if (state == null) {
+            return new RemoteStateSnapshot(0L, "", 0, 0, 0, 0, 0, false,
+                    Collections.emptyList(), Collections.emptyList(),
+                    Collections.emptyList(), Collections.emptyList());
+        }
+        long seq = extractStateLatestSeq(state, 0L);
+        JSONObject board = state.optJSONObject("board");
+
+        String workspaceName = firstNonEmpty(
+                board != null ? board.optString("workspaceName", "") : "",
+                state.optString("workspaceName", ""),
+                state.optString("desktopName", ""),
+                state.optString("hostName", ""));
+
+        int backlog = readCountOrArrayLength(board, "backlog", readCountOrArrayLength(state, "backlog", -1));
+        int inProgress = readCountOrArrayLength(board, "inProgress", readCountOrArrayLength(state, "inProgress", -1));
+        int inReview = readCountOrArrayLength(board, "inReview", readCountOrArrayLength(state, "inReview", -1));
+        int done = readCountOrArrayLength(board, "done", readCountOrArrayLength(state, "done", -1));
+
+        int busyWorkers = readCountOrArrayLength(board, "busyWorkers", readCountOrArrayLength(state, "busyWorkers", -1));
+        if (busyWorkers < 0) {
+            JSONArray legacyWorkers = state.optJSONArray("workers");
+            if (legacyWorkers == null) legacyWorkers = state.optJSONArray("members");
+            if (legacyWorkers == null && state.optJSONObject("swarm") != null) {
+                legacyWorkers = state.optJSONObject("swarm").optJSONArray("members");
+            }
+            busyWorkers = legacyWorkers != null ? legacyWorkers.length() : 0;
+        }
+
+        boolean hasBoardSummary = board != null
+                || backlog >= 0 || inProgress >= 0 || inReview >= 0 || done >= 0;
+
+        List<JSONObject> activeTickets = new ArrayList<>();
+        JSONArray ticketArr = board != null ? board.optJSONArray("activeTickets") : null;
+        if (ticketArr == null) ticketArr = state.optJSONArray("activeTickets");
+        if (ticketArr == null) ticketArr = state.optJSONArray("tickets");
+        if (ticketArr == null) ticketArr = state.optJSONArray("tasks");
+        if (ticketArr != null) {
+            for (int i = 0; i < ticketArr.length(); i++) {
+                JSONObject t = ticketArr.optJSONObject(i);
+                if (t != null) activeTickets.add(t);
+            }
+        }
+
+        List<JSONObject> pendingQuestions = extractPendingQuestions(state);
+        List<JSONObject> pendingApprovals = extractPendingApprovals(state);
+
+        List<JSONObject> recentEvents = new ArrayList<>();
+        JSONArray eventsArr = state.optJSONArray("events");
+        if (eventsArr != null) {
+            for (int i = 0; i < eventsArr.length(); i++) {
+                JSONObject ev = eventsArr.optJSONObject(i);
+                if (ev != null) recentEvents.add(ev);
+            }
+        }
+
+        return new RemoteStateSnapshot(
+                seq,
+                workspaceName,
+                Math.max(0, backlog),
+                Math.max(0, inProgress),
+                Math.max(0, inReview),
+                Math.max(0, done),
+                Math.max(0, busyWorkers),
+                hasBoardSummary,
+                activeTickets,
+                pendingQuestions,
+                pendingApprovals,
+                recentEvents
+        );
+    }
+
     static List<JSONObject> extractPendingQuestions(JSONObject state) {
         List<JSONObject> out = new ArrayList<>();
         if (state == null) return out;
         Set<String> seenIds = new LinkedHashSet<>();
-        JSONObject q = state.optJSONObject("openQuestion");
-        if (q != null) {
-            String qid = q.optString("questionId", q.optString("id", "")).trim();
-            if (!qid.isEmpty()) seenIds.add(qid);
+        JSONObject board = state.optJSONObject("board");
+
+        JSONObject[] openCandidates = new JSONObject[]{
+                state.optJSONObject("openQuestion"),
+                board != null ? board.optJSONObject("openQuestion") : null
+        };
+        for (JSONObject q : openCandidates) {
+            if (q == null) continue;
+            String qid = firstNonEmpty(q.optString("questionId", ""), q.optString("id", ""));
+            if (!qid.isEmpty() && !seenIds.add(qid)) continue;
             out.add(q);
         }
-        JSONArray questions = state.optJSONArray("questions");
-        if (questions != null) {
+
+        JSONArray[] questionArrays = new JSONArray[]{
+                board != null ? board.optJSONArray("questions") : null,
+                state.optJSONArray("questions")
+        };
+        for (JSONArray questions : questionArrays) {
+            if (questions == null) continue;
             for (int i = 0; i < questions.length(); i++) {
                 JSONObject qi = questions.optJSONObject(i);
                 if (qi == null) continue;
                 String status = qi.optString("status", "").trim().toLowerCase(java.util.Locale.ROOT);
                 if ("answered".equals(status) || "resolved".equals(status) || "closed".equals(status)) continue;
-                String qid = qi.optString("questionId", qi.optString("id", "")).trim();
+                String qid = firstNonEmpty(qi.optString("questionId", ""), qi.optString("id", ""));
                 if (!qid.isEmpty() && !seenIds.add(qid)) continue;
                 out.add(qi);
             }
@@ -2745,7 +4348,9 @@ public class ExoRemoteClient {
             if (events != null) {
                 for (int i = events.length() - 1; i >= 0; i--) {
                     JSONObject ev = events.optJSONObject(i);
-                    if (ev != null && "question.opened".equals(ev.optString("type"))) {
+                    if (ev == null) continue;
+                    String evKind = extractEventKind(ev);
+                    if ("question.opened".equals(evKind) || "question_opened".equals(evKind)) {
                         out.add(ev.optJSONObject("payload") != null ? ev.optJSONObject("payload") : ev);
                         break;
                     }
@@ -2758,6 +4363,164 @@ public class ExoRemoteClient {
     private static JSONObject extractOpenQuestion(JSONObject state) {
         List<JSONObject> list = extractPendingQuestions(state);
         return list.isEmpty() ? null : list.get(0);
+    }
+
+    private static boolean looksLikeAndroidPackageName(String raw) {
+        if (raw == null) return false;
+        String s = raw.trim();
+        if (s.isEmpty() || !s.contains(".")) return false;
+        if (s.startsWith("{") || s.startsWith("[") || s.contains(" ") || s.contains("\"")) return false;
+        return PrivilegeExecutor.isValidPackageOrComponent(s);
+    }
+
+    public static String resolveHandoffPackageString(Context ctx, String rawValue) {
+        if (rawValue == null) return "";
+        String trimmed = rawValue.trim();
+        if (trimmed.isEmpty()) return "";
+        if (trimmed.startsWith("{")) {
+            try {
+                JSONObject parsed = new JSONObject(trimmed);
+                String direct = firstNonEmpty(
+                        parsed.optString("packageName", ""),
+                        parsed.optString("pkg", ""),
+                        parsed.optString("package", ""));
+                if (looksLikeAndroidPackageName(direct)) {
+                    int slashIdx = direct.indexOf('/');
+                    return slashIdx > 0 ? direct.substring(0, slashIdx) : direct;
+                }
+                return extractHandoffPackage(ctx, parsed);
+            } catch (Throwable ignored) {}
+        }
+        if (looksLikeAndroidPackageName(trimmed)) {
+            int slashIdx = trimmed.indexOf('/');
+            return slashIdx > 0 ? trimmed.substring(0, slashIdx) : trimmed;
+        }
+        if (ctx != null) {
+            String resolved = BgVirtualDisplayManager.resolvePackageOrAppName(ctx, trimmed);
+            if (resolved != null && !resolved.trim().isEmpty()) {
+                return resolved.trim();
+            }
+        }
+        return trimmed;
+    }
+
+    public static String extractHandoffPackage(Context ctx, JSONObject... sources) {
+        if (sources == null || sources.length == 0) return "";
+        String fallbackAppName = "";
+
+        // Pass 1: priority handoffTarget.packageName
+        for (JSONObject src : sources) {
+            if (src == null) continue;
+            Object rawTarget = src.opt("handoffTarget");
+            JSONObject targetObj = null;
+            if (rawTarget instanceof JSONObject) {
+                targetObj = (JSONObject) rawTarget;
+            } else if (rawTarget instanceof String) {
+                String ts = ((String) rawTarget).trim();
+                if (ts.startsWith("{")) {
+                    try { targetObj = new JSONObject(ts); } catch (Throwable ignored) {}
+                } else if (looksLikeAndroidPackageName(ts)) {
+                    return ts;
+                } else if (!ts.isEmpty() && fallbackAppName.isEmpty()) {
+                    fallbackAppName = ts;
+                }
+            }
+            if (targetObj != null) {
+                String tp = firstNonEmpty(
+                        targetObj.optString("packageName", ""),
+                        targetObj.optString("pkg", ""),
+                        targetObj.optString("package", ""));
+                if (looksLikeAndroidPackageName(tp)) {
+                    int slashIdx = tp.indexOf('/');
+                    return slashIdx > 0 ? tp.substring(0, slashIdx) : tp;
+                }
+                if (fallbackAppName.isEmpty()) {
+                    fallbackAppName = firstNonEmpty(
+                            targetObj.optString("appName", ""),
+                            targetObj.optString("app", ""),
+                            tp);
+                }
+            }
+        }
+
+        // Pass 2: pure string handoffPackage (or JSON-serialized handoffPackage fallback)
+        for (JSONObject src : sources) {
+            if (src == null) continue;
+            Object rawPkgObj = src.opt("handoffPackage");
+            if (rawPkgObj instanceof JSONObject) {
+                JSONObject hpObj = (JSONObject) rawPkgObj;
+                String p = firstNonEmpty(
+                        hpObj.optString("packageName", ""),
+                        hpObj.optString("pkg", ""),
+                        hpObj.optString("package", ""));
+                if (looksLikeAndroidPackageName(p)) {
+                    int slashIdx = p.indexOf('/');
+                    return slashIdx > 0 ? p.substring(0, slashIdx) : p;
+                }
+                if (fallbackAppName.isEmpty()) {
+                    fallbackAppName = firstNonEmpty(
+                            hpObj.optString("appName", ""),
+                            hpObj.optString("app", ""),
+                            p);
+                }
+            } else if (rawPkgObj instanceof String) {
+                String rawStr = ((String) rawPkgObj).trim();
+                if (rawStr.isEmpty()) continue;
+                if (rawStr.startsWith("{")) {
+                    try {
+                        JSONObject parsed = new JSONObject(rawStr);
+                        String p = firstNonEmpty(
+                                parsed.optString("packageName", ""),
+                                parsed.optString("pkg", ""),
+                                parsed.optString("package", ""));
+                        if (looksLikeAndroidPackageName(p)) {
+                            int slashIdx = p.indexOf('/');
+                            return slashIdx > 0 ? p.substring(0, slashIdx) : p;
+                        }
+                        if (fallbackAppName.isEmpty()) {
+                            fallbackAppName = firstNonEmpty(
+                                    parsed.optString("appName", ""),
+                                    parsed.optString("app", ""),
+                                    p);
+                        }
+                    } catch (Throwable ignored) {}
+                } else if (looksLikeAndroidPackageName(rawStr)) {
+                    int slashIdx = rawStr.indexOf('/');
+                    return slashIdx > 0 ? rawStr.substring(0, slashIdx) : rawStr;
+                } else if (fallbackAppName.isEmpty()) {
+                    fallbackAppName = rawStr;
+                }
+            }
+        }
+
+        // Pass 3: direct packageName on source object (e.g. direct handoffTarget JSON passed in)
+        for (JSONObject src : sources) {
+            if (src == null) continue;
+            String directPkg = firstNonEmpty(
+                    src.optString("packageName", ""),
+                    src.optString("pkg", ""));
+            if (looksLikeAndroidPackageName(directPkg)
+                    && (src.has("handoffTarget") || src.has("handoffPackage")
+                            || src.has("handedOff") || src.has("appName"))) {
+                int slashIdx = directPkg.indexOf('/');
+                return slashIdx > 0 ? directPkg.substring(0, slashIdx) : directPkg;
+            }
+            if (fallbackAppName.isEmpty()) {
+                fallbackAppName = firstNonEmpty(src.optString("appName", ""), src.optString("app", ""));
+            }
+        }
+
+        // Pass 4: resolve appName dynamically via device PackageManager (zero hardcoding)
+        if (!fallbackAppName.isEmpty()) {
+            if (ctx != null) {
+                String resolved = BgVirtualDisplayManager.resolvePackageOrAppName(ctx, fallbackAppName);
+                if (resolved != null && !resolved.trim().isEmpty()) {
+                    return resolved.trim();
+                }
+            }
+            return fallbackAppName;
+        }
+        return "";
     }
 
     static PairingParseResult parsePairingPayload(String rawInput) {
@@ -2805,7 +4568,7 @@ public class ExoRemoteClient {
                     normPrimary = cands.iterator().next();
                 }
                 if (normPrimary.isEmpty() && hubToken.isEmpty() && cands.isEmpty() && pairingCode.isEmpty()) {
-                    return new PairingParseResult(false, "json", "", "", "", "", "", null, "JSON 中未包含连接地址或密钥");
+                    return new PairingParseResult(false, "json", "", "", "", "", "", null, "配对内容里未找到有效的电脑连接地址或密钥");
                 }
                 return new PairingParseResult(true, "json", normPrimary, hubToken, workspace, desktopName,
                         pairingCode, new ArrayList<>(cands), "");
@@ -2853,7 +4616,7 @@ public class ExoRemoteClient {
         }
 
         return new PairingParseResult(false, "", "", "", "", "", "", null,
-                "未识别到有效配对信息（支持配对 JSON、QR 扫码链接或 AI 引导卡）");
+                "未识别到有效配对信息（请复制电脑端生成的配对口令、连接链接或连接话术）");
     }
 
     private static PairingParseResult parseSinglePairingUri(String rawUri) {

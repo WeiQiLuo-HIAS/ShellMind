@@ -423,9 +423,10 @@ public class DeviceAssetCard {
     }
 
     /**
-     * 分类渲染纯静态资产卡（filter 支持: "all" | "self" | "oem" | "portals" | "learned" | "prompt"）
+     * 仅供云端大模型 System Prompt 注入使用的纯静态资产卡（严禁直接渲染给普通用户 UI）。
+     * 普通用户界面请一律调用 renderHumanFriendlyCapabilities()。
      */
-    public static String renderFilteredMarkdown(Context ctx, String filter) {
+    private static String renderFilteredMarkdown(Context ctx, String filter) {
         String f = filter == null ? "all" : filter.toLowerCase(Locale.ROOT).trim();
         boolean isPrompt = "prompt".equals(f);
         boolean showAll = "all".equals(f) || isPrompt;
@@ -465,7 +466,7 @@ public class DeviceAssetCard {
         }
 
         if (showOem) {
-            sb.append("### 1. 本机硬件与厂商高权限 AI 矩阵 (").append(root.optString("deviceTag")).append(")\n");
+            sb.append("### 1. 本机硬件与自带 AI 能力 (").append(root.optString("deviceTag")).append(")\n");
             sb.append("- **默认语音/输入法**：`").append(root.optString("defaultIme")).append("`\n");
 
             JSONArray oemAi = root.optJSONArray("oemAiMatrix");
@@ -591,7 +592,7 @@ public class DeviceAssetCard {
                     }
                 }
             } else {
-                sb.append("- 暂无后天学习记录。首次通过云端大管家跑通新跨应用操作后，系统会自动写回此处，下次说话 `<1ms` 秒执行。\n");
+                sb.append("- 暂无已学操作记录。首次通过 AI 助手跑通新的跨应用步骤后，会自动记到这里，下次说话可以直接执行。\n");
             }
         }
         return sb.toString();

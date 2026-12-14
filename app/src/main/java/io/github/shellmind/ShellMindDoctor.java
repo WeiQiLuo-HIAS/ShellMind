@@ -92,9 +92,11 @@ public class ShellMindDoctor {
             for (SeamResult s : seams) {
                 String label = "PASS".equals(s.status) ? "✅ 已开启" : "⚠ 待开启";
                 String cleanTitle = s.title != null ? s.title.replace("桌面端协同通道", "电脑无线联动") : "";
-                String cleanDetail = s.detail != null
+                String cleanDetail = "seam-6:exo-bridge".equals(s.id)
+                        ? humanizeExoBridgeDetail(s.detail)
+                        : (s.detail != null
                         ? s.detail.replace("桌面外骨骼", "电脑无线联动").replace("桌面端", "电脑端")
-                        : "";
+                        : "");
                 sb.append("- ").append(cleanTitle).append(" [").append(label).append("]：")
                         .append(cleanDetail).append('\n');
             }
@@ -129,14 +131,11 @@ public class ShellMindDoctor {
                 }
             }
         }
-        boolean iflytek = defaultIme != null && defaultIme.contains("iflytek");
         list.add(new SeamResult(
                 "seam-2:ime-speech",
                 "检查 2 · 语音输入与系统助理",
                 (defaultIme != null && !defaultIme.isEmpty() && hasOwnRec) ? "PASS" : "WARN",
-                "默认输入法=" + (iflytek ? "讯飞输入法 (" + defaultIme + ")" : defaultIme)
-                        + "，内置语音识别服务=" + (hasOwnRec ? "已启用" : "未找到")
-                        + "，语音播报=" + ConfigManager.getTtsMode(ctx)
+                formatHumanImeDetail(defaultIme, hasOwnRec, ConfigManager.getTtsMode(ctx))
         ));
 
         // 检查 3: 永久免连电脑权限 & 临时屏幕辅助
@@ -218,12 +217,77 @@ public class ShellMindDoctor {
         boolean authorized = exo != null && exo.authorized;
         String detail = (exo != null && exo.message != null && !exo.message.isEmpty())
                 ? exo.message
-                : "尚未配对电脑端（可在「电脑联动」自动搜寻或扫码配对）";
+                : "尚未配对电脑端（可在「电脑联动」自动搜寻、1 步确认或输入限时码配对）";
         return new SeamResult(
                 "seam-6:exo-bridge",
                 formatExoSeamTitle(configuredUrl),
                 authorized ? "PASS" : "WARN",
                 detail
         );
+    }
+
+    static String humanizeImeName(String rawIme) {
+        if (rawIme == null || rawIme.trim().isEmpty()) return "未检测到系统键盘";
+        String low = rawIme.trim().toLowerCase(java.util.Locale.ROOT);
+        if (low.contains("iflytek")) return "讯飞输入法";
+        if (low.contains("sogou")) return "搜狗输入法";
+        if (low.contains("baidu")) return "百度输入法";
+        if (low.contains("wetype") || low.contains("tencent")) return "微信输入法";
+        if (low.contains("google.android.inputmethod") || low.contains("latinime") || low.contains("gboard")) {
+            return "系统键盘";
+        }
+        if (low.contains("samsung") || low.contains("honeyboard")) return "三星键盘";
+        if (low.contains("huawei") || low.contains("celia")) return "华为键盘";
+        if (low.contains("xiaomi") || low.contains("miui")) return "小米键盘";
+        if (low.contains("oppo") || low.contains("coloros")) return "系统键盘";
+        if (low.contains("vivo")) return "系统键盘";
+        if (low.contains("nubia") || low.contains("zte")) return "系统键盘";
+        return "系统键盘";
+    }
+
+    static String humanizeTtsMode(String ttsMode) {
+        if (ttsMode == null || ttsMode.trim().isEmpty()) return "按需播报";
+        String low = ttsMode.trim().toLowerCase(java.util.Locale.ROOT);
+        if ("off".equals(low) || "mute".equals(low) || "silent".equals(low)) return "静音文字";
+        if ("always".equals(low) || "on".equals(low) || "speak".equals(low)) return "开启语音播报";
+        if ("headset".equals(low) || "headset_only".equals(low)) return "仅耳机播报";
+        return "智能按需播报";
+    }
+
+    static String formatHumanImeDetail(String rawIme, boolean hasOwnRec, String ttsMode) {
+        boolean hasIme = rawIme != null && !rawIme.trim().isEmpty();
+        String imePart = hasIme
+                ? ("默认输入法正常（" + humanizeImeName(rawIme) + "）")
+                : "暂未识别到默认输入法";
+        return imePart
+                + " · 内置语音识别：" + (hasOwnRec ? "已启用" : "待开启")
+                + " · 语音播报：" + humanizeTtsMode(ttsMode);
+    }
+
+    static String humanizeExoBridgeDetail(String rawDetail) {
+        if (rawDetail == null || rawDetail.trim().isEmpty()) {
+            return "尚未配对电脑工作台（可在「电脑联动」自动搜寻或 1 步确认连接）";
+        }
+        String s = rawDetail.trim();
+        if (s.contains("在线已连接") || s.contains("(seq=")) {
+            if (s.contains("反向通道")) {
+                return "已连上电脑工作台（反向通道实时同步中）";
+            }
+            return "已连上电脑工作台（实时同步中）";
+        }
+        if (s.contains("等待填写或更新配对") || s.contains("等待更新配对")) {
+            return "已发现电脑工作台，等待确认配对完成授权";
+        }
+        if (s.contains("未连上电脑工作台") || s.contains("未连上桌面外骨骼") || s.contains("当前仅使用移动网络")) {
+            return "暂未连上电脑工作台（请确认电脑和手机在同一 Wi-Fi、手机热点或 USB 连接下）";
+        }
+        return s.replace("桌面端 dsh-exoskeleton", "电脑工作台")
+                .replace("dsh-exoskeleton", "电脑工作台")
+                .replace("桌面外骨骼", "电脑工作台")
+                .replace("桌面端", "电脑工作台")
+                .replaceAll("\\s*\\(seq=\\d+\\)", "")
+                .replace("配对 Token", "配对授权")
+                .replace("Token", "授权密钥")
+                .trim();
     }
 }

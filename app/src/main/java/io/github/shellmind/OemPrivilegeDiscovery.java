@@ -41,32 +41,32 @@ public class OemPrivilegeDiscovery {
             {"com.miui.voiceassist", ROLE_AGENT_GUI, "小米超级小爱智能体", "原厂系统签名跨应用 GUI Agent"},
             {"com.miui.contentextension", ROLE_SCREEN_OCR, "小米传送门 / 智慧识屏", "底层免弹窗抓帧识屏与跨应用拖拽"},
             {"com.xiaomi.aiasst.vision", ROLE_TRANSLATE, "小米 AI 同传 / 实时字幕", "系统内部音频内录双语实时字幕"},
-            {"com.xiaomi.aicr", ROLE_NPU_ENGINE, "小米澎湃端侧 AI 引擎 (AICR)", "本地 NPU 多模态小模型推理底座"},
+            {"com.xiaomi.aicr", ROLE_NPU_ENGINE, "小米澎湃端侧 AI 引擎 (AICR)", "本地多模态小模型推理服务"},
             // vivo / iQOO OriginOS
-            {"com.vivo.ai.copilot", ROLE_AGENT_GUI, "vivo 蓝心小V Copilot", "原厂系统签名跨应用智能体"},
-            {"com.vivo.agent", ROLE_AGENT_GUI, "vivo 蓝心智能体中枢", "系统级意图规划与跨应用执行"},
-            {"com.vivo.smartmultiwindow", ROLE_SANDBOX_HUB, "vivo 原子岛 / 跨应用中转", "跨沙箱图文拖放摆渡"},
-            {"com.vivo.aiengine", ROLE_NPU_ENGINE, "vivo 蓝心端侧大模型引擎", "本地 NPU 推理底座"},
+            {"com.vivo.ai.copilot", ROLE_AGENT_GUI, "vivo 蓝心小V Copilot", "原厂系统跨应用助手"},
+            {"com.vivo.agent", ROLE_AGENT_GUI, "vivo 蓝心助手服务", "系统级意图理解与跨应用操作"},
+            {"com.vivo.smartmultiwindow", ROLE_SANDBOX_HUB, "vivo 原子岛 / 跨应用中转", "跨应用图文拖放中转"},
+            {"com.vivo.aiengine", ROLE_NPU_ENGINE, "vivo 蓝心端侧模型引擎", "本地 NPU 推理服务"},
             // OPPO / 一加 / 真我 ColorOS
-            {"com.heytap.speechassist", ROLE_AGENT_GUI, "OPPO 小布智能体 (Breeno)", "原厂系统签名跨应用 GUI 控制"},
-            {"com.coloros.ocrscanner", ROLE_SCREEN_OCR, "ColorOS 智慧识屏", "系统帧缓冲免弹窗 OCR 识万物"},
-            {"com.oplus.SmartSidebar", ROLE_SANDBOX_HUB, "ColorOS 流体云 / 文件中转站", "跨沙箱图文文件摆渡"},
-            {"com.oplus.aiunit", ROLE_NPU_ENGINE, "OPPO AIUnit 端侧算力底座", "本地 NPU 模型服务"},
+            {"com.heytap.speechassist", ROLE_AGENT_GUI, "OPPO 小布助手 (Breeno)", "原厂系统跨应用语音控制"},
+            {"com.coloros.ocrscanner", ROLE_SCREEN_OCR, "ColorOS 智慧识屏", "系统级免弹窗文字与图像识别"},
+            {"com.oplus.SmartSidebar", ROLE_SANDBOX_HUB, "ColorOS 流体云 / 文件中转站", "跨应用图文文件中转"},
+            {"com.oplus.aiunit", ROLE_NPU_ENGINE, "OPPO AIUnit 本地模型服务", "本地 NPU 模型服务"},
             // 荣耀 MagicOS
-            {"com.hihonor.awareness", ROLE_AGENT_GUI, "荣耀 YOYO 智能体", "原厂系统签名一句话跨应用代办"},
-            {"com.hihonor.vassistant", ROLE_AGENT_GUI, "荣耀 YOYO 语音中枢", "系统级设备与私域应用控制"},
-            {"com.hihonor.magicdrag", ROLE_SANDBOX_HUB, "荣耀任意门 (Magic Portal)", "跨应用图文一步拖放直达"},
-            {"com.hihonor.aiengine", ROLE_NPU_ENGINE, "荣耀魔法端侧大模型引擎", "本地 NPU 7B/3B 推理底座"},
+            {"com.hihonor.awareness", ROLE_AGENT_GUI, "荣耀 YOYO 助手", "原厂系统一句话跨应用代办"},
+            {"com.hihonor.vassistant", ROLE_AGENT_GUI, "荣耀 YOYO 语音助手", "系统级设备与应用控制"},
+            {"com.hihonor.magicdrag", ROLE_SANDBOX_HUB, "荣耀任意门 (Magic Portal)", "跨应用图文拖放直达"},
+            {"com.hihonor.aiengine", ROLE_NPU_ENGINE, "荣耀端侧模型引擎", "本地 NPU 推理服务"},
             // 华为 Harmony / EMUI
-            {"com.huawei.vassistant", ROLE_AGENT_GUI, "华为小艺智能体", "系统签名跨应用执行助手"},
-            {"com.huawei.superhub", ROLE_SANDBOX_HUB, "华为超级中转站 (SuperHub)", "跨沙箱图文批量暂存与投递"},
-            {"com.huawei.hiaction", ROLE_SCREEN_OCR, "华为智慧识屏", "底层免弹窗图文识别"},
+            {"com.huawei.vassistant", ROLE_AGENT_GUI, "华为小艺助手", "系统级跨应用执行助手"},
+            {"com.huawei.superhub", ROLE_SANDBOX_HUB, "华为超级中转站 (SuperHub)", "跨应用图文批量暂存与投递"},
+            {"com.huawei.hiaction", ROLE_SCREEN_OCR, "华为智慧识屏", "系统级免弹窗图文识别"},
             // 三星 OneUI Galaxy AI
-            {"com.samsung.android.bixby.agent", ROLE_AGENT_GUI, "三星 Bixby / Galaxy AI Agent", "系统级跨应用动作编排"},
+            {"com.samsung.android.bixby.agent", ROLE_AGENT_GUI, "三星 Bixby / Galaxy AI", "系统级跨应用动作编排"},
             {"com.samsung.android.app.interpreter", ROLE_TRANSLATE, "三星 Galaxy AI 实时同传", "系统级双语同声传译"},
-            {"com.samsung.android.aicore", ROLE_NPU_ENGINE, "三星 Galaxy AICore (Gemini Nano)", "端侧 NPU 推理底座"},
+            {"com.samsung.android.aicore", ROLE_NPU_ENGINE, "三星 Galaxy AICore (Gemini Nano)", "本地 NPU 推理服务"},
             // Google Pixel / 类原生 GMS
-            {"com.google.android.aicore", ROLE_NPU_ENGINE, "Google AICore (Gemini Nano)", "Android 原生端侧模型底座"},
+            {"com.google.android.aicore", ROLE_NPU_ENGINE, "Google AICore (Gemini Nano)", "Android 原生端侧模型服务"},
             {"com.google.android.as", ROLE_TRANSLATE, "Android System Intelligence (实时字幕)", "系统内录 Live Caption 与识屏"}
     };
 
@@ -387,7 +387,7 @@ public class OemPrivilegeDiscovery {
                         }
                     }
                     if (DeviceAssetCard.launchActionSpec(ctx, spec)) {
-                        return "✅ 大管家已拉起第三方协同助手「" + appName + " · " + label + "」";
+                        return "✅ 已打开第三方助手「" + appName + " · " + label + "」";
                     }
                 }
             }
@@ -397,7 +397,7 @@ public class OemPrivilegeDiscovery {
             return ParallelWindowRunner.launchFreeform(ctx, pkg, "center");
         }
         if (DeviceAssetCard.launchActionSpec(ctx, "pkg:" + pkg)) {
-            return "✅ 大管家已拉起第三方协同助手「" + appName + "」(" + pkg + ")";
+            return "✅ 已打开第三方助手「" + appName + "」(" + pkg + ")";
         }
         return "⚠ 无法拉起「" + appName + "」(" + pkg + ")";
     }

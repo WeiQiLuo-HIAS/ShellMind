@@ -26,7 +26,10 @@ import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Deque;
 import java.util.Enumeration;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -41,21 +44,70 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.LongSupplier;
 
 /**
- * 反向免防火墙手机端伴侣服务端 (MobileCompanionServer v3.2.0 · 动态 HTTP 端口 + UDP + mDNS + MCP)：
- * 1. 默认优先绑定 8953，端口占用时自动回退系统可用动态端口 (port 0)，并通过 mDNS/UDP 广播真实端口；
- * 2. 提供 6 位一次性配对码交换 Token (/companion/pair)、自描述 Manifest (/companion/manifest)、
- *    动态 Skill 文档 (/companion/skill.md)、标准 Streamable-HTTP MCP (/mcp) 与后台执行 (/companion/exec)。
+ * 反向免防火墙手机端伴侣服务端 (MobileCompanionServer v3.3.0 · 动态 HTTP 端口 + 双向 1 步确认配对 + UDP + mDNS + MCP)：
+ * 1. 默认优先绑定 8953，端口占用时自动回退系统可用动态端口 (port 0)，并通过 mDNS/UDP 广播真实端口与 role="mobile-companion"；
+ * 2. 提供方向 A「1 步点允许」配对 (/companion/pair/request + /companion/pair/status)、限时限次 6 位码交换 Token (/companion/pair)、
+ *    自描述 Manifest (/companion/manifest)、动态 Skill 文档 (/companion/skill.md)、标准 Streamable-HTTP MCP (/mcp) 与后台执行 (/companion/exec)。
  */
 public class MobileCompanionServer {
 
     public static final int DEFAULT_HTTP_PORT = 8953;
     public static final int DEFAULT_DISCOVERY_PORT = 8954;
+    public static final long PAIR_REQUEST_TTL_MS = 60_000L;
+    public static final int PAIR_REQUEST_MAX_PENDING = 3;
+    public static final int PAIR_REQUEST_RATE_LIMIT_PER_MIN = 5;
+    public static final long PAIR_REQUEST_RATE_WINDOW_MS = 60_000L;
     private static final int MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024;
     static final String DISCOVERY_MAGIC = "DSH_EXOSKELETON_DISCOVER";
     static final String DISCOVERY_FIND_HUB = "DSH_EXOSKELETON_FIND_HUB";
     static final String DISCOVERY_SHELLMIND = "SHELLMIND_DISCOVER";
+
+    public static final class IncomingPairRequest {
+        public final String requestId;
+        public final String pcDeviceId;
+        public final String desktopName;
+        public final String verifyCode;
+        public final String hubUrl;
+        public final JSONArray hubUrls;
+        public final int lanPort;
+        public final String hubToken;
+        public final String remoteIp;
+        public final long createdAtMs;
+        public final long expiresAtMs;
+        volatile String status; // "pending", "approved", "rejected", "expired"
+        volatile boolean approvedPayloadConsumed;
+
+        public IncomingPairRequest(
+                String requestId,
+                String pcDeviceId,
+                String desktopName,
+                String verifyCode,
+                String hubUrl,
+                JSONArray hubUrls,
+                int lanPort,
+                String hubToken,
+                String remoteIp,
+                long createdAtMs,
+                long expiresAtMs
+        ) {
+            this.requestId = requestId;
+            this.pcDeviceId = pcDeviceId != null ? pcDeviceId : "";
+            this.desktopName = desktopName != null ? desktopName : "";
+            this.verifyCode = verifyCode != null ? verifyCode : "";
+            this.hubUrl = hubUrl != null ? hubUrl : "";
+            this.hubUrls = hubUrls != null ? hubUrls : new JSONArray();
+            this.lanPort = lanPort;
+            this.hubToken = hubToken != null ? hubToken : "";
+            this.remoteIp = remoteIp != null ? remoteIp : "";
+            this.createdAtMs = createdAtMs;
+            this.expiresAtMs = expiresAtMs;
+            this.status = "pending";
+            this.approvedPayloadConsumed = false;
+        }
+    }
 
     public interface ConfigBridge {
         String getPairCode();
@@ -66,6 +118,22 @@ public class MobileCompanionServer {
         JSONArray getCapabilities();
         boolean isVirtualDisplayReady();
         JSONObject executeMobileOp(String op, JSONObject params);
+
+        default ConfigManager.PairCodeVerifyResult verifyPairCode(String submittedCode) {
+            String saved = getPairCode() != null ? getPairCode().trim() : "";
+            String sub = submittedCode != null ? submittedCode.trim() : "";
+            boolean match = !saved.isEmpty() && !sub.isEmpty() && constantTimeEquals(saved, sub);
+            return new ConfigManager.PairCodeVerifyResult(
+                    match,
+                    false,
+                    false,
+                    match ? ConfigManager.PAIR_CODE_MAX_FAILURES : ConfigManager.PAIR_CODE_MAX_FAILURES - 1,
+                    match ? "" : "invalid_pairing_code");
+        }
+
+        default void onIncomingPairRequest(IncomingPairRequest req) {}
+
+        default void onPairRequestResolved(String requestId, boolean approved) {}
 
         default JSONArray getCompanionUrls(int activePort) {
             return collectCompanionUrls(activePort);
@@ -91,6 +159,21 @@ public class MobileCompanionServer {
                 boolean backgroundAppActive,
                 String appName
         ) {}
+
+        default void onDesktopProgress(
+                String requestId,
+                String mobileSessionId,
+                String stepText,
+                boolean backgroundAppActive,
+                String appName,
+                String approvalId,
+                String approvalSummary,
+                String humanReason,
+                String riskLevel,
+                String stepReached
+        ) {
+            onDesktopProgress(requestId, mobileSessionId, stepText, backgroundAppActive, appName);
+        }
 
         default void onDesktopAsyncReply(
                 String requestId,
@@ -138,6 +221,10 @@ public class MobileCompanionServer {
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final ConcurrentLinkedQueue<JSONObject> pendingOutbox = new ConcurrentLinkedQueue<>();
     private final ConcurrentHashMap<String, PendingRequest> pendingAwaiters = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, IncomingPairRequest> incomingPairRequests = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Deque<Long>> pairRequestIpHits = new ConcurrentHashMap<>();
+    private volatile LongSupplier clock = System::currentTimeMillis;
+    private volatile long lastDesktopContactAtMs = 0L;
 
     private volatile ServerSocket serverSocket;
     private volatile DatagramSocket udpSocket;
@@ -166,10 +253,15 @@ public class MobileCompanionServer {
         this.bridge = bridge;
     }
 
+    void setClockForTest(LongSupplier testClock) {
+        this.clock = testClock != null ? testClock : System::currentTimeMillis;
+    }
+
     public static synchronized void ensureStarted(Context ctx) {
         if (ctx == null) return;
         Context app = ctx.getApplicationContext();
         if (!ConfigManager.isPartEnabled(app, "exo-remote")) return;
+        if (ConfigManager.isCleanShieldStealthActive(app)) return;
         if (sActiveInstance != null && sActiveInstance.isAlive()) return;
         MobileCompanionServer srv = new MobileCompanionServer(app, DEFAULT_HTTP_PORT, true);
         try {
@@ -198,6 +290,167 @@ public class MobileCompanionServer {
     public static int getActivePort() {
         MobileCompanionServer srv = sActiveInstance;
         return srv != null && srv.isAlive() ? srv.getPort() : -1;
+    }
+
+    public static boolean hasRecentDesktopContact(long maxAgeMs) {
+        MobileCompanionServer srv = sActiveInstance;
+        if (srv == null || !srv.isAlive()) return false;
+        long last = srv.lastDesktopContactAtMs;
+        if (last <= 0L) return false;
+        long now = srv.clock.getAsLong();
+        return now >= last && (now - last) <= Math.max(0L, maxAgeMs);
+    }
+
+    private void markDesktopContact() {
+        lastDesktopContactAtMs = clock.getAsLong();
+    }
+
+    public static boolean approveActivePairRequest(String requestId) {
+        MobileCompanionServer srv = sActiveInstance;
+        return srv != null && srv.approvePairRequest(requestId);
+    }
+
+    public static boolean rejectActivePairRequest(String requestId) {
+        MobileCompanionServer srv = sActiveInstance;
+        return srv != null && srv.rejectPairRequest(requestId);
+    }
+
+    public static List<IncomingPairRequest> listActivePendingPairRequests() {
+        MobileCompanionServer srv = sActiveInstance;
+        return srv != null ? srv.listPendingPairRequests() : Collections.emptyList();
+    }
+
+    public static IncomingPairRequest getActivePendingPairRequest(String requestId) {
+        MobileCompanionServer srv = sActiveInstance;
+        return srv != null ? srv.getPendingPairRequest(requestId) : null;
+    }
+
+    public List<IncomingPairRequest> listPendingPairRequests() {
+        long now = clock.getAsLong();
+        pruneExpiredPairRequests(now);
+        List<IncomingPairRequest> out = new ArrayList<>();
+        for (IncomingPairRequest r : incomingPairRequests.values()) {
+            if ("pending".equals(r.status) && now < r.expiresAtMs) {
+                out.add(r);
+            }
+        }
+        return out;
+    }
+
+    public IncomingPairRequest getPendingPairRequest(String requestId) {
+        String id = safeTrim(requestId);
+        if (id.isEmpty()) return null;
+        long now = clock.getAsLong();
+        IncomingPairRequest r = incomingPairRequests.get(id);
+        if (r == null) return null;
+        synchronized (r) {
+            if ("pending".equals(r.status) && now >= r.expiresAtMs) {
+                r.status = "expired";
+                return null;
+            }
+            return "pending".equals(r.status) ? r : null;
+        }
+    }
+
+    public boolean approvePairRequest(String requestId) {
+        String id = safeTrim(requestId);
+        if (id.isEmpty()) return false;
+        IncomingPairRequest req = incomingPairRequests.get(id);
+        if (req == null) return false;
+        long now = clock.getAsLong();
+        synchronized (req) {
+            if (!"pending".equals(req.status)) {
+                return false;
+            }
+            if (now >= req.expiresAtMs) {
+                req.status = "expired";
+                return false;
+            }
+            String savedToken = safeTrim(bridge.getHubToken());
+            String effectiveToken = !req.hubToken.isEmpty()
+                    ? req.hubToken
+                    : (!savedToken.isEmpty() ? savedToken : generateHexToken32());
+            bridge.savePairingWithCandidates(
+                    req.hubUrl, req.hubUrls, req.lanPort, effectiveToken, req.desktopName);
+            req.status = "approved";
+        }
+        try {
+            bridge.onPairRequestResolved(id, true);
+        } catch (Throwable ignored) {}
+        SelfDiagnostics.log("COMPANION", "pair/request approved: requestId=" + id
+                + " desktop=" + (req.desktopName.isEmpty() ? "-" : req.desktopName));
+        CommandCoordinator.notifyConfigUpdated();
+        return true;
+    }
+
+    public boolean rejectPairRequest(String requestId) {
+        String id = safeTrim(requestId);
+        if (id.isEmpty()) return false;
+        IncomingPairRequest req = incomingPairRequests.get(id);
+        if (req == null) return false;
+        long now = clock.getAsLong();
+        synchronized (req) {
+            if (!"pending".equals(req.status)) {
+                return false;
+            }
+            if (now >= req.expiresAtMs) {
+                req.status = "expired";
+                return false;
+            }
+            req.status = "rejected";
+        }
+        try {
+            bridge.onPairRequestResolved(id, false);
+        } catch (Throwable ignored) {}
+        SelfDiagnostics.log("COMPANION", "pair/request rejected: requestId=" + id);
+        return true;
+    }
+
+    private void pruneExpiredPairRequests(long now) {
+        for (Map.Entry<String, IncomingPairRequest> e : incomingPairRequests.entrySet()) {
+            IncomingPairRequest r = e.getValue();
+            if (r == null) continue;
+            synchronized (r) {
+                if ("pending".equals(r.status) && now >= r.expiresAtMs) {
+                    r.status = "expired";
+                }
+            }
+            // Drop stale resolved/expired entries after 5 minutes to prevent unbounded memory growth
+            if (now - r.createdAtMs > 5L * 60L * 1000L && !"pending".equals(r.status)) {
+                incomingPairRequests.remove(e.getKey(), r);
+            }
+        }
+    }
+
+    private boolean allowPairRequestFromIp(String ip, long now) {
+        String key = (ip != null && !ip.trim().isEmpty()) ? ip.trim() : "unknown";
+        Deque<Long> hits = pairRequestIpHits.computeIfAbsent(key, k -> new ArrayDeque<>());
+        synchronized (hits) {
+            long cutoff = now - PAIR_REQUEST_RATE_WINDOW_MS;
+            while (!hits.isEmpty() && hits.peekFirst() <= cutoff) {
+                hits.pollFirst();
+            }
+            if (hits.size() >= PAIR_REQUEST_RATE_LIMIT_PER_MIN) {
+                return false;
+            }
+            hits.addLast(now);
+            return true;
+        }
+    }
+
+    private int countActivePendingPairRequests(long now) {
+        pruneExpiredPairRequests(now);
+        int count = 0;
+        for (IncomingPairRequest r : incomingPairRequests.values()) {
+            if (r != null && "pending".equals(r.status) && now < r.expiresAtMs) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static String generateVerifyCode4() {
+        return String.valueOf(1000 + TOKEN_RNG.nextInt(9000));
     }
 
     public static JSONArray collectCompanionUrls(int port) {
@@ -296,6 +549,8 @@ public class MobileCompanionServer {
         }
         pendingAwaiters.clear();
         pendingOutbox.clear();
+        incomingPairRequests.clear();
+        pairRequestIpHits.clear();
 
         if (workerPool != null) {
             workerPool.shutdownNow();
@@ -412,7 +667,7 @@ public class MobileCompanionServer {
             }
 
             String resolvedToken = resolveRequestToken(authHeader, companionTokenHeader, queryStr);
-            routeRequest(sock.getInetAddress(), method, path, resolvedToken, acceptHeader,
+            routeRequest(sock.getInetAddress(), method, path, queryStr, resolvedToken, acceptHeader,
                     new String(bodyBytes, StandardCharsets.UTF_8), out);
         } catch (Throwable ignored) {
         }
@@ -422,6 +677,7 @@ public class MobileCompanionServer {
             InetAddress remoteAddr,
             String method,
             String path,
+            String queryStr,
             String authToken,
             String acceptHeader,
             String bodyStr,
@@ -525,6 +781,139 @@ public class MobileCompanionServer {
             return;
         }
 
+        if ("POST".equals(method) && "/companion/pair/request".equals(path)) {
+            if (!isLoopbackOrLanAddress(remoteAddr)) {
+                SelfDiagnostics.log("COMPANION", "pair/request rejected: non_lan_remote");
+                writeJsonResponse(out, 403, errorJson("forbidden_remote_host"));
+                return;
+            }
+            long now = clock.getAsLong();
+            String remoteIp = remoteAddr != null && remoteAddr.getHostAddress() != null
+                    ? remoteAddr.getHostAddress() : "127.0.0.1";
+            if (!allowPairRequestFromIp(remoteIp, now)) {
+                SelfDiagnostics.log("COMPANION", "pair/request rate_limited ip=" + remoteIp);
+                writeJsonResponse(out, 429, errorJson("rate_limited"));
+                return;
+            }
+            if (countActivePendingPairRequests(now) >= PAIR_REQUEST_MAX_PENDING) {
+                SelfDiagnostics.log("COMPANION", "pair/request rejected: too_many_pending_requests");
+                writeJsonResponse(out, 429, errorJson("too_many_pending_requests"));
+                return;
+            }
+            JSONObject req = parseJsonObjectSafe(bodyStr);
+            if (req == null) {
+                writeJsonResponse(out, 400, errorJson("invalid_json"));
+                return;
+            }
+            String requestId = firstNonEmptyStr(req.optString("requestId", ""), UUID.randomUUID().toString());
+            String pcDeviceId = firstNonEmptyStr(req.optString("pcDeviceId", ""), req.optString("deviceId", ""));
+            String desktopName = firstNonEmptyStr(
+                    req.optString("desktopName", ""),
+                    req.optString("clientName", ""),
+                    req.optString("hostName", ""),
+                    "电脑工作台");
+            String verifyCode = safeTrim(req.optString("verifyCode", ""));
+            if (verifyCode.isEmpty()) {
+                verifyCode = generateVerifyCode4();
+            }
+            String hubUrl = safeTrim(req.optString("hubUrl",
+                    req.optString("apiBase", req.optString("url", ""))));
+            JSONArray hubUrls = req.optJSONArray("hubUrls");
+            if (hubUrls == null) hubUrls = req.optJSONArray("candidateUrls");
+            if (hubUrls == null) hubUrls = req.optJSONArray("urls");
+            int lanPort = req.optInt("lanPort", -1);
+            if (hubUrl.isEmpty() && (hubUrls == null || hubUrls.length() == 0)
+                    && lanPort > 0 && lanPort <= 65535 && ExoRemoteClient.isLocalOrVirtualLanHost(remoteIp)) {
+                hubUrl = "http://" + remoteIp + ":" + lanPort + "/api/workbench-v2";
+                hubUrls = new JSONArray().put(hubUrl);
+            }
+            String hubToken = safeTrim(req.optString("hubToken", req.optString("token", "")));
+
+            IncomingPairRequest pairReq = new IncomingPairRequest(
+                    requestId,
+                    pcDeviceId,
+                    desktopName,
+                    verifyCode,
+                    hubUrl,
+                    hubUrls,
+                    lanPort,
+                    hubToken,
+                    remoteIp,
+                    now,
+                    now + PAIR_REQUEST_TTL_MS);
+            incomingPairRequests.put(requestId, pairReq);
+            SelfDiagnostics.log("COMPANION", "pair/request pending: requestId=" + requestId
+                    + " desktop=" + desktopName + " code=" + verifyCode);
+            try {
+                bridge.onIncomingPairRequest(pairReq);
+            } catch (Throwable ignored) {}
+
+            JSONObject resp = new JSONObject();
+            try {
+                resp.put("ok", true);
+                resp.put("status", "pending");
+                resp.put("requestId", requestId);
+                resp.put("verifyCode", verifyCode);
+                resp.put("deviceId", safeTrim(bridge.getDeviceId()));
+                resp.put("deviceName", safeTrim(bridge.getDeviceName()));
+            } catch (Throwable ignored) {}
+            writeJsonResponse(out, 200, resp);
+            return;
+        }
+
+        if ("GET".equals(method) && "/companion/pair/status".equals(path)) {
+            if (!isLoopbackOrLanAddress(remoteAddr)) {
+                writeJsonResponse(out, 403, errorJson("forbidden_remote_host"));
+                return;
+            }
+            String requestId = extractQueryParam(queryStr, "requestId");
+            if (requestId.isEmpty()) {
+                writeJsonResponse(out, 400, errorJson("missing_requestId"));
+                return;
+            }
+            long now = clock.getAsLong();
+            IncomingPairRequest pairReq = incomingPairRequests.get(requestId);
+            JSONObject resp = new JSONObject();
+            try {
+                resp.put("ok", true);
+                resp.put("requestId", requestId);
+                if (pairReq == null) {
+                    resp.put("status", "expired");
+                } else {
+                    synchronized (pairReq) {
+                        if ("pending".equals(pairReq.status) && now >= pairReq.expiresAtMs) {
+                            pairReq.status = "expired";
+                        }
+                        if ("pending".equals(pairReq.status)) {
+                            resp.put("status", "pending");
+                            resp.put("verifyCode", pairReq.verifyCode);
+                            resp.put("deviceId", safeTrim(bridge.getDeviceId()));
+                            resp.put("deviceName", safeTrim(bridge.getDeviceName()));
+                        } else if ("approved".equals(pairReq.status)) {
+                            if (pairReq.approvedPayloadConsumed) {
+                                resp.put("status", "expired");
+                                resp.put("consumed", true);
+                            } else {
+                                pairReq.approvedPayloadConsumed = true;
+                                int activePort = getPort();
+                                resp.put("status", "approved");
+                                resp.put("deviceId", safeTrim(bridge.getDeviceId()));
+                                resp.put("deviceName", safeTrim(bridge.getDeviceName()));
+                                resp.put("companionPort", activePort);
+                                resp.put("port", activePort);
+                            }
+                        } else if ("rejected".equals(pairReq.status)) {
+                            resp.put("status", "rejected");
+                        } else {
+                            resp.put("status", "expired");
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+            writeJsonResponse(out, 200, resp);
+            return;
+        }
+
         if ("POST".equals(method) && "/companion/pair".equals(path)) {
             if (!isLoopbackOrLanAddress(remoteAddr)) {
                 SelfDiagnostics.log("COMPANION", "pair rejected: non_lan_remote");
@@ -541,20 +930,29 @@ public class MobileCompanionServer {
                     req.optString("pairingCode", ""),
                     req.optString("code", ""),
                     req.optString("pairCode", ""));
-            String savedCode = safeTrim(bridge.getPairCode());
             String savedToken = safeTrim(bridge.getHubToken());
-            boolean codeMatch = !savedCode.isEmpty() && !pairingCode.isEmpty()
-                    && constantTimeEquals(savedCode, pairingCode);
             boolean bearerMatch = !savedToken.isEmpty() && !authToken.isEmpty()
                     && constantTimeEquals(savedToken, authToken);
             String desktopName = firstNonEmptyStr(
                     req.optString("desktopName", ""),
                     req.optString("clientName", ""));
-            if (!codeMatch && !bearerMatch) {
-                SelfDiagnostics.log("COMPANION", "pair failed: invalid_pairing_code desktop="
-                        + (desktopName.isEmpty() ? "-" : desktopName));
-                writeJsonResponse(out, 403, errorJson("invalid_pairing_code"));
-                return;
+            if (!bearerMatch) {
+                ConfigManager.PairCodeVerifyResult vr = bridge.verifyPairCode(pairingCode);
+                if (vr == null || !vr.ok) {
+                    String errCode = (vr != null && !vr.error.isEmpty()) ? vr.error : "invalid_pairing_code";
+                    SelfDiagnostics.log("COMPANION", "pair failed: " + errCode + " desktop="
+                            + (desktopName.isEmpty() ? "-" : desktopName));
+                    JSONObject errResp = errorJson(errCode);
+                    try {
+                        if (vr != null) {
+                            errResp.put("expired", vr.expired);
+                            errResp.put("rotated", vr.rotated);
+                            errResp.put("remainingAttempts", vr.remainingAttempts);
+                        }
+                    } catch (Throwable ignored) {}
+                    writeJsonResponse(out, 403, errResp);
+                    return;
+                }
             }
 
             String hubUrl = safeTrim(req.optString("hubUrl",
@@ -629,6 +1027,7 @@ public class MobileCompanionServer {
                 writeJsonResponse(out, 401, errorJson("unauthorized"));
                 return;
             }
+            markDesktopContact();
             JSONArray requests = new JSONArray();
             for (int i = 0; i < 32; i++) {
                 JSONObject next = pendingOutbox.poll();
@@ -649,6 +1048,7 @@ public class MobileCompanionServer {
                 writeJsonResponse(out, 401, errorJson("unauthorized"));
                 return;
             }
+            markDesktopContact();
             JSONObject req = parseJsonObjectSafe(bodyStr);
             if (req == null) {
                 writeJsonResponse(out, 400, errorJson("invalid_json"));
@@ -690,8 +1090,37 @@ public class MobileCompanionServer {
                     req.optString("progressText", req.optString("step", req.optString("message", "")))));
             boolean backgroundAppActive = req.optBoolean("backgroundAppActive", false);
             String appName = safeTrim(req.optString("appName", req.optString("app", "")));
+            JSONObject approvalObj = req.optJSONObject("approval");
+            String approvalId = firstNonEmptyStr(
+                    req.optString("approvalId", ""),
+                    approvalObj != null ? approvalObj.optString("approvalId", "") : "",
+                    approvalObj != null ? approvalObj.optString("id", "") : "");
+            String approvalSummary = firstNonEmptyStr(
+                    req.optString("approvalSummary", ""),
+                    approvalObj != null ? approvalObj.optString("approvalSummary", "") : "",
+                    approvalObj != null ? approvalObj.optString("summary", "") : "",
+                    req.optString("summary", ""),
+                    req.optString("command", ""),
+                    approvalObj != null ? approvalObj.optString("command", "") : "");
+            String humanReason = firstNonEmptyStr(
+                    req.optString("humanReason", ""),
+                    approvalObj != null ? approvalObj.optString("humanReason", "") : "",
+                    req.optString("reason", ""),
+                    approvalObj != null ? approvalObj.optString("reason", "") : "",
+                    approvalSummary,
+                    stepText);
+            String riskLevel = firstNonEmptyStr(
+                    req.optString("riskLevel", ""),
+                    approvalObj != null ? approvalObj.optString("riskLevel", "") : "",
+                    req.optString("risk", ""),
+                    approvalObj != null ? approvalObj.optString("risk", "") : "");
+            String stepReached = firstNonEmptyStr(
+                    req.optString("stepReached", ""),
+                    stepText);
 
-            bridge.onDesktopProgress(requestId, mobileSessionId, stepText, backgroundAppActive, appName);
+            bridge.onDesktopProgress(
+                    requestId, mobileSessionId, stepText, backgroundAppActive, appName,
+                    approvalId, approvalSummary, humanReason, riskLevel, stepReached);
 
             JSONObject resp = new JSONObject();
             try {
@@ -724,7 +1153,7 @@ public class MobileCompanionServer {
             String failureKind = safeTrim(req.optString("failureKind", ""));
             String stepReached = safeTrim(req.optString("stepReached", ""));
             String humanReason = safeTrim(req.optString("humanReason", ""));
-            String handoffPackage = safeTrim(req.optString("handoffPackage", ""));
+            String handoffPackage = ExoRemoteClient.extractHandoffPackage(appContext, req);
             String approvalId = safeTrim(req.optString("approvalId", ""));
 
             SelfDiagnostics.log("COMPANION", "reply push requestId="
@@ -898,6 +1327,7 @@ public class MobileCompanionServer {
                             .put("app", prop("string", "Natural app display name or package name"))
                             .put("query", prop("string", "Search keywords"))
                             .put("recipeId", prop("string", "Optional saved recipe id"))
+                            .put("includeScreenshot", prop("boolean", "Force attaching latest offscreen JPEG screenshot"))
                             .put("registerPreview", prop("boolean", "Whether to prepare preview screenshot")),
                     "app", "query"));
 
@@ -908,7 +1338,9 @@ public class MobileCompanionServer {
                             .put("app", prop("string", "Natural app display name"))
                             .put("packageName", prop("string", "Optional Android package name"))
                             .put("recipeId", prop("string", "Optional saved recipe id"))
-                            .put("uri", prop("string", "Optional deep-link URI"))));
+                            .put("uri", prop("string", "Optional deep-link URI"))
+                            .put("includeScreenshot", prop("boolean", "Force attaching latest offscreen JPEG screenshot"))
+                            .put("registerPreview", prop("boolean", "Whether to prepare preview screenshot"))));
 
             tools.put(makeMcpTool(
                     "mobile_act",
@@ -919,7 +1351,9 @@ public class MobileCompanionServer {
                                     .put("description", "Ordered list of UI steps")
                                     .put("items", new JSONObject().put("type", "object")))
                             .put("app", prop("string", "Optional app display name if auto-boot needed"))
-                            .put("packageName", prop("string", "Optional Android package name")),
+                            .put("packageName", prop("string", "Optional Android package name"))
+                            .put("includeScreenshot", prop("boolean", "Force attaching latest offscreen JPEG screenshot"))
+                            .put("registerPreview", prop("boolean", "Whether to prepare preview screenshot")),
                     "steps"));
 
             tools.put(makeMcpTool(
@@ -927,6 +1361,7 @@ public class MobileCompanionServer {
                     "Capture the current offscreen virtual display UI tree digest and JPEG screenshot.",
                     new JSONObject()
                             .put("includeImage", prop("boolean", "Include JPEG screenshot (defaults to true)"))
+                            .put("includeScreenshot", prop("boolean", "Include JPEG screenshot (defaults to true)"))
                             .put("registerPreview", prop("boolean", "Whether caller requests preview image"))
                             .put("previewLabel", prop("string", "Optional label for the captured snapshot"))));
 
@@ -1087,18 +1522,38 @@ public class MobileCompanionServer {
     static boolean shouldRespondToUdpDiscovery(String msg) {
         if (msg == null) return false;
         String trimmed = msg.trim();
-        if (trimmed.contains(DISCOVERY_MAGIC)
-                || trimmed.contains(DISCOVERY_FIND_HUB)
-                || trimmed.contains(DISCOVERY_SHELLMIND)) {
-            return true;
+        if (trimmed.isEmpty()) return false;
+        // 绝不响应手机找电脑的 FIND_HUB / discover_hub 广播，彻底消灭自回声冒充电脑
+        if (trimmed.contains(DISCOVERY_FIND_HUB) || trimmed.contains("\"discover_hub\"")) {
+            return false;
         }
         if (trimmed.startsWith("{")) {
             try {
                 JSONObject j = new JSONObject(trimmed);
-                return "discover_hub".equals(j.optString("op", ""));
+                if ("discover_hub".equals(j.optString("op", ""))) {
+                    return false;
+                }
             } catch (Throwable ignored) {}
         }
-        return trimmed.contains("\"discover_hub\"");
+        return trimmed.contains(DISCOVERY_MAGIC) || trimmed.contains(DISCOVERY_SHELLMIND);
+    }
+
+    JSONObject buildUdpDiscoveryReplyJson() {
+        int port = getPort();
+        JSONObject reply = new JSONObject();
+        try {
+            reply.put("service", "dsh-exoskeleton");
+            reply.put("role", "mobile-companion");
+            reply.put("version", BuildConfig.VERSION_NAME);
+            reply.put("contractVersion", 2);
+            reply.put("port", port);
+            reply.put("mcpPath", "/mcp");
+            reply.put("skillPath", "/companion/skill.md");
+            reply.put("urls", bridge.getCompanionUrls(port));
+            reply.put("deviceId", safeTrim(bridge.getDeviceId()));
+            reply.put("deviceName", safeTrim(bridge.getDeviceName()));
+        } catch (Throwable ignored) {}
+        return reply;
     }
 
     private void startUdpDiscovery() {
@@ -1115,17 +1570,7 @@ public class MobileCompanionServer {
                         ds.receive(pkt);
                         String msg = new String(pkt.getData(), pkt.getOffset(), pkt.getLength(), StandardCharsets.UTF_8).trim();
                         if (shouldRespondToUdpDiscovery(msg)) {
-                            int port = getPort();
-                            JSONObject reply = new JSONObject();
-                            reply.put("service", "dsh-exoskeleton");
-                            reply.put("version", BuildConfig.VERSION_NAME);
-                            reply.put("contractVersion", 2);
-                            reply.put("port", port);
-                            reply.put("mcpPath", "/mcp");
-                            reply.put("skillPath", "/companion/skill.md");
-                            reply.put("urls", bridge.getCompanionUrls(port));
-                            reply.put("deviceId", safeTrim(bridge.getDeviceId()));
-                            reply.put("deviceName", safeTrim(bridge.getDeviceName()));
+                            JSONObject reply = buildUdpDiscoveryReplyJson();
                             byte[] outBytes = reply.toString().getBytes(StandardCharsets.UTF_8);
                             DatagramPacket respPkt = new DatagramPacket(
                                     outBytes, outBytes.length, pkt.getAddress(), pkt.getPort());
@@ -1184,13 +1629,17 @@ public class MobileCompanionServer {
     }
 
     private static String extractQueryToken(String queryStr) {
-        if (queryStr == null || queryStr.isEmpty()) return "";
+        return extractQueryParam(queryStr, "token");
+    }
+
+    private static String extractQueryParam(String queryStr, String key) {
+        if (queryStr == null || queryStr.isEmpty() || key == null || key.isEmpty()) return "";
         String[] pairs = queryStr.split("&");
         for (String pair : pairs) {
             int eq = pair.indexOf('=');
             if (eq <= 0) continue;
             String k = pair.substring(0, eq).trim();
-            if ("token".equals(k)) {
+            if (key.equals(k)) {
                 String rawVal = pair.substring(eq + 1);
                 try {
                     return URLDecoder.decode(rawVal, StandardCharsets.UTF_8.name()).trim();
@@ -1243,6 +1692,7 @@ public class MobileCompanionServer {
             case 404: return "Not Found";
             case 405: return "Method Not Allowed";
             case 413: return "Payload Too Large";
+            case 429: return "Too Many Requests";
             default: return "Error";
         }
     }
@@ -1354,6 +1804,27 @@ public class MobileCompanionServer {
         }
 
         @Override
+        public ConfigManager.PairCodeVerifyResult verifyPairCode(String submittedCode) {
+            return appCtx != null
+                    ? ConfigManager.verifyCompanionPairCode(appCtx, submittedCode)
+                    : new ConfigManager.PairCodeVerifyResult(false, false, false, 0, "missing_context");
+        }
+
+        @Override
+        public void onIncomingPairRequest(IncomingPairRequest req) {
+            if (appCtx != null && req != null) {
+                CommandCoordinator.onIncomingDesktopPairRequest(appCtx, req);
+            }
+        }
+
+        @Override
+        public void onPairRequestResolved(String requestId, boolean approved) {
+            if (appCtx != null) {
+                CommandCoordinator.cancelIncomingPairRequestNotification(appCtx, requestId);
+            }
+        }
+
+        @Override
         public String getHubToken() {
             return appCtx != null ? ConfigManager.getHubToken(appCtx) : "";
         }
@@ -1391,9 +1862,10 @@ public class MobileCompanionServer {
             }
             ConfigManager.saveExoPairing(appCtx, cleanPrimary, hubToken, null);
             if (desktopName != null && !desktopName.isEmpty()) {
-                ConfigManager.prefs(appCtx).edit().putString("hub_desktop_name", desktopName).apply();
+                ConfigManager.setHubDesktopName(appCtx, desktopName);
             }
-            if (hubToken != null && !hubToken.isEmpty()) {
+            ConfigManager.setHubLastOnlineAt(appCtx, System.currentTimeMillis());
+            if (hubToken != null && !hubToken.isEmpty() && !ConfigManager.isCleanShieldStealthActive(appCtx)) {
                 ExoRemoteClient.startOrEnsureMobileWorkerLoop(appCtx);
             }
         }
@@ -1453,9 +1925,28 @@ public class MobileCompanionServer {
                 boolean backgroundAppActive,
                 String appName
         ) {
+            onDesktopProgress(
+                    requestId, mobileSessionId, stepText, backgroundAppActive, appName,
+                    "", "", "", "", "");
+        }
+
+        @Override
+        public void onDesktopProgress(
+                String requestId,
+                String mobileSessionId,
+                String stepText,
+                boolean backgroundAppActive,
+                String appName,
+                String approvalId,
+                String approvalSummary,
+                String humanReason,
+                String riskLevel,
+                String stepReached
+        ) {
             if (appCtx != null) {
                 CommandCoordinator.onDesktopProgress(
-                        appCtx, requestId, mobileSessionId, stepText, backgroundAppActive, appName);
+                        appCtx, requestId, mobileSessionId, stepText, backgroundAppActive, appName,
+                        approvalId, approvalSummary, humanReason, riskLevel, stepReached);
             }
         }
 

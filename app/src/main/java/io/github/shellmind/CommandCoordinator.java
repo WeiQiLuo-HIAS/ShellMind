@@ -32,6 +32,164 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public class CommandCoordinator {
 
+    public static final String FAILURE_APPROVAL_REQUIRED = "approval_required";
+    public static final String FAILURE_HANDOFF_REQUIRED = "handoff_required";
+    public static final String FAILURE_MODEL_RATE_LIMIT = "model_rate_limit";
+    public static final String FAILURE_TOOL_TIMEOUT = "tool_timeout";
+    public static final String FAILURE_PHONE_OFFLINE = "phone_offline";
+    public static final String FAILURE_TOOL_FAILED = "tool_failed";
+    public static final String FAILURE_INTERRUPTED = "interrupted";
+    public static final String FAILURE_EMPTY_REPLY = "empty_reply";
+
+    public static class RealtimeApprovalRequest {
+        public final String approvalId;
+        public final String summary;
+        public final String humanReason;
+        public final String riskLevel;
+        public final String stepReached;
+        public final String requestId;
+        public final String mobileSessionId;
+        public final String originalPrompt;
+
+        public RealtimeApprovalRequest(
+                String approvalId,
+                String summary,
+                String humanReason,
+                String riskLevel,
+                String stepReached,
+                String requestId,
+                String mobileSessionId,
+                String originalPrompt
+        ) {
+            this.approvalId = approvalId != null ? approvalId.trim() : "";
+            this.summary = summary != null ? summary.trim() : "";
+            this.humanReason = humanReason != null ? humanReason.trim() : "";
+            this.riskLevel = riskLevel != null ? riskLevel.trim() : "";
+            this.stepReached = stepReached != null ? stepReached.trim() : "";
+            this.requestId = requestId != null ? requestId.trim() : "";
+            this.mobileSessionId = mobileSessionId != null ? mobileSessionId.trim() : "";
+            this.originalPrompt = originalPrompt != null ? originalPrompt.trim() : "";
+        }
+
+        public JSONObject toJson() {
+            JSONObject obj = new JSONObject();
+            try {
+                obj.put("approvalId", approvalId);
+                obj.put("approvalSummary", summary);
+                obj.put("summary", summary);
+                obj.put("humanReason", humanReason);
+                obj.put("riskLevel", riskLevel);
+                obj.put("stepReached", stepReached);
+                obj.put("requestId", requestId);
+                obj.put("mobileSessionId", mobileSessionId);
+                obj.put("originalPrompt", originalPrompt);
+            } catch (Throwable ignored) {}
+            return obj;
+        }
+    }
+
+    public static String normalizeFailureKind(String rawKind, String approvalId, String handoffPackage) {
+        String cleanApproval = approvalId != null ? approvalId.trim() : "";
+        String cleanHandoff = handoffPackage != null ? handoffPackage.trim() : "";
+        String k = rawKind != null ? rawKind.trim().toLowerCase(java.util.Locale.ROOT) : "";
+        switch (k) {
+            case FAILURE_APPROVAL_REQUIRED:
+            case "permission_or_approval":
+            case "approval":
+            case "needs_approval":
+                return FAILURE_APPROVAL_REQUIRED;
+            case FAILURE_HANDOFF_REQUIRED:
+            case "handoff_human":
+            case "handoff":
+            case "captcha_or_login":
+            case "login_required":
+                return FAILURE_HANDOFF_REQUIRED;
+            case FAILURE_MODEL_RATE_LIMIT:
+            case "rate_limit":
+            case "quota_exceeded":
+            case "429":
+            case "model_error":
+                return FAILURE_MODEL_RATE_LIMIT;
+            case FAILURE_TOOL_TIMEOUT:
+            case "timeout":
+            case "timed_out":
+            case "gateway_timeout":
+                return FAILURE_TOOL_TIMEOUT;
+            case FAILURE_PHONE_OFFLINE:
+            case "offline":
+            case "phone_disconnected":
+            case "mobile_offline":
+                return FAILURE_PHONE_OFFLINE;
+            case FAILURE_TOOL_FAILED:
+            case "desktop_error":
+            case "desktop_dispatch_failed":
+            case "exec_failed":
+            case "error":
+                return FAILURE_TOOL_FAILED;
+            case FAILURE_INTERRUPTED:
+            case "cancelled":
+            case "canceled":
+            case "aborted":
+            case "stopped":
+                return FAILURE_INTERRUPTED;
+            case FAILURE_EMPTY_REPLY:
+            case "empty":
+            case "no_reply":
+            case "blank_reply":
+                return FAILURE_EMPTY_REPLY;
+            default:
+                if (!cleanApproval.isEmpty()) return FAILURE_APPROVAL_REQUIRED;
+                if (!cleanHandoff.isEmpty()) return FAILURE_HANDOFF_REQUIRED;
+                return FAILURE_TOOL_FAILED;
+        }
+    }
+
+    public static boolean isWaitingHumanFailureKind(String failureKind, String approvalId) {
+        String cleanApproval = approvalId != null ? approvalId.trim() : "";
+        if (!cleanApproval.isEmpty()) return true;
+        String norm = normalizeFailureKind(failureKind, cleanApproval, "");
+        return FAILURE_HANDOFF_REQUIRED.equals(norm) || FAILURE_APPROVAL_REQUIRED.equals(norm);
+    }
+
+    public static List<String> rankRecoveryActionsForFailure(
+            String failureKind, String approvalId, String handoffPackage) {
+        String cleanApproval = approvalId != null ? approvalId.trim() : "";
+        String cleanHandoff = handoffPackage != null ? handoffPackage.trim() : "";
+        String norm = normalizeFailureKind(failureKind, cleanApproval, cleanHandoff);
+        List<String> order = new ArrayList<>();
+        if (FAILURE_APPROVAL_REQUIRED.equals(norm) || !cleanApproval.isEmpty()) {
+            order.add("approve");
+            if (!cleanApproval.isEmpty()) order.add("reject");
+            order.add("local");
+            order.add("handoff");
+            order.add("flash");
+            order.add("skip_app");
+        } else if (FAILURE_HANDOFF_REQUIRED.equals(norm) || !cleanHandoff.isEmpty()) {
+            order.add("handoff");
+            order.add("local");
+            order.add("approve");
+            order.add("flash");
+            order.add("skip_app");
+        } else if (FAILURE_MODEL_RATE_LIMIT.equals(norm)
+                || FAILURE_TOOL_TIMEOUT.equals(norm)
+                || FAILURE_EMPTY_REPLY.equals(norm)
+                || FAILURE_INTERRUPTED.equals(norm)) {
+            order.add("flash");
+            order.add("local");
+            order.add("skip_app");
+            order.add("approve");
+            order.add("handoff");
+        } else {
+            // phone_offline | tool_failed
+            order.add("local");
+            order.add("skip_app");
+            order.add("flash");
+            order.add("approve");
+            order.add("handoff");
+        }
+        return order;
+    }
+
     public interface UiSink {
         void onUserTurn(String text);
         void onFastReflexHit(FastNluEngine.FastResult result);
@@ -47,6 +205,9 @@ public class CommandCoordinator {
         default void onSessionTimelineReplaced() {}
         default void onContinuousVoiceNextTurnRequested() {}
         default void onDesktopProgressUpdate(String requestId, String stepText, boolean backgroundAppActive, String appName) {}
+        default void onRealtimeApprovalRequest(RealtimeApprovalRequest req) {}
+        default void onRealtimeApprovalResolved(String approvalId, boolean approved) {}
+        default void onIncomingDesktopPairRequest(MobileCompanionServer.IncomingPairRequest req) {}
         default void onStructuredFailureCard(HarnessSessionStore.FailureMeta meta) {}
         default String requestCredentialCard(String slot, String title, String presetProvider, String reason) {
             return "当前无交互界面，请打开 ShellMind 主台面进行安全配置。";
@@ -117,12 +278,70 @@ public class CommandCoordinator {
             Collections.synchronizedSet(new LinkedHashSet<>());
     private static final ConcurrentHashMap<String, DesktopReplyListener> DESKTOP_REPLY_LISTENERS =
             new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, RealtimeApprovalRequest> ACTIVE_APPROVAL_REQUESTS =
+            new ConcurrentHashMap<>();
+
+    public static List<RealtimeApprovalRequest> getActiveApprovalRequests() {
+        return new ArrayList<>(ACTIVE_APPROVAL_REQUESTS.values());
+    }
+
+    public static RealtimeApprovalRequest getActiveApprovalRequest(String approvalId) {
+        if (approvalId == null || approvalId.trim().isEmpty()) return null;
+        return ACTIVE_APPROVAL_REQUESTS.get(approvalId.trim());
+    }
+
+    public static void dismissApprovalAlert(Context ctx, String approvalId, boolean approved) {
+        String cleanId = approvalId != null ? approvalId.trim() : "";
+        if (cleanId.isEmpty()) return;
+        ACTIVE_APPROVAL_REQUESTS.remove(cleanId);
+        if (ctx != null) {
+            Context app = ctx.getApplicationContext();
+            cancelUrgentApprovalNotification(app, cleanId);
+            OverlayHudManager.clearExoApproval(app, cleanId);
+        }
+        UiSink sink = activeSink;
+        if (sink != null) {
+            sink.onRealtimeApprovalResolved(cleanId, approved);
+        }
+    }
 
     public static boolean isDesktopRequestDelivered(String requestId) {
         if (requestId == null || requestId.trim().isEmpty()) return false;
         synchronized (DELIVERED_REQUEST_IDS) {
             return DELIVERED_REQUEST_IDS.contains(requestId.trim());
         }
+    }
+
+    /**
+     * 原子抢占同一 requestId 的最终回复渲染权（同步 HTTP 直出 / /companion/reply 推送 / /remote/replies 轮询共用），
+     * 确保同一 requestId 在对话时间线中仅允许渲染一条最终回复气泡。
+     */
+    public static boolean tryClaimDesktopRequestDelivery(String requestId) {
+        if (requestId == null || requestId.trim().isEmpty()) return true;
+        String cleanReqId = requestId.trim();
+        synchronized (DELIVERED_REQUEST_IDS) {
+            if (!DELIVERED_REQUEST_IDS.add(cleanReqId)) {
+                return false;
+            }
+            while (DELIVERED_REQUEST_IDS.size() > MAX_DELIVERED_REQUEST_IDS) {
+                Iterator<String> it = DELIVERED_REQUEST_IDS.iterator();
+                if (it.hasNext()) {
+                    it.next();
+                    it.remove();
+                } else {
+                    break;
+                }
+            }
+            return true;
+        }
+    }
+
+    static void resetDeliveredRequestIdsForTest() {
+        synchronized (DELIVERED_REQUEST_IDS) {
+            DELIVERED_REQUEST_IDS.clear();
+        }
+        PENDING_DESKTOP_TURNS.clear();
+        DESKTOP_REPLY_LISTENERS.clear();
     }
 
     public static void registerDesktopReplyListener(String requestId, DesktopReplyListener listener) {
@@ -284,8 +503,7 @@ public class CommandCoordinator {
     private static void emitFailureCard(Context app, String sessionId, HarnessSessionStore.FailureMeta meta) {
         if (app == null || meta == null) return;
         HarnessSessionStore.appendFailureCardEvent(app, sessionId, meta);
-        boolean waitingHuman = "handoff_human".equals(meta.failureKind)
-                || (meta.approvalId != null && !meta.approvalId.isEmpty());
+        boolean waitingHuman = isWaitingHumanFailureKind(meta.failureKind, meta.approvalId);
         HarnessSessionStore.updateStatus(
                 app,
                 sessionId,
@@ -554,6 +772,7 @@ public class CommandCoordinator {
         if (clean.isEmpty()) return true;
         String[] boilerplateMarkers = {
                 "桌面外骨骼已接收",
+                "电脑工作台已接收",
                 "已把你的话转达",
                 "暂时受阻",
                 "未完成",
@@ -584,7 +803,7 @@ public class CommandCoordinator {
             return userText;
         }
         String clipped = draftText.length() > 800 ? draftText.substring(0, 800) + "…" : draftText;
-        return "[机主原话]\n" + userText + "\n\n[前序参考草稿（供主脑审视甄别）]\n" + clipped;
+        return "[机主原话]\n" + userText + "\n\n[前序参考草稿（供电脑端核对参考）]\n" + clipped;
     }
 
     public static void dispatchEscalatedToMainBrainAsync(Context ctx, String rawInput) {
@@ -655,16 +874,27 @@ public class CommandCoordinator {
                 if (dr.accepted) {
                     String modelTag = formatExoModelTag(
                             dr.tierUsed, false, dr.desktopModel, dr.desktopSessionScope);
+                    String cleanDrReqId = dr.requestId != null ? dr.requestId.trim() : "";
                     if (dr.pending) {
-                        String reqId = (dr.requestId != null && !dr.requestId.trim().isEmpty())
-                                ? dr.requestId.trim()
+                        String reqId = !cleanDrReqId.isEmpty()
+                                ? cleanDrReqId
                                 : ("pending_" + UUID.randomUUID().toString());
+                        if (isDesktopRequestDelivered(reqId)) {
+                            UiSink sDone = activeSink;
+                            if (sDone != null) sDone.onBusyStateChanged(false);
+                            return;
+                        }
                         PENDING_DESKTOP_TURNS.put(reqId, new PendingDesktopTurn(
                                 reqId, sessionId, promptToSend, modelTag, false,
                                 false, "", false, false));
                         OverlayHudManager.updateStatus(app, "⏳ 电脑端重新处理中…", promptToSend);
                         emitSystemNote(app, sessionId, "⏳ " + tag + "：电脑端已接单处理，完成后会自动送回本对话…");
                         ExoRemoteClient.watchPendingReplyAsync(app, reqId);
+                        return;
+                    }
+                    if (!cleanDrReqId.isEmpty() && !tryClaimDesktopRequestDelivery(cleanDrReqId)) {
+                        UiSink sDone = activeSink;
+                        if (sDone != null) sDone.onBusyStateChanged(false);
                         return;
                     }
                     appendTextPairToHistory(promptToSend, dr.replyMarkdown);
@@ -682,7 +912,7 @@ public class CommandCoordinator {
                         dr.humanReason,
                         simplifyFailoverReason(dr.replyMarkdown != null ? dr.replyMarkdown : ""),
                         "电脑端暂未受理恢复请求");
-                String kind = !dr.failureKind.isEmpty() ? dr.failureKind : "desktop_dispatch_failed";
+                String kind = normalizeFailureKind(dr.failureKind, dr.approvalId, dr.handoffPackage);
                 HarnessSessionStore.FailureMeta meta = new HarnessSessionStore.FailureMeta(
                         kind,
                         dr.stepReached,
@@ -697,7 +927,7 @@ public class CommandCoordinator {
             } catch (Throwable t) {
                 String reason = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
                 HarnessSessionStore.FailureMeta meta = new HarnessSessionStore.FailureMeta(
-                        "desktop_dispatch_failed", "", reason, promptToSend, "", "", "");
+                        FAILURE_TOOL_FAILED, "", reason, promptToSend, "", "", "");
                 emitFailureCard(app, sessionId, meta);
                 OverlayHudManager.updateStatus(app, "⚠ 恢复未完成", reason);
             }
@@ -766,7 +996,7 @@ public class CommandCoordinator {
         if (userDisplayOverride != null && !userDisplayOverride.trim().isEmpty()) {
             displayTurn = userDisplayOverride.trim();
         } else {
-            if (forceEscalateMainBrain) displayTurn = "🧠 [升维交主脑] " + text;
+            if (forceEscalateMainBrain) displayTurn = "[请电脑仔细想一想] " + text;
             if (hasImage) displayTurn = "🖼 [附图片] " + text;
             else if (hasAudio) displayTurn = "🎙 [语音指令]";
         }
@@ -808,10 +1038,14 @@ public class CommandCoordinator {
                 if (dr.accepted) {
                     String modelTag = formatExoModelTag(
                             dr.tierUsed, forceEscalateMainBrain, dr.desktopModel, dr.desktopSessionScope);
+                    String cleanDrReqId = dr.requestId != null ? dr.requestId.trim() : "";
                     if (dr.pending) {
-                        String reqId = (dr.requestId != null && !dr.requestId.trim().isEmpty())
-                                ? dr.requestId.trim()
+                        String reqId = !cleanDrReqId.isEmpty()
+                                ? cleanDrReqId
                                 : ("pending_" + UUID.randomUUID().toString());
+                        if (isDesktopRequestDelivered(reqId)) {
+                            return;
+                        }
                         PENDING_DESKTOP_TURNS.put(reqId, new PendingDesktopTurn(
                                 reqId, sessionId, exoPrompt, modelTag, fromVoiceWake,
                                 false, "", forceEscalateMainBrain, false));
@@ -819,8 +1053,11 @@ public class CommandCoordinator {
                         UiSink sBusy = activeSink;
                         if (sBusy != null) sBusy.onBusyStateChanged(true);
                         OverlayHudManager.updateStatus(app, "⏳ 电脑端思考中…", text);
-                        emitSystemNote(app, sessionId, "⏳ 电脑端独立大脑正在思考，完成后会自动把完整回答送回本对话…");
+                        emitSystemNote(app, sessionId, "⏳ 电脑端 AI 正在思考，完成后会自动把完整回答送回本对话…");
                         ExoRemoteClient.watchPendingReplyAsync(app, reqId);
+                        return;
+                    }
+                    if (!cleanDrReqId.isEmpty() && !tryClaimDesktopRequestDelivery(cleanDrReqId)) {
                         return;
                     }
                     appendTextPairToHistory(exoPrompt, dr.replyMarkdown);
@@ -840,7 +1077,7 @@ public class CommandCoordinator {
                             dr.humanReason,
                             simplifyFailoverReason(exoFailDetail),
                             "电脑端本次未能完成");
-                    String kind = !dr.failureKind.isEmpty() ? dr.failureKind : "desktop_dispatch_failed";
+                    String kind = normalizeFailureKind(dr.failureKind, dr.approvalId, dr.handoffPackage);
                     HarnessSessionStore.FailureMeta meta = new HarnessSessionStore.FailureMeta(
                             kind, dr.stepReached, humanReason, text,
                             dr.handoffPackage, dr.approvalId, dr.requestId);
@@ -862,9 +1099,11 @@ public class CommandCoordinator {
                     String humanReason = firstNonEmptyStr(
                             failedDr != null ? failedDr.humanReason : "",
                             simplifyFailoverReason(exoFailDetail),
-                            "电脑端连接或执行受阻，且本机尚未配置 API Key");
-                    String kind = (failedDr != null && !failedDr.failureKind.isEmpty())
-                            ? failedDr.failureKind : "desktop_dispatch_failed";
+                            "电脑端暂时没有回应，且手机还没填写独立模型密钥");
+                    String kind = normalizeFailureKind(
+                            failedDr != null ? failedDr.failureKind : "",
+                            failedDr != null ? failedDr.approvalId : "",
+                            failedDr != null ? failedDr.handoffPackage : "");
                     HarnessSessionStore.FailureMeta meta = new HarnessSessionStore.FailureMeta(
                             kind,
                             failedDr != null ? failedDr.stepReached : "",
@@ -877,13 +1116,24 @@ public class CommandCoordinator {
                     OverlayHudManager.updateStatus(app, "⚠ 电脑端未走完", humanReason);
                     return;
                 }
+                if (!hasImage && !hasAudio) {
+                    String offlineGuide = SelfExplainGuide.tryBuildOfflineGuideReply(text);
+                    if (offlineGuide != null && !offlineGuide.isEmpty()) {
+                        appendTextPairToHistory(text, offlineGuide);
+                        HarnessSessionStore.saveLlmHistory(app, sessionId, snapshotHistory());
+                        OverlayHudManager.updateStatus(app, "💡 随身新手引导", "已为你整理好上手步骤");
+                        emitAssistantMessage(app, sessionId, offlineGuide, "随身新手引导");
+                        HarnessSessionStore.updateStatus(app, sessionId, HarnessSessionStore.STATUS_IDLE, null);
+                        return;
+                    }
+                }
                 String warn;
                 if ("local_only".equals(routeMode)) {
-                    warn = "⚠ 当前已设为「仅本机执行」，但本机尚未配置 API Key。请点右上角 ⚙ 填入密钥，或在「🖥 电脑联动」切回自动/电脑优先模式。";
+                    warn = "⚠ 当前已设为「仅用手机回答」，但手机还没填写模型密钥。请点右上角 ⚙ 填写，或在「🖥 电脑联动」切回自动连电脑模式。";
                 } else {
-                    warn = "⚠ 本地常用开关可直接控制，复杂对话请点右上角 ⚙ 配本机 API Key，或在「🖥 电脑联动」自动搜寻并无线连接电脑端（零手机付费 API 即可协同）。";
+                    warn = "💡 手电筒、勿扰等手机常用开关可以直接动嘴控制；想自由聊天或办复杂事，可以点顶部「🖥 电脑联动」一键连电脑（手机不用填密钥），或者点右上角 ⚙ 填手机模型密钥。随时问我「怎么连电脑」我也能一步步带你。";
                 }
-                OverlayHudManager.updateStatus(app, "⚠ 未连电脑 / 缺 Key", warn);
+                OverlayHudManager.updateStatus(app, "⚠ 尚未连电脑或填密钥", warn);
                 emitSystemNote(app, sessionId, warn);
                 HarnessSessionStore.updateStatus(app, sessionId, HarnessSessionStore.STATUS_IDLE, null);
                 return;
@@ -1000,7 +1250,7 @@ public class CommandCoordinator {
                                         app, baseUrl, apiKey, preferredModel, thinkLevel, modeDesc,
                                         themeJson, SESSION_HISTORY, sensitive, cleanVoice, stepGuard);
                             } else {
-                                emitSystemNote(app, sessionId, "⚠ 当前模型不支持原生语音直听，且未配转写副手。亮屏请用输入法语音键，或在台面让大管家弹出配 Key 卡。");
+                                emitSystemNote(app, sessionId, "⚠ 当前模型不支持直接听语音，且未配置语音转写模型。亮屏请用输入法语音键，或在设置里切换支持语音的模型。");
                                 break;
                             }
                         } else {
@@ -1137,10 +1387,14 @@ public class CommandCoordinator {
                             boolean appendAudioHint = hasAudioInput && !hasTranscriptOrArtifact;
                             String modelTag = formatExoModelTag(
                                     dr.tierUsed, forceEscalateMainBrain, dr.desktopModel, dr.desktopSessionScope);
+                            String cleanDrReqId = dr.requestId != null ? dr.requestId.trim() : "";
                             if (dr.pending) {
-                                String reqId = (dr.requestId != null && !dr.requestId.trim().isEmpty())
-                                        ? dr.requestId.trim()
+                                String reqId = !cleanDrReqId.isEmpty()
+                                        ? cleanDrReqId
                                         : ("pending_" + UUID.randomUUID().toString());
+                                if (isDesktopRequestDelivered(reqId)) {
+                                    return;
+                                }
                                 PENDING_DESKTOP_TURNS.put(reqId, new PendingDesktopTurn(
                                         reqId, sessionId, exoPrompt, modelTag, fromVoiceWake,
                                         true, conciseReason, forceEscalateMainBrain, appendAudioHint));
@@ -1148,8 +1402,11 @@ public class CommandCoordinator {
                                 HarnessSessionStore.updateStatus(app, sessionId, HarnessSessionStore.STATUS_RUNNING, null);
                                 OverlayHudManager.updateStatus(app, "⏳ 电脑端接力思考中…", text);
                                 emitSystemNote(app, sessionId,
-                                        "⚡ 手机直连模型暂时受阻（" + conciseReason + "），⏳ 电脑端独立大脑正在思考，完成后会自动把完整回答送回本对话…");
+                                        "⚡ 手机直连模型暂时受阻（" + conciseReason + "），⏳ 电脑端 AI 正在思考，完成后会自动把完整回答送回本对话…");
                                 ExoRemoteClient.watchPendingReplyAsync(app, reqId);
+                                return;
+                            }
+                            if (!cleanDrReqId.isEmpty() && !tryClaimDesktopRequestDelivery(cleanDrReqId)) {
                                 return;
                             }
                             String failoverReply = "⚡ 手机直连模型暂时受阻（" + conciseReason + "），已自动交由已连接的电脑端接力处理：\n\n"
@@ -1235,29 +1492,29 @@ public class CommandCoordinator {
         } else if ("notif_quick_reply".equals(name)) {
             return "💬 正在处理通知快捷消息...";
         } else if ("update_config".equals(name) || "update_theme".equals(name)) {
-            return "⚙ 正在实时调整外骨骼配置...";
+            return "⚙ 正在调整设置...";
         } else if ("query_ui_tree".equals(name) || "ui_action_batch".equals(name)) {
-            return "👁 正在按步骤协同操作屏幕...";
+            return "👁 正在按步骤协助操作屏幕...";
         } else if ("read_share_link".equals(name)) {
-            return "🔗 正在解析并读取分享链接内容...";
+            return "🔗 正在读取分享链接内容...";
         } else if ("bg_app_session".equals(name)) {
-            return "📱 正在后台隐身副屏操作应用...";
+            return "📱 正在后台小屏幕查看应用...";
         } else if ("run_shell".equals(name)) {
             String cmd = args != null ? args.optString("command", "") : "";
             if (cmd.contains("dumpsys") || cmd.contains("getprop")) {
                 return "🔍 正在读取系统真实状态...";
             }
-            return "⚡ 正在调用系统底层执行命令...";
+            return "⚡ 正在调用系统命令...";
         } else if ("delegate_stock_assistant".equals(name) || "invoke_oem_capability".equals(name)) {
-            return "🤖 正在调度原厂高权限组件协同处理...";
+            return "🤖 正在调用手机自带助手处理...";
         } else if ("launch_app_freeform".equals(name)) {
-            return "🪟 正在用并行小窗打开目标应用...";
+            return "🪟 正在用小窗打开目标应用...";
         } else if ("manage_shizuku_hub".equals(name)) {
-            return "🔌 正在管理内置高权限共享...";
+            return "🔌 正在管理后台权限共享...";
         } else if ("exo_remote".equals(name)) {
-            return "🖥 正在连接桌面外骨骼协同执行...";
+            return "🖥 正在连接电脑工作台执行...";
         }
-        return "🤖 大管家正在处理...";
+        return "正在处理...";
     }
 
     private static String executeSingleTool(Context app, String sessionId, String name, JSONObject args) {
@@ -1411,7 +1668,7 @@ public class CommandCoordinator {
                 String op = args.optString("op", "bg_snapshot");
                 JSONObject bgArgs = mergeBgSessionArgs(args);
                 String out = BgVirtualDisplayManager.executeMobileOp(app, op, bgArgs).toString();
-                emitToolAudit(app, sessionId, true, "📱 隐身副屏 [" + op + "]", out);
+                emitToolAudit(app, sessionId, true, "📱 后台小屏幕 [" + op + "]", out);
                 return out;
             }
 
@@ -1635,7 +1892,7 @@ public class CommandCoordinator {
                     ExoRemoteClient.ProbeStatus ps = ExoRemoteClient.probeAndFetchState(app, false);
                     out = ps.message + (ps.statePayload != null ? ("\n" + ps.statePayload.toString()) : "");
                 }
-                emitToolAudit(app, sessionId, true, "🖥 桌面外骨骼 [" + act + "]", out);
+                emitToolAudit(app, sessionId, true, "🖥 电脑联动 [" + act + "]", out);
                 return out;
             }
 
@@ -1856,15 +2113,15 @@ public class CommandCoordinator {
     static String formatExoModelTag(String tierUsed, boolean forceEscalateMainBrain) {
         String t = tierUsed != null ? tierUsed.trim().toLowerCase(java.util.Locale.ROOT) : "";
         if (forceEscalateMainBrain || "l3_main".equals(t) || "l3".equals(t) || "main".equals(t)) {
-            return "桌面外骨骼 · 主脑";
+            return "电脑端 · 深度思考";
         }
         if ("errand_no_qa".equals(t) || "l2_hydrogen".equals(t) || "l2".equals(t) || "errand".equals(t)) {
-            return "桌面外骨骼 · 快查";
+            return "电脑端 · 快查";
         }
         if ("l1_web".equals(t) || "l1".equals(t) || "web".equals(t)) {
-            return "桌面外骨骼 · 免费草稿";
+            return "电脑端 · 快速草稿";
         }
-        return "桌面外骨骼 · 智能分级";
+        return "电脑端 · 自动选择";
     }
 
     static String formatExoModelTag(
@@ -1872,10 +2129,10 @@ public class CommandCoordinator {
         String cleanModel = model != null ? model.trim() : "";
         String cleanScope = sessionScope != null ? sessionScope.trim() : "";
         if ("life".equalsIgnoreCase(cleanScope)) {
-            return !cleanModel.isEmpty() ? ("电脑独立大脑 · " + cleanModel) : "电脑独立大脑";
+            return !cleanModel.isEmpty() ? ("电脑端 AI · " + cleanModel) : "电脑端 AI";
         }
         if (!cleanModel.isEmpty()) {
-            return "桌面外骨骼 · " + cleanModel;
+            return "电脑端 · " + cleanModel;
         }
         return formatExoModelTag(tierUsed, forceEscalateMainBrain);
     }
@@ -1905,11 +2162,72 @@ public class CommandCoordinator {
             boolean backgroundAppActive,
             String appName
     ) {
+        onDesktopProgress(
+                ctx, requestId, mobileSessionId, stepText, backgroundAppActive, appName,
+                "", "", "", "", "");
+    }
+
+    public static void onDesktopProgress(
+            Context ctx,
+            String requestId,
+            String mobileSessionId,
+            String stepText,
+            boolean backgroundAppActive,
+            String appName,
+            String approvalId,
+            String approvalSummary,
+            String humanReason,
+            String riskLevel,
+            String stepReached
+    ) {
         if (ctx == null) return;
         final Context app = ctx.getApplicationContext();
         String cleanReqId = requestId != null ? requestId.trim() : "";
         String cleanStep = stepText != null ? stepText.trim() : "";
         String cleanApp = appName != null ? appName.trim() : "";
+        String cleanApprovalId = approvalId != null ? approvalId.trim() : "";
+        String cleanSummary = approvalSummary != null ? approvalSummary.trim() : "";
+        String cleanReason = humanReason != null ? humanReason.trim() : "";
+        String cleanRisk = riskLevel != null ? riskLevel.trim() : "";
+        String cleanStepReached = stepReached != null ? stepReached.trim() : "";
+
+        PendingDesktopTurn pending = !cleanReqId.isEmpty() ? PENDING_DESKTOP_TURNS.get(cleanReqId) : null;
+        String targetSid = (pending != null && pending.sessionId != null && !pending.sessionId.trim().isEmpty())
+                ? pending.sessionId.trim()
+                : (mobileSessionId != null ? mobileSessionId.trim() : "");
+        String activeSid = HarnessSessionStore.getActiveSessionId(app);
+        UiSink sink = activeSink;
+
+        if (!cleanApprovalId.isEmpty()) {
+            String effectiveSummary = firstNonEmptyStr(cleanSummary, cleanReason, cleanStep, "电脑端请求执行敏感操作");
+            String effectiveReason = firstNonEmptyStr(cleanReason, cleanSummary, cleanStep, "需机主本人当面确认后继续执行");
+            String effectiveStep = firstNonEmptyStr(cleanStepReached, cleanStep);
+            String originalPrompt = resolveOriginalPromptFallback(app, !targetSid.isEmpty() ? targetSid : activeSid, pending);
+            RealtimeApprovalRequest req = new RealtimeApprovalRequest(
+                    cleanApprovalId, effectiveSummary, effectiveReason, cleanRisk,
+                    effectiveStep, cleanReqId, targetSid, originalPrompt);
+            boolean isNew = ACTIVE_APPROVAL_REQUESTS.put(cleanApprovalId, req) == null;
+
+            String sidForStatus = !targetSid.isEmpty() ? targetSid : activeSid;
+            if (!sidForStatus.isEmpty()) {
+                HarnessSessionStore.updateStatus(app, sidForStatus, HarnessSessionStore.STATUS_WAITING_HUMAN, null);
+            }
+            OverlayHudManager.updateStatus(app, "🛡 电脑端请求安全审批", effectiveSummary);
+            OverlayHudManager.renderExoApproval(app, req.toJson());
+            if (isNew) {
+                String riskPrefix = !cleanRisk.isEmpty() ? ("[" + cleanRisk + "] ") : "";
+                postUrgentDesktopNotification(
+                        app,
+                        cleanApprovalId,
+                        "🛡 电脑端请求安全审批",
+                        riskPrefix + effectiveSummary);
+                if (sink != null) {
+                    sink.onRealtimeApprovalRequest(req);
+                }
+            }
+            return;
+        }
+
         if (cleanStep.isEmpty() && !backgroundAppActive) return;
 
         if (backgroundAppActive) {
@@ -1921,12 +2239,6 @@ public class CommandCoordinator {
             OverlayHudManager.updateStatus(app, "⏳ 电脑端执行中", cleanStep);
         }
 
-        PendingDesktopTurn pending = !cleanReqId.isEmpty() ? PENDING_DESKTOP_TURNS.get(cleanReqId) : null;
-        String targetSid = (pending != null && pending.sessionId != null && !pending.sessionId.trim().isEmpty())
-                ? pending.sessionId.trim()
-                : (mobileSessionId != null ? mobileSessionId.trim() : "");
-        String activeSid = HarnessSessionStore.getActiveSessionId(app);
-        UiSink sink = activeSink;
         if (sink != null && (targetSid.isEmpty() || targetSid.equals(activeSid))) {
             sink.onDesktopProgressUpdate(cleanReqId, cleanStep, backgroundAppActive, cleanApp);
         }
@@ -1970,19 +2282,8 @@ public class CommandCoordinator {
         if (cleanReqId.isEmpty()) {
             cleanReqId = "anon_" + UUID.randomUUID().toString();
         }
-        synchronized (DELIVERED_REQUEST_IDS) {
-            if (!DELIVERED_REQUEST_IDS.add(cleanReqId)) {
-                return;
-            }
-            while (DELIVERED_REQUEST_IDS.size() > MAX_DELIVERED_REQUEST_IDS) {
-                Iterator<String> it = DELIVERED_REQUEST_IDS.iterator();
-                if (it.hasNext()) {
-                    it.next();
-                    it.remove();
-                } else {
-                    break;
-                }
-            }
+        if (!tryClaimDesktopRequestDelivery(cleanReqId)) {
+            return;
         }
 
         PendingDesktopTurn pending = PENDING_DESKTOP_TURNS.remove(cleanReqId);
@@ -2019,21 +2320,20 @@ public class CommandCoordinator {
                     cleanErr,
                     rawReply,
                     "电脑端本次未能完整执行");
-            String resolvedKind = !cleanFailureKind.isEmpty()
-                    ? cleanFailureKind
-                    : (!cleanApprovalId.isEmpty() ? "permission_or_approval" : "desktop_error");
+            String resolvedKind = normalizeFailureKind(cleanFailureKind, cleanApprovalId, cleanHandoffPkg);
+            String resolvedHandoffPkg = ExoRemoteClient.resolveHandoffPackageString(app, cleanHandoffPkg);
             String originalPrompt = resolveOriginalPromptFallback(app, targetSid, pending);
             HarnessSessionStore.FailureMeta meta = new HarnessSessionStore.FailureMeta(
                     resolvedKind,
                     cleanStepReached,
                     resolvedReason,
                     originalPrompt,
-                    cleanHandoffPkg,
+                    resolvedHandoffPkg,
                     cleanApprovalId,
                     cleanReqId
             );
             HarnessSessionStore.appendFailureCardEvent(app, targetSid, meta);
-            boolean waitingHuman = "handoff_human".equals(resolvedKind) || !cleanApprovalId.isEmpty();
+            boolean waitingHuman = isWaitingHumanFailureKind(resolvedKind, cleanApprovalId);
             HarnessSessionStore.updateStatus(
                     app,
                     targetSid,
@@ -2045,16 +2345,22 @@ public class CommandCoordinator {
                 sink.onBusyStateChanged(false);
             }
 
-            String hudBadge = waitingHuman ? "⏸ 电脑端待你接手" : ("⚠ " + modelTag);
+            String hudBadge = FAILURE_APPROVAL_REQUIRED.equals(resolvedKind)
+                    ? "🛡 电脑端请求安全审批"
+                    : (FAILURE_HANDOFF_REQUIRED.equals(resolvedKind) ? "👋 需你切前台登录/验证" : ("⚠ " + modelTag));
             String hudDetail = resolvedReason.length() > 100 ? resolvedReason.substring(0, 100) + "…" : resolvedReason;
             OverlayHudManager.updateStatus(app, hudBadge, hudDetail);
 
-            if (!MainActivity.isChatForegroundVisible()) {
-                postDesktopReplyNotification(
-                        app,
-                        cleanReqId,
-                        waitingHuman ? "⏸ 电脑端需要你接手/确认" : "⚠ 电脑端本次未走完",
-                        resolvedReason);
+            if (waitingHuman) {
+                if (!MainActivity.isChatForegroundVisible() || !cleanApprovalId.isEmpty()) {
+                    String notifKey = !cleanApprovalId.isEmpty() ? cleanApprovalId : cleanReqId;
+                    String notifTitle = FAILURE_APPROVAL_REQUIRED.equals(resolvedKind)
+                            ? "🛡 电脑端请求安全审批"
+                            : "👋 需要你接手登录/验证";
+                    postUrgentDesktopNotification(app, notifKey, notifTitle, resolvedReason);
+                }
+            } else if (!MainActivity.isChatForegroundVisible()) {
+                postDesktopReplyNotification(app, cleanReqId, "⚠ 电脑端本次未走完", resolvedReason);
             }
 
             DesktopReplyListener listener = DESKTOP_REPLY_LISTENERS.remove(cleanReqId);
@@ -2064,6 +2370,13 @@ public class CommandCoordinator {
                 } catch (Throwable ignored) {}
             }
             return;
+        }
+
+        // 任务正常完成后，清理该 requestId 关联的残留审批告警
+        for (RealtimeApprovalRequest ar : new ArrayList<>(ACTIVE_APPROVAL_REQUESTS.values())) {
+            if (ar != null && !cleanReqId.isEmpty() && cleanReqId.equals(ar.requestId)) {
+                dismissApprovalAlert(app, ar.approvalId, true);
+            }
         }
 
         String finalReply;
@@ -2135,6 +2448,168 @@ public class CommandCoordinator {
             }
         }
         return "";
+    }
+
+    private static int urgentNotificationIdFor(String key) {
+        int code = (key != null ? Math.abs(key.hashCode()) : 1) & 0x0fffffff;
+        return 42000 + (code % 10000);
+    }
+
+    private static void cancelUrgentApprovalNotification(Context app, String approvalId) {
+        if (app == null || approvalId == null || approvalId.trim().isEmpty()) return;
+        try {
+            android.app.NotificationManager nm = (android.app.NotificationManager)
+                    app.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) {
+                nm.cancel(urgentNotificationIdFor(approvalId.trim()));
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    public static void onIncomingDesktopPairRequest(
+            Context ctx, MobileCompanionServer.IncomingPairRequest req) {
+        if (req == null) return;
+        UiSink sink = activeSink;
+        boolean foregroundHandled = false;
+        if (sink != null && MainActivity.isActivityVisible()) {
+            try {
+                sink.onIncomingDesktopPairRequest(req);
+                foregroundHandled = true;
+            } catch (Throwable ignored) {}
+        } else if (sink != null) {
+            try {
+                sink.onIncomingDesktopPairRequest(req);
+            } catch (Throwable ignored) {}
+        }
+        if (ctx != null && !foregroundHandled) {
+            postUrgentPairRequestNotification(ctx.getApplicationContext(), req);
+        }
+    }
+
+    public static void cancelIncomingPairRequestNotification(Context ctx, String requestId) {
+        if (ctx == null || requestId == null || requestId.trim().isEmpty()) return;
+        try {
+            android.app.NotificationManager nm = (android.app.NotificationManager)
+                    ctx.getApplicationContext().getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) {
+                nm.cancel(urgentNotificationIdFor("pair:" + requestId.trim()));
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void postUrgentPairRequestNotification(
+            Context app, MobileCompanionServer.IncomingPairRequest req) {
+        if (app == null || req == null) return;
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                if (app.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                        != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                    return;
+                }
+            }
+            android.app.NotificationManager nm = (android.app.NotificationManager)
+                    app.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+
+            final String channelId = "shellmind_exo_urgent";
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                android.app.NotificationChannel ch = new android.app.NotificationChannel(
+                        channelId,
+                        "电脑端安全审批与连接确认提醒",
+                        android.app.NotificationManager.IMPORTANCE_HIGH);
+                ch.setDescription("电脑端发起配对连接或触发高危审批时立即弹出高优提醒");
+                nm.createNotificationChannel(ch);
+            }
+
+            android.content.Intent intent = new android.content.Intent(app, MainActivity.class);
+            intent.setAction("io.github.shellmind.ACTION_OPEN_TAB");
+            intent.putExtra("tab", "exo");
+            intent.putExtra("pairRequestId", req.requestId);
+            intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                    | android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    | android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            int piFlags = android.app.PendingIntent.FLAG_UPDATE_CURRENT
+                    | (android.os.Build.VERSION.SDK_INT >= 23 ? android.app.PendingIntent.FLAG_IMMUTABLE : 0);
+            int reqCode = Math.abs(("pair:" + req.requestId).hashCode()) & 0x0fffffff;
+            android.app.PendingIntent pi = android.app.PendingIntent.getActivity(app, reqCode, intent, piFlags);
+
+            String desk = (req.desktopName != null && !req.desktopName.trim().isEmpty())
+                    ? req.desktopName.trim() : "电脑工作台";
+            String body = "🖥 电脑「" + desk + "」请求连接（核对码 " + req.verifyCode + "），点此允许或拒绝";
+
+            android.app.Notification.Builder builder =
+                    android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O
+                            ? new android.app.Notification.Builder(app, channelId)
+                            : new android.app.Notification.Builder(app);
+            builder.setSmallIcon(android.R.drawable.ic_dialog_info)
+                    .setContentTitle("🖥 电脑请求连接确认")
+                    .setContentText(body)
+                    .setStyle(new android.app.Notification.BigTextStyle().bigText(body))
+                    .setPriority(android.app.Notification.PRIORITY_HIGH)
+                    .setDefaults(android.app.Notification.DEFAULT_ALL)
+                    .setContentIntent(pi)
+                    .setAutoCancel(true);
+
+            nm.notify(urgentNotificationIdFor("pair:" + req.requestId), builder.build());
+        } catch (Throwable ignored) {}
+    }
+
+    private static void postUrgentDesktopNotification(Context app, String key, String title, String detail) {
+        if (app == null) return;
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                if (app.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                        != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                    return;
+                }
+            }
+            android.app.NotificationManager nm = (android.app.NotificationManager)
+                    app.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+
+            final String channelId = "shellmind_exo_urgent";
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                android.app.NotificationChannel ch = new android.app.NotificationChannel(
+                        channelId,
+                        "电脑端安全审批与接手提醒",
+                        android.app.NotificationManager.IMPORTANCE_HIGH);
+                ch.setDescription("电脑端触发高危审批或需要人工登录/验证时立即弹出高优提醒");
+                nm.createNotificationChannel(ch);
+            }
+
+            android.content.Intent intent = new android.content.Intent(app, MainActivity.class);
+            intent.setAction("io.github.shellmind.ACTION_OPEN_TAB");
+            intent.putExtra("tab", "chat");
+            if (key != null && !key.trim().isEmpty()) {
+                intent.putExtra("approvalId", key.trim());
+            }
+            intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                    | android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    | android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            int piFlags = android.app.PendingIntent.FLAG_UPDATE_CURRENT
+                    | (android.os.Build.VERSION.SDK_INT >= 23 ? android.app.PendingIntent.FLAG_IMMUTABLE : 0);
+            int reqCode = (key != null ? Math.abs(key.hashCode()) : 1) & 0x0fffffff;
+            android.app.PendingIntent pi = android.app.PendingIntent.getActivity(app, reqCode, intent, piFlags);
+
+            String body = detail != null ? detail.trim() : "";
+            if (body.length() > 160) body = body.substring(0, 160) + "…";
+            if (body.isEmpty()) body = "请打开 ShellMind 一键确认或接手处理";
+
+            android.app.Notification.Builder builder =
+                    android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O
+                            ? new android.app.Notification.Builder(app, channelId)
+                            : new android.app.Notification.Builder(app);
+            builder.setSmallIcon(android.R.drawable.ic_dialog_alert)
+                    .setContentTitle(title != null && !title.isEmpty() ? title : "🛡 电脑端请求确认")
+                    .setContentText(body)
+                    .setStyle(new android.app.Notification.BigTextStyle().bigText(body))
+                    .setPriority(android.app.Notification.PRIORITY_HIGH)
+                    .setDefaults(android.app.Notification.DEFAULT_ALL)
+                    .setContentIntent(pi)
+                    .setAutoCancel(true);
+
+            nm.notify(urgentNotificationIdFor(key), builder.build());
+        } catch (Throwable ignored) {}
     }
 
     private static void postDesktopReplyNotification(Context app, String requestId, String title, String detail) {

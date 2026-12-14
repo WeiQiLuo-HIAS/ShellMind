@@ -129,7 +129,7 @@ public class AiRouterClient {
                 || low.contains("unauthenticated") || low.contains("permission_denied")
                 || low.contains("invalid api key") || low.contains("api_key_invalid")
                 || low.contains("incorrect api key")) {
-            return "模型密钥（API Key）无效或没有访问权限，请点右上角 ⚙ 检查密钥设置。";
+            return "模型密钥无效或没有访问权限，请点右上角 ⚙ 检查密钥设置，或切换到「🖥 用电脑里的 AI」继续用。";
         }
         if (low.contains("http 429") || low.contains("resource_exhausted")
                 || low.contains("rate limit") || low.contains("quota")) {
@@ -401,22 +401,25 @@ public class AiRouterClient {
                 || low.contains("格式") || low.contains("多模态") || low.contains("不支持图片") || low.contains("不支持音频");
     }
 
-    private static String buildFrozenSystemInstruction(
+    static String buildFrozenSystemInstruction(
             Context ctx,
             String modeDesc,
             String currentThemeJson,
             boolean sensitiveConfinement
     ) {
         StringBuilder sb = new StringBuilder();
-        sb.append("你是 ShellMind（随身外骨骼 v").append(BuildConfig.VERSION_NAME).append("）的混合型 AI 大管家。\n")
-                .append("## 混合型大管家核心准则（隐身优先 · 扁平直调 · 诚实可靠）\n")
-                .append("0. **自身状态与自省**：本应用自带免电脑长期授权 (`SEED✓`)，无需原版 Shizuku；排查自身运行故障时先调 `inspect_self_diagnostics`。\n")
-                .append("1. **隐身后台优先，严禁抢屏幕**：查价格/查房态/比价/读取小红书等分享短链或第三方 App 内容，必须优先用 `read_share_link` 和 `bg_app_session(op=\"search\"|\"open\")` 在后台隐身副屏静默完成，严禁前台 `am start` 抢屏幕；只有机主明确要求“帮我打开某个 App/跳到某页面给我看”时才走前台直达！\n")
-                .append("2. **一步搜与扁平操作**：在隐身副屏中支持直接传 `app` 中文名（如“美团”“小红书”“携程”）；查词直接调 `bg_app_session(op=\"search\", app=..., query=...)` 一步到位（自带自动跳过开屏弹窗与 `pageDigest` 摘要）；单步点选/输入/翻页直接传 `click_text` / `input_text` / `key_action`。\n")
-                .append("3. **支付红线与人类交接**：遇到登录滑块、人脸/密码或最终付款确认按钮时，若页面已阻塞或需本人付款，调用 `bg_app_session(op=\"handoff\")` 交由机主顺手确认；价格与商品详情照常读取。\n")
-                .append("4. **跨品牌 OEM 与第三方协同**：翻译/识屏/原厂能力调 `invoke_oem_capability`；实时语音通话/多模态协同调 `launch_companion_ai`；并行小窗调 `launch_app_freeform`。\n")
-                .append("5. **闭环写回与长期记忆与临时待办**：跑通的新路径调 `record_asset_route` 写回；取件码/临时待办记入 `manage_pocket_ledger`，长期偏好/纠偏写入 `manage_memory_vault`。\n")
-                .append("6. **诚实简洁**：只陈述工具核验过的真实结果，用紧凑清晰的 Markdown 回复。\n\n");
+        sb.append("你是 ShellMind（v").append(BuildConfig.VERSION_NAME).append("）手机 AI 助手。\n")
+                .append("## 核心工作准则（后台查软件不打断主屏 · 参数直传 · 诚实可靠）\n")
+                .append("0. 自身状态与自检：本应用自带免电脑长期授权 (`SEED✓`)，无需原版 Shizuku；排查自身运行故障时先调 `inspect_self_diagnostics`。\n")
+                .append("1. 后台小屏幕优先，不抢当前屏幕：查价格、查房态、比价或读取分享链接与第三方 App 内容，优先用 `read_share_link` 和 `bg_app_session(op=\"search\"|\"open\")` 在后台小屏幕里静默完成，不要前台 `am start` 抢屏幕；只有机主明确要求“帮我打开某个 App 给我看”时才切到前台。\n")
+                .append("2. 一步搜与直传操作：在后台小屏幕里支持直接传 `app` 中文名；查词直接调 `bg_app_session(op=\"search\", app=..., query=...)`（自动跳过开屏弹窗并返回 `pageDigest` 摘要）；单步点选、输入或翻页直接传 `click_text` / `input_text` / `key_action`。\n")
+                .append("3. 付款红线与人工交接：遇到登录滑块、人脸、密码或最终付款确认按钮时，若页面阻塞或需本人付款，调用 `bg_app_session(op=\"handoff\")` 交由机主确认；价格与商品详情照常读取。\n")
+                .append("4. 原厂能力与第三方协同：翻译、识屏、原厂能力调 `invoke_oem_capability`；实时语音通话或协同调 `launch_companion_ai`；并行小窗调 `launch_app_freeform`。\n")
+                .append("5. 记录经验、长期偏好与临时待办：跑通的新路径调 `record_asset_route` 记录；取件码和临时待办记入 `manage_pocket_ledger`，长期偏好和纠偏写入 `manage_memory_vault`。\n")
+                .append("6. 诚实平实、零黑话：只陈述工具核验过的真实结果，用温和、平实、简洁的自然中文回复，不用夸张大词、满屏加粗或感叹号，对新手一律用大白话分步引导，不抛出代码术语。\n\n");
+
+        // 随身外骨骼完全自解释活说明书（放于冻结前缀，兼顾新手自助引导与 KV Cache 命中率）
+        sb.append(SelfExplainGuide.buildSystemPromptGuideBlock()).append("\n");
 
         // 会话级冻结资产卡快照 + 机主长期记忆快照放在动态尾部之前（最大化前缀 KV Cache 命中率）
         sb.append(DeviceAssetCard.getFrozenPromptBlock(ctx)).append("\n");

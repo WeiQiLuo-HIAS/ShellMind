@@ -166,8 +166,9 @@ public class ShellMindV32Test {
         assertTrue(ExoRemoteClient.isValidPingBody("{\"ok\":true,\"service\":\"dsh-exoskeleton\"}"));
 
         assertTrue(MobileCompanionServer.shouldRespondToUdpDiscovery("DSH_EXOSKELETON_DISCOVER"));
-        assertTrue(MobileCompanionServer.shouldRespondToUdpDiscovery("DSH_EXOSKELETON_FIND_HUB"));
-        assertTrue(MobileCompanionServer.shouldRespondToUdpDiscovery("{\"op\":\"discover_hub\"}"));
+        assertTrue(MobileCompanionServer.shouldRespondToUdpDiscovery("SHELLMIND_DISCOVER"));
+        assertFalse(MobileCompanionServer.shouldRespondToUdpDiscovery("DSH_EXOSKELETON_FIND_HUB"));
+        assertFalse(MobileCompanionServer.shouldRespondToUdpDiscovery("{\"op\":\"discover_hub\"}"));
         assertFalse(MobileCompanionServer.shouldRespondToUdpDiscovery("RANDOM_NOISE"));
 
         final String[] savedUrl = {""};
@@ -225,7 +226,7 @@ public class ShellMindV32Test {
 
     @Test
     public void visionFallbackAndDynamicVersionInPingAndMcp() throws Exception {
-        assertEquals("3.3.0", BuildConfig.VERSION_NAME);
+        assertEquals("3.3.1", BuildConfig.VERSION_NAME);
 
         // 0-node snapshot triggers visionFallback
         JSONObject zeroNodeOut = new JSONObject();
@@ -777,7 +778,7 @@ public class ShellMindV32Test {
                 if (HarnessSessionStore.TYPE_ASSISTANT.equals(ev.type)) {
                     assistantCount++;
                     assertEquals("这是唯一一次落盘的回答", ev.body);
-                    assertEquals("ShellMind · 电脑独立大脑 · deepseek-r1", ev.title);
+                    assertEquals("ShellMind · 电脑端 AI · deepseek-r1", ev.title);
                 }
             }
             assertEquals(1, assistantCount);
@@ -1012,7 +1013,7 @@ public class ShellMindV32Test {
         String realDraft = "初步筛选出海底捞（人民广场店）和凑凑火锅，均支持地下停车场。";
         String escalatedWithDraft = CommandCoordinator.buildEscalatedPrompt(original, realDraft);
         assertTrue(escalatedWithDraft.contains("[机主原话]\n" + original));
-        assertTrue(escalatedWithDraft.contains("[前序参考草稿（供主脑审视甄别）]\n" + realDraft));
+        assertTrue(escalatedWithDraft.contains("[前序参考草稿（供电脑端核对参考）]\n" + realDraft));
     }
 
     @Test

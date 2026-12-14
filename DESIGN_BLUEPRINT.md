@@ -61,7 +61,7 @@
 - **永久权限过户 (`PrivilegeSeedManager`) & 无线自唤醒 (`SelfAdbReviver`)**：
   - 兼容 Android 14/15：通过 `pm grant` 授予 `WRITE_SECURE_SETTINGS`、`DUMP`，通过 `appops set` 授予 `WRITE_SETTINGS`、`GET_USAGE_STATS`、`SYSTEM_ALERT_WINDOW`，并通过 `cmd notification allow_listener` 授予通知监听（**6/6 全通过**）；`SelfAdbReviver` 支持 RSA-2048 + TLS 1.3 `_adb-tls-connect._tcp` 按需本地自唤醒 `uid=2000` 权限共享服务 (`ShizukuCompatHub`)。
 - **写后真值核验（Post-Write Truth Verification）与诚实拒绝**：
-  - `FastNluEngine` / `PrivilegeExecutor` 在执行防检测隐身模式、屏幕亮度调节、勿扰模式（DND）与静音切换时，先校验对应前置权限（未授权时直接诚实拒绝并引导前往 **`🩺 体检授权`**，绝不静默假装成功）；写入系统设置后立即回读 `Settings.System` / `Settings.Global` / `AudioManager` / `NotificationManager` 实际状态做写后真值核验，同时保留操作前快照供左下角 **`↩`** 一键撤回。
+  - `FastNluEngine` / `PrivilegeExecutor` 在执行防检测隐身模式、屏幕亮度调节、勿扰模式（DND）与静音切换时，先校验对应前置权限（未授权时直接诚实拒绝并引导前往 **`🩺 体检授权`**，绝不静默假装成功）；写入系统设置后立即回读 `Settings.System` / `Settings.Global` / `AudioManager` / `NotificationManager` 实际状态做写后真值核验（其中 Android 14 勿扰模式优先检查 `isNotificationPolicyAccessGranted()`，走 `WRITE_SECURE_SETTINGS` 写 `zen_mode` 后强制延迟 `80ms` 回读 `zen_mode` 与 `getCurrentInterruptionFilter()` 双重校验，防止 3ms 系统回滚导致假成功），同时保留操作前快照供左下角 **`↩`** 一键撤回。
 - **防检测隐身模式 (`CleanShieldTileService` & 控制台一键恢复)**：
   - 一键关闭无障碍、无线调试、开发者选项可见性及伴侣端口并做写后核验；需要恢复时通过「🔓 退出隐身恢复调试」、语音口令或左下角 `↩` 秒级恢复。
 - **快慢双轨、三档真状态体检与双账本记忆**：
@@ -92,15 +92,17 @@
    - 三通道鉴权：`Authorization: Bearer <token>`、`X-Companion-Token: <token>` 与 `?token=<token>`。
 2. **动态自描述端点 (`/companion/ping`, `/companion/manifest`, `/companion/skill.md`) & `📋 复制 AI 接入引导卡`**：
    - `GET /companion/ping` 返回实时 `port`、`mcpPath`、`skillPath`、`companionUrls`、`manifestSummary`、`savedRecipeCount` 与 `capabilities`；`GET /companion/manifest` 与 `GET /companion/skill.md` 实时输出当前动态端点、配方数量、安全红线与上下文卫生指南。
-3. **实时三态连接自检、手机热点 SoftAP 网卡发现与 `hubUrl` / `hubUrls` 配对**：
-   - `MainActivity` 第 2 标签「🖥 电脑联动」实时执行三态连通性自检（区分 **`未配对`**、**`已配对但电脑离线`** 与 **`在线已连通`**），避免配置残留导致假在线误导。
-   - `ConfigManager.getHubUrl` 默认返回空字符串，不预设任何假固定地址；`MobileCompanionServer` 自动分配空闲动态端口 (`port 0`) 并枚举物理 LAN 与 **手机热点 SoftAP 接口**（`wlan*` / `ap*` / `swlan*` 热点子网）生成候选地址，通过 UDP 发现广播（`DSH_EXOSKELETON_DISCOVER` / `DSH_EXOSKELETON_FIND_HUB` / `SHELLMIND_DISCOVER`）与 `_shellmind._tcp.` mDNS 广播真实端口；`ExoRemoteClient` 同步对 SoftAP 热点网段发起主动探测，实现手机开热点场景零配置直连电脑。
-4. **双层大脑隔离（`📱 随身主脑` + `🏃 外勤轻骑`）与 5 通道一键补救卡**：
-   - 手机聊天气泡发起 **`🧠 升维交主脑`** 或借用电脑大脑时，在电脑端固定复用独立的 **`📱 随身主脑`** 会话（与开发工单彻底隔离），后台翻 App 查信息任务下发给独立上下文的 Hydrogen/Flash **`🏃 外勤轻骑`** 轻量专员（如 `gemini-2.5-flash` / `deepseek-chat`）干净执行，只回传精炼结果。
-   - 当外勤流程中断、超时或触发风控/登录检查点时，手机端渲染 **5 通道一键补救卡**：
-     1. **`📱 改由手机本机后台查`**
-     2. **`✅ 允许电脑本次执行`**
-     3. **`👋 切前台我来登录/验证`**
-     4. **`🔄 换备用轻量模型重跑`**
-     5. **`💬 跳过翻 App 直接推荐`**
-   - 保留非 VPN 物理局域网绑定（`ipv4InCidr` + `ConnectivityManager`）、`/remote/mobile/artifact` 原型沙盘直传（支持附图、2×2 视频故事板及 WAV 语音）、`urgent: true` 急单、`DUMP` 权限隔离静默唤醒器（`ExoBridgeReceiver`）及 `/dialogue` 角色直聊。
+3. **双向对称「1 步点允许」配对、对称 6 位限时码与事件驱动省电单源探活**：
+   - **双向对称配对（Joint Contract v2）**：
+     - 方向 A（电脑找手机）：`POST /companion/pair/request` + `GET /companion/pair/status?requestId=...`，携带 4 位 `verifyCode`，手机弹出置顶确认窗 1 步点允许（一次性消费防重放、60 秒自动过期、单 IP 频控 `<= 5/min` 与待审队列上限 `<= 3`）；
+     - 方向 B（手机找电脑）：`POST /remote/mobile/pair/request` + `GET /remote/mobile/pair/status` / `POST /remote/mobile/pair/code`，支持手机/电脑双向 **6 位限时配对码**（5 分钟 TTL + 连错 5 次自动换码熔断，绝不将 6 位短码污染写入 `hubToken`）；彻底移除外部扫码入口，32 位 `hubToken` 隐藏进高级手动设置。
+   - **事件驱动省电单源探活 & 全等反向中继**：
+     - `ExoRemoteClient.probeLiveConnectionWithAutoHeal` 仅在切页、手动刷新或网络事件变化时单源触发并透传 `statePayload`（同时驱动顶部状态胶囊与动态卡片，根治“上绿下灰”与后台轮询耗电）；
+     - 有线 USB (`127.0.0.1`) 与无线/热点候选地址分离保存、1 秒快速降级互不覆盖；当检测到纯蜂窝移动网络（无 Wi-Fi / 无热点 / 无本地局域网接口）时快跳过 RFC1918 私网 IP 并在 `< 2s` 内诚实落定离线，同时完整保留 `127.0.0.1` USB 隧道与 Tailscale `100.64.0.0/10` 正常快速探测；防检测隐身开启时 0 流量暂停所有网络探测与广播。
+     - UDP `:8954` 发现报文严格区分 `FIND_HUB`（找电脑）与 `DISCOVER`（找手机），响应标注 `role="mobile-companion"` / `desktop-hub`，彻底消灭手机自回声；同时支持 **SoftAP 热点网卡**自动发现；手机热点撞 Windows 公用网络防火墙时，全部 6 条核心路由（`/remote/command`、`/remote/approve`、`/remote/mobile/artifact`、`/remote/dialogue`、`/remote/replies`、`/remote/state`）无缝自动走 `:8953` 反向中继（`/companion/outbox` + `/companion/inbox`）零字段丢失全等通信。
+4. **双层大脑隔离（`📱 随身主脑` + `🏃 外勤轻骑`）、实时安全审批推送、三段式登录交接与拍照原子唤醒**：
+   - 手机聊天气泡发起 **`🧠 升维交主脑`** 或借用电脑大脑时，在电脑端固定复用独立的 **`📱 随身主脑`** 会话（与开发工单彻底隔离），后台翻 App 查信息任务下发给独立上下文的 Hydrogen/Flash **`🏃 外勤轻骑`** 轻量专员（如 `gemini-2.5-flash` / `deepseek-chat`）干净执行，只回传精炼结果；同步 HTTP 直出、`/companion/reply` 推送与 `/remote/replies` 轮询共用 `CommandCoordinator.tryClaimDesktopRequestDelivery(requestId)` 严格幂等去重，确保同一 `requestId` 仅渲染一条回复气泡。
+   - **实时安全审批置顶通知与全局横幅**：`/companion/progress` 携带 `approvalId` 时即时弹出全页面置顶审批横幅、高优先级通知与悬浮窗提示，动态区自动合并实时活跃 `approvalId`（存在待审时绝不显示矛盾的“当前无卡点”绿字）；超时失效的审批在用户点击允许后自动携带 `userApprovedOnce: true` 重跑续接。
+   - **三段式登录/验证精准切前台与续跑**：`handoff_required` 解析真实应用包名与名称，一键精准拉起目标应用前台给机主登录/验证，完成后点「我处理完了，继续执行」带 `resumeAfterHandoff: true` 无缝续跑。
+   - **拍照一步原子唤醒诚实回执**：`uploadPhotoAndWakeCoordinator` 通过 `/remote/mobile/artifact`（`wakeCoordinator=true` + `wakeText`）一步传图并原子唤醒总指挥，严格校验 `coordinatorWoken` 后回执成功或提供「🔄 重试唤醒总指挥」按钮。
+   - 当外勤流程中断、超时或触发风控/登录检查点时，手机端渲染 **5 通道一键补救卡**（`📱 改由手机本机后台查`、`✅ 允许电脑本次执行`、`👋 切前台我来登录/验证`、`🔄 换备用轻量模型重跑`、`💬 跳过翻 App 直接推荐`），并保留非 VPN 物理局域网绑定（`ipv4InCidr` + `ConnectivityManager`）、`urgent: true` 急单、`DUMP` 权限隔离静默唤醒器（`ExoBridgeReceiver`）及 `/dialogue` 角色直聊。

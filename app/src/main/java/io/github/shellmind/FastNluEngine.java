@@ -437,60 +437,52 @@ public class FastNluEngine {
                 }
             }
 
-            // 11. 勿扰模式
+            // 11. 勿扰模式（优先系统勿扰控制权限；走 WRITE_SECURE_SETTINGS 写 zen_mode 后必须 80ms 延迟双重回读，防止 Android 14 回滚导致假成功）
             if (tags.contains("DND")) {
                 NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
-                boolean hasPolicy = nm != null && nm.isNotificationPolicyAccessGranted();
-                boolean hasSec = PrivilegeSeedManager.hasWriteSecureSettings(ctx);
-                String prevZen = Settings.Global.getString(ctx.getContentResolver(), "zen_mode");
+                DndControlPort port = createAndroidDndPort(ctx, nm);
+                int prevZenInt = port.getZenModeInt();
                 int prevFilter = nm != null
-                        ? nm.getCurrentInterruptionFilter()
+                        ? port.getCurrentInterruptionFilter()
                         : NotificationManager.INTERRUPTION_FILTER_ALL;
 
-                String targetZen = wantOff ? "0" : "1";
-                int targetFilter = wantOff
-                        ? NotificationManager.INTERRUPTION_FILTER_ALL
-                        : NotificationManager.INTERRUPTION_FILTER_PRIORITY;
-
-                boolean zenPutOk = PrivilegeSeedManager.putGlobal(ctx, "zen_mode", targetZen);
-                boolean policyApplied = false;
-                if (hasPolicy && nm != null) {
-                    try {
-                        nm.setInterruptionFilter(targetFilter);
-                        policyApplied = true;
-                    } catch (Throwable ignored) {}
+                DndToggleOutcome outcome = executeDndToggle(wantOff, port, DND_VERIFY_DELAY_MS);
+                if (!outcome.ok) {
+                    return done(t0, outcome.badge, outcome.summary);
                 }
 
-                String afterZen = Settings.Global.getString(ctx.getContentResolver(), "zen_mode");
-                int afterFilter = nm != null
-                        ? nm.getCurrentInterruptionFilter()
-                        : NotificationManager.INTERRUPTION_FILTER_UNKNOWN;
-                boolean filterChanged = policyApplied && (wantOff
-                        ? afterFilter == NotificationManager.INTERRUPTION_FILTER_ALL
-                        : afterFilter != NotificationManager.INTERRUPTION_FILTER_ALL);
-                boolean zenChanged = zenPutOk || targetZen.equals(afterZen);
-
-                if ((!hasPolicy && !hasSec) || (!filterChanged && !zenChanged)) {
-                    return done(t0, "⚠ 需开启勿扰控制权限",
-                            "尚未授予「勿扰模式控制」权限，勿扰状态未改变。请先前往「🩺 体检授权」开启权限。");
-                }
-
+                final String restoreZenStr = String.valueOf(prevZenInt);
+                final boolean restoreWantOff = (prevZenInt == 0
+                        && prevFilter == NotificationManager.INTERRUPTION_FILTER_ALL);
                 StateSnapshotManager.push("勿扰模式恢复原状", c -> {
-                    boolean restored = false;
-                    if (PrivilegeSeedManager.putGlobal(c, "zen_mode", prevZen != null ? prevZen : "0")) {
-                        restored = true;
-                    }
                     NotificationManager m = (NotificationManager) c.getSystemService(Context.NOTIFICATION_SERVICE);
                     if (m != null && m.isNotificationPolicyAccessGranted()) {
                         m.setInterruptionFilter(prevFilter);
-                        restored = true;
+                        return;
                     }
-                    if (!restored) {
-                        throw new IllegalStateException("缺少勿扰模式控制权限");
+                    if (!PrivilegeSeedManager.putGlobal(c, "zen_mode", restoreZenStr)) {
+                        throw new IllegalStateException("缺少勿扰访问权限");
+                    }
+                    try {
+                        Thread.sleep(DND_VERIFY_DELAY_MS);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                    int curZen = Settings.Global.getInt(c.getContentResolver(), "zen_mode", 0);
+                    int curFilter = m != null
+                            ? m.getCurrentInterruptionFilter()
+                            : NotificationManager.INTERRUPTION_FILTER_UNKNOWN;
+                    boolean zenOk = restoreWantOff ? (curZen == 0) : (curZen != 0);
+                    boolean filterOk = (curFilter == NotificationManager.INTERRUPTION_FILTER_UNKNOWN)
+                            || (restoreWantOff
+                            ? curFilter == NotificationManager.INTERRUPTION_FILTER_ALL
+                            : curFilter != NotificationManager.INTERRUPTION_FILTER_ALL);
+                    if (!zenOk || !filterOk) {
+                        throw new IllegalStateException("缺少勿扰访问权限（系统已回滚勿扰状态）");
                     }
                 });
                 FeedbackController.pulseSuccess(ctx);
-                return done(t0, "🌙 勿扰" + (wantOff ? "已关" : "已开"), "已静默切换系统勿扰状态（可点 ↩ 撤回）");
+                return done(t0, outcome.badge, outcome.summary);
             }
 
             // 12. 静默定闹钟 (P0 EXTRA_SKIP_UI=true)
@@ -666,6 +658,158 @@ public class FastNluEngine {
         } catch (Throwable ignored) {}
         dynamicShortcutCache = list;
         return list;
+    }
+
+    static final long DND_VERIFY_DELAY_MS = 80L;
+
+    interface DndControlPort {
+        boolean isNotificationPolicyAccessGranted();
+        boolean hasWriteSecureSettings();
+        int getZenModeInt();
+        int getCurrentInterruptionFilter();
+        boolean setInterruptionFilter(int filter);
+        boolean putGlobalZenMode(String value);
+    }
+
+    static final class DndToggleOutcome {
+        final boolean ok;
+        final boolean usedPolicyApi;
+        final boolean rolledBackBySystem;
+        final String badge;
+        final String summary;
+
+        DndToggleOutcome(boolean ok, boolean usedPolicyApi, boolean rolledBackBySystem, String badge, String summary) {
+            this.ok = ok;
+            this.usedPolicyApi = usedPolicyApi;
+            this.rolledBackBySystem = rolledBackBySystem;
+            this.badge = badge != null ? badge : "";
+            this.summary = summary != null ? summary : "";
+        }
+    }
+
+    private static DndControlPort createAndroidDndPort(final Context ctx, final NotificationManager nm) {
+        return new DndControlPort() {
+            @Override
+            public boolean isNotificationPolicyAccessGranted() {
+                try {
+                    return nm != null && nm.isNotificationPolicyAccessGranted();
+                } catch (Throwable ignored) {
+                    return false;
+                }
+            }
+
+            @Override
+            public boolean hasWriteSecureSettings() {
+                return PrivilegeSeedManager.hasWriteSecureSettings(ctx);
+            }
+
+            @Override
+            public int getZenModeInt() {
+                try {
+                    return Settings.Global.getInt(ctx.getContentResolver(), "zen_mode", 0);
+                } catch (Throwable ignored) {
+                    return 0;
+                }
+            }
+
+            @Override
+            public int getCurrentInterruptionFilter() {
+                try {
+                    return nm != null
+                            ? nm.getCurrentInterruptionFilter()
+                            : NotificationManager.INTERRUPTION_FILTER_UNKNOWN;
+                } catch (Throwable ignored) {
+                    return NotificationManager.INTERRUPTION_FILTER_UNKNOWN;
+                }
+            }
+
+            @Override
+            public boolean setInterruptionFilter(int filter) {
+                if (nm == null) return false;
+                try {
+                    nm.setInterruptionFilter(filter);
+                    return true;
+                } catch (Throwable ignored) {
+                    return false;
+                }
+            }
+
+            @Override
+            public boolean putGlobalZenMode(String value) {
+                return PrivilegeSeedManager.putGlobal(ctx, "zen_mode", value);
+            }
+        };
+    }
+
+    static DndToggleOutcome executeDndToggle(boolean wantOff, DndControlPort port, long verifyDelayMs) {
+        if (port == null) {
+            return new DndToggleOutcome(false, false, false, "⚠ 需开启勿扰控制权限",
+                    "无法访问系统勿扰服务，请前往系统「勿扰访问权限」授权后再试。");
+        }
+        String targetZen = wantOff ? "0" : "1";
+        int targetFilter = wantOff
+                ? NotificationManager.INTERRUPTION_FILTER_ALL
+                : NotificationManager.INTERRUPTION_FILTER_PRIORITY;
+
+        // 1. 优先检查系统「勿扰访问权限」
+        if (port.isNotificationPolicyAccessGranted()) {
+            boolean applied = port.setInterruptionFilter(targetFilter);
+            if (applied) {
+                int afterFilter = port.getCurrentInterruptionFilter();
+                int afterZen = port.getZenModeInt();
+                boolean filterOk = wantOff
+                        ? afterFilter == NotificationManager.INTERRUPTION_FILTER_ALL
+                        : (afterFilter != NotificationManager.INTERRUPTION_FILTER_ALL
+                        && afterFilter != NotificationManager.INTERRUPTION_FILTER_UNKNOWN);
+                boolean zenOk = wantOff ? (afterZen == 0) : (afterZen != 0);
+                if (filterOk || zenOk) {
+                    return new DndToggleOutcome(true, true, false,
+                            "🌙 勿扰" + (wantOff ? "已关" : "已开"),
+                            "已静默切换系统勿扰状态（可点 ↩ 撤回）");
+                }
+            }
+        }
+
+        // 2. 未获系统勿扰控制权限时，若尝试通过 WRITE_SECURE_SETTINGS 写 zen_mode，
+        // 必须延迟 ~80ms 再回读 zen_mode 与 interruptionFilter 双重校验，防止 Android 14 回滚导致假成功
+        if (!port.hasWriteSecureSettings()) {
+            return new DndToggleOutcome(false, false, false,
+                    "⚠ 需开启勿扰控制权限",
+                    "尚未授予「勿扰访问权限」，勿扰状态未改变。请前往系统「勿扰访问权限」或在「🩺 体检授权」开启后再试。");
+        }
+
+        boolean zenPutOk = port.putGlobalZenMode(targetZen);
+        if (!zenPutOk) {
+            return new DndToggleOutcome(false, false, false,
+                    "⚠ 需开启勿扰控制权限",
+                    "尚未授予「勿扰访问权限」，勿扰状态未改变。请前往系统「勿扰访问权限」或在「🩺 体检授权」开启后再试。");
+        }
+
+        if (verifyDelayMs > 0L) {
+            try {
+                Thread.sleep(verifyDelayMs);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        int afterZen = port.getZenModeInt();
+        int afterFilter = port.getCurrentInterruptionFilter();
+        boolean zenMatches = wantOff ? (afterZen == 0) : (afterZen != 0);
+        boolean filterMatches = (afterFilter == NotificationManager.INTERRUPTION_FILTER_UNKNOWN)
+                || (wantOff
+                ? afterFilter == NotificationManager.INTERRUPTION_FILTER_ALL
+                : afterFilter != NotificationManager.INTERRUPTION_FILTER_ALL);
+
+        if (!zenMatches || !filterMatches) {
+            return new DndToggleOutcome(false, false, true,
+                    "⚠ 需开启勿扰控制权限",
+                    "未获系统「勿扰访问权限」，勿扰切换已被 Android 系统自动回滚（当前仍未生效）。请前往系统「勿扰访问权限」为 ShellMind 授权后再试。");
+        }
+
+        return new DndToggleOutcome(true, false, false,
+                "🌙 勿扰" + (wantOff ? "已关" : "已开"),
+                "已静默切换系统勿扰状态（可点 ↩ 撤回）");
     }
 
     private static FastResult done(long startNano, String badge, String detail) {

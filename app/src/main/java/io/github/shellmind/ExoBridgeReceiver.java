@@ -22,6 +22,10 @@ public class ExoBridgeReceiver extends BroadcastReceiver {
             SelfDiagnostics.log("EXO_BRIDGE", "Ignored bridge broadcast: exo-remote disabled");
             return;
         }
+        if (ConfigManager.isCleanShieldStealthActive(app)) {
+            SelfDiagnostics.log("EXO_BRIDGE", "Ignored bridge broadcast: stealth mode active");
+            return;
+        }
 
         String rawCmd = intent != null ? intent.getStringExtra("cmd") : null;
         String cmd = rawCmd != null ? rawCmd.trim() : "";

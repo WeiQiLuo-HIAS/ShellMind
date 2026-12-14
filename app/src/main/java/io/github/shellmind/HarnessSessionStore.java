@@ -978,7 +978,9 @@ public class HarnessSessionStore {
     static String deriveAutoTitle(String rawBody) {
         if (rawBody == null) return "";
         String clean = rawBody.trim();
-        if (clean.startsWith("🧠 [升维交主脑] ")) {
+        if (clean.startsWith("[请电脑仔细想一想] ")) {
+            clean = clean.substring("[请电脑仔细想一想] ".length()).trim();
+        } else if (clean.startsWith("🧠 [升维交主脑] ")) {
             clean = clean.substring("🧠 [升维交主脑] ".length()).trim();
         } else if (clean.startsWith("🖼 [附图片] ")) {
             clean = clean.substring("🖼 [附图片] ".length()).trim();

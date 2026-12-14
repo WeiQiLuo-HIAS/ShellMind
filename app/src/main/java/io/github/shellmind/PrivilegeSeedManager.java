@@ -321,6 +321,10 @@ public class PrivilegeSeedManager {
             return "❌ 未能开启防检测隐身：上下文无效。";
         }
         PrivilegeExecutor.releaseBgDisplay();
+        try {
+            ConfigManager.setCleanShieldStealthActive(ctx, true);
+        } catch (Throwable ignored) {}
+        ExoRemoteClient.stopBackgroundNetworkActivity(ctx);
         MobileCompanionServer.stopQuietly();
         ShizukuCompatHub.stopHubQuietly();
         forceDisableOwnAccessibility(ctx);
@@ -375,6 +379,9 @@ public class PrivilegeSeedManager {
         if (ctx == null) {
             return "❌ 未能自动恢复调试开关：上下文无效。";
         }
+        try {
+            ConfigManager.setCleanShieldStealthActive(ctx, false);
+        } catch (Throwable ignored) {}
         putGlobal(ctx, "development_settings_enabled", "1");
         putGlobal(ctx, "adb_enabled", "1");
 

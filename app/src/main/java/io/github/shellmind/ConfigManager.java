@@ -7,18 +7,46 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.security.SecureRandom;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 
 /**
- * ShellMind（随身外骨骼 v3.2）全局模块化配置中心：
+ * ShellMind（随身外骨骼 v3.3）全局模块化配置中心：
  * 1. 12 个零耦合独立零件开关（随时可关停任一零件而不影响其他链路）
  * 2. 3 套一键预设档位（默认：静默无感档 —— L0 微胶囊 + 禁 TTS 播报 + 分段微震）
  * 3. 多维用户自定义配置 + AI update_config 热补丁 + 脱敏 JSON 导入导出（强制剥离 api_key 与 hub_token）
+ * 4. 限时限次 6 位配对码（5 分钟有效期 + 5 次错码自动作废刷新）与有线/无线候选地址分离存储
  */
 public class ConfigManager {
 
     public static final String PREFS_NAME = "shellmind_cfg";
+    public static final long PAIR_CODE_TTL_MS = 5L * 60L * 1000L;
+    public static final int PAIR_CODE_MAX_FAILURES = 5;
+    private static final int MAX_USB_CANDIDATES = 12;
+    private static final int MAX_WIRELESS_CANDIDATES = 16;
     private static final SecureRandom PAIR_RNG = new SecureRandom();
+
+    public static final class PairCodeVerifyResult {
+        public final boolean ok;
+        public final boolean expired;
+        public final boolean rotated;
+        public final int remainingAttempts;
+        public final String error;
+
+        public PairCodeVerifyResult(
+                boolean ok, boolean expired, boolean rotated, int remainingAttempts, String error) {
+            this.ok = ok;
+            this.expired = expired;
+            this.rotated = rotated;
+            this.remainingAttempts = Math.max(0, remainingAttempts);
+            this.error = error != null ? error : "";
+        }
+    }
 
     public static final String[][] PARTS = {
             {"overlay-hud", "悬浮球与语音小窗", "贴边悬浮球、语音小窗与屏幕操作指示"},
@@ -31,8 +59,8 @@ public class ConfigManager {
             {"parallel-runner", "分步协同与剪贴板安全写入", "按步骤控制界面操作与安全填写文字"},
             {"notif-responder", "通知读取与锁屏快捷回复", "自动记下取件码并支持在通知里直接回复消息"},
             {"dual-memory", "临时备忘与长期偏好记忆", "自动清理临时待办，分开记录个人长期偏好"},
-            {"exo-remote", "桌面外骨骼远程联动", "连接电脑端 DSH 外骨骼工作台，支持免手机 API 协同与远程拍板（自动发现动态端口）"},
-            {"dropin-skills", "动态配置与脱敏导入导出", "支持随时修改设置/外观，并在导入导出时自动剥离密钥"}
+            {"exo-remote", "电脑无线联动", "连接你的电脑端工作台，支持借用电脑大模型聊天、远程遥控与拍照传图"},
+            {"dropin-skills", "外观主题与备份导入导出", "支持随时更换界面风格，备份配置时自动保护个人密钥不外泄"}
     };
 
     public static final String PROFILE_SILENT = "SILENT_CAPSULE";
@@ -244,13 +272,48 @@ public class ConfigManager {
         return !getHubToken(ctx).isEmpty() || !getHubUrl(ctx).isEmpty() || MobileCompanionServer.isRunning();
     }
 
+    public static String getHubDesktopName(Context ctx) {
+        if (ctx == null) return "";
+        return prefs(ctx).getString("hub_desktop_name", "").trim();
+    }
+
+    public static void setHubDesktopName(Context ctx, String desktopName) {
+        if (ctx == null) return;
+        prefs(ctx).edit().putString("hub_desktop_name", desktopName != null ? desktopName.trim() : "").apply();
+    }
+
+    public static long getHubLastOnlineAt(Context ctx) {
+        if (ctx == null) return 0L;
+        return prefs(ctx).getLong("hub_last_online_at", 0L);
+    }
+
+    public static void setHubLastOnlineAt(Context ctx, long timestampMs) {
+        if (ctx == null) return;
+        prefs(ctx).edit().putLong("hub_last_online_at", Math.max(0L, timestampMs)).apply();
+    }
+
+    public static boolean isCleanShieldStealthActive(Context ctx) {
+        if (ctx == null) return false;
+        SharedPreferences sp = prefs(ctx);
+        return sp != null && sp.getBoolean("clean_shield_stealth_active", false);
+    }
+
+    public static void setCleanShieldStealthActive(Context ctx, boolean active) {
+        if (ctx == null) return;
+        SharedPreferences sp = prefs(ctx);
+        if (sp != null) {
+            sp.edit().putBoolean("clean_shield_stealth_active", active).apply();
+        }
+    }
+
     public static void saveHubConfig(
             Context ctx, String url, String token, String workspace, String desktopName) {
         if (ctx == null) return;
         SharedPreferences sp = prefs(ctx);
         SharedPreferences.Editor ed = sp.edit();
-        if (url != null && !url.trim().isEmpty()) {
-            ed.putString("hub_url", url.trim());
+        String trimmedUrl = url != null ? url.trim() : "";
+        if (!trimmedUrl.isEmpty()) {
+            ed.putString("hub_url", trimmedUrl);
         }
         if (token != null) {
             ed.putString("hub_token", token.trim());
@@ -265,14 +328,153 @@ public class ConfigManager {
             ed.putString("hub_workspace", sanitizeHubWorkspace(workspace, effectiveDesktopName));
         }
         ed.apply();
+        if (!trimmedUrl.isEmpty()) {
+            mergeHubCandidatesSeparated(ctx, Collections.singletonList(trimmedUrl));
+        }
     }
 
     public static void saveExoPairing(Context ctx, String url, String token, String workspace) {
         saveHubConfig(ctx, url, token, workspace, null);
     }
 
+    public static void clearExoPairing(Context ctx) {
+        if (ctx == null) return;
+        prefs(ctx).edit()
+                .putString("hub_url", "")
+                .putString("hub_token", "")
+                .putString("hub_workspace", "")
+                .putString("hub_desktop_name", "")
+                .putLong("hub_last_online_at", 0L)
+                .putString("hub_candidates", "")
+                .putString("hub_usb_candidates", "")
+                .putString("hub_wireless_candidates", "")
+                .apply();
+    }
+
+    public static boolean isUsbLoopbackUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) return false;
+        String clean = rawUrl.trim();
+        if (!clean.contains("://")) {
+            clean = "http://" + clean;
+        }
+        try {
+            java.net.URI u = java.net.URI.create(clean);
+            String host = u.getHost();
+            if (host == null) return false;
+            String h = host.trim().toLowerCase(Locale.ROOT);
+            if (h.startsWith("[") && h.endsWith("]") && h.length() > 2) {
+                h = h.substring(1, h.length() - 1);
+            }
+            return "127.0.0.1".equals(h) || "localhost".equals(h) || "::1".equals(h) || h.startsWith("127.");
+        } catch (Throwable ignored) {
+            String low = clean.toLowerCase(Locale.ROOT);
+            return low.contains("://127.0.0.1") || low.contains("://localhost") || low.contains("://[::1]");
+        }
+    }
+
+    private static List<String> parseCsvUrls(String csv) {
+        List<String> out = new ArrayList<>();
+        if (csv == null || csv.trim().isEmpty()) return out;
+        for (String item : csv.split(",")) {
+            String trimmed = item != null ? item.trim() : "";
+            if (!trimmed.isEmpty()) {
+                String norm = ExoRemoteClient.normalizeExoBaseUrl(trimmed);
+                if (!norm.isEmpty() && !out.contains(norm)) {
+                    out.add(norm);
+                }
+            }
+        }
+        return out;
+    }
+
+    private static String joinCsvUrls(List<String> urls, int maxCap) {
+        if (urls == null || urls.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder();
+        int count = 0;
+        for (String u : urls) {
+            if (u == null || u.trim().isEmpty()) continue;
+            if (maxCap > 0 && count >= maxCap) break;
+            if (sb.length() > 0) sb.append(',');
+            sb.append(u.trim());
+            count++;
+        }
+        return sb.toString();
+    }
+
+    public static synchronized List<String> getUsbHubCandidates(Context ctx) {
+        if (ctx == null) return Collections.emptyList();
+        SharedPreferences sp = prefs(ctx);
+        Set<String> out = new LinkedHashSet<>(parseCsvUrls(sp.getString("hub_usb_candidates", "")));
+        // Migrate any legacy loopback entries stored in hub_candidates
+        for (String legacy : parseCsvUrls(sp.getString("hub_candidates", ""))) {
+            if (isUsbLoopbackUrl(legacy)) out.add(legacy);
+        }
+        return new ArrayList<>(out);
+    }
+
+    public static synchronized List<String> getWirelessHubCandidates(Context ctx) {
+        if (ctx == null) return Collections.emptyList();
+        SharedPreferences sp = prefs(ctx);
+        Set<String> out = new LinkedHashSet<>(parseCsvUrls(sp.getString("hub_wireless_candidates", "")));
+        // Migrate any legacy non-loopback entries stored in hub_candidates
+        for (String legacy : parseCsvUrls(sp.getString("hub_candidates", ""))) {
+            if (!isUsbLoopbackUrl(legacy)) out.add(legacy);
+        }
+        return new ArrayList<>(out);
+    }
+
+    public static synchronized List<String> getAllSeparatedHubCandidates(Context ctx) {
+        if (ctx == null) return Collections.emptyList();
+        Set<String> merged = new LinkedHashSet<>();
+        merged.addAll(getWirelessHubCandidates(ctx));
+        merged.addAll(getUsbHubCandidates(ctx));
+        return new ArrayList<>(merged);
+    }
+
+    public static synchronized void mergeHubCandidatesSeparated(Context ctx, List<String> incomingUrls) {
+        if (ctx == null || incomingUrls == null || incomingUrls.isEmpty()) return;
+        Set<String> usbSet = new LinkedHashSet<>();
+        Set<String> wirelessSet = new LinkedHashSet<>();
+        for (String raw : incomingUrls) {
+            if (raw == null || raw.trim().isEmpty()) continue;
+            String norm = ExoRemoteClient.normalizeExoBaseUrl(raw);
+            if (norm.isEmpty()) continue;
+            if (isUsbLoopbackUrl(norm)) {
+                usbSet.add(norm);
+            } else {
+                wirelessSet.add(norm);
+            }
+        }
+        // Append existing separated buckets AFTER new entries so USB updates NEVER erase wireless URLs & vice versa
+        usbSet.addAll(getUsbHubCandidates(ctx));
+        wirelessSet.addAll(getWirelessHubCandidates(ctx));
+
+        List<String> usbList = new ArrayList<>(usbSet);
+        if (usbList.size() > MAX_USB_CANDIDATES) {
+            usbList = new ArrayList<>(usbList.subList(0, MAX_USB_CANDIDATES));
+        }
+        List<String> wirelessList = new ArrayList<>(wirelessSet);
+        if (wirelessList.size() > MAX_WIRELESS_CANDIDATES) {
+            wirelessList = new ArrayList<>(wirelessList.subList(0, MAX_WIRELESS_CANDIDATES));
+        }
+
+        List<String> combined = new ArrayList<>(wirelessList.size() + usbList.size());
+        combined.addAll(wirelessList);
+        combined.addAll(usbList);
+
+        prefs(ctx).edit()
+                .putString("hub_usb_candidates", joinCsvUrls(usbList, MAX_USB_CANDIDATES))
+                .putString("hub_wireless_candidates", joinCsvUrls(wirelessList, MAX_WIRELESS_CANDIDATES))
+                .putString("hub_candidates", joinCsvUrls(combined, MAX_USB_CANDIDATES + MAX_WIRELESS_CANDIDATES))
+                .apply();
+    }
+
     public static String getHubCandidates(Context ctx) {
         if (ctx == null) return "";
+        List<String> all = getAllSeparatedHubCandidates(ctx);
+        if (!all.isEmpty()) {
+            return joinCsvUrls(all, MAX_USB_CANDIDATES + MAX_WIRELESS_CANDIDATES);
+        }
         return prefs(ctx).getString("hub_candidates", "").trim();
     }
 
@@ -296,8 +498,18 @@ public class ConfigManager {
                 : "📡 手机伴侣服务（启动中）";
     }
 
-    public static void saveHubCandidates(Context ctx, String csvUrls) {
-        prefs(ctx).edit().putString("hub_candidates", csvUrls != null ? csvUrls.trim() : "").apply();
+    public static synchronized void saveHubCandidates(Context ctx, String csvUrls) {
+        if (ctx == null) return;
+        String clean = csvUrls != null ? csvUrls.trim() : "";
+        if (clean.isEmpty()) {
+            prefs(ctx).edit()
+                    .putString("hub_candidates", "")
+                    .putString("hub_usb_candidates", "")
+                    .putString("hub_wireless_candidates", "")
+                    .apply();
+            return;
+        }
+        mergeHubCandidatesSeparated(ctx, parseCsvUrls(clean));
     }
 
     public static synchronized String getOrCreateCompanionPairCode(Context ctx) {
@@ -305,12 +517,85 @@ public class ConfigManager {
     }
 
     public static synchronized String getOrCreateHubPairCode(Context ctx) {
+        return getOrCreateHubPairCode(ctx, System.currentTimeMillis());
+    }
+
+    static synchronized String getOrCreateHubPairCode(Context ctx, long nowMs) {
         if (ctx == null) return "000000";
-        String cur = prefs(ctx).getString("hub_pair_code", "").trim();
-        if (cur.matches("^[1-9]\\d{5}$")) {
-            return cur;
+        SharedPreferences sp = prefs(ctx);
+        String cur = sp.getString("hub_pair_code", "").trim();
+        long createdAt = sp.getLong("hub_pair_code_created_at", 0L);
+        int failures = sp.getInt("hub_pair_code_failures", 0);
+        if (cur.matches("^[1-9]\\d{5}$") && failures < PAIR_CODE_MAX_FAILURES) {
+            if (createdAt <= 0L) {
+                sp.edit().putLong("hub_pair_code_created_at", nowMs).apply();
+                return cur;
+            }
+            if (nowMs >= createdAt && (nowMs - createdAt) < PAIR_CODE_TTL_MS) {
+                return cur;
+            }
         }
-        return regenerateHubPairCode(ctx);
+        return regenerateHubPairCode(ctx, nowMs);
+    }
+
+    public static synchronized long getHubPairCodeRemainingMs(Context ctx) {
+        return getHubPairCodeRemainingMs(ctx, System.currentTimeMillis());
+    }
+
+    static synchronized long getHubPairCodeRemainingMs(Context ctx, long nowMs) {
+        if (ctx == null) return 0L;
+        SharedPreferences sp = prefs(ctx);
+        String cur = sp.getString("hub_pair_code", "").trim();
+        if (!cur.matches("^[1-9]\\d{5}$")) return 0L;
+        long createdAt = sp.getLong("hub_pair_code_created_at", 0L);
+        if (createdAt <= 0L) return PAIR_CODE_TTL_MS;
+        long elapsed = Math.max(0L, nowMs - createdAt);
+        return Math.max(0L, PAIR_CODE_TTL_MS - elapsed);
+    }
+
+    public static synchronized int getHubPairCodeFailureCount(Context ctx) {
+        if (ctx == null) return 0;
+        return prefs(ctx).getInt("hub_pair_code_failures", 0);
+    }
+
+    public static synchronized PairCodeVerifyResult verifyCompanionPairCode(Context ctx, String submittedCode) {
+        return verifyCompanionPairCode(ctx, submittedCode, System.currentTimeMillis());
+    }
+
+    static synchronized PairCodeVerifyResult verifyCompanionPairCode(
+            Context ctx, String submittedCode, long nowMs) {
+        if (ctx == null) {
+            return new PairCodeVerifyResult(false, false, false, 0, "missing_context");
+        }
+        SharedPreferences sp = prefs(ctx);
+        String cur = sp.getString("hub_pair_code", "").trim();
+        long createdAt = sp.getLong("hub_pair_code_created_at", 0L);
+        int failures = sp.getInt("hub_pair_code_failures", 0);
+        if (!cur.matches("^[1-9]\\d{5}$")) {
+            regenerateHubPairCode(ctx, nowMs);
+            return new PairCodeVerifyResult(false, false, true, PAIR_CODE_MAX_FAILURES, "invalid_pairing_code");
+        }
+        if (createdAt <= 0L) {
+            createdAt = nowMs;
+            sp.edit().putLong("hub_pair_code_created_at", createdAt).apply();
+        }
+        if (nowMs - createdAt >= PAIR_CODE_TTL_MS) {
+            regenerateHubPairCode(ctx, nowMs);
+            return new PairCodeVerifyResult(false, true, true, PAIR_CODE_MAX_FAILURES, "pairing_code_expired");
+        }
+        String sub = submittedCode != null ? submittedCode.trim() : "";
+        if (!sub.isEmpty() && MobileCompanionServer.constantTimeEquals(cur, sub)) {
+            sp.edit().putInt("hub_pair_code_failures", 0).apply();
+            return new PairCodeVerifyResult(true, false, false, PAIR_CODE_MAX_FAILURES, "");
+        }
+        int nextFailures = failures + 1;
+        if (nextFailures >= PAIR_CODE_MAX_FAILURES) {
+            regenerateHubPairCode(ctx, nowMs);
+            return new PairCodeVerifyResult(false, false, true, 0, "pairing_code_rotated_too_many_attempts");
+        }
+        sp.edit().putInt("hub_pair_code_failures", nextFailures).apply();
+        return new PairCodeVerifyResult(
+                false, false, false, PAIR_CODE_MAX_FAILURES - nextFailures, "invalid_pairing_code");
     }
 
     public static String getPreferredModel(Context ctx) {
@@ -325,9 +610,22 @@ public class ConfigManager {
     }
 
     public static synchronized String regenerateHubPairCode(Context ctx) {
+        return regenerateHubPairCode(ctx, System.currentTimeMillis());
+    }
+
+    static synchronized String regenerateHubPairCode(Context ctx, long nowMs) {
         if (ctx == null) return "000000";
+        SharedPreferences sp = prefs(ctx);
+        String prev = sp.getString("hub_pair_code", "").trim();
         String code = String.valueOf(100000 + PAIR_RNG.nextInt(900000));
-        prefs(ctx).edit().putString("hub_pair_code", code).apply();
+        if (code.equals(prev)) {
+            code = String.valueOf(100000 + ((Integer.parseInt(code) - 100000 + 137) % 900000));
+        }
+        sp.edit()
+                .putString("hub_pair_code", code)
+                .putLong("hub_pair_code_created_at", nowMs)
+                .putInt("hub_pair_code_failures", 0)
+                .apply();
         return code;
     }
 

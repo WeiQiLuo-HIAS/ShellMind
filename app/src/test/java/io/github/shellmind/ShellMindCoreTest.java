@@ -611,7 +611,7 @@ public class ShellMindCoreTest {
     @Test
     public void lanCidrMatchingBypassesPhoneVpnOnlyForPhysicalSubnet() {
         assertTrue(ExoRemoteClient.ipv4InCidr("192.168.50.10", "192.168.50.20", 24));
-        assertFalse(ExoRemoteClient.ipv4InCidr("10.197.17.111", "192.168.50.20", 24));
+        assertFalse(ExoRemoteClient.ipv4InCidr("10.200.17.111", "192.168.50.20", 24));
         assertFalse(ExoRemoteClient.ipv4InCidr("100.88.1.5", "192.168.50.20", 24));
         assertTrue(ExoRemoteClient.ipv4InCidr("192.168.50.22", "192.168.50.242", 24));
     }
@@ -871,11 +871,11 @@ public class ShellMindCoreTest {
         assertEquals("engineering", ConfigManager.normalizeExoContextMode("ENGINEERING"));
         assertEquals("life", ConfigManager.normalizeExoContextMode("other"));
 
-        assertEquals("桌面外骨骼 · 主脑", CommandCoordinator.formatExoModelTag("l3_main", false));
-        assertEquals("桌面外骨骼 · 主脑", CommandCoordinator.formatExoModelTag("l1_web", true));
-        assertEquals("桌面外骨骼 · 快查", CommandCoordinator.formatExoModelTag("errand_no_qa", false));
-        assertEquals("桌面外骨骼 · 免费草稿", CommandCoordinator.formatExoModelTag("l1_web", false));
-        assertEquals("桌面外骨骼 · 智能分级", CommandCoordinator.formatExoModelTag("auto", false));
+        assertEquals("电脑端 · 深度思考", CommandCoordinator.formatExoModelTag("l3_main", false));
+        assertEquals("电脑端 · 深度思考", CommandCoordinator.formatExoModelTag("l1_web", true));
+        assertEquals("电脑端 · 快查", CommandCoordinator.formatExoModelTag("errand_no_qa", false));
+        assertEquals("电脑端 · 快速草稿", CommandCoordinator.formatExoModelTag("l1_web", false));
+        assertEquals("电脑端 · 自动选择", CommandCoordinator.formatExoModelTag("auto", false));
 
         JSONObject relayResp = new JSONObject()
                 .put("reqId", "rev_abc")

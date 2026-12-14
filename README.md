@@ -1,68 +1,82 @@
-# ShellMind（随身外骨骼）
+# ShellMind
 
-**住进你安卓手机里的全能 AI 大管家** —— 免 Root、零广告、不上传隐私，动动嘴就能替你管手机、看链接、在后台隐身跑腿查信息。
+一个装在安卓手机里的 AI 助手：免刷机、无广告、不上传个人隐私，平时可以打字或说话帮你控手机、查信息，也能无线连上电脑互相配合。
 
-👉 [点开网页直接体验（免安装）](https://weiqiluo-hias.github.io/ShellMind/) ｜ [下载手机安装包 (.apk)](https://github.com/WeiQiLuo-HIAS/ShellMind/releases/latest) ｜ [纯小白 3 分钟上手教程](./docs/BEGINNER_GUIDE_ZH.md) ｜ [English](./README_EN.md)
+[在线网页体验（不用安装）](https://weiqiluo-hias.github.io/ShellMind/) ｜ [下载安卓安装包（.apk）](https://github.com/WeiQiLuo-HIAS/ShellMind/releases/latest) ｜ [新手图文教程](./docs/BEGINNER_GUIDE_ZH.md) ｜ [English](./README_EN.md)
 
-## 核心亮点
+第一次打开 GitHub 不会下载？请点页面右侧的「Releases」（手机浏览器往下翻就能看到），点开最新版本里的 `.apk` 文件下载安装即可。不要点绿色的「Code -> Download ZIP」，那是给开发者看的源码包，手机装不上。
 
-- **🎙 随时动嘴使唤，解放双手**：贴边悬浮球或聊天框一键说话，支持免按键连续对话；开手电筒、调亮度、静音、记取件码眨眼完成，操作前核验真实权限、写后立即确认生效，点错还能直接点左下角 `↩` 一键撤回。
-- **👻 后台隐身跑腿，不抢主屏幕**：你照常刷视频、回消息，大管家在看不见的后台屏幕里替你打开应用查信息；遇到登录、验证码或付款前自动停手并弹出 5 项一键补救卡片交给你把关。
-- **🎬 丢链接、发截图都能直接看懂**：长文章、聊天截图，甚至干货全在画面里的短视频分享链接，发给它就能直接提炼重点。
-- **🖥 手机能独立用，也能连电脑协同**：2 行 × 3 列 6 大标签一屏看全（`💬 AI 对话`、`🖥 电脑联动`、`🎛 快捷操作`、`🗂 能力清单`、`📒 备忘习惯`、`🩺 体检授权`）；既可在手机里填自己的模型密钥独立使用，也能同 Wi-Fi 或直接**手机开热点**一键连上电脑端 AI 或配套的 **[DSH 外骨骼工作台](https://github.com/WeiQiLuo-HIAS/dsh-exoskeleton)**（手机不填密钥也能借力电脑，实时显示连接状态；玩游戏或开银行软件前还支持一键隐身防误报）。
+## 装完不用翻长教程，不懂直接问 App 里的 AI
 
-## 为什么不用手机自带的「小爱同学 / Siri」？
+打开 ShellMind 首页就能看到一句提示：不知道怎么用、怎么连电脑或怎么开权限，直接在对话框里问它就行。哪怕你刚装好、还没填密钥也没连电脑，点首页的「你是干嘛的？怎么连我的电脑？」就能看到一步步的大白话指引，照着点即可，不用先背一套专业词。
 
-| 手机自带语音助手（小爱 / Siri 等） | **ShellMind（随身外骨骼）** |
+## 装到手机上能帮你干什么
+
+- 说话或打字办事：点对话框旁的麦克风、或开启屏幕侧边悬浮球随时开口，能聊天、查资料、发图识图、记取件码和临时待办，也支持免按键连续对话。
+- 调手机开关并支持点错撤回：直接说「打开手电筒」「调低亮度」「静音」「开启勿扰」，手机本地就能执行；每一步都会先确认真实权限并在改完后复核，没权限就如实提醒去开启，操作错了点输入框最左边的「↩」按钮就能撤回。
+- 后台小屏幕帮查软件：需要比价或翻看手机里的应用时，它会在后台小屏幕（在后台查软件，不打断当前屏幕）里查好并把结果带回来；遇到登录、验证码或最终付款页面时一定会停下来交给你本人操作，绝不私自付款。
+- 看懂文章和短视频链接：把分享链接或截图发给它，它会自动提取正文、图片或短视频的关键画面，帮你整理出重点。
+- 无线连上电脑，借用电脑里的 AI 和传图：手机和电脑连同一个 Wi-Fi，或者用手机开热点给电脑连，切到顶部的「电脑联动」页就能连上。连上之后，手机可以免费直接用电脑里的 AI 聊天、远程给电脑发指令、随手拍照片传到电脑预览窗口；电脑端也能让手机在后台小屏幕查软件，遇到电脑需要高风险操作时，手机还会弹出实时审批提醒交给你点允许或拒绝。
+
+## 和手机自带语音助手有什么不同
+
+| 手机自带语音助手（小爱 / Siri 等） | ShellMind |
 | :--- | :--- |
-| **抢占屏幕 / 进不去应用**：要么提示暂不支持，要么霸占当前屏幕慢吞吞点，你啥也干不了 | **👻 后台隐身跑腿**：你照常刷视频回消息，它在看不见的后台屏幕里打开应用查好结果端给你 |
-| **大脑锁死、不会联动电脑**：绑死厂商单一模型，稍微复杂就卡壳 | **🧠 大脑任选 + 手机电脑双向互控**：自由换强模型，更能无线连电脑——躺床上用手机遥控电脑、随手拍飞进电脑窗口，电脑也能借手机后台查 App |
-| **聊完就忘、换机作废**：没有连续任务记忆，换个手机牌子习惯全清零 | **📒 多会话记忆 + 越用越熟**：每个任务独立存档不断片，跑通一次自动记下直达路径，任何安卓机通用 |
-| **数据绑死厂商云端**：封闭生态无法扩展 | **🛡 本地隐私 + 反过来调遣自带助手**：零广告零遥测、付款前自动停手把关；遇到系统底层开关还能直接使唤本机自带助手办完并读回结果 |
+| 常常提示暂不支持，或者霸占当前屏幕慢慢点 | 在后台小屏幕里查软件，不打断你刷手机 |
+| 只能用手机厂商固定模型，无法联动电脑 | 可自由选手机模型，也能无线连电脑免费用电脑里的 AI、远程传图和互控 |
+| 换台手机习惯就清零，不记得连续任务 | 每个对话独立保存，跑通一次的操作路线会自动记住，换安卓机也能用 |
+| 封闭在单一厂商云端 | 数据留在手机本地，付款前停手确认，也能代为调用手机自带助手 |
 
-## 3 步装进手机
+## 3 步开始用
 
-> [!TIP]
-> **千万别点绿色的 Code -> Download ZIP**（那是给程序员看的源码压缩包，手机上装不了）！请前往 **[Releases 发布页](https://github.com/WeiQiLuo-HIAS/ShellMind/releases/latest)** 下载 **ShellMind-v3.3.0.apk**；以后升级直接**覆盖安装**，对话和设置都会完整保留。
+1. 去右侧「Releases」下载最新的 `.apk` 安装到安卓手机。以后升级新版直接覆盖安装即可，不用先卸载，聊天记录和设置都会保留。
+2. 打开 App 后，可以先点首页的「打开手电筒」或「一键体检」试试基础功能；缺悬浮球、麦克风或勿扰控制权限时，去顶部「体检授权」点对应蓝色按钮即可直接跳到手机设置页打开。
+3. 想要 AI 聊天，有两条路任选：
+   - 连电脑免费用：打开电脑上的配套工作台 [DSH 电脑工作台](https://github.com/WeiQiLuo-HIAS/dsh-exoskeleton)，在手机顶部点「电脑联动」，自动搜寻电脑后点「请求电脑弹窗确认连接」（核对 4 位验证码在电脑上点「允许」），或互输 6 位限时配对码即可连上。不用扫码，也不用抄长串密钥。外出只用 4G 时 2 秒内就会如实提示未连接，不卡顿不耗电；玩游戏或开银行软件前可以在「快捷操作」里一键开启防检测隐身模式。
+   - 手机单独用：点右上角设置图标填入你自己的模型密钥，密钥只存在你手机本地。
+4. 可选功能：如果想开启「后台小屏幕」在后台自动查软件，Android 11 及以上可以在「快捷操作」里用纯手机 6 位无线调试配对码开启，具体步骤直接问 App 里的 AI 或看 [新手图文教程](./docs/BEGINNER_GUIDE_ZH.md)。
 
-1. 装好后点「打开手电筒」或「看看我这台手机自带哪些可调用能力」免密钥秒测基础能力，并按提示前往 **`🩺 体检授权`** 开启悬浮窗和麦克风权限；
-2. 填自己的模型密钥，或切到第 2 个标签「**🖥 电脑联动**」用 6 位配对码 / 引导卡 10 秒无线连上电脑（支持同 Wi-Fi 与手机开热点自动发现、躺床上遥控电脑、📷 拍照飞进电脑窗口、语音直传及网络受限时自动借电脑大脑兜底）；
-3. （可选）Android 11+ 免电脑直接在通知栏输入 6 位无线调试码，解锁后台隐身跑腿（详细图文见 [纯小白教程](./docs/BEGINNER_GUIDE_ZH.md)）。
+## 相关指南与配套项目
 
-## 更多指南与配套项目
-
-- 📚 [纯小白安装与上手教程](./docs/BEGINNER_GUIDE_ZH.md) ｜ [完整更新日志 (v3.3.0)](./CHANGELOG.md) ｜ [电脑与多 AI 接入说明](./AI_SETUP.md) ｜ [社区机型适配示例](./examples/oem-recipes/README.md) ｜ [离线演示源文件](./docs/demo/index.html) *（提示：下载后本地双击打开；在线直接体验请点顶部链接）*
-- 🖥 配套电脑端拍档：**[DSH 外骨骼工作台](https://github.com/WeiQiLuo-HIAS/dsh-exoskeleton)**（[网页演示](https://weiqiluo-hias.github.io/dsh-exoskeleton/)）
+- [新手图文教程](./docs/BEGINNER_GUIDE_ZH.md)
+- [完整更新日志](./CHANGELOG.md)
+- [电脑与其他 AI 助手接入说明](./AI_SETUP.md)
+- [社区机型适配示例](./examples/oem-recipes/README.md)
+- 配套电脑端项目：[DSH 电脑工作台](https://github.com/WeiQiLuo-HIAS/dsh-exoskeleton)（[网页演示](https://weiqiluo-hias.github.io/dsh-exoskeleton/)）
 
 ---
 
 <details>
-<summary>🔧 开发者架构、协议与编译说明（程序员点击展开）</summary>
+<summary>开发者架构、协议与编译说明（程序员点击展开）</summary>
 
-1. **通用标准 Streamable-HTTP MCP (`/mcp`) & 自描述端点**：
-   - `MobileCompanionServer` 动态绑定可用端口并在被占用时自动回退系统分配空闲端口 (`port 0`)，通过 UDP 发现广播（`DSH_EXOSKELETON_DISCOVER` / `DSH_EXOSKELETON_FIND_HUB` / `SHELLMIND_DISCOVER`）与 `_shellmind._tcp.` mDNS/NSD 广播真实监听端口与 `companionUrls`。
-   - 提供标准 JSON-RPC 2.0 **`POST /mcp`**（`initialize`、`notifications/initialized`、`ping`、`tools/list`、`tools/call`）与 **`GET /mcp`**，支持 `Authorization: Bearer`、`X-Companion-Token` 与 `?token=` 三通道鉴权。
+1. **通用标准 Streamable-HTTP MCP (`/mcp`) 与自描述接口**：
+   - `MobileCompanionServer` 动态绑定可用端口并在端口占用时自动回退到系统分配空闲端口（`port 0`），通过 UDP 发现广播（`DSH_EXOSKELETON_DISCOVER` / `DSH_EXOSKELETON_FIND_HUB` / `SHELLMIND_DISCOVER`）与 `_shellmind._tcp.` mDNS/NSD 广播真实监听端口与 `companionUrls`。
+   - 提供标准 JSON-RPC 2.0 `POST /mcp`（`initialize`、`notifications/initialized`、`ping`、`tools/list`、`tools/call`）与 `GET /mcp`，支持 `Authorization: Bearer`、`X-Companion-Token` 与 `?token=` 三通道鉴权。
    - 暴露 8 个扁平 Schema MCP 工具：`mobile_search`、`mobile_open`、`mobile_act`、`mobile_snapshot`（默认附带并分离为标准 `image/jpeg` 内容块）、`mobile_recipe`、`mobile_handoff`、`mobile_catalog` 与 `mobile_close`。
-   - 提供 **`GET /companion/manifest`** 与 **`GET /companion/skill.md`** 动态自描述能力文档，实时返回当前可用基址、真实端口、已沉淀应用配方数量、上下文卫生建议与安全红线。
+   - 提供 `GET /companion/manifest` 与 `GET /companion/skill.md` 动态能力说明，实时返回当前可用基址、真实端口、已保存应用配方数量与安全红线。
 2. **纯 Java SPAKE2 本机无线调试配对 (`WirelessAdbPairer`)**：
-   - 严格对齐 AOSP `adbd` `pairing_auth` / `pairing_connection` / `tls_connection`（Twisted Edwards Ed25519 + TLS 1.3 Keying Material Exporter `"adb-label\0"` + HKDF-SHA256 AES-128-GCM），配合 `_adb-tls-pairing._tcp.` mDNS 与通知栏 `RemoteInput`，在 Android 11+ 免 PC 完成本地 RSA 公钥授信。
-3. **100% 零商业包名硬编码、`PUBLIC` 离屏副屏 0 节点视觉兜底 & 2×2 视频关键帧**：
-   - `BgVirtualDisplayManager` 基于本机 `PackageManager` 已安装应用标签、`DeviceAssetCard`、按需 `bg_catalog` 与 `AppRecipeVault` 动态解析应用；遇到 0 节点界面自动附带 JPEG 截图触发视觉兜底。
-   - `ShareLinkResolver` 新增视频流探测、内嵌字幕提取与 `MediaMetadataRetriever` 2×2 关键帧故事板拼图；`StockAssistantScaffold` 支持原厂助手单句原子指令编译与闭环回读监督。
-4. **DSH 外骨骼工作台 (`dsh-exoskeleton`) 协同与无线自唤醒**：
-   - `ExoRemoteClient` 支持 `_dsh-exoskeleton._tcp.` mDNS、UDP 动态端口发现（`DSH_EXOSKELETON_DISCOVER` / `DSH_EXOSKELETON_FIND_HUB`）、非 VPN 物理局域网网卡绑定、`hubUrl` / `hubUrls` 多候选地址配对、`hubToken` 鉴权、`/remote/mobile/artifact` 沙盘图文/WAV 语音上传、`urgent: true` 急单与 `/dialogue` 角色直聊（`@coordinator` / `@worker.errand` / `@qa.blackbox`）。
+   - 对齐 AOSP `adbd` `pairing_auth` / `pairing_connection` / `tls_connection`（Twisted Edwards Ed25519 + TLS 1.3 Keying Material Exporter `"adb-label\0"` + HKDF-SHA256 AES-128-GCM），配合 `_adb-tls-pairing._tcp.` mDNS 与通知栏 `RemoteInput`，在 Android 11+ 免 PC 完成本地 RSA 公钥授信。
+3. **零商业包名硬编码、`PUBLIC` 离屏副屏 0 节点视觉兜底与 2×2 视频关键帧**：
+   - `BgVirtualDisplayManager` 基于本机 `PackageManager` 已安装应用标签、`DeviceAssetCard`、按需 `bg_catalog` 与 `AppRecipeVault` 动态解析应用；遇到 0 节点界面自动附带 JPEG 截图。
+   - `ShareLinkResolver` 支持视频流探测、内嵌字幕提取与 `MediaMetadataRetriever` 2×2 关键帧拼图；`StockAssistantScaffold` 支持原厂助手单句指令编译与回复回读。
+4. **双向对称配对、事件驱动单源探活与反向中继**：
+   - 双向对称配对：方向 A（电脑找手机：`POST /companion/pair/request` + `GET /companion/pair/status`，4 位验证码弹窗 1 步确认，60s 过期与频控）与方向 B（手机找电脑：`POST /remote/mobile/pair/request` + `GET /remote/mobile/pair/status` / `POST /remote/mobile/pair/code`，支持双向 6 位限时配对码 5 分钟 TTL + 5 次失败自动轮换），32 位 `hubToken` 收纳于高级手动设置。
+   - `ExoRemoteClient` 支持事件驱动单源探活（`probeLiveConnectionWithAutoHeal` 复用单源 `statePayload`，有线/无线候选地址分离保存，纯 4G 蜂窝无热点时快跳过私网 IP 并在 2 秒内确认离线，保留 `127.0.0.1` 与 Tailscale 快速探测）；热点遇 Windows 防火墙时，全部 6 条核心路由（`/remote/command`、`/remote/approve`、`/remote/mobile/artifact`、`/remote/dialogue`、`/remote/replies`、`/remote/state`）自动走反向中继。
+   - 实时安全审批推送（`/companion/progress` 携带 `approvalId` 驱动置顶横幅、紧急通知与审批卡片）、三段式 `handoff_required` 拉起前台与续跑、拍照上传并校验 `coordinatorWoken` 诚实回执、`requestId` 同步/推送/轮询幂等去重、`FastNluEngine` 勿扰模式 `80ms` 写入后双重回读、以及 `SelfExplainGuide` 内置新手零配置引导。
    - `SelfAdbReviver` 实现 Android 524 字节小端序 RSA + 纯 Java TLS 1.3 无线 ADB 自唤醒 `uid=2000`；`ExoBridgeReceiver` 提供受 `DUMP` 权限保护的无界面静默唤醒。
-5. **从源码编译（给开发者）**：
-   - 环境要求：JDK 17、Android SDK 35、`gradle` 8.7：
+5. **从源码编译**：
+   - 环境要求：JDK 17、Android SDK 35、Gradle 8.7：
      ```bash
      gradle testDebugUnitTest assembleDebug assembleRelease --stacktrace
      ```
-   - 如需构建正式签名 APK，可通过 Gradle 属性或 `apksigner` 传入自己的 `.jks` 签名证书（仓库中不包含作者个人证书与密钥）。
+   - 如需构建正式签名 APK，请通过 Gradle 属性或 `apksigner` 传入自己的 `.jks` 签名证书（仓库不包含个人证书与密钥）。
+6. **工程实践与避坑手册**：
+   - 详见 [`docs/KNOWLEDGE_BASE.md`](./docs/KNOWLEDGE_BASE.md)。
 
 </details>
 
 ---
 
-## 版权与开源协议
+## 开源协议
 
 [MIT License](LICENSE)

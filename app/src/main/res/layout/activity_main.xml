@@ -260,7 +260,7 @@
             android:minHeight="38dp"
             android:maxLines="4"
             android:layout_weight="1"
-            android:hint="说句话或输入指令…"
+            android:hint="说句话、问我怎么用，或直接下指令…"
             android:textColor="@color/sm_text"
             android:textColorHint="@color/sm_muted"
             android:textSize="13.5sp"

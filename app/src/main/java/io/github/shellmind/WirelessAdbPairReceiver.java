@@ -108,8 +108,8 @@ public class WirelessAdbPairReceiver extends BroadcastReceiver {
                 WirelessAdbPairer.stopPairingDiscovery();
                 WirelessAdbPairer.postPairingStatusNotification(
                         appCtx,
-                        "✅ 无线调试配对成功！",
-                        "🟢 正在唤醒后台高级服务与 Shizuku 兼容中枢…",
+                        "✅ 无线调试配对成功",
+                        "🟢 正在启动后台小屏幕与权限共享服务…",
                         true);
 
                 int connectPort = PrivilegeSeedManager.autoReviveAndDiscoverWirelessAdbPort(appCtx, 4200);
@@ -123,9 +123,9 @@ public class WirelessAdbPairReceiver extends BroadcastReceiver {
                     WirelessAdbPairer.postPairingStatusNotification(
                             appCtx,
                             "✅ 无线调试配对与后台唤醒全部成功",
-                            "🟢 本机密钥已授信且内置高权限服务 (uid=2000) 已在线"
+                            "🟢 本机密钥已授信且后台小屏幕服务已在线"
                                     + (connectPort > 0 ? "（连接端口 " + connectPort + "）" : "")
-                                    + "，可直接返回 ShellMind 使用！",
+                                    + "，可直接返回 ShellMind 使用",
                             false);
                 } else {
                     String extra = reviveRes != null ? reviveRes.detail : "请返回应用点击「唤醒无线调试」重试。";

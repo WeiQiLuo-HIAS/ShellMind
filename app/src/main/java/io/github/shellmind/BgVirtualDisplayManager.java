@@ -255,6 +255,7 @@ public class BgVirtualDisplayManager {
                 return "bg_snapshot";
             case "act":
             case "act_batch":
+            case "bg_action":
             case "bg_act_batch":
                 return "bg_act_batch";
             case "recipe":
@@ -615,10 +616,20 @@ public class BgVirtualDisplayManager {
     private static JSONObject opDesc(String summary, String... params) {
         JSONObject o = new JSONObject();
         try {
+            o.put("summary", summary);
             o.put("description", summary);
             JSONArray pArr = new JSONArray();
             for (String p : params) pArr.put(p);
             o.put("params", pArr);
+        } catch (Throwable ignored) {}
+        return o;
+    }
+
+    private static JSONObject opArrayItem(String mcpName, String bgOp, String summary, String... params) {
+        JSONObject o = opDesc(summary, params);
+        try {
+            o.put("name", mcpName);
+            o.put("bgOp", bgOp);
         } catch (Throwable ignored) {}
         return o;
     }
@@ -663,23 +674,50 @@ public class BgVirtualDisplayManager {
             manifest.put("savedRecipes", compactRecipes);
             manifest.put("recentApps", getRecentTouchedApps(ctx));
 
-            JSONObject ops = new JSONObject();
-            ops.put("bg_search", opDesc("Launch an app by natural display name on the offscreen display, dismiss splash popups, and search query.",
-                    "app", "query", "recipeId", "registerPreview"));
-            ops.put("bg_open", opDesc("Open an app or deep-link URI on the offscreen virtual display.",
-                    "app", "packageName", "recipeId", "uri"));
-            ops.put("bg_act_batch", opDesc("Execute batched UI steps (click_text, tap_xy, set_text, swipe, back, enter, wait) offscreen.",
-                    "steps", "app", "packageName"));
-            ops.put("bg_snapshot", opDesc("Capture the offscreen UI tree digest and JPEG screenshot.",
-                    "includeImage", "registerPreview", "previewLabel"));
-            ops.put("bg_recipe", opDesc("List, get, save, or delete device-local app navigation recipes.",
+            String searchDesc = "Launch an app by natural display name on the offscreen display, dismiss splash popups, and search query.";
+            String openDesc = "Open an app or deep-link URI on the offscreen virtual display.";
+            String actDesc = "Execute batched UI steps (click_text, tap_xy, set_text, swipe, back, enter, wait) offscreen.";
+            String snapDesc = "Capture the offscreen UI tree digest and JPEG screenshot.";
+            String recipeDesc = "List, get, save, or delete device-local app navigation recipes.";
+            String handoffDesc = "Hand off login, verification, or manual confirmation safely to the phone user.";
+            String catalogDesc = "On-demand lookup of saved recipes and installed launchable apps filtered by query.";
+            String closeDesc = "Release the offscreen virtual display session.";
+
+            JSONArray opsArr = new JSONArray();
+            opsArr.put(opArrayItem("mobile_search", "bg_search", searchDesc,
+                    "app", "query", "recipeId", "includeScreenshot", "registerPreview"));
+            opsArr.put(opArrayItem("mobile_open", "bg_open", openDesc,
+                    "app", "packageName", "recipeId", "uri", "includeScreenshot", "registerPreview"));
+            opsArr.put(opArrayItem("mobile_act", "bg_act_batch", actDesc,
+                    "steps", "app", "packageName", "includeScreenshot", "registerPreview"));
+            opsArr.put(opArrayItem("mobile_snapshot", "bg_snapshot", snapDesc,
+                    "includeImage", "includeScreenshot", "registerPreview", "previewLabel"));
+            opsArr.put(opArrayItem("mobile_recipe", "bg_recipe", recipeDesc,
                     "action", "app", "packageName", "recipeId", "recipe"));
-            ops.put("bg_handoff_human", opDesc("Hand off login, verification, or manual confirmation safely to the phone user.",
+            opsArr.put(opArrayItem("mobile_handoff", "bg_handoff_human", handoffDesc,
                     "app", "packageName", "reason"));
-            ops.put("bg_catalog", opDesc("On-demand lookup of saved recipes and installed launchable apps filtered by query.",
+            opsArr.put(opArrayItem("mobile_catalog", "bg_catalog", catalogDesc,
                     "query", "limit"));
-            ops.put("bg_close", opDesc("Release the offscreen virtual display session."));
-            manifest.put("ops", ops);
+            opsArr.put(opArrayItem("mobile_close", "bg_close", closeDesc));
+            manifest.put("ops", opsArr);
+
+            JSONObject opsMap = new JSONObject();
+            opsMap.put("bg_search", opDesc(searchDesc,
+                    "app", "query", "recipeId", "includeScreenshot", "registerPreview"));
+            opsMap.put("bg_open", opDesc(openDesc,
+                    "app", "packageName", "recipeId", "uri", "includeScreenshot", "registerPreview"));
+            opsMap.put("bg_act_batch", opDesc(actDesc,
+                    "steps", "app", "packageName", "includeScreenshot", "registerPreview"));
+            opsMap.put("bg_snapshot", opDesc(snapDesc,
+                    "includeImage", "includeScreenshot", "registerPreview", "previewLabel"));
+            opsMap.put("bg_recipe", opDesc(recipeDesc,
+                    "action", "app", "packageName", "recipeId", "recipe"));
+            opsMap.put("bg_handoff_human", opDesc(handoffDesc,
+                    "app", "packageName", "reason"));
+            opsMap.put("bg_catalog", opDesc(catalogDesc,
+                    "query", "limit"));
+            opsMap.put("bg_close", opDesc(closeDesc));
+            manifest.put("opsMap", opsMap);
         } catch (Throwable ignored) {}
         return manifest;
     }
@@ -794,13 +832,55 @@ public class BgVirtualDisplayManager {
         } catch (Throwable ignored) {}
     }
 
-    private static void maybeAttachVisionFallback(JSONObject target, JSONObject snap) {
-        if (target == null || !needsVisionFallback(snap)) return;
+    static boolean isExplicitScreenshotRequested(JSONObject safeArgs) {
+        if (safeArgs == null) return false;
+        return safeArgs.optBoolean("includeScreenshot", false)
+                || safeArgs.optBoolean("include_screenshot", false)
+                || safeArgs.optBoolean("includeImage", false)
+                || safeArgs.optBoolean("include_image", false)
+                || safeArgs.optBoolean("registerPreview", false)
+                || safeArgs.optBoolean("screenshot", false)
+                || safeArgs.optBoolean("upload_to_exo", false)
+                || safeArgs.optBoolean("uploadToExo", false);
+    }
+
+    static void applyScreenshotOrVisionFallback(
+            JSONObject target, JSONObject snap, JSONObject safeArgs, String capturedB64) {
+        if (target == null) return;
+        String guardState = snap != null
+                ? snap.optString("guardState", target.optString("guardState", "normal"))
+                : target.optString("guardState", "normal");
+        if ("payment_blocked".equals(guardState)) return;
+
+        if (needsVisionFallback(snap)) {
+            applyVisionFallback(target, snap, capturedB64);
+            return;
+        }
+        if (isExplicitScreenshotRequested(safeArgs) && capturedB64 != null && !capturedB64.trim().isEmpty()) {
+            try {
+                String clean = capturedB64.trim();
+                target.put("imageJpegB64", clean);
+                target.put("screenshotJpegB64", clean);
+                target.put("jpegBase64", clean);
+                target.put("screenshotAttached", true);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void maybeAttachScreenshotOrVisionFallback(
+            JSONObject target, JSONObject snap, JSONObject safeArgs) {
+        if (target == null) return;
+        String guardState = snap != null
+                ? snap.optString("guardState", target.optString("guardState", "normal"))
+                : target.optString("guardState", "normal");
+        if ("payment_blocked".equals(guardState)) return;
+        boolean needShot = needsVisionFallback(snap) || isExplicitScreenshotRequested(safeArgs);
+        if (!needShot) return;
         String b64 = null;
         try {
             b64 = PrivilegeExecutor.captureBgDisplayJpegBase64(1024, 76);
         } catch (Throwable ignored) {}
-        applyVisionFallback(target, snap, b64);
+        applyScreenshotOrVisionFallback(target, snap, safeArgs, b64);
     }
 
     private static void attachSnapshotSummary(JSONObject target, JSONObject snap, String fallbackPkg) {
@@ -810,7 +890,8 @@ public class BgVirtualDisplayManager {
             if (!snapPkg.isEmpty()) target.put("packageName", snapPkg);
             else if (fallbackPkg != null && !fallbackPkg.isEmpty()) target.put("packageName", fallbackPkg);
 
-            String guardState = snap.optString("guardState", "normal");
+            String guardState = snap.optString("guardState", "normal").trim();
+            if (guardState.isEmpty()) guardState = "normal";
             target.put("guardState", guardState);
             if (snap.has("guardReason")) target.put("guardReason", snap.optString("guardReason"));
             target.put("loginOrCaptchaHint", snap.optBoolean("loginOrCaptchaHint", false));
@@ -1252,9 +1333,13 @@ public class BgVirtualDisplayManager {
                 if (launchOk) {
                     if (snap != null) {
                         attachSnapshotSummary(out, snap, pkg);
-                        maybeAttachVisionFallback(out, snap);
+                        maybeAttachScreenshotOrVisionFallback(out, snap, safeArgs);
                     } else {
-                        maybeAttachVisionFallback(out, new JSONObject());
+                        out.put("guardState", "normal");
+                        maybeAttachScreenshotOrVisionFallback(out, new JSONObject().put("guardState", "normal"), safeArgs);
+                    }
+                    if (!out.has("guardState") || out.optString("guardState", "").trim().isEmpty()) {
+                        out.put("guardState", "normal");
                     }
                     if (isSearch && !query.isEmpty()) out.put("query", query);
                 }
@@ -1427,7 +1512,10 @@ public class BgVirtualDisplayManager {
                     res.put("displayId", displayId);
                     res.put("log", log.toString());
                     attachSnapshotSummary(res, postSnap, preferPkg);
-                    maybeAttachVisionFallback(res, postSnap);
+                    if (!res.has("guardState") || res.optString("guardState", "").trim().isEmpty()) {
+                        res.put("guardState", "normal");
+                    }
+                    maybeAttachScreenshotOrVisionFallback(res, postSnap, safeArgs);
                     return res;
                 });
                 return actResult;
@@ -1461,14 +1549,20 @@ public class BgVirtualDisplayManager {
                     }
                     JSONObject saved = AppRecipeVault.saveRecipe(app, rawRecipe);
                     out.put("ok", saved != null);
-                    if (saved != null) out.put("recipe", saved);
+                    if (saved != null) {
+                        out.put("recipe", saved);
+                        out.put("guardState", "normal");
+                    }
                 } else if ("get".equalsIgnoreCase(action)) {
                     JSONObject found = AppRecipeVault.getRecipe(app, targetPkg);
                     if (found == null && !rawPkg.isEmpty() && !rawPkg.equals(targetPkg)) {
                         found = AppRecipeVault.getRecipe(app, rawPkg);
                     }
                     out.put("ok", found != null);
-                    if (found != null) out.put("recipe", found);
+                    if (found != null) {
+                        out.put("recipe", found);
+                        out.put("guardState", "normal");
+                    }
                 } else if ("delete".equalsIgnoreCase(action)) {
                     boolean deleted = AppRecipeVault.deleteRecipe(app, targetPkg);
                     if (!deleted && !rawPkg.isEmpty() && !rawPkg.equals(targetPkg)) {
@@ -1476,8 +1570,10 @@ public class BgVirtualDisplayManager {
                     }
                     out.put("ok", deleted);
                     out.put("deleted", deleted);
+                    if (deleted) out.put("guardState", "normal");
                 } else {
                     out.put("ok", true);
+                    out.put("guardState", "normal");
                     out.put("recipes", AppRecipeVault.listRecipesSummary(app));
                 }
                 return out;
@@ -1487,6 +1583,7 @@ public class BgVirtualDisplayManager {
                 String query = firstNonEmptyArg(safeArgs, "query", "keyword", "q");
                 int limit = safeArgs.optInt("limit", 50);
                 out.put("ok", true);
+                out.put("guardState", "normal");
                 out.put("savedRecipes", filterRecipesSummary(app, query));
                 out.put("installedApps", collectInstalledLaunchableApps(app, query, limit));
                 return out;
@@ -1495,9 +1592,14 @@ public class BgVirtualDisplayManager {
             if ("bg_handoff_human".equals(op)) {
                 String rawPkg = firstNonEmptyArg(safeArgs, "pkg", "package", "packageName", "app");
                 String pkg = resolvePackageOrAppName(app, rawPkg);
+                if (pkg.isEmpty()) {
+                    pkg = resolveActiveBgDisplayPackage(app, resolveBgExecMode());
+                }
                 String reason = safeArgs.optString("reason", "遇到登录、验证或最终确认支付界面，请顺手操作一下").trim();
+                String displayLabel = resolveDisplayLabelForPkg(
+                        app, pkg, (!rawPkg.isEmpty() && !rawPkg.equals(pkg)) ? rawPkg : "");
                 if (!pkg.isEmpty()) {
-                    recordRecentTouchedApp(app, pkg, rawPkg.equals(pkg) ? "" : rawPkg);
+                    recordRecentTouchedApp(app, pkg, displayLabel);
                 }
                 if (PrivilegeSeedManager.hasWriteSecureSettings(app)) {
                     PrivilegeSeedManager.putGlobal(app, "enable_freeform_support", "1");
@@ -1506,16 +1608,12 @@ public class BgVirtualDisplayManager {
                         ? ParallelWindowRunner.launchFreeform(app, pkg, "center")
                         : "请直接切到目标应用处理";
                 OverlayHudManager.updateStatus(app, "🙋 需您顺手处理", reason);
-                out.put("ok", true);
-                out.put("handedOff", true);
-                out.put("guardState", "captcha_or_login");
-                out.put("message", launchRes);
-                return out;
+                return buildHandoffResult(pkg, displayLabel, reason, launchRes);
             }
 
             if ("bg_close".equals(op)) {
                 PrivilegeExecutor.releaseBgDisplay();
-                out.put("ok", true).put("displayId", -1);
+                out.put("ok", true).put("displayId", -1).put("guardState", "normal");
                 return out;
             }
 
@@ -1523,6 +1621,114 @@ public class BgVirtualDisplayManager {
         } catch (Throwable t) {
             try { out.put("ok", false).put("error", t.getMessage()); } catch (Throwable ignored) {}
         }
+        return out;
+    }
+
+    static String parseDisplayTopPackageFromDumpsys(String dumpsysOut, int targetDisplayId) {
+        if (dumpsysOut == null || dumpsysOut.trim().isEmpty() || targetDisplayId <= 0) return "";
+        String[] lines = dumpsysOut.split("\\r?\\n");
+        boolean inTargetDisplay = false;
+        String fallback = "";
+        String marker1 = "display #" + targetDisplayId;
+        String marker2 = "displayid=" + targetDisplayId;
+        for (String line : lines) {
+            if (line == null) continue;
+            String trimmed = line.trim();
+            String low = trimmed.toLowerCase(Locale.ROOT);
+            if (low.startsWith("display #") || low.contains("displaycontent{")) {
+                inTargetDisplay = low.contains(marker1) || low.contains(marker2);
+                continue;
+            }
+            if (!inTargetDisplay) continue;
+            if (!low.contains("resumedactivity") && !low.contains("topactivity") && !low.contains("focusedapp")) {
+                continue;
+            }
+            Matcher m = DUMPSYS_RESUMED_PKG_PATTERN.matcher(trimmed);
+            if (!m.find()) continue;
+            String pkg = m.group(1);
+            if (pkg == null || pkg.isEmpty() || shouldSkipRecentApp(pkg)) continue;
+            if (low.contains("topresumedactivity") || low.contains("mresumedactivity")) {
+                return pkg;
+            }
+            if (fallback.isEmpty()) fallback = pkg;
+        }
+        return fallback;
+    }
+
+    private static String resolveActiveBgDisplayPackage(Context app, PrivilegeExecutor.Mode mode) {
+        if (app == null) return "";
+        final int activeDid = PrivilegeExecutor.getActiveBgDisplayId();
+        if (activeDid > 0 && PrivilegeSeedManager.hasWriteSecureSettings(app)) {
+            try {
+                String a11yPkg = PrivilegeSeedManager.withAccessibilityPulse(app, 700, svc -> {
+                    if (svc == null) return "";
+                    List<AccessibilityWindowInfo> windows = svc.getWindowsForDisplay(activeDid);
+                    if (windows != null) {
+                        for (AccessibilityWindowInfo win : windows) {
+                            if (win == null || win.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) continue;
+                            AccessibilityNodeInfo root = win.getRoot();
+                            if (root != null && root.getPackageName() != null) {
+                                String p = root.getPackageName().toString().trim();
+                                if (!p.isEmpty() && !shouldSkipRecentApp(p)) {
+                                    return p;
+                                }
+                            }
+                        }
+                    }
+                    JSONObject snap = svc.dumpDisplaySnapshotJson(activeDid, "", 6);
+                    String sp = snap != null ? snap.optString("package", "").trim() : "";
+                    return (!sp.isEmpty() && !shouldSkipRecentApp(sp)) ? sp : "";
+                });
+                if (a11yPkg != null && !a11yPkg.trim().isEmpty()) {
+                    return a11yPkg.trim();
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (activeDid > 0) {
+            try {
+                String dump = PrivilegeExecutor.execute(
+                        mode, "dumpsys activity activities | grep -E \"Display #|mResumedActivity|topResumedActivity|mFocusedApp\"");
+                String parsed = parseDisplayTopPackageFromDumpsys(dump, activeDid);
+                if (!parsed.isEmpty()) return parsed;
+            } catch (Throwable ignored) {}
+        }
+        try {
+            JSONArray recent = getRecentTouchedApps(app);
+            if (recent != null && recent.length() > 0) {
+                JSONObject top = recent.optJSONObject(0);
+                if (top != null) {
+                    String p = top.optString("packageName", "").trim();
+                    if (!p.isEmpty() && !shouldSkipRecentApp(p)) return p;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return "";
+    }
+
+    static JSONObject buildHandoffResult(String pkg, String appName, String reason, String launchRes) {
+        JSONObject out = new JSONObject();
+        try {
+            String cleanPkg = pkg != null ? pkg.trim() : "";
+            String cleanApp = appName != null ? appName.trim() : "";
+            String cleanReason = reason != null ? reason.trim() : "";
+            out.put("ok", true);
+            out.put("handedOff", true);
+            out.put("guardState", "captcha_or_login");
+            out.put("reason", cleanReason);
+            out.put("message", launchRes != null ? launchRes : "");
+            if (!cleanPkg.isEmpty()) {
+                out.put("packageName", cleanPkg);
+                out.put("currentApp", cleanPkg);
+            }
+            if (!cleanApp.isEmpty()) {
+                out.put("appName", cleanApp);
+            }
+            JSONObject target = new JSONObject();
+            if (!cleanPkg.isEmpty()) target.put("packageName", cleanPkg);
+            if (!cleanApp.isEmpty()) target.put("appName", cleanApp);
+            if (!cleanReason.isEmpty()) target.put("reason", cleanReason);
+            out.put("handoffTarget", target);
+        } catch (Throwable ignored) {}
         return out;
     }
 }

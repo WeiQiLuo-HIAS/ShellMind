@@ -747,7 +747,7 @@ public class UniversalVoiceEngine {
                 byte[] wavBytes = wrapPcm16MonoAsWav(pcmOut.toByteArray(), sampleRate);
                 if (apiKey.isEmpty() && helperKey.isEmpty() && exoReady) {
                     SelfDiagnostics.log("VOICE", "0-API Exoskeleton voice route bytes=" + wavBytes.length);
-                    MAIN.post(() -> cb.onRawAudioReadyForOnePass(wavBytes, "🖥 外骨骼语音"));
+                    MAIN.post(() -> cb.onRawAudioReadyForOnePass(wavBytes, "🖥 电脑端语音"));
                     return;
                 }
                 String audioMode = ModelProfileManager.getEffectiveAudioMode(app);
@@ -758,7 +758,7 @@ public class UniversalVoiceEngine {
                 }
                 if ("unsupported".equals(audioMode)) {
                     SelfDiagnostics.log("VOICE", "Audio unsupported on current profile");
-                    MAIN.post(() -> cb.onVoiceError("当前主模型仅支持纯文本，亮屏请用输入法语音键，或在台面让大管家配个语音副手"));
+                    MAIN.post(() -> cb.onVoiceError("当前模型仅支持纯文本，亮屏请用输入法语音键，或在设置里配一个支持语音的模型"));
                     return;
                 }
 

@@ -14,6 +14,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.Editable;
+import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.util.DisplayMetrics;
 import android.view.Gravity;
@@ -54,7 +55,9 @@ public class OverlayHudManager {
     private static EditText etL1Input;
     private static TextView btnToggleKeyboard;
     private static TextView btnContinuousToggle;
+    private static LinearLayout boxExoApproval;
     private static LinearLayout boxExoQuestion;
+    private static volatile String activeOverlayApprovalId = "";
     private static Button btnL1Listen;
     private static Button btnL1Undo;
     private static WindowManager.LayoutParams l1Params;
@@ -475,8 +478,12 @@ public class OverlayHudManager {
         tvL1Title.setTextColor(accentInt);
         tvL1Title.setTextSize(12.5f);
         tvL1Title.setTypeface(null, Typeface.BOLD);
+        tvL1Title.setMaxLines(1);
         tvL1Title.setSingleLine(true);
-        tvL1Title.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        tvL1Title.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        titleLp.setMarginEnd(dp(app, 6));
+        tvL1Title.setLayoutParams(titleLp);
         header.addView(tvL1Title);
 
         btnToggleKeyboard = new TextView(app);
@@ -484,14 +491,16 @@ public class OverlayHudManager {
         btnToggleKeyboard.setTextColor(Color.parseColor("#CBD5E1"));
         btnToggleKeyboard.setTextSize(11.5f);
         btnToggleKeyboard.setTypeface(null, Typeface.BOLD);
-        btnToggleKeyboard.setPadding(dp(app, 9), dp(app, 5), dp(app, 9), dp(app, 5));
+        btnToggleKeyboard.setMaxLines(1);
+        btnToggleKeyboard.setSingleLine(true);
+        btnToggleKeyboard.setPadding(dp(app, 8), dp(app, 5), dp(app, 8), dp(app, 5));
         GradientDrawable kbChip = new GradientDrawable();
         kbChip.setColor(Color.parseColor("#1E2536"));
         kbChip.setCornerRadius(dp(app, 10));
         btnToggleKeyboard.setBackground(kbChip);
         LinearLayout.LayoutParams kblp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        kblp.setMarginEnd(dp(app, 8));
+        kblp.setMarginEnd(dp(app, 6));
         btnToggleKeyboard.setLayoutParams(kblp);
         btnToggleKeyboard.setOnClickListener(v -> {
             if (keyboardModeActive) {
@@ -510,14 +519,16 @@ public class OverlayHudManager {
         btnToWorkbench.setTextColor(Color.parseColor("#38BDF8"));
         btnToWorkbench.setTextSize(11.5f);
         btnToWorkbench.setTypeface(null, Typeface.BOLD);
-        btnToWorkbench.setPadding(dp(app, 9), dp(app, 5), dp(app, 9), dp(app, 5));
+        btnToWorkbench.setMaxLines(1);
+        btnToWorkbench.setSingleLine(true);
+        btnToWorkbench.setPadding(dp(app, 8), dp(app, 5), dp(app, 8), dp(app, 5));
         GradientDrawable wbChip = new GradientDrawable();
         wbChip.setColor(Color.parseColor("#162336"));
         wbChip.setCornerRadius(dp(app, 10));
         btnToWorkbench.setBackground(wbChip);
         LinearLayout.LayoutParams wblp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        wblp.setMarginEnd(dp(app, 10));
+        wblp.setMarginEnd(dp(app, 6));
         btnToWorkbench.setLayoutParams(wblp);
         btnToWorkbench.setOnClickListener(v -> {
             UniversalVoiceEngine.stopListening(app);
@@ -535,7 +546,9 @@ public class OverlayHudManager {
         btnCollapseOrClose.setTextColor(Color.parseColor("#F1F5F9"));
         btnCollapseOrClose.setTextSize(11.5f);
         btnCollapseOrClose.setTypeface(null, Typeface.BOLD);
-        btnCollapseOrClose.setPadding(dp(app, 11), dp(app, 5), dp(app, 11), dp(app, 5));
+        btnCollapseOrClose.setMaxLines(1);
+        btnCollapseOrClose.setSingleLine(true);
+        btnCollapseOrClose.setPadding(dp(app, 9), dp(app, 5), dp(app, 9), dp(app, 5));
         GradientDrawable colChip = new GradientDrawable();
         colChip.setColor(Color.parseColor("#262C3F"));
         colChip.setStroke(1, Color.parseColor("#475569"));
@@ -564,6 +577,22 @@ public class OverlayHudManager {
             }
         });
         l1Root.addView(tvL1Transcript);
+
+        // 电脑端高危操作一键安全审批卡槽位
+        boxExoApproval = new LinearLayout(app);
+        boxExoApproval.setOrientation(LinearLayout.VERTICAL);
+        boxExoApproval.setPadding(dp(app, 8), dp(app, 6), dp(app, 8), dp(app, 6));
+        GradientDrawable aprBg = new GradientDrawable();
+        aprBg.setColor(Color.parseColor("#241417"));
+        aprBg.setStroke(1, Color.parseColor("#EF4444"));
+        aprBg.setCornerRadius(dp(app, 12));
+        boxExoApproval.setBackground(aprBg);
+        LinearLayout.LayoutParams aprLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        aprLp.setMargins(0, 0, 0, dp(app, 6));
+        boxExoApproval.setLayoutParams(aprLp);
+        boxExoApproval.setVisibility(View.GONE);
+        l1Root.addView(boxExoApproval);
 
         // 桌面端外骨骼 question.opened 决策卡槽位
         boxExoQuestion = new LinearLayout(app);
@@ -871,7 +900,9 @@ public class OverlayHudManager {
         etL1Input = null;
         btnToggleKeyboard = null;
         btnContinuousToggle = null;
+        boxExoApproval = null;
         boxExoQuestion = null;
+        activeOverlayApprovalId = "";
         btnL1Listen = null;
         btnL1Undo = null;
     }
@@ -886,6 +917,129 @@ public class OverlayHudManager {
         gd.setStroke(1, Color.parseColor(on ? "#22C55E" : "#2E3446"));
         gd.setCornerRadius(dp(app, 10));
         btnContinuousToggle.setBackground(gd);
+    }
+
+    public static void clearExoApproval(Context ctx, String approvalId) {
+        final String cleanId = approvalId != null ? approvalId.trim() : "";
+        MAIN.post(() -> {
+            if (!cleanId.isEmpty() && !activeOverlayApprovalId.isEmpty()
+                    && !cleanId.equals(activeOverlayApprovalId)) {
+                return;
+            }
+            activeOverlayApprovalId = "";
+            if (boxExoApproval != null) {
+                boxExoApproval.removeAllViews();
+                boxExoApproval.setVisibility(View.GONE);
+            }
+        });
+    }
+
+    public static void renderExoApproval(Context ctx, JSONObject approvalObj) {
+        if (ctx == null) return;
+        final Context app = ctx.getApplicationContext();
+        MAIN.post(() -> {
+            if (approvalObj == null) {
+                activeOverlayApprovalId = "";
+                if (boxExoApproval != null) {
+                    boxExoApproval.removeAllViews();
+                    boxExoApproval.setVisibility(View.GONE);
+                }
+                return;
+            }
+            final String aid = approvalObj.optString("approvalId", approvalObj.optString("id", "")).trim();
+            if (aid.isEmpty()) return;
+            if (!showingL1 && PrivilegeSeedManager.canDrawOverlays(app)) {
+                HudForegroundService.ensureStarted(app, false);
+                hideL0Internal();
+                ensureL1PodMounted(app);
+                refreshViews(app);
+            }
+            if (boxExoApproval == null) return;
+            boxExoApproval.removeAllViews();
+            activeOverlayApprovalId = aid;
+
+            String summary = approvalObj.optString("approvalSummary",
+                    approvalObj.optString("summary",
+                            approvalObj.optString("command",
+                                    approvalObj.optString("humanReason", "电脑端请求执行敏感操作")))).trim();
+            String reason = approvalObj.optString("humanReason",
+                    approvalObj.optString("reason", "")).trim();
+            String risk = approvalObj.optString("riskLevel", approvalObj.optString("risk", "")).trim();
+            final String origPrompt = approvalObj.optString("originalPrompt", "").trim();
+
+            boxExoApproval.setVisibility(View.VISIBLE);
+
+            TextView tvTitle = new TextView(app);
+            tvTitle.setText("🛡 电脑端请求安全审批" + (risk.isEmpty() ? "" : " [" + risk + "]"));
+            tvTitle.setTextColor(Color.parseColor("#FCA5A5"));
+            tvTitle.setTextSize(12f);
+            tvTitle.setTypeface(null, Typeface.BOLD);
+            boxExoApproval.addView(tvTitle);
+
+            TextView tvDetail = new TextView(app);
+            String detailText = summary;
+            if (!reason.isEmpty() && !reason.equals(summary)) {
+                detailText = summary + "\n" + reason;
+            }
+            tvDetail.setText(detailText);
+            tvDetail.setTextColor(Color.parseColor("#F1F5F9"));
+            tvDetail.setTextSize(11.5f);
+            tvDetail.setMaxLines(3);
+            tvDetail.setPadding(0, dp(app, 3), 0, dp(app, 6));
+            boxExoApproval.addView(tvDetail);
+
+            LinearLayout btnRow = new LinearLayout(app);
+            btnRow.setOrientation(LinearLayout.HORIZONTAL);
+
+            Button btnApprove = makePillBtn(app, "✅ 允许本次执行", "#166534", "#FFFFFF");
+            LinearLayout.LayoutParams lpA = new LinearLayout.LayoutParams(0, dp(app, 33), 1f);
+            lpA.setMarginEnd(dp(app, 6));
+            btnApprove.setLayoutParams(lpA);
+
+            Button btnReject = makePillBtn(app, "❌ 拒绝并拦截", "#7F1D1D", "#FFFFFF");
+            btnReject.setLayoutParams(new LinearLayout.LayoutParams(0, dp(app, 33), 1f));
+
+            btnApprove.setOnClickListener(v -> {
+                btnApprove.setEnabled(false);
+                btnReject.setEnabled(false);
+                btnApprove.setText("⏳ 批准中…");
+                ExoRemoteClient.approveRemoteActionAsync(app, aid, true, (resp, expired) -> {
+                    MAIN.post(() -> {
+                        if (activeOverlayApprovalId.equals(aid)) {
+                            activeOverlayApprovalId = "";
+                            if (boxExoApproval != null) {
+                                boxExoApproval.removeAllViews();
+                                boxExoApproval.setVisibility(View.GONE);
+                            }
+                        }
+                    });
+                    if (expired && !origPrompt.isEmpty()) {
+                        CommandCoordinator.dispatchRecoveryToExoAsync(
+                                app, origPrompt, "✅ 审批超时自动续跑", false, false, true, false);
+                    }
+                });
+            });
+
+            btnReject.setOnClickListener(v -> {
+                btnApprove.setEnabled(false);
+                btnReject.setEnabled(false);
+                btnReject.setText("⏳ 拦截中…");
+                ExoRemoteClient.approveRemoteActionAsync(app, aid, false, (resp, expired) ->
+                        MAIN.post(() -> {
+                            if (activeOverlayApprovalId.equals(aid)) {
+                                activeOverlayApprovalId = "";
+                                if (boxExoApproval != null) {
+                                    boxExoApproval.removeAllViews();
+                                    boxExoApproval.setVisibility(View.GONE);
+                                }
+                            }
+                        }));
+            });
+
+            btnRow.addView(btnApprove);
+            btnRow.addView(btnReject);
+            boxExoApproval.addView(btnRow);
+        });
     }
 
     public static void renderExoQuestion(Context ctx, JSONObject questionObj) {

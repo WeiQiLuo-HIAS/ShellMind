@@ -1,50 +1,60 @@
-# ShellMind (Pocket Exoskeleton)
+# ShellMind
 
-**Your Rootless All-in-One AI Butler Inside Android** — no root, no ads, local-first privacy; speak or type to control your phone, digest links & screenshots, and run apps silently in the background.
+An Android AI assistant that needs no root, shows no ads, and keeps your data on your phone. Type or speak to control phone settings, check apps in a background screen, or link wirelessly with your PC.
 
-👉 [Try Live Web Demo (No Install)](https://weiqiluo-hias.github.io/ShellMind/) ｜ [Download Phone App (.apk)](https://github.com/WeiQiLuo-HIAS/ShellMind/releases/latest) ｜ [Beginner Guide (ZH)](./docs/BEGINNER_GUIDE_ZH.md) ｜ [中文版](./README.md)
+[Try Live Web Demo (No Install)](https://weiqiluo-hias.github.io/ShellMind/) ｜ [Download Android App (.apk)](https://github.com/WeiQiLuo-HIAS/ShellMind/releases/latest) ｜ [Beginner Guide (ZH)](./docs/BEGINNER_GUIDE_ZH.md) ｜ [中文版](./README.md)
 
-## Core Highlights
+New to GitHub? Open **Releases** on the right side of this page (or scroll down on mobile) and download the latest `.apk` file to install. Do not click green `Code -> Download ZIP` — that is source code for developers and cannot be installed on a phone.
 
-- **🎙 Speak Anytime, Hands-Free**: Tap the edge floating bubble or chat mic to talk, or enable continuous hands-free conversation; flashlight, brightness, mute, and pickup codes verify real permissions and post-write state, with one-tap undo via the bottom-left `↩` button.
-- **👻 Silent Background Errands**: Keep watching videos or chatting on your main screen while your AI butler opens apps and checks details on an invisible background display; it pauses before logins, verification codes, or payments with a clear 5-action recovery card for your decision.
-- **🎬 Understands Links, Screenshots & Short Videos**: Drop in long articles, chat screenshots, or shared short-video links where the key information lives inside the video frames — it summarizes the takeaways right away.
-- **🖥 Works Standalone or With Your PC**: Clean 2×3 6-tab cockpit (`💬 AI Chat`, `🖥 PC Link`, `🎛 Quick Ops`, `🗂 Capabilities`, `📒 Memos & Habits`, `🩺 Health Check`); enter your own model key on the phone, or link over Wi-Fi or your **phone hotspot** to any desktop AI or **[DSH Exoskeleton](https://github.com/WeiQiLuo-HIAS/dsh-exoskeleton)** (zero phone key required, live 3-state connection check, and one-tap stealth mode before opening banking apps or games).
+## No Long Manuals Required — Just Ask the Built-in AI
 
-## Why Not Just Use Siri or Your Phone's Built-in Assistant?
+Right on the home screen, ShellMind tells you that you can ask it anything about how the app works, how to link your PC, or which permissions to turn on. Even before you enter a model key or pair a PC, tap the built-in starter question ("What can you do? How do I connect my PC?") and it will walk you through each button in plain words.
 
-| Built-in Voice Assistants (XiaoAi / Siri, etc.) | **ShellMind (Pocket Exoskeleton)** |
+## What ShellMind Can Do on Your Phone
+
+- Type or talk to get things done: Tap the mic next to the input box or open the edge floating bubble to chat, ask about photos, save pickup codes and short-term memos, or use hands-free continuous voice mode.
+- Toggle phone settings with undo: Say "turn on flashlight", "lower brightness", "mute", or "turn on Do Not Disturb". ShellMind checks real permissions and verifies the result after changing a setting; if a permission is missing, it tells you honestly and opens the right settings screen. Tap the bottom-left `↩` button to undo.
+- Check apps on a background screen: When you ask it to compare prices or look up info inside another app, it opens a small background screen without interrupting what you are doing on your main screen. Before any login, captcha, or final payment button, it pauses and hands control back to you.
+- Summarize links and short videos: Paste an article link, screenshot, or shared short-video link to get a quick summary from its text, images, or key video frames.
+- Link wirelessly to your PC: Put your phone and PC on the same Wi-Fi (or turn on your phone's hotspot for your PC), open the **PC Link** tab, and connect with a 1-tap Allow popup or a 6-digit timed code. Once linked, you can chat using your PC's AI for free without buying a phone API key, send tasks or camera photos straight to your PC preview window, approve sensitive PC actions from a phone alert, or let your PC check phone apps in the background.
+
+## How It Compares to Built-in Phone Assistants
+
+| Built-in Voice Assistants (Siri / XiaoAi, etc.) | ShellMind |
 | :--- | :--- |
-| **Takes Over Your Screen / Hits Dead Ends**: Either says "not supported" or hogs your main screen tapping slowly while you wait | **👻 Silent Background Errands**: Keep watching videos or chatting while it opens apps on an invisible background display and brings back the answer |
-| **Locked-in Brain, No PC Link**: Tied to one vendor model and stalls on multi-step tasks | **🧠 Any Brain + Two-Way Phone–PC Link**: Switch freely to stronger models and link wirelessly to your PC — remote-control your PC from bed, snap photos straight into a PC window, or let your PC check phone apps in the background |
-| **Forgets Everything & Tied to One Brand**: No continuous task memory; switching phone brands resets your habits | **📒 Multi-Session Memory & Gets Smarter Over Time**: Each task saves its own timeline, learns shortcut paths once verified, and works on any Android phone |
-| **Locked in Vendor Cloud**: Closed ecosystem with no extensibility | **🛡 Local Privacy & Can Even Command Built-in Assistants**: Zero ads or telemetry, pauses before payment, and can delegate system toggles to your phone's built-in assistant and read back the result |
+| Often says "not supported" or takes over your main screen | Runs app lookups on a background screen without interrupting you |
+| Locked to one vendor model with no PC link | Pick your own phone model or use your PC's AI wirelessly, send photos, and control either side |
+| Forgets multi-step tasks and resets when switching phone brands | Saves separate chat sessions and remembers working app shortcuts across Android phones |
+| Closed vendor cloud | Local-first privacy, pauses before payments, and can even trigger your phone's built-in assistant when needed |
 
 ## Get Started in 3 Steps
 
-> [!TIP]
-> **Do NOT click green Code -> Download ZIP** (that downloads developer source files, not a phone installer). Download **ShellMind-v3.3.0.apk** from **[Releases](https://github.com/WeiQiLuo-HIAS/ShellMind/releases/latest)**; when upgrading later, install directly over your existing app to keep all chats and settings.
-
-1. After installing, tap **Turn on flashlight** or **Check what my phone can do** to test instant zero-key capabilities, and open **🩺 Health Check** to allow floating overlay & microphone permissions;
-2. Enter your own model key on the phone, or open Tab #2 (**🖥 电脑联动 / PC Link**) to pair wirelessly over Wi-Fi or phone hotspot in 10 seconds with a 6-digit code or onboarding card (live 3-state connection check, remote-control your PC from bed, snap camera photos straight into a PC window, send voice directly, and auto-failover to your PC brain if direct phone access is blocked);
-3. *(Optional)* On Android 11+, enter the 6-digit wireless debugging code directly in the notification shade (no PC needed) to unlock silent background errands (see the [Beginner Guide](./docs/BEGINNER_GUIDE_ZH.md)).
+1. Go to **Releases** on the right and download the latest `.apk` file to install. When upgrading later, install directly over the old version without uninstalling so your chats and settings stay intact.
+2. Open the app and try the flashlight or health-check starter button. If you want the floating bubble, mic input, or Do Not Disturb toggle, open **Health Check** and tap the blue shortcut buttons to open the right Android settings pages.
+3. Choose how you want AI replies:
+   - Link to your PC (no phone key needed): Run the companion [DSH Desktop Workbench](https://github.com/WeiQiLuo-HIAS/dsh-exoskeleton) on your PC, open **PC Link** on your phone, tap auto-discover, and either confirm the 4-digit "Allow" popup or enter the 6-digit timed code. No QR scanner or 32-character key copying required. When you are out on cellular data, it settles to "offline" in under 2 seconds without draining battery; before gaming or banking, turn on Stealth Mode under **Quick Ops**.
+   - Use standalone on your phone: Tap the settings gear in the top-right corner and enter your own model key (stored only on your device).
+4. Optional: To enable the background screen for silent app lookups, Android 11+ devices can pair wireless debugging right on the phone using a 6-digit code in **Quick Ops**. Ask the built-in AI or read the [Beginner Guide (ZH)](./docs/BEGINNER_GUIDE_ZH.md) for step-by-step instructions.
 
 ## Guides & Companion Project
 
-- 📚 [Beginner Guide (ZH)](./docs/BEGINNER_GUIDE_ZH.md) ｜ [Full Changelog (v3.3.0)](./CHANGELOG.md) ｜ [Desktop & Multi-AI Setup](./AI_SETUP.md) ｜ [Community OEM Recipes](./examples/oem-recipes/README.md) ｜ [Offline Demo Source](./docs/demo/index.html) *(download to open locally, or use the live web demo link at the top)*
-- 🖥 Desktop Companion: **[DSH Exoskeleton](https://github.com/WeiQiLuo-HIAS/dsh-exoskeleton)** ([Web Demo](https://weiqiluo-hias.github.io/dsh-exoskeleton/))
+- [Beginner Guide (ZH)](./docs/BEGINNER_GUIDE_ZH.md)
+- [Full Changelog](./CHANGELOG.md)
+- [Desktop & Multi-AI Setup](./AI_SETUP.md)
+- [Community OEM Recipes](./examples/oem-recipes/README.md)
+- Companion desktop app: [DSH Desktop Workbench](https://github.com/WeiQiLuo-HIAS/dsh-exoskeleton) ([Web Demo](https://weiqiluo-hias.github.io/dsh-exoskeleton/))
 
 ---
 
 <details>
-<summary>🔧 Developer Architecture, Protocols & Build Guide (Click to Expand)</summary>
+<summary>Developer Architecture, Protocols & Build Guide (Click to Expand)</summary>
 
 ```text
 +-----------------------------------------------------------------------+
-|             ShellMind (Pocket Exoskeleton) Android APK (v3.3.0)       |
+|                   ShellMind Android APK (v3.3.0)                      |
 |                                                                       |
 |  [Floating Pod / MainActivity (🎙/🖼)] -> [FastNluEngine (<1ms ops)]  |
-|             |                             [📋 复制 AI 接入引导卡]      |
+|             |                             [AI Onboarding Card]        |
 |             v                                                         |
 |  [CommandCoordinator + HarnessSessionStore (index.json/timeline)]     |
 |     |                         |                          |            |
@@ -65,25 +75,31 @@
              ^                                             ^
              | Standard Streamable-HTTP MCP                | 6-Digit Pair
              v                                             v
-   [Any MCP-Compatible AI Client]         [DSH Exoskeleton: dsh-exoskeleton]
+   [Any MCP-Compatible AI Client]         [DSH Workbench: dsh-exoskeleton]
 ```
 
 1. **Universal Streamable-HTTP MCP (`/mcp`) & Self-Describing Endpoints**:
    - `MobileCompanionServer` binds an available port (falling back to OS-assigned `port 0` whenever busy) and advertises the active port over UDP discovery (`DSH_EXOSKELETON_DISCOVER` / `DSH_EXOSKELETON_FIND_HUB` / `SHELLMIND_DISCOVER`) and `_shellmind._tcp.` mDNS (`CHANGE_WIFI_MULTICAST_STATE`).
-   - Serves JSON-RPC 2.0 MCP at **`POST /mcp`** (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`) and metadata at **`GET /mcp`**, authenticated via `Authorization: Bearer`, `X-Companion-Token`, or `?token=`.
-   - Exposes 8 flat-schema MCP tools (`mobile_search`, `mobile_open`, `mobile_act`, `mobile_snapshot`, `mobile_recipe`, `mobile_handoff`, `mobile_catalog`, `mobile_close`), automatically detaching `image/jpeg` blocks from text JSON payloads.
-   - Provides **`GET /companion/manifest`** and **`GET /companion/skill.md`** returning live reachable URLs, active dynamic port, saved recipe counts, context-hygiene rules, and safety boundaries.
+   - Serves JSON-RPC 2.0 MCP at `POST /mcp` (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`) and metadata at `GET /mcp`, authenticated via `Authorization: Bearer`, `X-Companion-Token`, or `?token=`.
+   - Exposes 8 flat-schema MCP tools (`mobile_search`, `mobile_open`, `mobile_act`, `mobile_snapshot`, `mobile_recipe`, `mobile_handoff`, `mobile_catalog`, `mobile_close`), detaching `image/jpeg` blocks from text JSON payloads.
+   - Provides `GET /companion/manifest` and `GET /companion/skill.md` returning live reachable URLs, active dynamic port, saved recipe counts, and safety boundaries.
 2. **Pure-Java On-Device SPAKE2 Wireless Debugging (`WirelessAdbPairer`)**:
    - Implements Twisted Edwards Ed25519 SPAKE2 + TLS 1.3 Keying Material Exporter (`"adb-label\0"`) + HKDF-SHA256 AES-128-GCM matching AOSP `adbd` pairing wire format, paired with `_adb-tls-pairing._tcp.` mDNS and notification `RemoteInput`.
-3. **100% Zero-Hardcode Device-Native Resolution, 0-Node Vision Fallback & 2×2 Video Frames**:
-   - `BgVirtualDisplayManager` resolves natural app display names dynamically via device `PackageManager`, `DeviceAssetCard`, on-demand `bg_catalog`, and organic `AppRecipeVault` entries (`id` / `recipeId`, `displayName`, `aliases`, `delete`), and automatically triggers screenshot vision fallback on 0-node UI trees.
+3. **Zero-Hardcode Device-Native Resolution, 0-Node Vision Fallback & 2×2 Video Frames**:
+   - `BgVirtualDisplayManager` resolves natural app display names dynamically via device `PackageManager`, `DeviceAssetCard`, on-demand `bg_catalog`, and `AppRecipeVault` entries (`id` / `recipeId`, `displayName`, `aliases`, `delete`), attaching a screenshot when UI trees have 0 nodes.
    - `ShareLinkResolver` extracts video streams, embedded captions, and `MediaMetadataRetriever` 2×2 keyframe storyboards; `StockAssistantScaffold` supervises OEM assistant reply read-back.
-4. **Source Build**:
+4. **Two-Way Symmetric Pairing, Event-Driven Single-Source Probing & Reverse Relay**:
+   - Symmetric 1-tap pairing: Direction A (`POST /companion/pair/request` + `GET /companion/pair/status` with 4-digit verify code, 60s expiry, queue cap & rate limit) and Direction B (`POST /remote/mobile/pair/request` + `GET /remote/mobile/pair/status` / `POST /remote/mobile/pair/code`), plus symmetric 6-digit timed pair codes (5-min TTL, auto-rotation after 5 wrong attempts); 32-char `hubToken` tucked inside advanced manual settings.
+   - Event-driven single-source probing (`probeLiveConnectionWithAutoHeal`) with separated USB/wireless candidate lists, <2s fast-offline settlement on pure 4G cellular (preserving `127.0.0.1` USB tunnel and Tailscale `100.64.0.0/10`), zero-traffic stealth guard, and `:8953` reverse relay across all 6 business routes (`/remote/command`, `/remote/approve`, `/remote/mobile/artifact`, `/remote/dialogue`, `/remote/replies`, `/remote/state`).
+   - Pinned real-time safety approval push (`/companion/progress` + `approvalId`), 3-stage `handoff_required` foreground launch & resume, atomic photo upload + `coordinatorWoken` honest receipt, strict `requestId` reply idempotency, 80 ms post-write DND double-readback check for Android 14, and built-in `SelfExplainGuide` for zero-config onboarding.
+5. **Source Build**:
    - Build from source with **JDK 17**, **Android SDK 35**, **Gradle 8.7**:
      ```bash
      gradle testDebugUnitTest assembleDebug assembleRelease --stacktrace
      ```
    - Sign release builds with your own `.jks` keystore using Android `apksigner` (signing secrets are never committed to the repository).
+6. **Engineering Notes & Pitfalls**:
+   - See [`docs/KNOWLEDGE_BASE.md`](./docs/KNOWLEDGE_BASE.md).
 
 </details>
 

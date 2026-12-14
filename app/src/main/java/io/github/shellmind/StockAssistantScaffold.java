@@ -181,7 +181,7 @@ public class StockAssistantScaffold {
         if (!observedReply.isEmpty()) {
             DeviceAssetCard.writebackVerifiedRoute(ctx, "stock_assistant:" + atomic,
                     "oem:" + OemPrivilegeDiscovery.ROLE_AGENT_GUI + ":" + atomic,
-                    "原厂助手闭环监督已捕获真实回复");
+                    "已收到手机自带助手的回复");
             JSONObject okJson = buildSupervisionJson(
                     "reply_captured", atomic, dispatchChannel, targetPkg, observedPkg,
                     observedReply, accessibilityActive, "");

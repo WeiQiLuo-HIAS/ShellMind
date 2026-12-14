@@ -1,8 +1,8 @@
-# ShellMind（随身外骨骼）· AI 接入与一次性授权剧本
+# ShellMind · AI 接入与一次性授权说明
 
-> **给人类用户看**：不管你用的是 **[🖥 DSH 外骨骼工作台（dsh-exoskeleton）](https://github.com/WeiQiLuo-HIAS/dsh-exoskeleton)**，还是电脑上任意支持 MCP / Skill 的 AI 助手，都可以用两句话让它帮你自动完成配置：
-> - **已有手机安装包想直接连 AI 操控手机**：打开手机 ShellMind 第 2 个标签 **「🖥 电脑联动」**（未连接时直接展示，已连接时点开折叠的 **`⚙ 连接设置`**），点一下 **`📋 复制 AI 接入引导卡`** 发给你的电脑 AI 助手即可；
-> - **还没装到手机上，想让电脑 AI 帮你下载安装并授权**：把下面这句话发给你的电脑端 AI 助手：
+> 给人类用户看：不管你用的是 [DSH 电脑工作台（dsh-exoskeleton）](https://github.com/WeiQiLuo-HIAS/dsh-exoskeleton)，还是电脑上任意支持 MCP / Skill 的 AI 助手，都可以用两句话让它帮你自动完成配置：
+> - 已经装好手机应用想直接连电脑 AI：打开手机 ShellMind 第 2 个标签「🖥 电脑联动」（未连接时直接展示，已连接时点开折叠的「⚙ 连接设置」），点一下「📋 复制 AI 接入引导卡」发给你的电脑 AI 助手即可；
+> - 还没装到手机上，想让电脑 AI 帮你下载安装并授权：把下面这句话发给你的电脑端 AI 助手：
 >
 > `请帮我把 https://github.com/WeiQiLuo-HIAS/ShellMind 这个安卓应用装到连着电脑的手机上，完成一次性永久权限授权并体检确认。`
 
@@ -10,13 +10,13 @@
 
 ## 一、通用 MCP 接入流程（任意 MCP 兼容 AI 客户端适用）
 
-`ShellMind（随身外骨骼）v3.3.0` 内置了标准 **Streamable-HTTP MCP 服务端 (`/mcp`)** 与自描述动态能力文档，无需额外安装特定插件即可直接接入，且每台手机自动分配空闲端口（零固定端口配置）：
+`ShellMind v3.3.0` 内置了标准 Streamable-HTTP MCP 服务端 (`/mcp`) 与自描述动态能力文档，无需额外安装特定插件即可直接接入，且每台手机自动分配空闲端口（零固定端口配置）：
 
 ### 1. 获取手机端引导卡（推荐）
 1. 在手机打开 **ShellMind → 第 2 个标签「🖥 电脑联动」**（若已连上电脑，点开顶部折叠的 **`⚙ 连接设置`**），确认伴侣网关已运行（系统会自动绑定可用空闲端口，界面会实时显示当前实际端口及 `MCP:` / `Skill:` 地址）。
 2. 点击 **`📋 复制 AI 接入引导卡`** 并粘贴发给你的电脑端 AI 助手。
 3. AI 助手会按引导卡自动执行以下步骤：
-   - 若尚未配对：通过屏幕上的 **6 位配对码**调用 `POST <baseUrl>/companion/pair` 换取或校验访问 Token；
+   - 若尚未配对：支持**双向对称「1 步点允许」弹窗配对**（电脑发起 `POST <baseUrl>/companion/pair/request` + `GET <baseUrl>/companion/pair/status?requestId=...`，手机端弹窗核对 4 位验证码 1 步确认，60 秒过期且带频控与队列上限；或通过手机屏幕的 **6 位限时配对码**（5 分钟 TTL、连错 5 次自动换码）调用 `POST <baseUrl>/companion/pair` 换取真实 `hubToken`；彻底移除外部扫码并将 32 位长密钥隐藏于高级手动设置）；
    - 读取动态能力说明 **`GET <baseUrl>/companion/skill.md`** 与自描述清单元数据 **`GET <baseUrl>/companion/manifest`**；
    - **先征得机主确认**，再把 **`<baseUrl>/mcp`** 挂载到该 AI 客户端自己的原生 MCP / Skill 配置中（不使用任何硬编码外部路径）。
 
@@ -81,15 +81,20 @@ adb shell cmd notification allow_listener io.github.shellmind/io.github.shellmin
 # 具体启动命令可在手机 ShellMind 的「快捷操作 -> 复制电脑启动命令」直接一键复制
 ```
 
-### 5. 可选：联动电脑端「🖥 DSH 外骨骼工作台（`dsh-exoskeleton`）」
-如果用户电脑安装了开源项目 **[DSH 外骨骼工作台（dsh-exoskeleton）](https://github.com/WeiQiLuo-HIAS/dsh-exoskeleton)**：
-- **双态「🖥 电脑联动」驾驶舱（2×3 顶部标签栏第 2 格）**：配对成功后，连接参数自动收进 **`⚙ 连接设置`**，界面实时展示三态连接状态（未配对 / 已配对离线 / 在线已连通）与 3 张双向协同卡片：
-  1. **`📱 手机遥控电脑 & 📷 拍照飞进电脑窗口`**：手机端直接给电脑发指令、急单、草稿，或随手拍照直飞桌面端窗口（`/remote/mobile/artifact`）；
-  2. **`💻 电脑指挥手机后台查 App`**：桌面 AI 经 `/mcp` 调用手机离屏后台副屏查应用、汇总信息；
-  3. **`🧠 手机聊天借用电脑大脑`**：手机免密钥调用电脑算力，并在电脑端固定复用独立的「📱 随身主脑」会话不刷屏（手机后台翻 App 查信息任务派给独立隔离的轻量「🏃 外勤轻骑」如 `gemini-2.5-flash` / `deepseek-chat` 执行、只回传精炼结果）；手机端实时显示电脑执行进度、切后台自动发系统通知、切回自动补刷，遇到异常时弹出清晰状态卡提供 5 条一键补救按钮（`📱 改由手机本机后台查`、`✅ 允许电脑本次执行`、`👋 切前台我来登录/验证`、`🔄 换备用轻量模型重跑`、`💬 跳过翻 App 直接推荐`）；且当手机直连模型接口因地区限制或网络异常受阻时，**自动故障转移（Failover）至已配对的电脑大脑接力作答**。
-- **同 Wi-Fi / 手机热点（SoftAP）反向免防火墙自动发现与配对（推荐）**：手机伴侣服务会自动分配空闲动态端口，并通过 UDP 发现广播（`DSH_EXOSKELETON_DISCOVER` / `DSH_EXOSKELETON_FIND_HUB`）与 `_shellmind._tcp.` mDNS 广播真实地址，同时支持自动枚举本机 **手机热点 SoftAP 网卡**（如 `wlan*` / `ap*` / `swlan*` 热点子网）实现零配置直连；在 `dsh-exoskeleton` 输入手机屏幕上的 **6 位随机配对码**，或点击手机上的 **`📡 自动搜寻同 Wi-Fi / 手机热点电脑`**，即可通过 `POST /companion/pair` 完成 `hubUrl` / `hubUrls` 多候选地址与 `hubToken` 互信交换，**完全绕过电脑入站防火墙、零固定端口依赖**。
-- **插线兜底模式**：若设备间无法走局域网，可按桌面端实际监听端口执行 `adb reverse tcp:<桌面动态端口> tcp:<桌面动态端口>`，并在配对框填入 `http://127.0.0.1:<桌面动态端口>/api/workbench-v2`。
-- **对话交互与撤回 / 导出细节**：主聊天底栏左下角配有 **`↩` 撤回按钮**（亮度、勿扰、静音与隐身写入后均做真实回读核验，未授权时诚实拒绝并引导前往 **`🩺 体检授权`**）；输入 `/export`（或全角 `／export`）会自动保存 Markdown 至手机 **Downloads（下载）** 目录并弹出系统分享面板，`/compact`（或 `／compact`）同样兼容全角斜杠。
+### 5. 可选：联动电脑端「DSH 电脑工作台（`dsh-exoskeleton`）」
+如果用户电脑安装了开源项目 [DSH 电脑工作台（dsh-exoskeleton）](https://github.com/WeiQiLuo-HIAS/dsh-exoskeleton)：
+- **双向对称「1 步点允许」配对 + 对称 6 位限时码（Joint Contract v2）**：
+  - 方向 A（电脑找手机，热点撞 Windows 防火墙时最稳）：电脑端调用手机 `POST /companion/pair/request`（携带 4 位 `verifyCode`）并轮询 `GET /companion/pair/status?requestId=...`；手机弹出置顶确认窗，用户核对 4 位码点「允许」即 1 步完成双向互信（一次性送达、60 秒自动过期、同 IP 限流与待审队列上限）。
+  - 方向 B（手机找电脑）：手机点击「🔗 请求电脑弹窗确认连接」调用 `POST /remote/mobile/pair/request` + 轮询 `GET /remote/mobile/pair/status`，或在手机端输入电脑的 6 位限时配对码调用 `POST /remote/mobile/pair/code` 换取真正的 32 位 `hubToken`（绝不把 6 位码误写成密钥；双向 6 位码均为 5 分钟有效期 + 连错 5 次自动换码）。外部扫码已移除，32 位长密钥收纳于「⚙ 连接设置」高级抽屉。
+- **「🖥 电脑联动」与事件驱动省电单源探活**：
+  - 打开页面或网络变化时执行单源探活（有线 USB 隧道 `127.0.0.1` 与无线/热点候选地址分离保存、1 秒快速降级互不覆盖；纯 4G 蜂窝无热点时快跳过 RFC1918 私网并在 2 秒内如实落定离线，保留 `127.0.0.1` 与 Tailscale `100.64.0.0/10` 正常快速探测；隐身模式 0 流量暂停一切网络探测）。
+  - 连上后主屏展示 3 张协作卡片：
+    1. 手机遥控电脑与拍照传图：发指令、急单、草稿，或点「📷 拍照传到电脑窗口」一步上传图片并通知电脑助手（`/remote/mobile/artifact` 支持 `wakeCoordinator=true` 与 `wakeText`，校验 `coordinatorWoken` 诚实回执并在未通知时提供重试）；电脑端执行高风险操作时经 `/companion/progress` 携带 `approvalId` 实时推送手机置顶横幅、紧急通知与审批卡片，手机一键允许/拒绝（超时审批自动带 `userApprovedOnce` 续跑）；同一 `requestId` 跨同步直出、`/companion/reply` 推送与 `/remote/replies` 轮询严格幂等去重；
+    2. 电脑指挥手机后台查 App：电脑 AI 经标准 `/mcp` 调用手机后台小屏幕查应用、汇总信息；遇登录/验证码/风控时走三段式切前台与续跑（拉起对应应用前台给机主操作，处理完回 ShellMind 点继续续跑）；
+    3. 手机聊天直接用电脑里的 AI：手机不用填密钥即可调用电脑端 AI，并在电脑端固定复用独立的日常会话不与开发工单混杂（手机后台翻 App 查信息任务派给独立隔离的轻量模型如 `gemini-2.5-flash` / `deepseek-chat` 执行并只回传精炼结果）；手机端实时显示电脑执行进度、切后台自动发系统通知、切回自动补刷，遇到异常时弹出状态卡提供 5 条一键补救按钮；手机直连受限时自动改由已配对的电脑端 AI 接力作答。
+- **同 Wi-Fi / 手机热点（SoftAP）免防火墙发现与全等反向中继**：手机伴侣服务自动分配空闲动态端口，UDP 发现严格区分 `FIND_HUB` / `DISCOVER` 与 `role="mobile-companion"` 杜绝自回声，同时自动枚举本机 **SoftAP 热点网卡**；当手机开热点直连撞上 Windows 公用网络防火墙时，全部 6 条业务路由（`/remote/command`、`/remote/approve`、`/remote/mobile/artifact`、`/remote/dialogue`、`/remote/replies`、`/remote/state`）无缝自动走 `:8953` 反向中继（`/companion/outbox` + `/companion/inbox`）零丢字段全等打通。
+- **插线兜底模式**：若设备间无法走局域网，可按桌面端实际监听端口执行 `adb reverse tcp:<桌面动态端口> tcp:<桌面动态端口>`，并在高阶连接设置填入 `http://127.0.0.1:<桌面动态端口>/api/workbench-v2`。
+- **对话交互与写后真值核验细节**：主聊天底栏左下角配有 **`↩` 撤回按钮**（亮度、静音、隐身与勿扰均做真实权限与写后回读核验——其中 Android 14 勿扰模式优先使用系统「勿扰访问权限」，走 `WRITE_SECURE_SETTINGS` 写 `zen_mode` 后强制延迟 80ms 双重回读 `zen_mode` 与 `interruptionFilter`，被系统回滚时诚实拒绝并提示前往系统「勿扰访问权限」授权）；输入 `/export`（或全角 `／export`）会自动保存 Markdown 至手机 **Downloads（下载）** 目录并弹出系统分享面板，`/compact`（或 `／compact`）同样兼容全角斜杠。
 - **ADB 静默无界面唤醒伴侣（不亮屏、不弹出界面）**：已授 `DUMP` 权限且经由 ADB (`uid=2000`) 可发送受 `android.permission.DUMP` 保护的广播静默拉起伴侣网关与远控 Worker：
   ```bash
   adb shell am broadcast -n io.github.shellmind/.ExoBridgeReceiver --es cmd ensure_companion
