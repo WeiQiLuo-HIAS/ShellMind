@@ -316,8 +316,33 @@ public class ShellMindViewportAndCraneTest {
         String craneSrc = readMainFile("java/io/github/shellmind/ModuleCraneAnimator.java");
         assertTrue(craneSrc.contains("playDropAndSnap("));
         assertTrue(craneSrc.contains("playSwapDrop("));
+        assertTrue(craneSrc.contains("CraneRigDrawable"));
         assertTrue(craneSrc.contains("HapticFeedbackConstants.CLOCK_TICK"));
         assertTrue(craneSrc.contains("ValueAnimator.areAnimatorsEnabled()"));
+
+        // Verify 4-act mechanical crane physics progression (slot -> cables lower -> clack lock -> claws open & retract)
+        ModuleCraneAnimator.PhaseSnapshot act1 = ModuleCraneAnimator.computePhaseSnapshot(0.05f, true);
+        assertEquals(1, act1.act);
+        assertEquals(1f, act1.translationRatio, 0.001f);
+        assertFalse(act1.lockedMoment);
+
+        ModuleCraneAnimator.PhaseSnapshot act2 = ModuleCraneAnimator.computePhaseSnapshot(0.35f, true);
+        assertEquals(2, act2.act);
+        assertTrue("Act 2 must be mid-descent", act2.translationRatio > 0.1f && act2.translationRatio < 0.9f);
+        assertTrue("Act 2 full drop should carry subtle cable sway", Math.abs(act2.swayDeg) > 0.05f);
+        assertTrue("Pincers stay clamped during hoist", act2.jawOpenDeg <= 5f);
+
+        ModuleCraneAnimator.PhaseSnapshot act3 = ModuleCraneAnimator.computePhaseSnapshot(0.62f, true);
+        assertEquals(3, act3.act);
+        assertTrue(act3.lockedMoment);
+        assertTrue("Act 3 seating impact compresses slightly", act3.scaleY < 1f);
+        assertTrue("Corner brackets tighten inward on lock", act3.bracketExpandFactor < 0.6f);
+
+        ModuleCraneAnimator.PhaseSnapshot act4 = ModuleCraneAnimator.computePhaseSnapshot(0.95f, true);
+        assertEquals(4, act4.act);
+        assertEquals(0f, act4.translationRatio, 0.001f);
+        assertTrue("Pincers open wide to release module", act4.jawOpenDeg > 30f);
+        assertTrue("Cables retract upward into overhead rail", act4.retractRatio > 0.35f);
 
         String mainSrc = readMainFile("java/io/github/shellmind/MainActivity.java");
         assertTrue(mainSrc.contains("addOnLayoutChangeListener"));
