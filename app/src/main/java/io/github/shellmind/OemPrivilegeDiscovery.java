@@ -254,7 +254,7 @@ public class OemPrivilegeDiscovery {
                     pt.putExtra(Intent.EXTRA_PROCESS_TEXT_READONLY, true);
                     pt.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                     ctx.startActivity(pt);
-                    return "✅ 管家已调起本机原厂「" + name + "」处理文本：" + cleanText;
+                    return "管家已调起本机原厂「" + name + "」处理文本：" + cleanText;
                 }
             } catch (Throwable ignored) {}
         }
@@ -267,7 +267,7 @@ public class OemPrivilegeDiscovery {
                     : (" --es query " + PrivilegeExecutor.shQuote(cleanText) + " --es text " + PrivilegeExecutor.shQuote(cleanText)));
             String res = PrivilegeExecutor.execute(PrivilegeExecutor.detectBestMode(), cmd);
             if (!res.contains("SecurityException") && !res.contains("Error")) {
-                return "✅ 管家已通过高权限通道拉起「" + name + "」半屏组件 (" + privComp + ")";
+                return "管家已通过高权限通道拉起「" + name + "」半屏组件 (" + privComp + ")";
             }
         }
 
@@ -286,7 +286,7 @@ public class OemPrivilegeDiscovery {
                     }
                     i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                     ctx.startActivity(i);
-                    return "✅ 管家已为你打开本机原厂「" + name + "」(" + directComp + ")";
+                    return "管家已为你打开本机原厂「" + name + "」(" + directComp + ")";
                 }
             } catch (Throwable e) {
                 SelfDiagnostics.log("OEM_AI", "directEntry launch err: " + e.getMessage());
@@ -387,7 +387,7 @@ public class OemPrivilegeDiscovery {
                         }
                     }
                     if (DeviceAssetCard.launchActionSpec(ctx, spec)) {
-                        return "✅ 已打开第三方助手「" + appName + " · " + label + "」";
+                        return "已打开第三方助手「" + appName + " · " + label + "」";
                     }
                 }
             }
@@ -397,8 +397,8 @@ public class OemPrivilegeDiscovery {
             return ParallelWindowRunner.launchFreeform(ctx, pkg, "center");
         }
         if (DeviceAssetCard.launchActionSpec(ctx, "pkg:" + pkg)) {
-            return "✅ 已打开第三方助手「" + appName + "」(" + pkg + ")";
+            return "已打开第三方助手「" + appName + "」(" + pkg + ")";
         }
-        return "⚠ 无法拉起「" + appName + "」(" + pkg + ")";
+        return "无法拉起「" + appName + "」(" + pkg + ")";
     }
 }

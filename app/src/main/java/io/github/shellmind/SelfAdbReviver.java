@@ -121,7 +121,7 @@ public class SelfAdbReviver {
     public static ReviveResult autoEnsureShizukuHub(Context ctx, boolean interactiveKeyBind) {
         if (ShizukuCompatHub.isHubAlive()) {
             ensurePermissionsAutoGrantedViaHub(ctx);
-            return new ReviveResult(true, 0, true, true, "✅ 内置高权限服务 (uid=2000) 已在线，无需重复唤醒。");
+            return new ReviveResult(true, 0, true, true, "内置高权限服务 (uid=2000) 已在线，无需重复唤醒。");
         }
         String bootCmd = ShizukuCompatHub.buildAppProcessBootCommand(ctx);
         ReviveResult r5555 = executeLocalAdbShellInternal(
@@ -131,14 +131,14 @@ public class SelfAdbReviver {
             if (alive) {
                 ensurePermissionsAutoGrantedViaHub(ctx);
                 return new ReviveResult(true, 5555, true, true,
-                        "✅ 脱机本地 ADB (127.0.0.1:5555) 唤醒成功！内置高权限服务 (uid=2000) 已上线。");
+                        "脱机本地 ADB (127.0.0.1:5555) 唤醒成功！内置高权限服务 (uid=2000) 已上线。");
             }
         }
         ReviveResult tlsRes = reviveShizukuHubOverLocalTls(ctx);
         if (tlsRes.tlsHandshakeOk && !tlsRes.hubAlive && pollHubAlive(1800L)) {
             ensurePermissionsAutoGrantedViaHub(ctx);
             return new ReviveResult(tlsRes.portFound, tlsRes.port, true, true,
-                    "✅ 脱机 TLSv1.3 本地无线 ADB 唤醒成功！内置高权限服务 (uid=2000) 已上线。");
+                    "脱机 TLSv1.3 本地无线 ADB 唤醒成功！内置高权限服务 (uid=2000) 已上线。");
         }
         if (tlsRes.hubAlive) {
             ensurePermissionsAutoGrantedViaHub(ctx);
@@ -164,13 +164,13 @@ public class SelfAdbReviver {
 
     public static ReviveResult reviveShizukuHubOverLocalTls(Context ctx) {
         if (ShizukuCompatHub.isHubAlive()) {
-            return new ReviveResult(true, 0, true, true, "✅ 内置高权限服务 (uid=2000) 已在线，无需重复唤醒。");
+            return new ReviveResult(true, 0, true, true, "内置高权限服务 (uid=2000) 已在线，无需重复唤醒。");
         }
         int port = PrivilegeSeedManager.autoReviveAndDiscoverWirelessAdbPort(ctx, 4200);
         if (port <= 0) {
             SelfDiagnostics.log("ADB_REVIVE", "autoRevive port=-1 (no wifi or adb_wifi blocked)");
             return new ReviveResult(false, -1, false, false,
-                    "⚠ 未探测到本机无线调试 TLS 端口（请确认已连接 Wi-Fi 或打开过系统无线调试开关）。");
+                    "未探测到本机无线调试 TLS 端口（请确认已连接 Wi-Fi 或打开过系统无线调试开关）。");
         }
 
         String bootCmd = ShizukuCompatHub.buildAppProcessBootCommand(ctx);
@@ -207,7 +207,7 @@ public class SelfAdbReviver {
             AdbPacket first = readPacket(in);
             if (first == null) {
                 return new ReviveResult(true, port, false, ShizukuCompatHub.isHubAlive(),
-                        "⚠ 端口 `" + port + "` 已连通，但 adbd 无响应。");
+                        "端口 `" + port + "` 已连通，但 adbd 无响应。");
             }
 
             boolean usedTls = false;
@@ -234,12 +234,12 @@ public class SelfAdbReviver {
                 if (postTls == null || postTls.cmd != A_CNXN) {
                     SelfDiagnostics.log("ADB_REVIVE", "TLS 1.3 handshake ok, peer closed on CNXN (unpaired key)");
                     return new ReviveResult(true, port, true, ShizukuCompatHub.isHubAlive(),
-                            "🔐 端口 `" + port + "` TLSv1.3 握手成功，但本机 adbd 尚未授信 ShellMind 密钥（首次使用需在电脑 ADB 激活一次或无线调试配对授权）。");
+                            "端口 `" + port + "` TLSv1.3 握手成功，但本机 adbd 尚未授信 ShellMind 密钥（首次使用需在电脑 ADB 激活一次或无线调试配对授权）。");
                 }
             } else if (first.cmd == A_AUTH) {
                 if (first.arg0 != A_AUTH_TOKEN || first.payload.length == 0) {
                     return new ReviveResult(true, port, false, ShizukuCompatHub.isHubAlive(),
-                            "🔐 端口 `" + port + "` 返回未知 AUTH 挑战 (arg0=" + first.arg0 + ")。");
+                            "端口 `" + port + "` 返回未知 AUTH 挑战 (arg0=" + first.arg0 + ")。");
                 }
                 byte[] sig = signAdbAuthToken(kp.getPrivate(), first.payload);
                 sendPacket(out, A_AUTH, A_AUTH_SIGNATURE, 0, sig);
@@ -256,11 +256,11 @@ public class SelfAdbReviver {
                 }
                 if (authResp == null || authResp.cmd != A_CNXN) {
                     return new ReviveResult(true, port, false, ShizukuCompatHub.isHubAlive(),
-                            "🔐 端口 `" + port + "` 处于 RSA 鉴权模式，请在屏幕弹出调试授权提示时勾选「一律允许」并确认。");
+                            "端口 `" + port + "` 处于 RSA 鉴权模式，请在屏幕弹出调试授权提示时勾选「一律允许」并确认。");
                 }
             } else if (first.cmd != A_CNXN) {
                 return new ReviveResult(true, port, false, ShizukuCompatHub.isHubAlive(),
-                        "⚠ 端口 `" + port + "` 返回未知 ADB 帧：0x" + Integer.toHexString(first.cmd));
+                        "端口 `" + port + "` 返回未知 ADB 帧：0x" + Integer.toHexString(first.cmd));
             }
 
             // 4. OPEN shell:<command> 并接收输出
@@ -291,12 +291,12 @@ public class SelfAdbReviver {
             String protoLabel = usedTls ? "TLSv1.3 本地无线 ADB" : "本地 RSA ADB";
             SelfDiagnostics.log("ADB_REVIVE", protoLabel + " shell exec finished port=" + port + " hubAlive=" + alive);
             return new ReviveResult(true, port, true, alive,
-                    (alive ? "✅ 脱机 " + protoLabel + " 唤醒成功！内置高权限服务 (uid=2000) 已上线。"
-                            : "⚡ " + protoLabel + " 命令已投递到端口 `" + port + "`，输出：" + output.toString().trim()));
+                    (alive ? "脱机 " + protoLabel + " 唤醒成功！内置高权限服务 (uid=2000) 已上线。"
+                            : "" + protoLabel + " 命令已投递到端口 `" + port + "`，输出：" + output.toString().trim()));
         } catch (Throwable e) {
             SelfDiagnostics.log("ADB_REVIVE", "ADB revive err port=" + port + " msg=" + e.getMessage());
             return new ReviveResult(true, port, false, ShizukuCompatHub.isHubAlive(),
-                    "⚠ 调试端口 `" + port + "` 握手未完成：" + e.getMessage()
+                    "调试端口 `" + port + "` 握手未完成：" + e.getMessage()
                             + "（首次脱机自复活需本机无线调试已信任设备密钥）");
         } finally {
             try { if (sslSocket != null) sslSocket.close(); } catch (Throwable ignored) {}

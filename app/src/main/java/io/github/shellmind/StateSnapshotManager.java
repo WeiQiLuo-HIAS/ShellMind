@@ -60,9 +60,9 @@ public class StateSnapshotManager {
         try {
             top.action.rollback(ctx);
             FeedbackController.pulseSuccess(ctx);
-            return "↩ 已撤回：" + top.label;
+            return "已撤回：" + top.label;
         } catch (Throwable t) {
-            return "⚠ 撤回失败 (" + top.label + "): " + t.getMessage();
+            return "撤回失败 (" + top.label + "): " + t.getMessage();
         }
     }
 

@@ -80,8 +80,12 @@ public class FastNluEngine {
             {"ALIPAY_SCAN", "扫一扫", "支付宝扫码", "打开扫码"},
             {"ALIPAY_PAY", "付款码", "支付码", "收付款"},
             {"ALIPAY_BUS", "乘车码", "地铁码", "公交码"},
-            {"POCKET_NOTE", "记住取件码", "记一下取件码", "记入跑腿账本", "记一下待办", "记个备忘", "记个待办"}
+            {"POCKET_NOTE", "帮我记个取件码", "记个取件码", "记住取件码", "记一下取件码", "记取件码", "帮我记一下", "记一下", "记入跑腿账本", "记一下待办", "记个备忘", "记个待办", "备忘"}
     };
+
+    private static final Pattern QUICK_POCKET_NOTE_PATTERN = Pattern.compile(
+            "^(?:请)?(?:帮我)?(?:记个取件码|记住取件码|记一下取件码|记取件码|记个待办|记一下待办|记待办|记个备忘|记一下备忘|记入跑腿账本|记进随手暂存|记入随手暂存|记一下|记个|备忘录|备忘)[：:，,\\s]*(.+)$"
+    );
 
     private static final Pattern NUM_PATTERN = Pattern.compile("(\\d{1,3})");
     private static final Pattern ALARM_TIME_PATTERN = Pattern.compile("(\\d{1,2})\\s*(?:点|:|：)\\s*(半|\\d{1,2})?");
@@ -129,6 +133,29 @@ public class FastNluEngine {
             if (text.contains(cue)) return true;
         }
         return false;
+    }
+
+    /**
+     * 识别明确本地速记/取件码请求并提取纯净正文（零网络、零 API 密钥直通「随手暂存」）。
+     * 返回 null 表示非明确本地速记请求。
+     */
+    static String extractQuickPocketNoteBody(String rawText) {
+        if (rawText == null) return null;
+        String text = rawText.trim();
+        if (text.isEmpty() || text.length() > 240) return null;
+        if (isLongTermPreferenceStatement(text)) return null;
+        // 排除“怎么记取件码？”这类说明询问
+        boolean hasColon = text.contains("：") || text.contains(":");
+        if (!hasColon && (text.contains("?") || text.contains("？"))) return null;
+        Matcher m = QUICK_POCKET_NOTE_PATTERN.matcher(text);
+        if (!m.matches()) return null;
+        String body = m.group(1) != null ? m.group(1).trim() : "";
+        if (body.isEmpty()) return null;
+        if (!hasColon && (body.startsWith("怎么") || body.startsWith("如何")
+                || body.startsWith("为什么") || body.startsWith("在哪"))) {
+            return null;
+        }
+        return body;
     }
 
     static boolean isLearnedRouteMatch(String cleanLow, String routeKey) {
@@ -254,15 +281,37 @@ public class FastNluEngine {
     }
 
     public static FastResult tryExecuteLocal(Context ctx, String rawInput) {
-        if (ctx == null || rawInput == null || !ConfigManager.isPartEnabled(ctx, "fast-nlu-assets")) {
+        if (ctx == null || rawInput == null) {
             return FastResult.miss();
         }
         String text = rawInput.trim();
+        long t0 = System.nanoTime();
+
+        // 0. 明确本地速记 / 取件码请求（优先于任何远程模型和 BYPASS_CUES，零网络、零密钥直通「随手暂存」）
+        String quickPocketBody = extractQuickPocketNoteBody(text);
+        if (quickPocketBody != null) {
+            try {
+                String topic = quickPocketBody.length() > 24 ? quickPocketBody.substring(0, 24) : quickPocketBody;
+                String note = quickPocketBody.equals(topic) ? "" : quickPocketBody;
+                DualMemoryVault.addPocketItem(ctx, "errand", topic, note, 24);
+                try {
+                    FeedbackController.pulseSuccess(ctx);
+                } catch (Throwable ignored) {}
+                return done(
+                        t0,
+                        "已记进「随手暂存」",
+                        "已记进「随手暂存」：" + quickPocketBody + "。从左侧滑开抽屉就能随时查看，过期会自动淡出。"
+                );
+            } catch (Throwable ignored) {}
+        }
+
+        if (!ConfigManager.isPartEnabled(ctx, "fast-nlu-assets")) {
+            return FastResult.miss();
+        }
         if (shouldBypassLocalReflex(text)) {
             return FastResult.miss();
         }
 
-        long t0 = System.nanoTime();
         Set<String> tags = scanTags(text);
         boolean wantOff = tags.contains("ACT_OFF") || text.startsWith("关");
         boolean wantOn = tags.contains("ACT_ON") || (!wantOff);
@@ -271,24 +320,26 @@ public class FastNluEngine {
             // 1. 一键撤回
             if (tags.contains("UNDO") && text.length() <= 10) {
                 String msg = StateSnapshotManager.undoLast(ctx);
-                return done(t0, "↩ 本地秒撤回", msg);
+                return done(t0, "本地秒撤回", msg);
             }
 
             // 2. 一键体检
             if (tags.contains("DOCTOR") && text.length() <= 14) {
                 ShellMindDoctor.DoctorReport rep = ShellMindDoctor.runAll(ctx);
-                return done(t0, "🩺 体检 " + rep.passCount + "/6", rep.toMarkdown());
+                return done(t0, "设备体检 " + rep.passCount + "/6", rep.toMarkdown());
             }
 
             // 3. 防检测隐身模式
             if (tags.contains("RESTORE_DEV") || (tags.contains("SHIELD") && wantOff)) {
                 String msg = PrivilegeSeedManager.exitCleanShieldMode(ctx, true);
-                String badge = msg.startsWith("❌") ? "❌ 未能恢复调试开关" : "🔓 已退出防检测隐身模式";
+                boolean failed = msg.startsWith("❌") || msg.contains("未能");
+                String badge = failed ? "未能恢复调试开关" : "已退出防检测隐身模式";
                 return done(t0, badge, msg);
             }
             if (tags.contains("SHIELD")) {
                 String msg = PrivilegeSeedManager.enterCleanShieldMode(ctx, false);
-                String badge = msg.startsWith("❌") ? "❌ 未能开启防检测隐身" : "🛡 已进入防检测隐身模式";
+                boolean failed = msg.startsWith("❌") || msg.contains("未能");
+                String badge = failed ? "未能开启防检测隐身" : "已进入防检测隐身模式";
                 return done(t0, badge, msg);
             }
 
@@ -300,22 +351,8 @@ public class FastNluEngine {
                 if (isLearnedRouteMatch(cleanLow, k)) {
                     if (DeviceAssetCard.launchActionSpec(ctx, e.getValue())) {
                         FeedbackController.pulseSuccess(ctx);
-                        return done(t0, "🧠 已学会的快捷操作 · " + k, "已直接打开 `" + e.getValue() + "`");
+                        return done(t0, "已学会的快捷操作 · " + k, "已直接打开 `" + e.getValue() + "`");
                     }
-                }
-            }
-
-            // 4. 临时备忘快速记账（长期偏好交由 AI 写入 USER.md）
-            if (!isLongTermPreferenceStatement(text)
-                    && (tags.contains("POCKET_NOTE") || text.startsWith("记住取件码")
-                    || text.startsWith("记一下") || text.startsWith("记个"))) {
-                String body = text.replaceFirst("^(记住取件码|记一下取件码|记一下待办|记一下|记个备忘|记个待办)[：:\\s]*", "").trim();
-                if (!body.isEmpty()) {
-                    String topic = body.length() > 18 ? body.substring(0, 18) : body;
-                    String note = body.equals(topic) ? "" : body;
-                    DualMemoryVault.addPocketItem(ctx, "errand", topic, note, 24);
-                    FeedbackController.pulseSuccess(ctx);
-                    return done(t0, "📒 已记入临时备忘", "已记下（24h 到期自动清理，不占用长期偏好）：" + body);
                 }
             }
 
@@ -323,8 +360,8 @@ public class FastNluEngine {
             if (tags.contains("TORCH")) {
                 StateSnapshotManager.setTorchWithSnapshot(ctx, !wantOff && wantOn);
                 FeedbackController.pulseSuccess(ctx);
-                return done(t0, "🔦 手电筒" + (wantOff ? "已关" : "已开"),
-                        "已切换手机闪光灯开关（可点 ↩ 撤回）");
+                return done(t0, "手电筒" + (wantOff ? "已关" : "已开"),
+                        "已切换手机闪光灯开关（直接说「撤回」即可恢复）");
             }
 
             // 6. 屏幕亮度
@@ -348,13 +385,13 @@ public class FastNluEngine {
                 int after = Settings.System.getInt(ctx.getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, cur);
                 boolean changed = (hasWrite && putOk) || (nextVal != cur && after == nextVal) || (putOk && after == nextVal);
                 if (!hasWrite && !changed) {
-                    return done(t0, "⚠ 需开启修改系统设置权限",
-                            "尚未授予「修改系统设置」权限，屏幕亮度未改变。请先前往「🩺 体检授权」点一下开启权限。");
+                    return done(t0, "需开启修改系统设置权限",
+                            "尚未授予「修改系统设置」权限，屏幕亮度未改变。请从左侧滑开抽屉，点底部「设置」→ 展开「进阶选项」→「设备体检与 12 项零件开关」开启权限。");
                 }
                 StateSnapshotManager.snapshotBrightnessWithValues(beforeMode, cur);
                 int shownPct = Math.round(nextVal * 100f / 255f);
                 FeedbackController.pulseSuccess(ctx);
-                return done(t0, "☀ 亮度 ➔ " + shownPct + "%", "屏幕亮度已调至 " + shownPct + "%（可点 ↩ 撤回）");
+                return done(t0, "亮度已调至 " + shownPct + "%", "屏幕亮度已调至 " + shownPct + "%（直接说「撤回」即可恢复）");
             }
 
             // 10. 媒体/铃声/通知音量与静音
@@ -401,7 +438,7 @@ public class FastNluEngine {
                         boolean notifOk = !ringerBlocked && (afterNotif == targetNotif);
 
                         if (!musicOk && !ringOk && !notifOk) {
-                            return done(t0, "⚠ 静音操作未生效", "系统限制了当前音量修改，请手动调整音量键或前往「🩺 体检授权」检查权限。");
+                            return done(t0, "静音操作未生效", "系统限制了当前音量修改，请手动调整音量键，或在「设置」→「进阶选项」检查权限。");
                         }
                         StateSnapshotManager.snapshotVolumeStreams(
                                 isMute ? "静音前音量" : "取消静音前音量",
@@ -410,9 +447,9 @@ public class FastNluEngine {
                         FeedbackController.pulseSuccess(ctx);
                         if (isMute) {
                             String extra = (ringOk || notifOk) ? "媒体与铃声已关闭" : "媒体音已关闭（铃声受勿扰限制未变动）";
-                            return done(t0, "🔇 已静音", extra + "（可点 ↩ 撤回）");
+                            return done(t0, "已静音", extra + "（直接说「撤回」即可恢复）");
                         }
-                        return done(t0, "🔊 已取消静音", "声音已恢复（可点 ↩ 撤回）");
+                        return done(t0, "已取消静音", "声音已恢复（直接说「撤回」即可恢复）");
                     }
 
                     int next;
@@ -428,12 +465,12 @@ public class FastNluEngine {
                     am.setStreamVolume(AudioManager.STREAM_MUSIC, next, 0);
                     int after = am.getStreamVolume(AudioManager.STREAM_MUSIC);
                     if (next != curMusic && after == curMusic) {
-                        return done(t0, "⚠ 音量未改变", "系统阻止了音量调整，请手动按音量键调整。");
+                        return done(t0, "音量未改变", "系统阻止了音量调整，请手动按音量键调整。");
                     }
                     StateSnapshotManager.snapshotStreamVolumeWithValue(AudioManager.STREAM_MUSIC, "媒体音量", curMusic);
                     int pct = Math.round(next * 100f / maxMusic);
                     FeedbackController.pulseSuccess(ctx);
-                    return done(t0, "🔊 音量 ➔ " + pct + "%", "媒体音量已调至 " + next + "/" + maxMusic + "（可点 ↩ 撤回）");
+                    return done(t0, "音量已调至 " + pct + "%", "媒体音量已调至 " + next + "/" + maxMusic + "（直接说「撤回」即可恢复）");
                 }
             }
 
@@ -505,7 +542,7 @@ public class FastNluEngine {
                         ctx.startActivity(ai);
                         FeedbackController.pulseSuccess(ctx);
                         String fmt = String.format(Locale.ROOT, "%02d:%02d", hour, minute);
-                        return done(t0, "⏰ 闹钟已定 " + fmt, "已通过 ⚡ 快捷直达设定 " + fmt + " 闹钟（免跳时钟界面）");
+                        return done(t0, "闹钟已定 " + fmt, "已直接设定 " + fmt + " 闹钟（免跳时钟界面）");
                     }
                 }
             }
@@ -524,7 +561,7 @@ public class FastNluEngine {
                             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                     ctx.startActivity(ti);
                     FeedbackController.pulseSuccess(ctx);
-                    return done(t0, "⏱ 倒计时 " + val + unit, "已后台启动 " + val + unit + " 倒计时");
+                    return done(t0, "倒计时 " + val + unit, "已后台启动 " + val + unit + " 倒计时");
                 }
             }
 
@@ -532,19 +569,19 @@ public class FastNluEngine {
             if (tags.contains("ALIPAY_SCAN")) {
                 if (DeviceAssetCard.launchUriPortal(ctx, "alipays://platformapi/startapp?appId=10000007")) {
                     FeedbackController.pulseSuccess(ctx);
-                    return done(t0, "📷 直达支付宝扫一扫", "已跳过开屏 ⚡ 快捷直达扫码页");
+                    return done(t0, "直达支付宝扫一扫", "已跳过开屏直达扫码页");
                 }
             }
             if (tags.contains("ALIPAY_PAY")) {
                 if (DeviceAssetCard.launchUriPortal(ctx, "alipays://platformapi/startapp?appId=20000056")) {
                     FeedbackController.pulseSuccess(ctx);
-                    return done(t0, "💳 直达支付宝付款码", "已跳过开屏 ⚡ 快捷直达付款码");
+                    return done(t0, "直达支付宝付款码", "已跳过开屏直达付款码");
                 }
             }
             if (tags.contains("ALIPAY_BUS")) {
                 if (DeviceAssetCard.launchUriPortal(ctx, "alipays://platformapi/startapp?appId=200011235")) {
                     FeedbackController.pulseSuccess(ctx);
-                    return done(t0, "🚇 直达支付宝乘车码", "已跳过开屏 ⚡ 快捷直达乘车码");
+                    return done(t0, "直达支付宝乘车码", "已跳过开屏直达乘车码");
                 }
             }
 
@@ -569,8 +606,8 @@ public class FastNluEngine {
                     }
                     if (uri != null && DeviceAssetCard.launchUriPortal(ctx, uri)) {
                         FeedbackController.pulseSuccess(ctx);
-                        return done(t0, "🚀 " + appWord + "直达：「" + query + "」",
-                                "已通过资产卡深链跳过开屏直达结果页");
+                        return done(t0, appWord + "直达：「" + query + "」",
+                                "已通过快捷直达跳过开屏打开结果页");
                     }
                 }
             }
@@ -588,8 +625,8 @@ public class FastNluEngine {
                     boolean match = isStaticShortcutMatch(text, normInput, appLow, scLow);
                     if (match && DeviceAssetCard.launchActionSpec(ctx, actionSpec)) {
                         FeedbackController.pulseSuccess(ctx);
-                        return done(t0, "🔍 应用快捷入口 · " + appLabel + "·" + scLabel,
-                                "通过 shortcuts.xml 直达内部功能 `" + actionSpec + "`");
+                        return done(t0, "应用快捷入口 · " + appLabel + "·" + scLabel,
+                                "通过快捷入口直达内部功能 `" + actionSpec + "`");
                     }
                 }
             }
@@ -604,7 +641,7 @@ public class FastNluEngine {
                         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                         ctx.startActivity(launch);
                         FeedbackController.pulseSuccess(ctx);
-                        return done(t0, "🚀 已打开 " + hit.getKey(), "已直接启动 `" + hit.getValue() + "`");
+                        return done(t0, "已打开 " + hit.getKey(), "已直接启动 `" + hit.getValue() + "`");
                     }
                 }
             }
@@ -743,7 +780,7 @@ public class FastNluEngine {
 
     static DndToggleOutcome executeDndToggle(boolean wantOff, DndControlPort port, long verifyDelayMs) {
         if (port == null) {
-            return new DndToggleOutcome(false, false, false, "⚠ 需开启勿扰控制权限",
+            return new DndToggleOutcome(false, false, false, "需开启勿扰控制权限",
                     "无法访问系统勿扰服务，请前往系统「勿扰访问权限」授权后再试。");
         }
         String targetZen = wantOff ? "0" : "1";
@@ -764,8 +801,8 @@ public class FastNluEngine {
                 boolean zenOk = wantOff ? (afterZen == 0) : (afterZen != 0);
                 if (filterOk || zenOk) {
                     return new DndToggleOutcome(true, true, false,
-                            "🌙 勿扰" + (wantOff ? "已关" : "已开"),
-                            "已静默切换系统勿扰状态（可点 ↩ 撤回）");
+                            "勿扰" + (wantOff ? "已关" : "已开"),
+                            "已静默切换系统勿扰状态（直接说「撤回」即可恢复）");
                 }
             }
         }
@@ -774,15 +811,15 @@ public class FastNluEngine {
         // 必须延迟 ~80ms 再回读 zen_mode 与 interruptionFilter 双重校验，防止 Android 14 回滚导致假成功
         if (!port.hasWriteSecureSettings()) {
             return new DndToggleOutcome(false, false, false,
-                    "⚠ 需开启勿扰控制权限",
-                    "尚未授予「勿扰访问权限」，勿扰状态未改变。请前往系统「勿扰访问权限」或在「🩺 体检授权」开启后再试。");
+                    "需开启勿扰控制权限",
+                    "尚未授予「勿扰访问权限」，勿扰状态未改变。请前往系统「勿扰访问权限」，或从左侧抽屉「设置」→「进阶选项」开启后再试。");
         }
 
         boolean zenPutOk = port.putGlobalZenMode(targetZen);
         if (!zenPutOk) {
             return new DndToggleOutcome(false, false, false,
-                    "⚠ 需开启勿扰控制权限",
-                    "尚未授予「勿扰访问权限」，勿扰状态未改变。请前往系统「勿扰访问权限」或在「🩺 体检授权」开启后再试。");
+                    "需开启勿扰控制权限",
+                    "尚未授予「勿扰访问权限」，勿扰状态未改变。请前往系统「勿扰访问权限」，或从左侧抽屉「设置」→「进阶选项」开启后再试。");
         }
 
         if (verifyDelayMs > 0L) {
@@ -803,13 +840,13 @@ public class FastNluEngine {
 
         if (!zenMatches || !filterMatches) {
             return new DndToggleOutcome(false, false, true,
-                    "⚠ 需开启勿扰控制权限",
+                    "需开启勿扰控制权限",
                     "未获系统「勿扰访问权限」，勿扰切换已被 Android 系统自动回滚（当前仍未生效）。请前往系统「勿扰访问权限」为 ShellMind 授权后再试。");
         }
 
         return new DndToggleOutcome(true, false, false,
-                "🌙 勿扰" + (wantOff ? "已关" : "已开"),
-                "已静默切换系统勿扰状态（可点 ↩ 撤回）");
+                "勿扰" + (wantOff ? "已关" : "已开"),
+                "已静默切换系统勿扰状态（直接说「撤回」即可恢复）");
     }
 
     private static FastResult done(long startNano, String badge, String detail) {

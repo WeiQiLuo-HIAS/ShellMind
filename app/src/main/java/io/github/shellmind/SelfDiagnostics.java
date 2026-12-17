@@ -52,7 +52,7 @@ public class SelfDiagnostics {
             self.put("modelProfile", ModelProfileManager.buildPublicSummaryJson(ctx));
             self.put("architectureNote",
                     "原版 moe.shizuku.privileged.api 已主动卸载以规避游戏反作弊与银行黑名单检测；"
-                            + "本应用通过 ADB 一次性植入免电脑长期授权 (SEED✓)，脱离电脑与重启后依然永久有效，严禁再引导用户去安装或授权原版 Shizuku。");
+                            + "本应用通过 ADB 一次性植入免电脑长期授权 (SEED)，脱离电脑与重启后依然永久有效，严禁再引导用户去安装或授权原版 Shizuku。");
 
             JSONObject perms = new JSONObject();
             perms.put("WRITE_SECURE_SETTINGS", PrivilegeSeedManager.hasWriteSecureSettings(ctx));

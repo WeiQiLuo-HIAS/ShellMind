@@ -490,7 +490,7 @@ public class HarnessSessionStore {
                 rootDir,
                 sessionId,
                 TYPE_FAILURE_CARD,
-                "⚠ 电脑端本次未走完",
+                "电脑端本次未走完",
                 body,
                 false,
                 null,
@@ -675,7 +675,7 @@ public class HarnessSessionStore {
                     TYPE_SYSTEM,
                     now,
                     "上下文压缩",
-                    "🗜 已压缩对话上下文：归档 " + removed + " 条早期消息，保留最近 " + keptCount + " 条（已生成前序摘要）。",
+                    "已压缩对话上下文：归档 " + removed + " 条早期消息，保留最近 " + keptCount + " 条（已生成前序摘要）。",
                     true,
                     null
             );
@@ -731,22 +731,22 @@ public class HarnessSessionStore {
             String tsStr = ev.ts > 0 ? timeFmt.format(new Date(ev.ts)) : "--:--:--";
             String heading;
             if (TYPE_USER.equals(type)) {
-                heading = "### 👤 用户" + formatEventTitleSuffix(ev.title, "你");
+                heading = "### 用户" + formatEventTitleSuffix(ev.title, "你");
             } else if (TYPE_THOUGHT.equals(type)) {
-                heading = "### 💡 思考过程";
+                heading = "### 思考过程";
             } else if (TYPE_TOOL.equals(type)) {
-                String badge = ev.ok ? "✅" : "❌";
-                heading = "### 🔧 工具调用 " + badge + formatEventTitleSuffix(ev.title, "");
+                String badge = ev.ok ? "[已通过]" : "[未通过]";
+                heading = "### 工具调用 " + badge + formatEventTitleSuffix(ev.title, "");
             } else if (TYPE_FAST_REFLEX.equals(type)) {
-                heading = "### ⚡ 本地秒执行" + formatEventTitleSuffix(ev.title, "⚡ 本地秒执行");
+                heading = "### 本地秒执行" + formatEventTitleSuffix(ev.title, "本地秒执行");
             } else if (TYPE_ASSISTANT.equals(type)) {
-                heading = "### 🤖 助手" + formatEventTitleSuffix(ev.title, "");
+                heading = "### 助手" + formatEventTitleSuffix(ev.title, "");
             } else if (TYPE_CHECKPOINT.equals(type)) {
-                heading = "### ⏸ 人工接手断点" + formatEventTitleSuffix(ev.title, "⏸ 待人工接手");
+                heading = "### 人工接手断点" + formatEventTitleSuffix(ev.title, "待人工接手");
             } else if (TYPE_FAILURE_CARD.equals(type)) {
-                heading = "### ⚠ 执行未走完 / 恢复通道" + formatEventTitleSuffix(ev.title, "⚠ 电脑端本次未走完");
+                heading = "### 执行未走完 / 恢复通道" + formatEventTitleSuffix(ev.title, "电脑端本次未走完");
             } else {
-                heading = "### ℹ 系统提示" + formatEventTitleSuffix(ev.title, "系统提示");
+                heading = "### 系统提示" + formatEventTitleSuffix(ev.title, "系统提示");
             }
             sb.append(heading).append(" (`").append(tsStr).append("`)\n\n");
             if (ev.body != null && !ev.body.trim().isEmpty()) {
@@ -963,7 +963,9 @@ public class HarnessSessionStore {
         return clean.isEmpty()
                 || DEFAULT_SESSION_TITLE.equals(clean)
                 || NEW_SESSION_TITLE.equals(clean)
-                || "🎙 [语音指令]".equals(clean)
+                || "[语音指令]".equals(clean)
+                || clean.startsWith("[语音")
+                || "[语音指令]".equals(clean)
                 || clean.startsWith("🎙 [语音");
     }
 
@@ -980,16 +982,20 @@ public class HarnessSessionStore {
         String clean = rawBody.trim();
         if (clean.startsWith("[请电脑仔细想一想] ")) {
             clean = clean.substring("[请电脑仔细想一想] ".length()).trim();
+        } else if (clean.startsWith("[附图片] ")) {
+            clean = clean.substring("[附图片] ".length()).trim();
         } else if (clean.startsWith("🧠 [升维交主脑] ")) {
-            clean = clean.substring("🧠 [升维交主脑] ".length()).trim();
+            clean = clean.substring("[升维交主脑] ".length()).trim();
         } else if (clean.startsWith("🖼 [附图片] ")) {
-            clean = clean.substring("🖼 [附图片] ".length()).trim();
+            clean = clean.substring("[附图片] ".length()).trim();
         }
-        if ("🎙 [语音指令]".equals(clean) || clean.startsWith("🎙 [语音")) {
+        if ("[语音指令]".equals(clean) || clean.startsWith("[语音")
+                || "🎙 [语音指令]".equals(clean) || clean.startsWith("🎙 [语音")) {
             return "";
         }
         if (clean.isEmpty()) clean = rawBody.trim();
-        if ("🎙 [语音指令]".equals(clean) || clean.startsWith("🎙 [语音")) {
+        if ("[语音指令]".equals(clean) || clean.startsWith("[语音")
+                || "🎙 [语音指令]".equals(clean) || clean.startsWith("🎙 [语音")) {
             return "";
         }
         clean = clean.replaceAll("\\s+", " ").trim();

@@ -268,6 +268,9 @@ public class BgVirtualDisplayManager {
             case "catalog":
             case "bg_catalog":
                 return "bg_catalog";
+            case "scroll_collect":
+            case "bg_scroll_collect":
+                return "bg_scroll_collect";
             case "close":
             case "bg_close":
                 return "bg_close";
@@ -681,6 +684,7 @@ public class BgVirtualDisplayManager {
             String recipeDesc = "List, get, save, or delete device-local app navigation recipes.";
             String handoffDesc = "Hand off login, verification, or manual confirmation safely to the phone user.";
             String catalogDesc = "On-demand lookup of saved recipes and installed launchable apps filtered by query.";
+            String scrollCollectDesc = "Text-first structured collection across multiple offscreen scroll pages with deduplication and bottom detection (no screenshots by default).";
             String closeDesc = "Release the offscreen virtual display session.";
 
             JSONArray opsArr = new JSONArray();
@@ -692,6 +696,8 @@ public class BgVirtualDisplayManager {
                     "steps", "app", "packageName", "includeScreenshot", "registerPreview"));
             opsArr.put(opArrayItem("mobile_snapshot", "bg_snapshot", snapDesc,
                     "includeImage", "includeScreenshot", "registerPreview", "previewLabel"));
+            opsArr.put(opArrayItem("mobile_scroll_collect", "bg_scroll_collect", scrollCollectDesc,
+                    "app", "packageName", "query", "maxPages", "direction", "stopKeywords", "includeScreenshot"));
             opsArr.put(opArrayItem("mobile_recipe", "bg_recipe", recipeDesc,
                     "action", "app", "packageName", "recipeId", "recipe"));
             opsArr.put(opArrayItem("mobile_handoff", "bg_handoff_human", handoffDesc,
@@ -710,6 +716,8 @@ public class BgVirtualDisplayManager {
                     "steps", "app", "packageName", "includeScreenshot", "registerPreview"));
             opsMap.put("bg_snapshot", opDesc(snapDesc,
                     "includeImage", "includeScreenshot", "registerPreview", "previewLabel"));
+            opsMap.put("bg_scroll_collect", opDesc(scrollCollectDesc,
+                    "app", "packageName", "query", "maxPages", "direction", "stopKeywords", "includeScreenshot"));
             opsMap.put("bg_recipe", opDesc(recipeDesc,
                     "action", "app", "packageName", "recipeId", "recipe"));
             opsMap.put("bg_handoff_human", opDesc(handoffDesc,
@@ -1589,6 +1597,10 @@ public class BgVirtualDisplayManager {
                 return out;
             }
 
+            if ("bg_scroll_collect".equals(op)) {
+                return executeBgScrollCollect(app, safeArgs);
+            }
+
             if ("bg_handoff_human".equals(op)) {
                 String rawPkg = firstNonEmptyArg(safeArgs, "pkg", "package", "packageName", "app");
                 String pkg = resolvePackageOrAppName(app, rawPkg);
@@ -1607,7 +1619,7 @@ public class BgVirtualDisplayManager {
                 String launchRes = !pkg.isEmpty()
                         ? ParallelWindowRunner.launchFreeform(app, pkg, "center")
                         : "请直接切到目标应用处理";
-                OverlayHudManager.updateStatus(app, "🙋 需您顺手处理", reason);
+                OverlayHudManager.updateStatus(app, "需您顺手处理", reason);
                 return buildHandoffResult(pkg, displayLabel, reason, launchRes);
             }
 
@@ -1729,6 +1741,372 @@ public class BgVirtualDisplayManager {
             if (!cleanReason.isEmpty()) target.put("reason", cleanReason);
             out.put("handoffTarget", target);
         } catch (Throwable ignored) {}
+        return out;
+    }
+
+    // ==================== 无图优先结构化采集与端侧批量滚屏 (bg_scroll_collect) ====================
+
+    private static final Pattern XML_TEXT_OR_DESC_ATTR =
+            Pattern.compile("\\b(?:text|content-desc)=\"([^\"]+)\"");
+
+    static String normalizeCollectLine(String raw) {
+        if (raw == null) return "";
+        String cleaned = raw.replaceAll("[\\r\\n\\t\\u00A0]+", " ")
+                .replaceAll("\\s{2,}", " ")
+                .trim();
+        if (cleaned.isEmpty()) return "";
+        if (cleaned.length() > 180) {
+            cleaned = cleaned.substring(0, 180).trim();
+        }
+        return cleaned;
+    }
+
+    static String computeCollectFingerprint(String line) {
+        String norm = normalizeCollectLine(line);
+        if (norm.isEmpty()) return "";
+        return norm.toLowerCase(Locale.ROOT).replaceAll("[\\s\\p{Punct}·•—–]+", "");
+    }
+
+    static String decodeBasicXmlEntities(String raw) {
+        if (raw == null || raw.isEmpty()) return "";
+        String s = raw.replace("&amp;", "&")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&apos;", "'");
+        if (s.contains("&#")) {
+            Matcher m = Pattern.compile("&#(\\d+);").matcher(s);
+            StringBuffer sb = new StringBuffer();
+            while (m.find()) {
+                try {
+                    int cp = Integer.parseInt(m.group(1));
+                    if (cp >= 32 && cp <= 0x10FFFF) {
+                        m.appendReplacement(sb, Matcher.quoteReplacement(new String(Character.toChars(cp))));
+                        continue;
+                    }
+                } catch (Throwable ignored) {}
+                m.appendReplacement(sb, "");
+            }
+            m.appendTail(sb);
+            s = sb.toString();
+        }
+        return s;
+    }
+
+    /**
+     * 轻量解析 uiautomator dump XML 中的 text / content-desc 文本节点（纯 JVM 可单测）。
+     */
+    static List<String> parseUiAutomatorXmlTexts(String xmlContent, int maxLines) {
+        List<String> out = new ArrayList<>();
+        if (xmlContent == null || xmlContent.trim().isEmpty()) return out;
+        int limit = Math.max(1, Math.min(500, maxLines > 0 ? maxLines : 120));
+        Matcher m = XML_TEXT_OR_DESC_ATTR.matcher(xmlContent);
+        Set<String> pageSeen = new LinkedHashSet<>();
+        while (m.find() && out.size() < limit) {
+            String decoded = decodeBasicXmlEntities(m.group(1));
+            String norm = normalizeCollectLine(decoded);
+            if (norm.isEmpty()) continue;
+            String fp = computeCollectFingerprint(norm);
+            if (!fp.isEmpty() && pageSeen.add(fp)) {
+                out.add(norm);
+            }
+        }
+        return out;
+    }
+
+    static List<String> extractReadableLinesFromSnapshot(JSONObject snap) {
+        List<String> out = new ArrayList<>();
+        if (snap == null) return out;
+        JSONArray nodes = snap.optJSONArray("nodes");
+        if (nodes == null) return out;
+        Set<String> seen = new LinkedHashSet<>();
+        for (int i = 0; i < nodes.length(); i++) {
+            JSONObject n = nodes.optJSONObject(i);
+            if (n == null) continue;
+            String text = normalizeCollectLine(n.optString("text", ""));
+            String desc = normalizeCollectLine(n.optString("desc", ""));
+            if (!text.isEmpty()) {
+                String fp = computeCollectFingerprint(text);
+                if (!fp.isEmpty() && seen.add(fp)) out.add(text);
+            }
+            if (!desc.isEmpty() && !desc.equals(text)) {
+                String fp = computeCollectFingerprint(desc);
+                if (!fp.isEmpty() && seen.add(fp)) out.add(desc);
+            }
+        }
+        return out;
+    }
+
+    static List<String> parseStopKeywords(JSONObject safeArgs) {
+        List<String> out = new ArrayList<>();
+        if (safeArgs == null) return out;
+        JSONArray arr = safeArgs.optJSONArray("stopKeywords");
+        if (arr == null) arr = safeArgs.optJSONArray("stop_keywords");
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                String kw = arr.optString(i, "").trim();
+                if (!kw.isEmpty()) out.add(kw);
+            }
+        } else {
+            String csv = firstNonEmptyArg(safeArgs, "stopKeywords", "stop_keywords");
+            if (!csv.isEmpty()) {
+                for (String p : csv.split("[,;，；\\n]+")) {
+                    String kw = p != null ? p.trim() : "";
+                    if (!kw.isEmpty()) out.add(kw);
+                }
+            }
+        }
+        return out;
+    }
+
+    static boolean shouldAttachScrollCollectFallbackImage(int uniqueLinesCount, JSONObject safeArgs) {
+        boolean explicitInclude = safeArgs != null
+                && (safeArgs.optBoolean("includeScreenshot", false)
+                || safeArgs.optBoolean("include_screenshot", false)
+                || safeArgs.optBoolean("includeImage", false)
+                || safeArgs.optBoolean("include_image", false));
+        if (explicitInclude) return true;
+        if (uniqueLinesCount > 0) return false;
+        if (safeArgs != null
+                && ((safeArgs.has("includeScreenshot") && !safeArgs.optBoolean("includeScreenshot", false))
+                || (safeArgs.has("include_screenshot") && !safeArgs.optBoolean("include_screenshot", false)))) {
+            // 仅在显式要求禁止截图时仍可标记 fallbackImageNeeded=true，但默认 0 文本兜底允许附 1 张图
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * 端侧批量滚屏去重合并器与触底判定器（纯 JVM 可直接单测）。
+     */
+    static final class ScrollCollectAccumulator {
+        private final Set<String> seenFingerprints = new LinkedHashSet<>();
+        private final List<String> uniqueLines = new ArrayList<>();
+        private final int maxTotalLines;
+        int pagesScanned = 0;
+        int consecutiveNoNewPages = 0;
+        boolean reachedBottom = false;
+        String stoppedByKeyword = "";
+
+        ScrollCollectAccumulator(int maxTotalLines) {
+            this.maxTotalLines = Math.max(20, Math.min(800, maxTotalLines));
+        }
+
+        int mergePage(List<String> pageLines, List<String> stopKeywords) {
+            pagesScanned++;
+            int added = 0;
+            if (pageLines != null) {
+                for (String raw : pageLines) {
+                    String norm = normalizeCollectLine(raw);
+                    if (norm.isEmpty()) continue;
+                    String fp = computeCollectFingerprint(norm);
+                    if (fp.isEmpty()) continue;
+                    if (seenFingerprints.add(fp) && uniqueLines.size() < maxTotalLines) {
+                        uniqueLines.add(norm);
+                        added++;
+                    }
+                    if (stoppedByKeyword.isEmpty() && stopKeywords != null && !stopKeywords.isEmpty()) {
+                        String lowNorm = norm.toLowerCase(Locale.ROOT);
+                        for (String kw : stopKeywords) {
+                            if (kw != null && !kw.trim().isEmpty()
+                                    && lowNorm.contains(kw.trim().toLowerCase(Locale.ROOT))) {
+                                stoppedByKeyword = kw.trim();
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (added == 0) {
+                consecutiveNoNewPages++;
+                if (consecutiveNoNewPages >= 2) {
+                    reachedBottom = true;
+                }
+            } else {
+                consecutiveNoNewPages = 0;
+            }
+            return added;
+        }
+
+        boolean shouldStop() {
+            return reachedBottom || !stoppedByKeyword.isEmpty() || uniqueLines.size() >= maxTotalLines;
+        }
+
+        int getUniqueLinesCount() {
+            return uniqueLines.size();
+        }
+
+        JSONArray toItemsJsonArray() {
+            JSONArray arr = new JSONArray();
+            for (String line : uniqueLines) {
+                arr.put(line);
+            }
+            return arr;
+        }
+
+        String toCollectedText() {
+            StringBuilder sb = new StringBuilder();
+            for (String line : uniqueLines) {
+                if (sb.length() > 0) sb.append('\n');
+                sb.append(line);
+            }
+            return sb.toString();
+        }
+    }
+
+    private static List<String> trySupplementViaUiAutomatorDump(PrivilegeExecutor.Mode mode) {
+        if (mode != PrivilegeExecutor.Mode.SHIZUKU && mode != PrivilegeExecutor.Mode.ROOT) {
+            return Collections.emptyList();
+        }
+        String[] paths = {"/data/local/tmp/sm_uidump.xml", "/sdcard/Download/sm_uidump.xml"};
+        for (String path : paths) {
+            try {
+                String dumpOut = PrivilegeExecutor.execute(mode, "uiautomator dump " + path);
+                if (dumpOut != null && dumpOut.contains("dumped to")) {
+                    String xml = PrivilegeExecutor.execute(mode, "cat " + path);
+                    PrivilegeExecutor.execute(mode, "rm -f " + path);
+                    List<String> lines = parseUiAutomatorXmlTexts(xml, 160);
+                    if (!lines.isEmpty()) {
+                        return lines;
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        return Collections.emptyList();
+    }
+
+    private static JSONObject executeBgScrollCollect(Context app, JSONObject safeArgs) throws Exception {
+        JSONObject out = new JSONObject();
+        String rawApp = firstNonEmptyArg(safeArgs, "app", "packageName", "pkg", "package", "recipeId");
+        String pkg = rawApp.isEmpty() ? "" : resolvePackageOrAppName(app, rawApp);
+        String query = firstNonEmptyArg(safeArgs, "query", "keyword", "q");
+        int maxPages = Math.max(1, Math.min(12, safeArgs.optInt("maxPages", safeArgs.optInt("max_pages", 5))));
+        String direction = safeArgs.optString("direction", "down").trim().toLowerCase(Locale.ROOT);
+        boolean scrollUp = "up".equals(direction) || "scroll_up".equals(direction);
+        List<String> stopKeywords = parseStopKeywords(safeArgs);
+
+        int resolvedDid = safeArgs.optInt("displayId", PrivilegeExecutor.getActiveBgDisplayId());
+        if (!rawApp.isEmpty() && !query.isEmpty()) {
+            JSONObject searchArgs = new JSONObject(safeArgs.toString());
+            searchArgs.put("includeScreenshot", false);
+            searchArgs.put("include_screenshot", false);
+            JSONObject searchRes = executeMobileOp(app, "bg_search", searchArgs);
+            if (!searchRes.optBoolean("ok", false)) {
+                return searchRes;
+            }
+            resolvedDid = searchRes.optInt("displayId", PrivilegeExecutor.getActiveBgDisplayId());
+            if (pkg.isEmpty()) pkg = searchRes.optString("packageName", "");
+        } else if (resolvedDid <= 0 && !pkg.isEmpty()) {
+            resolvedDid = autoBootBgDisplayForOp(app, safeArgs, pkg);
+        } else if (resolvedDid <= 0 && rawApp.isEmpty()) {
+            resolvedDid = ensureBgDisplayWithAutoRevive(app, 720, 1600, 320);
+        }
+
+        final int displayId = resolvedDid;
+        if (displayId <= 0) {
+            out.put("ok", false);
+            out.put("virtualDisplayReady", false);
+            out.put("error", "no_active_bg_display");
+            out.put("message", "后台自动查看暂未就绪，请先开启手机后台自动操作后再试");
+            return out;
+        }
+
+        final String finalPkg = pkg;
+        final PrivilegeExecutor.Mode mode = resolveBgExecMode();
+        final ScrollCollectAccumulator acc = new ScrollCollectAccumulator(360);
+        final String[] guardStateHolder = new String[]{"normal"};
+        final String[] guardReasonHolder = new String[]{""};
+        final String[] detectedPkgHolder = new String[]{finalPkg};
+
+        int bgW = PrivilegeExecutor.getBgDisplayWidth();
+        int bgH = PrivilegeExecutor.getBgDisplayHeight();
+        int defX = Math.max(100, bgW / 2);
+        int lowY = (int) Math.round(bgH * 0.78);
+        int highY = (int) Math.round(bgH * 0.24);
+
+        if (PrivilegeSeedManager.hasWriteSecureSettings(app)) {
+            PrivilegeSeedManager.withAccessibilityPulse(app, 2500, svc -> {
+                for (int page = 0; page < maxPages; page++) {
+                    JSONObject snap = svc.dumpDisplaySnapshotJson(displayId, finalPkg, 95);
+                    String gs = snap.optString("guardState", "normal");
+                    String sp = snap.optString("package", "").trim();
+                    if (!sp.isEmpty()) detectedPkgHolder[0] = sp;
+                    if ("payment_blocked".equals(gs)) {
+                        guardStateHolder[0] = gs;
+                        guardReasonHolder[0] = snap.optString("guardReason", "支付/密码界面安全冻结");
+                        break;
+                    }
+                    List<String> lines = extractReadableLinesFromSnapshot(snap);
+                    if (lines.isEmpty()) {
+                        lines = trySupplementViaUiAutomatorDump(mode);
+                    }
+                    acc.mergePage(lines, stopKeywords);
+                    if (acc.shouldStop() || page == maxPages - 1) {
+                        break;
+                    }
+                    int y1 = scrollUp ? highY : lowY;
+                    int y2 = scrollUp ? lowY : highY;
+                    boolean swiped = svc.dispatchSwipeOnDisplay(displayId, defX, y1, defX, y2, 340);
+                    if (!swiped) {
+                        PrivilegeExecutor.execute(mode,
+                                "input -d " + displayId + " swipe " + defX + " " + y1 + " " + defX + " " + y2 + " 340");
+                    }
+                    Thread.sleep(420);
+                }
+                return null;
+            });
+        } else {
+            for (int page = 0; page < maxPages; page++) {
+                List<String> lines = trySupplementViaUiAutomatorDump(mode);
+                acc.mergePage(lines, stopKeywords);
+                if (acc.shouldStop() || page == maxPages - 1) {
+                    break;
+                }
+                int y1 = scrollUp ? highY : lowY;
+                int y2 = scrollUp ? lowY : highY;
+                PrivilegeExecutor.execute(mode,
+                        "input -d " + displayId + " swipe " + defX + " " + y1 + " " + defX + " " + y2 + " 340");
+                Thread.sleep(420);
+            }
+        }
+
+        if (!detectedPkgHolder[0].isEmpty()) {
+            recordRecentTouchedApp(app, detectedPkgHolder[0], rawApp.equals(detectedPkgHolder[0]) ? "" : rawApp);
+        }
+
+        int uniqueCount = acc.getUniqueLinesCount();
+        boolean paymentBlocked = "payment_blocked".equals(guardStateHolder[0]);
+        boolean fallbackNeeded = !paymentBlocked && uniqueCount == 0;
+
+        out.put("ok", !paymentBlocked);
+        out.put("displayId", displayId);
+        out.put("packageName", detectedPkgHolder[0]);
+        out.put("guardState", guardStateHolder[0]);
+        if (!guardReasonHolder[0].isEmpty()) {
+            out.put("guardReason", guardReasonHolder[0]);
+        }
+        out.put("pagesScanned", acc.pagesScanned);
+        out.put("uniqueLinesCount", uniqueCount);
+        out.put("items", acc.toItemsJsonArray());
+        out.put("collectedText", acc.toCollectedText());
+        out.put("reachedBottom", acc.reachedBottom);
+        if (!acc.stoppedByKeyword.isEmpty()) {
+            out.put("stoppedByKeyword", acc.stoppedByKeyword);
+        }
+        out.put("fallbackImageNeeded", fallbackNeeded);
+
+        if (!paymentBlocked && shouldAttachScrollCollectFallbackImage(uniqueCount, safeArgs)) {
+            try {
+                String b64 = PrivilegeExecutor.captureBgDisplayJpegBase64(1024, 72);
+                if (b64 != null && !b64.trim().isEmpty()) {
+                    String clean = b64.trim();
+                    out.put("imageJpegB64", clean);
+                    out.put("screenshotJpegB64", clean);
+                    out.put("jpegBase64", clean);
+                    out.put("screenshotAttached", true);
+                }
+            } catch (Throwable ignored) {}
+        }
         return out;
     }
 }

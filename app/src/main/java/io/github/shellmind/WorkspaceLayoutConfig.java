@@ -198,21 +198,21 @@ public final class WorkspaceLayoutConfig {
 
     public static String getModuleDisplayTitle(String rawId) {
         String id = normalizeModuleId(rawId);
-        if (MOD_EXO.equals(id)) return "🖥 电脑联动";
-        if (MOD_CONSOLE.equals(id)) return "🎛 快捷操作";
-        if (MOD_APPS.equals(id)) return "🗂 能力清单";
-        if (MOD_MEMORY.equals(id)) return "📒 备忘习惯";
-        if (MOD_DOCTOR.equals(id)) return "🩺 体检授权";
+        if (MOD_EXO.equals(id)) return "连接电脑";
+        if (MOD_CONSOLE.equals(id)) return "快捷操作";
+        if (MOD_APPS.equals(id)) return "应用直达";
+        if (MOD_MEMORY.equals(id)) return "暂存与记忆";
+        if (MOD_DOCTOR.equals(id)) return "设备体检";
         return rawId != null ? rawId : "";
     }
 
     public static String getModulePlainName(String rawId) {
         String id = normalizeModuleId(rawId);
-        if (MOD_EXO.equals(id)) return "电脑联动";
+        if (MOD_EXO.equals(id)) return "连接电脑";
         if (MOD_CONSOLE.equals(id)) return "快捷操作";
-        if (MOD_APPS.equals(id)) return "能力清单";
-        if (MOD_MEMORY.equals(id)) return "备忘习惯";
-        if (MOD_DOCTOR.equals(id)) return "体检授权";
+        if (MOD_APPS.equals(id)) return "应用直达";
+        if (MOD_MEMORY.equals(id)) return "暂存与记忆";
+        if (MOD_DOCTOR.equals(id)) return "设备体检";
         return rawId != null ? rawId : "";
     }
 

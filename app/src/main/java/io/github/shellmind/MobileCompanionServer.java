@@ -1289,6 +1289,7 @@ public class MobileCompanionServer {
             case "mobile_open": return "bg_open";
             case "mobile_act": return "bg_act_batch";
             case "mobile_snapshot": return "bg_snapshot";
+            case "mobile_scroll_collect": return "bg_scroll_collect";
             case "mobile_recipe": return "bg_recipe";
             case "mobile_handoff": return "bg_handoff_human";
             case "mobile_catalog": return "bg_catalog";
@@ -1364,6 +1365,21 @@ public class MobileCompanionServer {
                             .put("includeScreenshot", prop("boolean", "Include JPEG screenshot (defaults to true)"))
                             .put("registerPreview", prop("boolean", "Whether caller requests preview image"))
                             .put("previewLabel", prop("string", "Optional label for the captured snapshot"))));
+
+            tools.put(makeMcpTool(
+                    "mobile_scroll_collect",
+                    "Text-first batch scroll collection on the offscreen virtual display with deduplication and bottom detection (no screenshots by default).",
+                    new JSONObject()
+                            .put("app", prop("string", "Optional natural app display name"))
+                            .put("packageName", prop("string", "Optional Android package name"))
+                            .put("query", prop("string", "Optional search keywords before collecting"))
+                            .put("maxPages", prop("integer", "Maximum scroll pages to collect (default 5, max 12)"))
+                            .put("direction", prop("string", "Scroll direction: down (default) or up"))
+                            .put("stopKeywords", new JSONObject()
+                                    .put("type", "array")
+                                    .put("description", "Stop early when any keyword appears")
+                                    .put("items", new JSONObject().put("type", "string")))
+                            .put("includeScreenshot", prop("boolean", "Attach fallback JPEG screenshot (defaults to false)"))));
 
             tools.put(makeMcpTool(
                     "mobile_recipe",
@@ -1467,6 +1483,7 @@ public class MobileCompanionServer {
                 + "- `mobile_open(app?, packageName?, recipeId?, uri?)`: Open an app or deep link on the offscreen virtual display.\n"
                 + "- `mobile_act(steps, app?, packageName?)`: Run batched UI actions (`click_text`, `tap_xy`, `set_text`, `swipe`, `back`, `enter`, `wait`).\n"
                 + "- `mobile_snapshot(includeImage?, registerPreview?, previewLabel?)`: Capture compact UI digest plus JPEG screenshot.\n"
+                + "- `mobile_scroll_collect(app?, packageName?, query?, maxPages?, direction?, stopKeywords?, includeScreenshot?)`: Text-first multi-page scroll collection with deduplication and automatic bottom stop (no screenshots by default).\n"
                 + "- `mobile_recipe(action, app?, packageName?, recipeId?, recipe?)`: Manage device-local navigation recipes (`list` / `get` / `save` / `delete`; currently `" + recipeCount + "` saved on device).\n"
                 + "- `mobile_handoff(app?, packageName?, reason?)`: Hand off login, verification, or manual confirmation safely to the user.\n"
                 + "- `mobile_catalog(query?, limit?)`: On-demand discovery of saved recipes and installed launchable apps.\n"

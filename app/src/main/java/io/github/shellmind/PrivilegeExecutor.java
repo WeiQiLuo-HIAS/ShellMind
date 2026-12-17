@@ -429,7 +429,7 @@ public class PrivilegeExecutor {
                 synchronized (baos) {
                     partial = new String(baos.toByteArray(), StandardCharsets.UTF_8).trim();
                 }
-                return (partial.isEmpty() ? "" : partial + "\n") + "⚠ 命令执行超时已终止。";
+                return (partial.isEmpty() ? "" : partial + "\n") + "命令执行超时已终止。";
             }
             t.join(800);
             String res;

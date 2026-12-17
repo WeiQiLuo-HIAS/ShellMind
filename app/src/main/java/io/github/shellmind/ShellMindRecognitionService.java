@@ -96,7 +96,8 @@ public class ShellMindRecognitionService extends RecognitionService {
         void sendPartial(String text) {
             if (!isCurrent() || text == null) return;
             String clean = text.trim();
-            if (clean.isEmpty() || "正在听你说话…".equals(clean) || clean.startsWith("⚡ 正在极速识别")) {
+            if (clean.isEmpty() || "正在听你说话…".equals(clean)
+                    || clean.startsWith("⚡ 正在极速识别") || clean.startsWith("正在极速识别")) {
                 return;
             }
             ensureBeginningOfSpeech();

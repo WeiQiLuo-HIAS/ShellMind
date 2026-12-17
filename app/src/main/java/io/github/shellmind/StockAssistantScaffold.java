@@ -110,7 +110,7 @@ public class StockAssistantScaffold {
         boolean dispatched = false;
         String dispatchChannel = "";
         String oemRes = OemPrivilegeDiscovery.invokeByRole(ctx, OemPrivilegeDiscovery.ROLE_AGENT_GUI, atomic);
-        if (oemRes.startsWith("✅")) {
+        if (oemRes != null && (oemRes.startsWith("✅") || (oemRes.startsWith("已") && !oemRes.contains("失败")))) {
             dispatched = true;
             dispatchChannel = "oem_privilege_discovery";
         }
@@ -185,7 +185,7 @@ public class StockAssistantScaffold {
             JSONObject okJson = buildSupervisionJson(
                     "reply_captured", atomic, dispatchChannel, targetPkg, observedPkg,
                     observedReply, accessibilityActive, "");
-            return "✅ 已调度原厂助手 (" + dispatchChannel + ") 并捕获真实回复 [status=reply_captured]: "
+            return "已调度原厂助手 (" + dispatchChannel + ") 并捕获真实回复 [status=reply_captured]: "
                     + observedReply + "\n" + okJson.toString();
         }
 
@@ -193,7 +193,7 @@ public class StockAssistantScaffold {
         JSONObject noReplyJson = buildSupervisionJson(
                 "dispatched_no_reply_captured", atomic, dispatchChannel, targetPkg, observedPkg,
                 "", accessibilityActive, noReplyReason);
-        return "✅ 已调度原厂助手 (" + dispatchChannel + ") 处理「" + atomic
+        return "已调度原厂助手 (" + dispatchChannel + ") 处理「" + atomic
                 + "」，但未捕获到可读界面回显 [status=dispatched_no_reply_captured]（"
                 + (accessibilityActive ? "原厂助手可能采用自绘/私密画布或暂未输出文字" : "系统无障碍未激活")
                 + "）。\n" + noReplyJson.toString();
@@ -323,12 +323,12 @@ public class StockAssistantScaffold {
                 if (detected != null && !detected.isEmpty() && !"io.github.shellmind".equals(detected)) {
                     ConfigManager.prefs(ctx).edit().putString("learned_assistant_pkg", detected).apply();
                     DeviceAssetCard.rescanAndPersist(ctx);
-                    return "✅ 已成功自学习当前原厂助手窗口包名：`" + detected + "`";
+                    return "已成功自学习当前原厂助手窗口包名：`" + detected + "`";
                 }
             }
         } catch (Throwable e) {
-            return "⚠ 自学习失败: " + e.getMessage();
+            return "自学习失败: " + e.getMessage();
         }
-        return "⚠ 未检测到外部助手窗口，请在点击学习后 3 秒内呼出原厂语音助手。";
+        return "未检测到外部助手窗口，请在点击学习后 3 秒内呼出原厂语音助手。";
     }
 }

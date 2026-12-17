@@ -614,9 +614,10 @@ public class ShellMindBatch1Test {
         // Manifest ops is JSONArray and MCP tools declare includeScreenshot + registerPreview
         JSONObject manifest = BgVirtualDisplayManager.buildCompanionManifest(null, 8953, new JSONArray());
         JSONArray opsArr = manifest.getJSONArray("ops");
-        assertEquals(8, opsArr.length());
+        assertEquals(9, opsArr.length());
         assertEquals("mobile_search", opsArr.getJSONObject(0).getString("name"));
         assertTrue(manifest.getJSONObject("opsMap").has("bg_search"));
+        assertTrue(manifest.getJSONObject("opsMap").has("bg_scroll_collect"));
 
         JSONArray mcpTools = MobileCompanionServer.buildMcpToolsList();
         for (int i = 0; i < mcpTools.length(); i++) {

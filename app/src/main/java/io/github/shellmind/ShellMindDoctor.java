@@ -76,11 +76,10 @@ public class ShellMindDoctor {
 
         public String toMarkdown() {
             StringBuilder sb = new StringBuilder();
-            sb.append("### 🩺 ShellMind 一键体检 (").append(passCount).append("/").append(seams.size()).append(" 项已就绪)\n");
+            sb.append("### ShellMind 一键体检 (").append(passCount).append("/").append(seams.size()).append(" 项已就绪)\n");
             for (SeamResult s : seams) {
-                String icon = "PASS".equals(s.status) ? "✅" : ("WARN".equals(s.status) ? "⚠️" : "❌");
-                String label = "PASS".equals(s.status) ? "✅ 已开启" : ("WARN".equals(s.status) ? "⚠ 待完善" : "⚠ 待开启");
-                sb.append("- ").append(icon).append(" **").append(s.title).append("**（").append(label).append("）：")
+                String label = "PASS".equals(s.status) ? "已开启" : ("WARN".equals(s.status) ? "待完善" : "待开启");
+                sb.append("- **").append(s.title).append("**（").append(label).append("）：")
                         .append(s.detail).append('\n');
             }
             return sb.toString();
@@ -88,9 +87,9 @@ public class ShellMindDoctor {
 
         public String buildPlainReport() {
             StringBuilder sb = new StringBuilder();
-            sb.append("🩺 ShellMind 体检报告 (").append(passCount).append("/").append(seams.size()).append(" 项已就绪)\n");
+            sb.append("ShellMind 体检报告 (").append(passCount).append("/").append(seams.size()).append(" 项已就绪)\n");
             for (SeamResult s : seams) {
-                String label = "PASS".equals(s.status) ? "✅ 已开启" : "⚠ 待开启";
+                String label = "PASS".equals(s.status) ? "已开启" : "待开启";
                 String cleanTitle = s.title != null ? s.title.replace("桌面端协同通道", "电脑无线联动") : "";
                 String cleanDetail = "seam-6:exo-bridge".equals(s.id)
                         ? humanizeExoBridgeDetail(s.detail)
@@ -150,11 +149,11 @@ public class ShellMindDoctor {
                 "seam-3:privilege-seed",
                 "检查 3 · 永久授权与临时无障碍",
                 (wsSec && wsSys) ? "PASS" : "FAIL",
-                "修改系统安全设置=" + (wsSec ? "✅ 已开启" : "⚠ 待开启")
-                        + "，修改系统设置=" + (wsSys ? "✅ 已开启" : "⚠ 待开启")
-                        + "，读取界面布局=" + (dump ? "✅ 已开启" : "⚠ 待开启")
-                        + "，识别当前应用=" + (usage ? "✅ 已开启" : "⚠ 待开启")
-                        + "，平时无障碍自动关闭=" + (zeroRestBefore ? "✅ 已开启" : "⚠ 待开启")
+                "修改系统安全设置=" + (wsSec ? "已开启" : "待开启")
+                        + "，修改系统设置=" + (wsSys ? "已开启" : "待开启")
+                        + "，读取界面布局=" + (dump ? "已开启" : "待开启")
+                        + "，识别当前应用=" + (usage ? "已开启" : "待开启")
+                        + "，平时无障碍自动关闭=" + (zeroRestBefore ? "已开启" : "待开启")
         ));
 
         // 检查 4: 手机自带助手与功能清单
@@ -169,7 +168,7 @@ public class ShellMindDoctor {
                 "检查 4 · 手机自带助手与功能清单",
                 (hwCount > 0 && appTotal > 0) ? "PASS" : "WARN",
                 "原厂助手=" + (sa != null ? sa.optString("brandLabel") : "未知")
-                        + "（" + (saInstalled ? "✅ 已开启" : "⚠ 待开启") + "），系统快捷开关=" + hwCount + "项，已扫描应用=" + appTotal + "个"
+                        + "（" + (saInstalled ? "已开启" : "待开启") + "），系统快捷开关=" + hwCount + "项，已扫描应用=" + appTotal + "个"
         ));
 
         // 检查 5: 通知快捷回复与备忘搜索
@@ -179,8 +178,8 @@ public class ShellMindDoctor {
                 "seam-5:notif-memory",
                 "检查 5 · 通知回复与本地搜索记忆",
                 (notifAllowed && ftsOk) ? "PASS" : (ftsOk ? "WARN" : "FAIL"),
-                "通知读取权限=" + (notifAllowed ? "✅ 已开启" : "⚠ 待开启")
-                        + "，本地搜索记忆=" + (ftsOk ? "✅ 已开启" : "⚠ 待开启")
+                "通知读取权限=" + (notifAllowed ? "已开启" : "待开启")
+                        + "，本地搜索记忆=" + (ftsOk ? "已开启" : "待开启")
         ));
 
         // 检查 6: 电脑无线联动
@@ -217,7 +216,7 @@ public class ShellMindDoctor {
         boolean authorized = exo != null && exo.authorized;
         String detail = (exo != null && exo.message != null && !exo.message.isEmpty())
                 ? exo.message
-                : "尚未配对电脑端（可在「电脑联动」自动搜寻、1 步确认或输入限时码配对）";
+                : "尚未配对电脑端（点顶部「随身助理」或在抽屉「设置」→「连接电脑」完成配对）";
         return new SeamResult(
                 "seam-6:exo-bridge",
                 formatExoSeamTitle(configuredUrl),
@@ -266,7 +265,7 @@ public class ShellMindDoctor {
 
     static String humanizeExoBridgeDetail(String rawDetail) {
         if (rawDetail == null || rawDetail.trim().isEmpty()) {
-            return "尚未配对电脑工作台（可在「电脑联动」自动搜寻或 1 步确认连接）";
+            return "尚未配对电脑工作台（点顶部「随身助理」或在抽屉「设置」→「连接电脑」完成配对）";
         }
         String s = rawDetail.trim();
         if (s.contains("在线已连接") || s.contains("(seq=")) {

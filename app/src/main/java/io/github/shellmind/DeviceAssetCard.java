@@ -326,22 +326,22 @@ public class DeviceAssetCard {
             boolean canWriteSys = PrivilegeSeedManager.hasWriteSettings(ctx);
             boolean canSecure = PrivilegeSeedManager.hasWriteSecureSettings(ctx);
             boolean canNotif = PrivilegeSeedManager.isNotificationListenerEnabled(ctx);
-            sb.append("### 📱 当前助手状态\n");
+            sb.append("### 当前助手状态\n");
             sb.append("- **运行模式**：").append(PrivilegeSeedManager.describeBestPrivilegeSummary(ctx)).append('\n');
             sb.append("- **语音输入**：").append(UniversalVoiceEngine.detectBestEngineSummary(ctx)).append('\n');
-            sb.append("- **悬浮窗权限**：").append(canOverlay ? "✅ 已开启" : "⚠ 待开启").append('\n');
-            sb.append("- **修改系统设置**：").append(canWriteSys ? "✅ 已开启" : "⚠ 待开启").append('\n');
-            sb.append("- **高级系统授权**：").append(canSecure ? "✅ 已开启" : "⚠ 待开启").append('\n');
-            sb.append("- **通知快捷读取**：").append(canNotif ? "✅ 已开启" : "⚠ 待开启").append("\n\n");
+            sb.append("- **悬浮窗权限**：").append(canOverlay ? "已开启" : "待开启").append('\n');
+            sb.append("- **修改系统设置**：").append(canWriteSys ? "已开启" : "待开启").append('\n');
+            sb.append("- **高级系统授权**：").append(canSecure ? "已开启" : "待开启").append('\n');
+            sb.append("- **通知快捷读取**：").append(canNotif ? "已开启" : "待开启").append("\n\n");
         }
 
         if (showOem) {
-            sb.append("### ✨ 本机快捷控制与自带助手\n");
+            sb.append("### 本机快捷控制与自带助手\n");
             sb.append("- **手机型号**：").append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append('\n');
             JSONObject sa = root.optJSONObject("stockAssistant");
             if (sa != null) {
                 sb.append("- **原厂语音助手**：").append(sa.optString("brandLabel", "系统助手"))
-                        .append(sa.optBoolean("installed") ? "（✅ 已就绪）" : "（未检测到）").append('\n');
+                        .append(sa.optBoolean("installed") ? "（已就绪）" : "（未检测到）").append('\n');
             }
             sb.append("- **一句话本地秒控**：手电筒开关、调节屏幕亮度、音量与静音、勿扰模式、防检测隐身模式\n");
 
@@ -371,7 +371,7 @@ public class DeviceAssetCard {
         }
 
         if (showPortals) {
-            sb.append("### 🚀 应用快捷直达\n");
+            sb.append("### 应用快捷直达\n");
             JSONArray portals = root.optJSONArray("appPortals");
             if (portals != null && portals.length() > 0) {
                 sb.append("- **常用一步直达**：");
@@ -399,7 +399,7 @@ public class DeviceAssetCard {
         }
 
         if (showLearned) {
-            sb.append("### 🧠 已记住的快捷操作\n");
+            sb.append("### 已记住的快捷操作\n");
             JSONObject routes = root.optJSONObject("verifiedRoutes");
             if (routes != null && routes.length() > 0) {
                 JSONArray names = routes.names();
@@ -549,7 +549,7 @@ public class DeviceAssetCard {
                     JSONObject sc = shortcuts.optJSONObject(i);
                     if (sc != null) {
                         sb.append("  - **").append(sc.optString("appLabel")).append(" · ")
-                                .append(sc.optString("label")).append("** ➔ `")
+                                .append(sc.optString("label")).append("** -> `")
                                 .append(sc.optString("actionSpec")).append("`\n");
                     }
                 }
@@ -584,7 +584,7 @@ public class DeviceAssetCard {
                         String k = names.optString(i);
                         JSONObject r = routes.optJSONObject(k);
                         if (r != null) {
-                            sb.append("  - `").append(k).append("` ➔ `").append(r.optString("actionSpec")).append("`");
+                            sb.append("  - `").append(k).append("` -> `").append(r.optString("actionSpec")).append("`");
                             String note = r.optString("note", "");
                             if (!note.isEmpty()) sb.append(" （").append(note).append("）");
                             sb.append('\n');
@@ -610,7 +610,7 @@ public class DeviceAssetCard {
             String role = idx > 0 ? rest.substring(0, idx).trim() : rest.trim();
             String payload = idx > 0 ? rest.substring(idx + 1).trim() : "";
             String out = OemPrivilegeDiscovery.invokeByRole(ctx, role, payload);
-            return out.startsWith("✅");
+            return out != null && (out.startsWith("✅") || (out.startsWith("已") && !out.contains("失败")));
         }
         if (spec.startsWith("shell:") || spec.startsWith("am ") || spec.startsWith("settings ") || spec.startsWith("cmd ")) {
             String cmd = spec.startsWith("shell:") ? spec.substring(6).trim() : spec;

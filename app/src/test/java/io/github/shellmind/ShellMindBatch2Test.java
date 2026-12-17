@@ -444,9 +444,9 @@ public class ShellMindBatch2Test {
         assertTrue(mainAct.exists());
         String src = new String(Files.readAllBytes(mainAct.toPath()), StandardCharsets.UTF_8);
         assertFalse("Dead zxing Intent must be completely removed", src.contains("com.google.zxing.client.android.SCAN"));
-        assertTrue(src.contains("🔗 请求电脑弹窗确认连接（推荐 · 1 步搞定）"));
-        assertTrue(src.contains("🔢 输入电脑的 6 位限时配对码"));
-        assertTrue(src.contains("🔧 高级手动设置（开发者用）"));
+        assertTrue(src.contains("请求电脑弹窗确认连接（推荐 · 1 步搞定）"));
+        assertTrue(src.contains("输入电脑的 6 位限时配对码"));
+        assertTrue(src.contains("高级手动设置（开发者用）"));
         assertTrue(src.contains("是否允许？"));
     }
 

@@ -36,17 +36,17 @@ public class ShellMindBatch3SelfExplainTest {
         assertTrue("Guide should stay concise and token-frugal (500~1400 chars), actual=" + guide.length(),
                 guide.length() >= 500 && guide.length() <= 1400);
 
-        // Covers all 4 required novice scenarios
+        // Covers all 4 required novice scenarios (ShellMind 4.0 real UI paths, zero color emoji)
         assertTrue(guide.contains("说话或打字办事"));
         assertTrue(guide.contains("快捷控制手机开关"));
         assertTrue(guide.contains("后台小屏幕"));
-        assertTrue(guide.contains("跟电脑无线配合"));
-        assertTrue(guide.contains("电脑联动"));
-        assertTrue(guide.contains("自动搜寻电脑"));
+        assertTrue(guide.contains("连接电脑"));
+        assertTrue(guide.contains("随身助理"));
         assertTrue(guide.contains("允许"));
         assertTrue(guide.contains("6 位限时配对码"));
-        assertTrue(guide.contains("体检授权"));
-        assertTrue(guide.contains("快捷操作"));
+        assertTrue(guide.contains("进阶选项"));
+        assertTrue(guide.contains("随手暂存"));
+        assertFalse("System guide must contain zero color emoji", MonoIcons.containsColorEmoji(guide));
 
         assertNoJargon("SelfExplainGuide system block", guide);
         assertNoAiHype("SelfExplainGuide system block", guide);
@@ -56,16 +56,20 @@ public class ShellMindBatch3SelfExplainTest {
     public void offlineNoviceGuideRepliesWarmlyWithoutHijackingGeneralTasks() {
         String welcomeReply = SelfExplainGuide.tryBuildOfflineGuideReply(SelfExplainGuide.WELCOME_NOVICE_PROMPT);
         assertNotNull("Welcome quick prompt must get an offline fallback when unconfigured", welcomeReply);
-        assertTrue(welcomeReply.contains("🖥 电脑联动"));
+        assertTrue(welcomeReply.contains("随身助理"));
+        assertTrue(welcomeReply.contains("连接电脑"));
         assertTrue(welcomeReply.contains("允许"));
         assertTrue(welcomeReply.contains("6 位限时配对码"));
+        assertFalse("Offline welcome guide must contain zero color emoji", MonoIcons.containsColorEmoji(welcomeReply));
         assertNoJargon("Offline welcome guide", welcomeReply);
         assertNoAiHype("Offline welcome guide", welcomeReply);
 
         String bgReply = SelfExplainGuide.tryBuildOfflineGuideReply("后台小屏幕怎么开？");
         assertNotNull(bgReply);
-        assertTrue(bgReply.contains("🎛 快捷操作"));
+        assertTrue(bgReply.contains("进阶选项"));
+        assertTrue(bgReply.contains("快捷操作与后台权限"));
         assertTrue(bgReply.contains("纯手机 6 位码配对无线调试"));
+        assertFalse("Offline bg-screen guide must contain zero color emoji", MonoIcons.containsColorEmoji(bgReply));
         assertNoJargon("Offline bg-screen guide", bgReply);
         assertNoAiHype("Offline bg-screen guide", bgReply);
 
@@ -74,7 +78,9 @@ public class ShellMindBatch3SelfExplainTest {
 
         String permReply = SelfExplainGuide.tryBuildOfflineGuideReply("悬浮球权限怎么开");
         assertNotNull(permReply);
-        assertTrue(permReply.contains("🩺 体检授权"));
+        assertTrue(permReply.contains("进阶选项"));
+        assertTrue(permReply.contains("设备体检与 12 项零件开关"));
+        assertFalse("Offline perm guide must contain zero color emoji", MonoIcons.containsColorEmoji(permReply));
         assertNoJargon("Offline perm guide", permReply);
         assertNoAiHype("Offline perm guide", permReply);
 
@@ -94,6 +100,7 @@ public class ShellMindBatch3SelfExplainTest {
                         && reply.contains("USB 网络共享") && reply.contains("帮我连手机"));
         assertFalse("Should not contain heavy markdown bold formatting", reply.contains("**"));
         assertFalse("Should not contain exclamation marks", reply.contains("！") || reply.contains("!"));
+        assertFalse("Should not contain color emoji", MonoIcons.containsColorEmoji(reply));
         assertNoJargon("Connect-PC offline guide", reply);
         assertNoAiHype("Connect-PC offline guide", reply);
 
@@ -105,7 +112,7 @@ public class ShellMindBatch3SelfExplainTest {
 
         String mainSrc = readJavaSource("MainActivity.java");
         assertTrue("MainActivity must expose Ask-AI button on connect card",
-                mainSrc.contains("💬 怎么连？问 AI"));
+                mainSrc.contains("\"怎么连？问 AI\""));
         assertTrue("MainActivity must dispatch CONNECT_PC_HELP_PROMPT",
                 mainSrc.contains("SelfExplainGuide.CONNECT_PC_HELP_PROMPT"));
     }

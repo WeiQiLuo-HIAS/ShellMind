@@ -351,6 +351,21 @@ public class ConfigManager {
         if (sp != null) {
             sp.edit().putBoolean("clean_shield_stealth_active", active).apply();
         }
+        AutoStealthGuard.syncManualStealthOverride(active);
+    }
+
+    public static boolean isAutoStealthEnabled(Context ctx) {
+        if (ctx == null) return true;
+        SharedPreferences sp = prefs(ctx);
+        return sp == null || sp.getBoolean("auto_stealth_guard_enabled", true);
+    }
+
+    public static void setAutoStealthEnabled(Context ctx, boolean enabled) {
+        if (ctx == null) return;
+        SharedPreferences sp = prefs(ctx);
+        if (sp != null) {
+            sp.edit().putBoolean("auto_stealth_guard_enabled", enabled).apply();
+        }
     }
 
     public static void saveHubConfig(
@@ -546,8 +561,8 @@ public class ConfigManager {
 
     static String formatCompanionServiceBanner(int activePort) {
         return activePort > 0
-                ? ("📡 手机伴侣服务（当前端口 " + activePort + " · 自动分配）")
-                : "📡 手机伴侣服务（启动中）";
+                ? ("手机伴侣服务（当前端口 " + activePort + " · 自动分配）")
+                : "手机伴侣服务（启动中）";
     }
 
     public static synchronized void saveHubCandidates(Context ctx, String csvUrls) {
@@ -711,6 +726,9 @@ public class ConfigManager {
             ed.putString("exo_context_mode", normalizeExoContextMode(patch.optString("exo_context_mode", "life")));
         }
         if (patch.has("api_protocol")) ed.putString("api_protocol", patch.optString("api_protocol", "AUTO").toUpperCase());
+        if (patch.has("auto_stealth_guard_enabled")) {
+            ed.putBoolean("auto_stealth_guard_enabled", patch.optBoolean("auto_stealth_guard_enabled", true));
+        }
         if (patch.has("privacy_blacklist")) ed.putString("privacy_blacklist", patch.optString("privacy_blacklist"));
         if (patch.has("hub_url")) {
             String patchHub = patch.optString("hub_url", "").trim();
@@ -760,6 +778,7 @@ public class ConfigManager {
             out.put("api_protocol", getApiProtocol(ctx));
             out.put("base_url", sp.getString("base_url", "https://generativelanguage.googleapis.com/v1beta"));
             out.put("privacy_blacklist", getPrivacyBlacklist(ctx));
+            out.put("auto_stealth_guard_enabled", isAutoStealthEnabled(ctx));
             out.put("hub_url", getHubUrl(ctx));
             out.put("hub_workspace", getHubWorkspace(ctx));
             out.put("theme", ThemeManager.load(ctx).toJson());

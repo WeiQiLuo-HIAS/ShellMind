@@ -155,7 +155,7 @@ public class OnboardingWizard {
         keyBtnRow.setLayoutParams(new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         Button btnGetKey = makeBtn(activity, activeKeyLink[0], "#1E293B", "#38BDF8", density);
-        Button btnPasteKey = makeBtn(activity, "📋 粘贴密钥", "#1E293B", "#F3F4F6", density);
+        Button btnPasteKey = makeBtn(activity, "粘贴密钥", "#1E293B", "#F3F4F6", density);
 
         HorizontalScrollView tplScroll = new HorizontalScrollView(activity);
         tplScroll.setHorizontalScrollBarEnabled(false);
@@ -225,7 +225,7 @@ public class OnboardingWizard {
         etKey.setPadding(p12, p8 + 2, p12, p8 + 2);
         root.addView(etKey);
 
-        Button btnFetchModels = makeBtn(activity, "🔍 查看可用的模型列表", "#182234", "#38BDF8", density);
+        Button btnFetchModels = makeBtn(activity, "查看可用的模型列表", "#182234", "#38BDF8", density);
         btnFetchModels.setOnClickListener(v -> {
             String u = etBase.getText().toString().trim();
             String k = etKey.getText().toString().trim();
@@ -280,7 +280,7 @@ public class OnboardingWizard {
         TextView permGuide = new TextView(activity);
         permGuide.setText(
                 "• 永久免连电脑权限（推荐）：授权一次后拔线和重启都有效，无需额外安装第三方辅助工具。\n"
-                        + "• 后台小屏幕与权限共享：可在「🎛 快捷操作」按需一键唤醒。\n"
+                        + "• 后台小屏幕与权限共享：可在「快捷操作」按需一键唤醒。\n"
                         + "• 普通手机完全不需要刷机就能直接用；已获取高级权限的设备直接授权即可。");
         permGuide.setTextColor(Color.parseColor("#94A3B8"));
         permGuide.setTextSize(12f);
@@ -290,7 +290,7 @@ public class OnboardingWizard {
         Button btnShizukuAction = makeBtn(activity, "检测权限状态...", "#1E293B", "#4ADE80", density);
         root.addView(btnShizukuAction);
 
-        Button btnPurePhonePair = makeBtn(activity, "📱 纯手机 6 位码配对无线调试（免电脑首次激活）", "#152936", "#38BDF8", density);
+        Button btnPurePhonePair = makeBtn(activity, "纯手机 6 位码配对无线调试（免电脑首次激活）", "#152936", "#38BDF8", density);
         btnPurePhonePair.setOnClickListener(v -> {
             if (activity instanceof MainActivity) {
                 ((MainActivity) activity).startWirelessAdbPairingWithPermissionCheck();
@@ -319,7 +319,7 @@ public class OnboardingWizard {
         });
         root.addView(btnDevOpts);
 
-        Button btnRefresh = makeBtn(activity, "🔄 重新体检状态", "#171A24", "#94A3B8", density);
+        Button btnRefresh = makeBtn(activity, "重新体检状态", "#171A24", "#94A3B8", density);
         root.addView(btnRefresh);
 
         Runnable refreshStatus = () -> {
@@ -331,23 +331,23 @@ public class OnboardingWizard {
             boolean shiGranted = PrivilegeExecutor.isShizukuGranted();
 
             StringBuilder sb = new StringBuilder("【当前设备实时体检】\n");
-            sb.append(hasKey ? "✅ 手机模型密钥：已填写\n" : "⭕ 手机模型密钥：未填写（连电脑一起用可跳过）\n");
-            sb.append(hasSeed ? "✅ 永久免连电脑权限：已激活\n"
+            sb.append(hasKey ? "手机模型密钥：已填写\n" : "⭕ 手机模型密钥：未填写（连电脑一起用可跳过）\n");
+            sb.append(hasSeed ? "永久免连电脑权限：已激活\n"
                     : "⭕ 永久免连电脑权限：待一次授权\n");
             if (shiGranted) {
-                sb.append("✅ 后台小屏幕与权限共享：已就绪\n");
-                btnShizukuAction.setText("✅ 完整授权已就绪");
+                sb.append("后台小屏幕与权限共享：已就绪\n");
+                btnShizukuAction.setText("完整授权已就绪");
                 btnShizukuAction.setOnClickListener(v -> toastApp(activity, "永久权限与后台小屏幕均已就绪", Toast.LENGTH_SHORT));
             } else if (hasSeed) {
-                sb.append("⚡ 后台小屏幕：待命（可在「🎛 快捷操作」按需唤醒）\n");
-                btnShizukuAction.setText("✅ 永久授权已激活");
-                btnShizukuAction.setOnClickListener(v -> toastApp(activity, "永久权限已就绪，如需开启后台小屏幕请前往「🎛 快捷操作」唤醒。", Toast.LENGTH_SHORT));
+                sb.append("后台小屏幕：待命（可在「快捷操作」按需唤醒）\n");
+                btnShizukuAction.setText("永久授权已激活");
+                btnShizukuAction.setOnClickListener(v -> toastApp(activity, "永久权限已就绪，如需开启后台小屏幕请前往「快捷操作」唤醒。", Toast.LENGTH_SHORT));
             } else if (shiRunning) {
-                sb.append("⚠️ 权限辅助服务运行中，点下方按钮一键授权\n");
-                btnShizukuAction.setText("⚡ 一键完成权限授权");
+                sb.append("权限辅助服务运行中，点下方按钮一键授权\n");
+                btnShizukuAction.setText("一键完成权限授权");
                 btnShizukuAction.setOnClickListener(v -> PrivilegeExecutor.requestShizukuIfAvailable(1001));
             } else if (shiInstalled) {
-                sb.append("⚠️ 权限辅助工具已安装但未启动\n");
+                sb.append("权限辅助工具已安装但未启动\n");
                 btnShizukuAction.setText("打开权限辅助工具并启动 ↗");
                 btnShizukuAction.setOnClickListener(v -> {
                     Intent launch = activity.getPackageManager().getLaunchIntentForPackage(PrivilegeExecutor.SHIZUKU_PKG);
@@ -365,7 +365,7 @@ public class OnboardingWizard {
                     }
                 });
             }
-            sb.append(hasRoot ? "✅ 刷机高级通道：已检测到" : "⭕ 刷机高级通道：未开启（普通手机不用管这一项）");
+            sb.append(hasRoot ? "刷机高级通道：已检测到" : "⭕ 刷机高级通道：未开启（普通手机不用管这一项）");
             statusView.setText(sb.toString());
         };
 

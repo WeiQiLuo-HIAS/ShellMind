@@ -182,7 +182,7 @@ public class ShellMindV31Test {
                     .toString());
             assertEquals(202, notifResp.code);
 
-            // tools/list -> 8 flat-schema tools
+            // tools/list -> 9 flat-schema tools (including text-first mobile_scroll_collect)
             HttpResp listResp = request("POST", base + "/mcp", bridge.token, null, new JSONObject()
                     .put("jsonrpc", "2.0")
                     .put("id", 2)
@@ -190,7 +190,7 @@ public class ShellMindV31Test {
                     .toString());
             assertEquals(200, listResp.code);
             JSONArray tools = new JSONObject(listResp.body).getJSONObject("result").getJSONArray("tools");
-            assertEquals(8, tools.length());
+            assertEquals(9, tools.length());
             assertZeroLeakText("MCP tools/list", tools.toString());
 
             // tools/call mobile_snapshot -> strips base64 from text JSON block & appends image block
@@ -376,8 +376,8 @@ public class ShellMindV31Test {
                 ShellMindDoctor.formatExoSeamTitle("http://192.168.10.20:8957/api/workbench-v2"));
         assertEquals("尚未配对桌面端", ConfigManager.describeHubUrlLabel("", false));
         assertEquals("桌面端（自动协商动态端口）", ConfigManager.describeHubUrlLabel("", true));
-        assertEquals("📡 手机伴侣服务（启动中）", ConfigManager.formatCompanionServiceBanner(0));
-        assertEquals("📡 手机伴侣服务（当前端口 45123 · 自动分配）",
+        assertEquals("手机伴侣服务（启动中）", ConfigManager.formatCompanionServiceBanner(0));
+        assertEquals("手机伴侣服务（当前端口 45123 · 自动分配）",
                 ConfigManager.formatCompanionServiceBanner(45123));
         assertFalse(ConfigManager.formatCompanionServiceBanner(0).contains(":8953"));
     }

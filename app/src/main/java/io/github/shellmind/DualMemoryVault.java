@@ -13,10 +13,19 @@ import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.Deque;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.TimeZone;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * ShellMind（随身外骨骼）双账本记忆体系 (Dual-Ledger Memory Vault)：
@@ -32,7 +41,78 @@ public class DualMemoryVault {
     private static final String MEM_DIR = "memory";
     private static final String USER_MD_FILE = "USER.md";
     private static final String JOURNAL_FILE = "journal.jsonl";
+    private static final String STALE_CARDS_FILE = "memory_stale.json";
     private static final String FTS_DB_NAME = "shellmind_memory_fts.db";
+
+    public static final class MemoryCard {
+        public final String id;
+        public final String text;
+        public final String category;
+        public final String source; // "local" | "desktop"
+        public final boolean stale;
+        public final long updatedAt;
+        public final String remotePath; // 桌面外置皮层相对路径（如 cortex/domains/foo.md），本地卡片为空
+
+        public MemoryCard(String id, String text, String category, String source, boolean stale, long updatedAt) {
+            this(id, text, category, source, stale, updatedAt, inferRemotePath(id, source));
+        }
+
+        public MemoryCard(
+                String id,
+                String text,
+                String category,
+                String source,
+                boolean stale,
+                long updatedAt,
+                String remotePath
+        ) {
+            this.id = id != null ? id.trim() : "";
+            this.text = text != null ? text.trim() : "";
+            this.category = (category != null && !category.trim().isEmpty()) ? category.trim() : "个人习惯";
+            this.source = (source != null && !source.trim().isEmpty()) ? source.trim() : "local";
+            this.stale = stale;
+            this.updatedAt = updatedAt;
+            String cleanPath = remotePath != null ? remotePath.trim() : "";
+            if (cleanPath.isEmpty()) {
+                cleanPath = inferRemotePath(this.id, this.source);
+            }
+            this.remotePath = cleanPath;
+        }
+
+        private static String inferRemotePath(String id, String source) {
+            String cleanId = id != null ? id.trim() : "";
+            if ("desktop".equalsIgnoreCase(source) && cleanId.startsWith("cortex/")) {
+                return cleanId;
+            }
+            return "";
+        }
+
+        public boolean isDesktopCortexCard() {
+            return "desktop".equalsIgnoreCase(source)
+                    && remotePath != null
+                    && remotePath.startsWith("cortex/");
+        }
+
+        public MemoryCard withStale(boolean newStale, long newUpdatedAt) {
+            return new MemoryCard(id, text, category, source, newStale, newUpdatedAt, remotePath);
+        }
+
+        public JSONObject toJson() {
+            JSONObject o = new JSONObject();
+            try {
+                o.put("id", id);
+                if (!remotePath.isEmpty()) {
+                    o.put("path", remotePath);
+                }
+                o.put("text", text);
+                o.put("category", category);
+                o.put("source", source);
+                o.put("stale", stale);
+                o.put("updatedAt", updatedAt);
+            } catch (Throwable ignored) {}
+            return o;
+        }
+    }
     static final String DEFAULT_USER_MD = "# 个人偏好与习惯\n"
             + "- 回答尽量简明扼要，先给结论再列要点\n"
             + "- 查出行路线优先考虑地铁和高铁\n"
@@ -463,5 +543,438 @@ public class DualMemoryVault {
         }
         sb.append("</sync-pulse>");
         return sb.toString();
+    }
+
+    // ==================== 4. 外置皮层人话记忆卡片与双向同步标过时 ====================
+
+    public static String computeMemoryCardKey(String id, String text) {
+        String cleanText = text != null ? text.trim().toLowerCase(Locale.ROOT).replaceAll("\\s+", " ") : "";
+        if (!cleanText.isEmpty()) return "txt:" + cleanText;
+        String cleanId = id != null ? id.trim() : "";
+        return cleanId.isEmpty() ? "" : ("id:" + cleanId);
+    }
+
+    private static Set<String> loadStaleKeys(File memDir) {
+        Set<String> keys = new LinkedHashSet<>();
+        if (memDir == null) return keys;
+        File f = new File(memDir, STALE_CARDS_FILE);
+        if (!f.exists() || f.length() <= 2) return keys;
+        try (FileInputStream fis = new FileInputStream(f)) {
+            byte[] buf = new byte[(int) Math.min(f.length(), 65536)];
+            int n = fis.read(buf);
+            if (n > 0) {
+                JSONArray arr = new JSONArray(new String(buf, 0, n, StandardCharsets.UTF_8));
+                for (int i = 0; i < arr.length(); i++) {
+                    String k = arr.optString(i, "").trim();
+                    if (!k.isEmpty()) keys.add(k);
+                }
+            }
+        } catch (Throwable ignored) {}
+        return keys;
+    }
+
+    private static void saveStaleKeys(File memDir, Set<String> keys) {
+        if (memDir == null) return;
+        if (!memDir.exists()) memDir.mkdirs();
+        JSONArray arr = new JSONArray();
+        for (String k : keys) arr.put(k);
+        try (FileOutputStream fos = new FileOutputStream(new File(memDir, STALE_CARDS_FILE))) {
+            fos.write(arr.toString(2).getBytes(StandardCharsets.UTF_8));
+        } catch (Throwable ignored) {}
+    }
+
+    public static synchronized List<MemoryCard> loadHumanMemoryCards(Context ctx) {
+        if (ctx == null) return new ArrayList<>();
+        return loadHumanMemoryCardsFromDir(ensureMemDir(ctx), readUserMarkdown(ctx));
+    }
+
+    static synchronized List<MemoryCard> loadHumanMemoryCardsFromDir(File memDir, String userMd) {
+        Map<String, MemoryCard> map = new LinkedHashMap<>();
+        Set<String> staleKeys = loadStaleKeys(memDir);
+        long now = System.currentTimeMillis();
+
+        // 1. 解析 USER.md 列表项
+        if (userMd != null && !userMd.trim().isEmpty()) {
+            int idx = 1;
+            for (String line : userMd.split("\\r?\\n")) {
+                String t = line != null ? line.trim() : "";
+                if (!t.startsWith("- ") && !t.startsWith("* ")) continue;
+                String content = t.substring(2).trim();
+                if (content.isEmpty()) continue;
+                String category = "个人习惯";
+                if (content.startsWith("[")) {
+                    int close = content.indexOf(']');
+                    if (close > 1 && close < 14) {
+                        category = content.substring(1, close).trim();
+                        content = content.substring(close + 1).trim();
+                    }
+                }
+                if (content.isEmpty()) continue;
+                String id = "local_pref_" + idx++;
+                String key = computeMemoryCardKey(id, content);
+                boolean stale = staleKeys.contains(key) || staleKeys.contains("id:" + id);
+                map.put(key, new MemoryCard(id, content, category, "local", stale, now));
+            }
+        }
+
+        // 2. 解析 journal.jsonl 增量经验条目
+        if (memDir != null) {
+            File jf = new File(memDir, JOURNAL_FILE);
+            if (jf.exists() && jf.length() > 2) {
+                try (FileInputStream fis = new FileInputStream(jf)) {
+                    byte[] buf = new byte[(int) Math.min(jf.length(), 262144)];
+                    int n = fis.read(buf);
+                    if (n > 0) {
+                        String raw = new String(buf, 0, n, StandardCharsets.UTF_8);
+                        String[] lines = raw.split("\\r?\\n");
+                        for (int i = lines.length - 1; i >= 0 && map.size() < 40; i--) {
+                            String l = lines[i] != null ? lines[i].trim() : "";
+                            if (l.isEmpty()) continue;
+                            try {
+                                JSONObject obj = new JSONObject(l);
+                                String id = obj.optString("id", "journal_" + i).trim();
+                                String body = obj.optString("body", "").trim();
+                                String title = obj.optString("title", "").trim();
+                                String kind = obj.optString("kind", "").trim();
+                                if (body.isEmpty()) continue;
+                                String cat = !title.isEmpty() ? title : ("preference".equals(kind) ? "个人习惯" : "记下的事");
+                                String key = computeMemoryCardKey(id, body);
+                                if (!map.containsKey(key)) {
+                                    boolean stale = staleKeys.contains(key) || staleKeys.contains("id:" + id);
+                                    map.put(key, new MemoryCard(id, body, cat, "local", stale, now));
+                                }
+                            } catch (Throwable ignored) {}
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }
+
+        return new ArrayList<>(map.values());
+    }
+
+    public static synchronized boolean markMemoryCardStale(
+            Context ctx, String cardId, String cardText, boolean stale
+    ) {
+        if (ctx == null) return false;
+        boolean changed = markMemoryCardStaleInDir(ensureMemDir(ctx), cardId, cardText, stale);
+        resetFrozenSessionCache();
+        return changed;
+    }
+
+    static synchronized boolean markMemoryCardStaleInDir(
+            File memDir, String cardId, String cardText, boolean stale
+    ) {
+        if (memDir == null) return false;
+        String txtKey = computeMemoryCardKey(cardId, cardText);
+        String idKey = (cardId != null && !cardId.trim().isEmpty()) ? ("id:" + cardId.trim()) : "";
+        if (txtKey.isEmpty() && idKey.isEmpty()) return false;
+        Set<String> keys = loadStaleKeys(memDir);
+        boolean changed;
+        if (stale) {
+            changed = (!txtKey.isEmpty() && keys.add(txtKey)) | (!idKey.isEmpty() && keys.add(idKey));
+        } else {
+            changed = (!txtKey.isEmpty() && keys.remove(txtKey)) | (!idKey.isEmpty() && keys.remove(idKey));
+        }
+        saveStaleKeys(memDir, keys);
+        return changed;
+    }
+
+    private static final Pattern ISO_FRACTION_PATTERN = Pattern.compile("\\.(\\d+)");
+    private static final Pattern ISO_TZ_COLON_PATTERN = Pattern.compile("([+-]\\d{2}):(\\d{2})$");
+
+    /**
+     * 解析桌面外置皮层 `/api/exoskeleton/memory/cards` 返回的 JSON（纯 JVM 可单测）。
+     * 优先解析顶层平铺数组（cards / items / memories / data）；若不存在或为空，
+     * 自动回退遍历合并分组字段（canon / domains / playbooks / archive，其中 archive 默认 stale=true）。
+     */
+    public static List<MemoryCard> parseRemoteMemoryCardsJson(String rawJson) {
+        List<MemoryCard> out = new ArrayList<>();
+        if (rawJson == null || rawJson.trim().isEmpty()) return out;
+        try {
+            String trimmed = rawJson.trim();
+            Set<String> seenKeys = new LinkedHashSet<>();
+            if (trimmed.startsWith("[")) {
+                appendParsedRemoteCards(new JSONArray(trimmed), "电脑记忆", false, out, seenKeys);
+                return out;
+            }
+            JSONObject obj = new JSONObject(trimmed);
+            JSONArray topArr = firstNonEmptyJsonArray(
+                    obj.optJSONArray("cards"),
+                    obj.optJSONArray("items"),
+                    obj.optJSONArray("memories"),
+                    obj.optJSONArray("data")
+            );
+            if (topArr != null) {
+                appendParsedRemoteCards(topArr, "电脑记忆", false, out, seenKeys);
+                return out;
+            }
+            // 回退遍历合并分组结构
+            appendParsedRemoteCards(obj.optJSONArray("canon"), "核心原则", false, out, seenKeys);
+            appendParsedRemoteCards(obj.optJSONArray("domains"), "领域知识", false, out, seenKeys);
+            appendParsedRemoteCards(obj.optJSONArray("playbooks"), "经验做法", false, out, seenKeys);
+            appendParsedRemoteCards(obj.optJSONArray("archive"), "已归档", true, out, seenKeys);
+        } catch (Throwable ignored) {}
+        return out;
+    }
+
+    private static JSONArray firstNonEmptyJsonArray(JSONArray... candidates) {
+        if (candidates == null) return null;
+        for (JSONArray arr : candidates) {
+            if (arr != null && arr.length() > 0) return arr;
+        }
+        return null;
+    }
+
+    private static void appendParsedRemoteCards(
+            JSONArray arr,
+            String defaultCategory,
+            boolean defaultStale,
+            List<MemoryCard> out,
+            Set<String> seenKeys
+    ) {
+        if (arr == null || arr.length() == 0) return;
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject c = arr.optJSONObject(i);
+            if (c == null) continue;
+            String pathField = c.optString("path", "").trim();
+            String rawId = c.optString("id", c.optString("cardId", "")).trim();
+            String remotePath = !pathField.isEmpty()
+                    ? pathField
+                    : (rawId.startsWith("cortex/") ? rawId : "");
+            String id = !pathField.isEmpty()
+                    ? pathField
+                    : (!rawId.isEmpty() ? rawId : ("desk_" + out.size() + "_" + i));
+
+            String displayText = buildRemoteCardDisplayText(c);
+            if (displayText.isEmpty()) continue;
+
+            String cat = normalizeRemoteCategory(c, defaultCategory);
+            String status = c.optString("status", "").trim().toLowerCase(Locale.ROOT);
+            boolean statusStale = "stale".equals(status)
+                    || "archived".equals(status)
+                    || "obsolete".equals(status);
+            boolean pathArchive = remotePath.startsWith("cortex/archive/");
+            boolean stale = defaultStale
+                    || statusStale
+                    || pathArchive
+                    || c.optBoolean("stale", false)
+                    || c.optBoolean("obsolete", false);
+
+            long updatedAt = parseRemoteUpdatedAtMs(c);
+            String dedupKey = !remotePath.isEmpty()
+                    ? ("path:" + remotePath)
+                    : computeMemoryCardKey(id, displayText);
+            if (!dedupKey.isEmpty() && !seenKeys.add(dedupKey)) {
+                continue;
+            }
+            out.add(new MemoryCard(id, displayText, cat, "desktop", stale, updatedAt, remotePath));
+        }
+    }
+
+    private static String buildRemoteCardDisplayText(JSONObject c) {
+        String title = c.optString("title", "").trim();
+        String summary = c.optString("summary", "").trim();
+        String textField = c.optString("text", "").trim();
+        String contentField = c.optString("content", "").trim();
+        String bodyField = c.optString("body", "").trim();
+
+        String detail = !summary.isEmpty() ? summary
+                : (!textField.isEmpty() ? textField
+                : (!contentField.isEmpty() ? contentField : bodyField));
+
+        if (!title.isEmpty() && detail.equals(title)) {
+            if (!textField.isEmpty() && !textField.equals(title)) {
+                detail = textField;
+            } else if (!contentField.isEmpty() && !contentField.equals(title)) {
+                detail = contentField;
+            } else if (!bodyField.isEmpty() && !bodyField.equals(title)) {
+                detail = bodyField;
+            }
+        }
+
+        if (!title.isEmpty() && !detail.isEmpty() && !detail.equals(title) && !detail.startsWith(title)) {
+            return title + "\n" + detail;
+        }
+        return !detail.isEmpty() ? detail : title;
+    }
+
+    private static String normalizeRemoteCategory(JSONObject c, String defaultCategory) {
+        String raw = c.optString("category",
+                c.optString("tag", c.optString("kind", ""))).trim();
+        String domain = c.optString("domain", "").trim();
+        String low = raw.toLowerCase(Locale.ROOT);
+        if ("canon".equals(low)) return "核心原则";
+        if ("domain".equals(low) || "domains".equals(low)) {
+            return !domain.isEmpty() ? domain : "领域知识";
+        }
+        if ("playbook".equals(low) || "playbooks".equals(low)) return "经验做法";
+        if ("archive".equals(low) || "archived".equals(low)) return "已归档";
+        if (!raw.isEmpty()) return raw;
+        if (!domain.isEmpty()) return domain;
+        return (defaultCategory != null && !defaultCategory.isEmpty()) ? defaultCategory : "电脑记忆";
+    }
+
+    static long parseRemoteUpdatedAtMs(JSONObject c) {
+        if (c != null) {
+            long ms = c.optLong("updatedAtMs", 0L);
+            if (ms > 0L) return ms;
+            Object raw = c.opt("updatedAt");
+            if (raw == null || JSONObject.NULL.equals(raw)) {
+                raw = c.opt("ts");
+            }
+            if (raw instanceof Number) {
+                long v = ((Number) raw).longValue();
+                if (v > 0L) return v;
+            } else if (raw instanceof String) {
+                long parsed = parseTimestampStringMs((String) raw);
+                if (parsed > 0L) return parsed;
+            }
+        }
+        return System.currentTimeMillis();
+    }
+
+    static long parseTimestampStringMs(String raw) {
+        if (raw == null) return -1L;
+        String s = raw.trim();
+        if (s.isEmpty()) return -1L;
+        if (s.matches("^\\d{10,16}$")) {
+            try {
+                long v = Long.parseLong(s);
+                if (v > 0L) return v;
+            } catch (NumberFormatException ignored) {}
+        }
+        // 将 ISO-8601 小数秒规范化为精确 3 位毫秒，防止微秒/1位毫秒被 SimpleDateFormat 误解析
+        String norm = s;
+        Matcher fm = ISO_FRACTION_PATTERN.matcher(norm);
+        if (fm.find()) {
+            String frac = fm.group(1);
+            String ms3 = frac.length() >= 3
+                    ? frac.substring(0, 3)
+                    : (frac + "000").substring(0, 3);
+            norm = norm.substring(0, fm.start()) + "." + ms3 + norm.substring(fm.end());
+        }
+        String[] patterns;
+        boolean hasOffset = false;
+        if (norm.endsWith("Z") || norm.endsWith("z")) {
+            norm = norm.substring(0, norm.length() - 1) + "Z";
+            patterns = new String[]{
+                    "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+                    "yyyy-MM-dd'T'HH:mm:ss'Z'"
+            };
+        } else if (ISO_TZ_COLON_PATTERN.matcher(norm).find()) {
+            norm = ISO_TZ_COLON_PATTERN.matcher(norm).replaceFirst("$1$2");
+            hasOffset = true;
+            patterns = new String[]{
+                    "yyyy-MM-dd'T'HH:mm:ss.SSSZ",
+                    "yyyy-MM-dd'T'HH:mm:ssZ"
+            };
+        } else if (norm.matches(".*[+-]\\d{4}$")) {
+            hasOffset = true;
+            patterns = new String[]{
+                    "yyyy-MM-dd'T'HH:mm:ss.SSSZ",
+                    "yyyy-MM-dd'T'HH:mm:ssZ"
+            };
+        } else {
+            patterns = new String[]{
+                    "yyyy-MM-dd'T'HH:mm:ss.SSS",
+                    "yyyy-MM-dd'T'HH:mm:ss",
+                    "yyyy-MM-dd HH:mm:ss"
+            };
+        }
+        for (String pat : patterns) {
+            try {
+                SimpleDateFormat sdf = new SimpleDateFormat(pat, Locale.ROOT);
+                sdf.setLenient(false);
+                if (!hasOffset) {
+                    sdf.setTimeZone(TimeZone.getTimeZone("UTC"));
+                }
+                Date d = sdf.parse(norm);
+                if (d != null && d.getTime() > 0L) {
+                    return d.getTime();
+                }
+            } catch (Throwable ignored) {}
+        }
+        return -1L;
+    }
+
+    /**
+     * 合并本地与电脑外置皮层记忆卡片（优先保留最新/远端记录并按文本规范化去重）。
+     */
+    public static List<MemoryCard> mergeLocalAndRemoteCards(
+            List<MemoryCard> localCards,
+            List<MemoryCard> remoteCards
+    ) {
+        Map<String, MemoryCard> merged = new LinkedHashMap<>();
+        if (remoteCards != null) {
+            for (MemoryCard c : remoteCards) {
+                if (c == null || c.text.isEmpty()) continue;
+                String key = computeMemoryCardKey(c.id, c.text);
+                if (!key.isEmpty()) merged.put(key, c);
+            }
+        }
+        if (localCards != null) {
+            for (MemoryCard c : localCards) {
+                if (c == null || c.text.isEmpty()) continue;
+                String key = computeMemoryCardKey(c.id, c.text);
+                if (key.isEmpty()) continue;
+                MemoryCard existing = merged.get(key);
+                if (existing == null) {
+                    merged.put(key, c);
+                } else if (c.stale && !existing.stale) {
+                    // 本地已标过时则以本地最新人工操作为准，同时保留远端 remotePath
+                    merged.put(key, existing.withStale(true, Math.max(existing.updatedAt, c.updatedAt)));
+                }
+            }
+        }
+        return new ArrayList<>(merged.values());
+    }
+
+    /**
+     * 找出与当前消息语境最相关的活跃记忆条目（供回复消息右下角「参考了 N 条记忆」脚印展示）。
+     */
+    public static List<MemoryCard> matchReferencedCards(
+            List<MemoryCard> allCards,
+            String messageText,
+            int maxCount
+    ) {
+        List<MemoryCard> out = new ArrayList<>();
+        if (allCards == null || allCards.isEmpty() || messageText == null || messageText.trim().isEmpty()) {
+            return out;
+        }
+        String lowMsg = messageText.toLowerCase(Locale.ROOT);
+        int limit = Math.max(1, Math.min(5, maxCount));
+        for (MemoryCard c : allCards) {
+            if (c == null || c.stale || c.text.isEmpty()) continue;
+            if (hasSemanticOverlap(lowMsg, c.text.toLowerCase(Locale.ROOT))) {
+                out.add(c);
+                if (out.size() >= limit) break;
+            }
+        }
+        return out;
+    }
+
+    private static boolean hasSemanticOverlap(String msg, String cardText) {
+        // 检查连续 2 字中文片段或 >=3 字母英文词重叠
+        String clean = cardText.replaceAll("[\\s\\p{Punct}，。、：；！？（）()【】]+", " ").trim();
+        for (String token : clean.split("\\s+")) {
+            if (token.length() >= 3 && token.matches("[a-z0-9_\\-]+") && msg.contains(token)) {
+                return true;
+            }
+            if (token.length() >= 2 && !token.matches("[a-z0-9_\\-]+")) {
+                for (int i = 0; i <= token.length() - 2; i++) {
+                    String bi = token.substring(i, i + 2);
+                    if (isStopBigram(bi)) continue;
+                    if (msg.contains(bi)) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean isStopBigram(String bi) {
+        return "优先".equals(bi) || "默认".equals(bi) || "尽量".equals(bi)
+                || "不要".equals(bi) || "保留".equals(bi) || "支持".equals(bi)
+                || "可以".equals(bi) || "使用".equals(bi) || "时候".equals(bi);
     }
 }

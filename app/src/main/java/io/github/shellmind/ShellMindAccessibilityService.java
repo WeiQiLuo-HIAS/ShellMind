@@ -365,7 +365,12 @@ public class ShellMindAccessibilityService extends AccessibilityService {
         if (pkgCs != null && pkgCs.length() > 0) {
             String pkg = pkgCs.toString();
             if (!"io.github.shellmind".equals(pkg)) {
+                String prevPkg = lastForegroundPackage;
                 lastForegroundPackage = pkg;
+                if (event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+                        && !pkg.equals(prevPkg)) {
+                    AutoStealthGuard.onForegroundAppObserved(this, pkg);
+                }
             }
             if (isTrackedAssistantPackage(pkg)) {
                 List<String> candidates = new ArrayList<>();

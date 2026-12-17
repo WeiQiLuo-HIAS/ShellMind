@@ -319,7 +319,7 @@ public class UiLayoutInspector {
     private static boolean isEllipsizeAllowed(TextView tv) {
         if (tv instanceof EditText) return true;
         if ("allow_ellipsize".equals(tv.getTag())) return true;
-        if (tv.getId() == R.id.tvSessionTitle) return true;
+        if (tv.getId() == R.id.tvPreviewTitle || tv.getId() == R.id.tvConnStatus) return true;
         ViewParent p = tv.getParent();
         while (p != null) {
             if (p instanceof Spinner || p instanceof AdapterView) {

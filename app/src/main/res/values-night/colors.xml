@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="sm_bg">#111215</color>
+    <color name="sm_surface">#181A1F</color>
+    <color name="sm_input_bg">#1F2228</color>
+    <color name="sm_card">#181A1F</color>
+    <color name="sm_border">#272B33</color>
+    <color name="sm_accent">#F2F3F5</color>
+    <color name="sm_text">#F2F3F5</color>
+    <color name="sm_muted">#8D93A0</color>
+</resources>

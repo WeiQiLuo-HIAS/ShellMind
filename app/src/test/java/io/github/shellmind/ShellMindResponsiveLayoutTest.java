@@ -54,9 +54,9 @@ public class ShellMindResponsiveLayoutTest {
 
         // 3. Export backup button copy simplified cleanly
         assertTrue("Doctor tab should use concise export button label",
-                src.contains("\"📤 导出配置备份\""));
+                src.contains("\"导出配置备份\""));
         assertFalse("Verbose parenthetical export button label should be removed",
-                src.contains("\"📤 导出备份配置（不含密钥）\""));
+                src.contains("\"导出备份配置（不含密钥）\""));
 
         // 4. Attachment menu self-check must not switchTab("chat") before inspecting, and must run all-tabs summary
         int menuStart = src.indexOf("private void openAttachmentMenu()");

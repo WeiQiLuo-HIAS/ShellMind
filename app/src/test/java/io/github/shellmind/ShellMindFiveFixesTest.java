@@ -298,7 +298,7 @@ public class ShellMindFiveFixesTest {
         JSONObject okRes = new JSONObject().put("ok", true).put("package", "com.example.app");
         CommandCoordinator.BgToolAuditSummary s5 = CommandCoordinator.summarizeBgToolAudit("open", okRes);
         assertTrue(s5.ok);
-        assertEquals("📱 后台小屏幕 [open]", s5.title);
+        assertEquals("后台小屏幕 [open]", s5.title);
     }
 
     @Test
@@ -421,7 +421,7 @@ public class ShellMindFiveFixesTest {
             String reply = SelfExplainGuide.tryBuildOfflineGuideReply(q);
             assertNotNull("Expected offline reply for: " + q, reply);
             assertTrue("Reply must guide activation entry: " + reply,
-                    reply.contains("副屏待激活") || reply.contains("🎛 快捷操作"));
+                    reply.contains("进阶选项") && reply.contains("快捷操作与后台权限"));
             assertTrue("Reply must include 6-digit pairing step: " + reply,
                     reply.contains("纯手机 6 位码配对无线调试"));
             assertFalse("Reply must not contain exclamation marks", reply.contains("!") || reply.contains("！"));

@@ -226,7 +226,7 @@ public class ShellMindV32Test {
 
     @Test
     public void visionFallbackAndDynamicVersionInPingAndMcp() throws Exception {
-        assertEquals("3.4.1", BuildConfig.VERSION_NAME);
+        assertEquals("4.0.0", BuildConfig.VERSION_NAME);
 
         // 0-node snapshot triggers visionFallback
         JSONObject zeroNodeOut = new JSONObject();
@@ -1274,23 +1274,23 @@ public class ShellMindV32Test {
             };
 
             String shieldRes = PrivilegeSeedManager.enterCleanShieldMode(deniedCtx, false);
-            assertTrue("Expected failure prefix, got: " + shieldRes, shieldRes.startsWith("❌ 未能开启防检测隐身"));
-            assertFalse(shieldRes.contains("🛡 已进入防检测隐身模式"));
+            assertTrue("Expected failure prefix, got: " + shieldRes, shieldRes.startsWith("未能开启防检测隐身"));
+            assertFalse(shieldRes.contains("已进入防检测隐身模式"));
 
             String exitRes = PrivilegeSeedManager.exitCleanShieldMode(deniedCtx, false);
-            assertTrue("Expected failure prefix, got: " + exitRes, exitRes.startsWith("❌ 未能自动恢复调试开关"));
+            assertTrue("Expected failure prefix, got: " + exitRes, exitRes.startsWith("未能自动恢复调试开关"));
 
             assertEquals("基础对话模式", PrivilegeSeedManager.describeBestPrivilegeSummary(deniedCtx));
 
             FastNluEngine.FastResult brightRes = FastNluEngine.tryExecuteLocal(deniedCtx, "调高屏幕亮度");
             assertTrue(brightRes.matched);
-            assertEquals("⚠ 需开启修改系统设置权限", brightRes.badge);
+            assertEquals("需开启修改系统设置权限", brightRes.badge);
             assertFalse(brightRes.summary.contains("μs"));
             assertFalse(StateSnapshotManager.canUndo());
 
             FastNluEngine.FastResult dndRes = FastNluEngine.tryExecuteLocal(deniedCtx, "打开勿扰模式");
             assertTrue(dndRes.matched);
-            assertEquals("⚠ 需开启勿扰控制权限", dndRes.badge);
+            assertEquals("需开启勿扰控制权限", dndRes.badge);
             assertFalse(StateSnapshotManager.canUndo());
 
             assertTrue(FastNluEngine.scanTags("mute").contains("VOLUME"));

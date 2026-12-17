@@ -747,7 +747,7 @@ public class UniversalVoiceEngine {
                 byte[] wavBytes = wrapPcm16MonoAsWav(pcmOut.toByteArray(), sampleRate);
                 if (apiKey.isEmpty() && helperKey.isEmpty() && exoReady) {
                     SelfDiagnostics.log("VOICE", "0-API Exoskeleton voice route bytes=" + wavBytes.length);
-                    MAIN.post(() -> cb.onRawAudioReadyForOnePass(wavBytes, "🖥 电脑端语音"));
+                    MAIN.post(() -> cb.onRawAudioReadyForOnePass(wavBytes, "电脑端语音"));
                     return;
                 }
                 String audioMode = ModelProfileManager.getEffectiveAudioMode(app);
@@ -762,7 +762,7 @@ public class UniversalVoiceEngine {
                     return;
                 }
 
-                MAIN.post(() -> cb.onPartialTranscript("⚡ 正在极速识别…"));
+                MAIN.post(() -> cb.onPartialTranscript("正在极速识别…"));
                 String transcript = transcribeWavBytesBestEffort(app, wavBytes);
                 if (transcript != null && !transcript.trim().isEmpty()) {
                     final String clean = transcript.trim();

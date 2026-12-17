@@ -135,7 +135,7 @@ public class AiRouterClient {
                 || low.contains("unauthenticated") || low.contains("permission_denied")
                 || low.contains("invalid api key") || low.contains("api_key_invalid")
                 || low.contains("incorrect api key")) {
-            return "模型密钥无效或没有访问权限，请点右上角 ⚙ 检查密钥设置，或切换到「🖥 用电脑里的 AI」继续用。";
+            return "模型密钥无效或没有访问权限，请从左侧滑开抽屉，点底部「设置」→ 展开「进阶选项」检查密钥设置，或点顶部「随身助理」连上电脑继续用。";
         }
         if (low.contains("http 429") || low.contains("resource_exhausted")
                 || low.contains("rate limit") || low.contains("quota")) {
@@ -155,7 +155,7 @@ public class AiRouterClient {
             return "当前请求参数或附件格式不被该模型支持，请简化内容或切换模型后重试。";
         }
         if (low.contains("http 404") || low.contains("not_found")) {
-            return "当前选用的模型名称已下线或暂不可用，请点右上角 ⚙ 刷新并切换其他模型。";
+            return "当前选用的模型名称已下线或暂不可用，请从左侧滑开抽屉，点底部「设置」→ 展开「进阶选项」刷新并切换其他模型。";
         }
         if ((err instanceof IOException && !low.contains("http "))
                 || low.contains("timeout") || low.contains("timed out")
@@ -487,7 +487,7 @@ public class AiRouterClient {
         StringBuilder sb = new StringBuilder();
         sb.append("你是 ShellMind（v").append(BuildConfig.VERSION_NAME).append("）手机 AI 助手。\n")
                 .append("## 核心工作准则（后台查软件不打断主屏 · 参数直传 · 诚实可靠）\n")
-                .append("0. 自身状态与自检：本应用自带免电脑长期授权 (`SEED✓`)，无需原版 Shizuku；排查自身运行故障时先调 `inspect_self_diagnostics`。\n")
+                .append("0. 自身状态与自检：本应用自带免电脑长期授权 (`SEED`)，无需原版 Shizuku；排查自身运行故障时先调 `inspect_self_diagnostics`。\n")
                 .append("1. 后台小屏幕优先，不抢当前屏幕：查价格、查房态、比价或读取分享链接与第三方 App 内容，优先用 `read_share_link` 和 `bg_app_session(op=\"search\"|\"open\")` 在后台小屏幕里静默完成，不要前台 `am start` 抢屏幕；只有机主明确要求“帮我打开某个 App 给我看”时才切到前台。\n")
                 .append("2. 一步搜与直传操作：在后台小屏幕里支持直接传 `app` 中文名；查词直接调 `bg_app_session(op=\"search\", app=..., query=...)`（自动跳过开屏弹窗并返回 `pageDigest` 摘要）；单步点选、输入或翻页直接传 `click_text` / `input_text` / `key_action`。\n")
                 .append("3. 付款红线与人工交接：遇到登录滑块、人脸、密码或最终付款确认按钮时，若页面阻塞或需本人付款，调用 `bg_app_session(op=\"handoff\")` 交由机主确认；价格与商品详情照常读取。\n")
@@ -516,7 +516,7 @@ public class AiRouterClient {
             sb.append("- **当前主题 JSON**：").append(currentThemeJson).append("\n");
         }
         if (sensitiveConfinement) {
-            sb.append("- ⚠ **当前前台检测到支付/密码敏感元素**：所有最终付款确认点击已被动作层强制拦截，请勿尝试点击付款按钮，如需付款请引导机主本人完成。\n");
+            sb.append("- **当前前台检测到支付/密码敏感元素**：所有最终付款确认点击已被动作层强制拦截，请勿尝试点击付款按钮，如需付款请引导机主本人完成。\n");
         }
         return sb.toString();
     }
@@ -646,13 +646,17 @@ public class AiRouterClient {
 
         decls.put(new JSONObject()
                 .put("name", "bg_app_session")
-                .put("description", "在不可见的 uid=2000 后台虚拟副屏中打开、搜索或操作第三方 App 查实时信息（不抢主屏；支持中文应用名、开屏弹窗自动跳过与紧凑 pageDigest；遇登录交人类、遇最终付款拦截）")
+                .put("description", "在不可见的 uid=2000 后台虚拟副屏中打开、搜索、批量无图滚屏采数或操作第三方 App 查实时信息（不抢主屏；支持中文应用名、开屏弹窗自动跳过、无图优先批量滚屏去重与紧凑 pageDigest；遇登录交人类、遇最终付款拦截）")
                 .put("parameters", new JSONObject().put("type", "OBJECT")
                         .put("properties", new JSONObject()
-                                .put("op", prop("STRING", "search | open | snapshot | act | recipe | handoff | close"))
-                                .put("app", prop("STRING", "应用中文名或包名，如 美团 / 小红书 / 携程 / com.sankuai.meituan"))
-                                .put("query", prop("STRING", "搜索词（op=search 或配方深链模板替换时传入）"))
+                                .put("op", prop("STRING", "search | open | snapshot | scroll_collect | act | recipe | handoff | close"))
+                                .put("app", prop("STRING", "应用中文名或包名"))
+                                .put("query", prop("STRING", "搜索词（op=search/scroll_collect 或配方深链模板替换时传入）"))
                                 .put("uri", prop("STRING", "可选直达深链 URI"))
+                                .put("maxPages", prop("INTEGER", "op=scroll_collect 时最大翻页数（默认 5，上限 12）"))
+                                .put("direction", prop("STRING", "op=scroll_collect 滚动方向：down（默认）| up"))
+                                .put("stopKeywords", new JSONObject().put("type", "ARRAY").put("description", "op=scroll_collect 命中即提前停止的关键词列表").put("items", prop("STRING", "停止关键词")))
+                                .put("includeScreenshot", prop("BOOLEAN", "op=scroll_collect 默认 false（无图优先）；仅显式传 true 时附带截图"))
                                 .put("click_text", prop("STRING", "op=act 时单步点击控件文本"))
                                 .put("input_text", prop("STRING", "op=act 时单步输入文本"))
                                 .put("key_action", prop("STRING", "op=act 时单步按键或翻页：back | scroll_down | scroll_up | enter"))
@@ -668,6 +672,21 @@ public class AiRouterClient {
                                                         .put("items", prop("STRING", "弹窗关闭词")))
                                                 .put("verifiedStepsNote", prop("STRING", "已验证步骤备注")))))
                         .put("required", new JSONArray().put("op"))));
+
+        decls.put(new JSONObject()
+                .put("name", "bg_scroll_collect")
+                .put("description", "在后台虚拟副屏中执行无图优先的结构化批量滚屏采集：自动复用或拉起副屏，逐页采集无障碍语义树（空树时回退 uiautomator XML 解析），按文本行规范化指纹去重合并，连续两页无新增即到底自动停，命中 stopKeywords 提前停，默认不返回图片")
+                .put("parameters", new JSONObject().put("type", "OBJECT")
+                        .put("properties", new JSONObject()
+                                .put("app", prop("STRING", "目标应用中文名或包名"))
+                                .put("packageName", prop("STRING", "可选，目标应用完整包名"))
+                                .put("query", prop("STRING", "可选，先在目标应用内搜索的关键词"))
+                                .put("maxPages", prop("INTEGER", "最大翻页数（默认 5，上限 12）"))
+                                .put("direction", prop("STRING", "滚动方向：down（默认）| up"))
+                                .put("stopKeywords", new JSONObject().put("type", "ARRAY")
+                                        .put("description", "命中即提前停止的关键词列表")
+                                        .put("items", prop("STRING", "停止关键词")))
+                                .put("includeScreenshot", prop("BOOLEAN", "默认 false（严格无图优先）；仅显式 true 且无文本时附带兜底图")))));
 
         decls.put(new JSONObject()
                 .put("name", "query_ui_tree")

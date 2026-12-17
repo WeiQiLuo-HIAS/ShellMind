@@ -21,7 +21,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 /**
- * 轻量零依赖原生 Markdown 渲染器：
+ * 轻量零依赖原生 Markdown 渲染器（4.0 亮暗双态自适应版）：
  * 支持代码块（带语言标签与一键复制）、标题（# / ## / ###）、无序/有序列表、引用块、粗体、斜体与行内代码。
  */
 public class MarkdownRenderer {
@@ -37,9 +37,13 @@ public class MarkdownRenderer {
         container.removeAllViews();
         if (rawMarkdown == null || rawMarkdown.isEmpty()) return;
 
+        ThemeManager safeTheme = theme != null ? theme : ThemeManager.lightPalette();
         float density = ctx.getResources().getDisplayMetrics().density;
-        float scaledSp = baseTextSp * theme.fontScale;
-        int defaultColor = ThemeManager.parseColorSafe(defaultTextHex, Color.parseColor("#F3F4F6"));
+        float scaledSp = baseTextSp * safeTheme.fontScale;
+        String resolvedHex = (defaultTextHex != null && !defaultTextHex.isEmpty())
+                ? defaultTextHex : safeTheme.textPrimary;
+        int defaultColor = ThemeManager.parseColorSafe(resolvedHex,
+                ThemeManager.parseColorSafe(safeTheme.textPrimary, Color.BLACK));
 
         String normalized = rawMarkdown.replace("\r\n", "\n");
         String[] lines = normalized.split("\n", -1);
@@ -53,12 +57,12 @@ public class MarkdownRenderer {
             String trimmed = line.trim();
             if (trimmed.startsWith("```")) {
                 if (!inCodeBlock) {
-                    flushProse(ctx, container, proseBuf, theme, scaledSp, defaultColor, density);
+                    flushProse(ctx, container, proseBuf, safeTheme, scaledSp, defaultColor, density);
                     inCodeBlock = true;
                     codeLang = trimmed.substring(3).trim();
                     codeBuf.setLength(0);
                 } else {
-                    addCodeBlockView(ctx, container, codeLang, codeBuf.toString(), theme, scaledSp, density);
+                    addCodeBlockView(ctx, container, codeLang, codeBuf.toString(), safeTheme, scaledSp, density);
                     inCodeBlock = false;
                     codeLang = "";
                     codeBuf.setLength(0);
@@ -73,9 +77,9 @@ public class MarkdownRenderer {
         }
 
         if (inCodeBlock) {
-            addCodeBlockView(ctx, container, codeLang, codeBuf.toString(), theme, scaledSp, density);
+            addCodeBlockView(ctx, container, codeLang, codeBuf.toString(), safeTheme, scaledSp, density);
         } else {
-            flushProse(ctx, container, proseBuf, theme, scaledSp, defaultColor, density);
+            flushProse(ctx, container, proseBuf, safeTheme, scaledSp, defaultColor, density);
         }
     }
 
@@ -94,9 +98,9 @@ public class MarkdownRenderer {
 
         String[] lines = text.split("\n");
         SpannableStringBuilder ssb = new SpannableStringBuilder();
+        int mutedColor = ThemeManager.parseColorSafe(theme.textSecondary, Color.GRAY);
 
-        for (int i = 0; i < lines.length; i++) {
-            String line = lines[i];
+        for (String line : lines) {
             String trimmed = line.trim();
 
             if (trimmed.equals("---") || trimmed.equals("***")) {
@@ -105,9 +109,9 @@ public class MarkdownRenderer {
                     ssb = new SpannableStringBuilder();
                 }
                 View hr = new View(ctx);
-                hr.setBackgroundColor(ThemeManager.parseColorSafe(theme.border, Color.parseColor("#282C3A")));
+                hr.setBackgroundColor(ThemeManager.parseColorSafe(theme.border, Color.LTGRAY));
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT, Math.max(1, Math.round(density)));
+                        LinearLayout.LayoutParams.MATCH_PARENT, Math.max(1, Math.round(0.5f * density)));
                 int vMargin = Math.round(6 * density);
                 lp.setMargins(0, vMargin, 0, vMargin);
                 hr.setLayoutParams(lp);
@@ -127,15 +131,15 @@ public class MarkdownRenderer {
             if (ssb.length() > 0) ssb.append('\n');
 
             if (trimmed.startsWith("### ")) {
-                appendHeading(ssb, trimmed.substring(4), 1.06f, "#FFFFFF", theme);
+                appendHeading(ssb, trimmed.substring(4), 1.05f, theme.textPrimary, theme);
             } else if (trimmed.startsWith("## ")) {
-                appendHeading(ssb, trimmed.substring(3), 1.14f, "#FFFFFF", theme);
+                appendHeading(ssb, trimmed.substring(3), 1.12f, theme.textPrimary, theme);
             } else if (trimmed.startsWith("# ")) {
-                appendHeading(ssb, trimmed.substring(2), 1.22f, theme.accent, theme);
+                appendHeading(ssb, trimmed.substring(2), 1.18f, theme.textPrimary, theme);
             } else if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
                 int bulletStart = ssb.length();
                 ssb.append("  • ");
-                ssb.setSpan(new ForegroundColorSpan(ThemeManager.parseColorSafe(theme.accent, Color.RED)),
+                ssb.setSpan(new ForegroundColorSpan(mutedColor),
                         bulletStart, ssb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                 ssb.setSpan(new StyleSpan(Typeface.BOLD),
                         bulletStart, ssb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
@@ -144,7 +148,7 @@ public class MarkdownRenderer {
                 int dotIdx = trimmed.indexOf('.');
                 int numStart = ssb.length();
                 ssb.append("  ").append(trimmed, 0, dotIdx + 1).append(' ');
-                ssb.setSpan(new ForegroundColorSpan(Color.parseColor("#38BDF8")),
+                ssb.setSpan(new ForegroundColorSpan(mutedColor),
                         numStart, ssb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                 ssb.setSpan(new StyleSpan(Typeface.BOLD),
                         numStart, ssb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
@@ -166,7 +170,7 @@ public class MarkdownRenderer {
         if (end > start) {
             ssb.setSpan(new StyleSpan(Typeface.BOLD), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             ssb.setSpan(new RelativeSizeSpan(scale), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            ssb.setSpan(new ForegroundColorSpan(ThemeManager.parseColorSafe(colorHex, Color.WHITE)),
+            ssb.setSpan(new ForegroundColorSpan(ThemeManager.parseColorSafe(colorHex, Color.BLACK)),
                     start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
     }
@@ -174,8 +178,10 @@ public class MarkdownRenderer {
     private static void appendInline(SpannableStringBuilder ssb, String text, ThemeManager theme) {
         int i = 0;
         int n = text.length();
+        int codeBg = ThemeManager.parseColorSafe(theme.inputBg, Color.LTGRAY);
+        int codeFg = ThemeManager.parseColorSafe(theme.textPrimary, Color.BLACK);
+        int boldFg = ThemeManager.parseColorSafe(theme.textPrimary, Color.BLACK);
         while (i < n) {
-            // 行内代码 `code`
             if (text.charAt(i) == '`') {
                 int close = text.indexOf('`', i + 1);
                 if (close > i + 1) {
@@ -183,14 +189,13 @@ public class MarkdownRenderer {
                     ssb.append('\u00A0').append(text, i + 1, close).append('\u00A0');
                     int end = ssb.length();
                     ssb.setSpan(new TypefaceSpan("monospace"), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-                    ssb.setSpan(new BackgroundColorSpan(Color.parseColor("#1D2230")), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-                    ssb.setSpan(new ForegroundColorSpan(Color.parseColor("#38BDF8")), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    ssb.setSpan(new BackgroundColorSpan(codeBg), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    ssb.setSpan(new ForegroundColorSpan(codeFg), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                     ssb.setSpan(new RelativeSizeSpan(0.92f), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                     i = close + 1;
                     continue;
                 }
             }
-            // 粗体 **bold**
             if (i + 1 < n && text.charAt(i) == '*' && text.charAt(i + 1) == '*') {
                 int close = text.indexOf("**", i + 2);
                 if (close > i + 2) {
@@ -198,12 +203,11 @@ public class MarkdownRenderer {
                     appendInline(ssb, text.substring(i + 2, close), theme);
                     int end = ssb.length();
                     ssb.setSpan(new StyleSpan(Typeface.BOLD), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-                    ssb.setSpan(new ForegroundColorSpan(Color.parseColor("#FFFFFF")), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    ssb.setSpan(new ForegroundColorSpan(boldFg), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                     i = close + 2;
                     continue;
                 }
             }
-            // 斜体 *italic*
             if (text.charAt(i) == '*' && (i + 1 < n && text.charAt(i + 1) != ' ')) {
                 int close = text.indexOf('*', i + 1);
                 if (close > i + 1) {
@@ -232,7 +236,7 @@ public class MarkdownRenderer {
         tv.setText(text);
         tv.setTextColor(textColor);
         tv.setTextSize(sizeSp);
-        tv.setLineSpacing(Math.round(3 * density), 1.0f);
+        tv.setLineSpacing(Math.round(3.5f * density), 1.0f);
         tv.setPadding(0, Math.round(2 * density), 0, Math.round(2 * density));
         tv.setTextIsSelectable(true);
         container.addView(tv);
@@ -254,9 +258,9 @@ public class MarkdownRenderer {
         row.setLayoutParams(rlp);
 
         View bar = new View(ctx);
-        bar.setBackgroundColor(ThemeManager.parseColorSafe(theme.accent, Color.RED));
+        bar.setBackgroundColor(ThemeManager.parseColorSafe(theme.borderStrong, Color.GRAY));
         LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
-                Math.round(3 * density), LinearLayout.LayoutParams.MATCH_PARENT);
+                Math.round(2.5f * density), LinearLayout.LayoutParams.MATCH_PARENT);
         blp.setMarginEnd(Math.round(8 * density));
         bar.setLayoutParams(blp);
 
@@ -265,7 +269,7 @@ public class MarkdownRenderer {
 
         TextView tv = new TextView(ctx);
         tv.setText(ssb);
-        tv.setTextColor(Color.parseColor("#CBD5E1"));
+        tv.setTextColor(ThemeManager.parseColorSafe(theme.textSecondary, Color.GRAY));
         tv.setTextSize(sizeSp * 0.95f);
         tv.setTextIsSelectable(true);
 
@@ -286,9 +290,10 @@ public class MarkdownRenderer {
         LinearLayout card = new LinearLayout(ctx);
         card.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Color.parseColor("#08090C"));
-        bg.setStroke(Math.max(1, Math.round(density)), ThemeManager.parseColorSafe(theme.border, Color.parseColor("#282C3A")));
-        bg.setCornerRadius(Math.round(8 * density));
+        bg.setColor(ThemeManager.parseColorSafe(theme.surface, Color.LTGRAY));
+        bg.setStroke(Math.max(1, Math.round(0.5f * density)),
+                ThemeManager.parseColorSafe(theme.border, Color.GRAY));
+        bg.setCornerRadius(Math.round(12 * density));
         card.setBackground(bg);
 
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
@@ -296,31 +301,30 @@ public class MarkdownRenderer {
         clp.setMargins(0, Math.round(6 * density), 0, Math.round(6 * density));
         card.setLayoutParams(clp);
 
-        // Top header bar
         LinearLayout header = new LinearLayout(ctx);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setBaselineAligned(false);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        int hp = Math.round(10 * density);
-        int vp = Math.round(5 * density);
+        int hp = Math.round(11 * density);
+        int vp = Math.round(6 * density);
         header.setPadding(hp, vp, hp, vp);
 
         GradientDrawable hbg = new GradientDrawable();
-        hbg.setColor(Color.parseColor("#111520"));
-        float r = Math.round(8 * density);
+        hbg.setColor(ThemeManager.parseColorSafe(theme.inputBg, Color.LTGRAY));
+        float r = Math.round(12 * density);
         hbg.setCornerRadii(new float[]{r, r, r, r, 0, 0, 0, 0});
         header.setBackground(hbg);
 
         TextView tvLang = new TextView(ctx);
         tvLang.setText(lang == null || lang.isEmpty() ? "code" : lang.toLowerCase());
-        tvLang.setTextColor(Color.parseColor("#94A3B8"));
+        tvLang.setTextColor(ThemeManager.parseColorSafe(theme.textSecondary, Color.GRAY));
         tvLang.setTextSize(11f);
         tvLang.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         tvLang.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
         TextView btnCopy = new TextView(ctx);
         btnCopy.setText("复制");
-        btnCopy.setTextColor(Color.parseColor("#38BDF8"));
+        btnCopy.setTextColor(ThemeManager.parseColorSafe(theme.textPrimary, Color.BLACK));
         btnCopy.setTextSize(11.5f);
         btnCopy.setTypeface(null, Typeface.BOLD);
         btnCopy.setPadding(Math.round(6 * density), Math.round(2 * density), Math.round(2 * density), Math.round(2 * density));
@@ -328,7 +332,7 @@ public class MarkdownRenderer {
             ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
             if (cm != null) {
                 cm.setPrimaryClip(ClipData.newPlainText("ShellMind Code", code));
-                btnCopy.setText("已复制 ✓");
+                btnCopy.setText("已复制");
                 btnCopy.postDelayed(() -> btnCopy.setText("复制"), 1600);
             } else {
                 Toast.makeText(ctx, "复制失败", Toast.LENGTH_SHORT).show();
@@ -344,7 +348,7 @@ public class MarkdownRenderer {
 
         TextView tvCode = new TextView(ctx);
         tvCode.setText(code);
-        tvCode.setTextColor(Color.parseColor("#E2E8F0"));
+        tvCode.setTextColor(ThemeManager.parseColorSafe(theme.textPrimary, Color.BLACK));
         tvCode.setTextSize(Math.max(11f, baseSp * 0.86f));
         tvCode.setTypeface(Typeface.MONOSPACE);
         tvCode.setPadding(hp, Math.round(8 * density), hp, Math.round(8 * density));

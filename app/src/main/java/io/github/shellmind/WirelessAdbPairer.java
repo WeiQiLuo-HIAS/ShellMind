@@ -622,7 +622,7 @@ public class WirelessAdbPairer {
             SelfDiagnostics.log("ADB_PAIR", "Pairing succeeded host=" + targetHost + " port=" + port
                     + " peerType=" + peerInfo.type + " guid=" + peerInfo.textValue);
             return new PairResult(true, targetHost, port,
-                    "✅ 无线调试配对成功！本机密钥已写入系统信任列表。", peerInfo);
+                    "无线调试配对成功！本机密钥已写入系统信任列表。", peerInfo);
         } catch (Throwable t) {
             SelfDiagnostics.log("ADB_PAIR", "Pairing error host=" + targetHost + " port=" + port
                     + " err=" + t.getClass().getSimpleName() + ": " + t.getMessage());

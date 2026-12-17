@@ -131,7 +131,7 @@ public class PrivilegeSeedManager {
             putSecure(ctx, "voice_interaction_service", myVis);
             putSecure(ctx, "voice_recognition_service", myRec);
             ConfigManager.prefs(ctx).edit().putBoolean("replace_assistant_niche", true).apply();
-            return "✅ 已接管系统默认语音助手位置（唤起即语音直听）";
+            return "已接管系统默认语音助手位置（唤起即语音直听）";
         } else {
             String prevAssist = ConfigManager.prefs(ctx).getString("prev_system_assistant",
                     "com.google.android.googlequicksearchbox/com.google.android.voiceinteraction.GsaVoiceInteractionService");
@@ -141,7 +141,7 @@ public class PrivilegeSeedManager {
             putSecure(ctx, "voice_interaction_service", prevVis);
             putSecure(ctx, "voice_recognition_service", prevRec);
             ConfigManager.prefs(ctx).edit().putBoolean("replace_assistant_niche", false).apply();
-            return "↩ 已恢复系统默认语音助手 (" + prevAssist + ")";
+            return "已恢复系统默认语音助手 (" + prevAssist + ")";
         }
     }
 
@@ -318,7 +318,7 @@ public class PrivilegeSeedManager {
      */
     public static String enterCleanShieldMode(Context ctx, boolean forceDisableUsbAndDevOpts) {
         if (ctx == null) {
-            return "❌ 未能开启防检测隐身：上下文无效。";
+            return "未能开启防检测隐身：上下文无效。";
         }
         PrivilegeExecutor.releaseBgDisplay();
         try {
@@ -344,19 +344,19 @@ public class PrivilegeSeedManager {
 
         if (!forceDisableUsbAndDevOpts && usbNow && hasSeed && !wifiAdbOn && !a11yOn && adbOn) {
             FeedbackController.pulseSuccess(ctx);
-            return "🛡 已开启「插线保护模式」：无障碍=0、无线调试=0（检测到正连电脑 USB，已保留 USB ADB；拔线前再点一次可全关开发者选项）。";
+            return "已开启「插线保护模式」：无障碍=0、无线调试=0（检测到正连电脑 USB，已保留 USB 调试；拔线前再点一次可全关开发者选项）。";
         }
 
         boolean verified = hasSeed && !adbOn && !wifiAdbOn && !a11yOn && (!forceDisableUsbAndDevOpts || !devOn);
         if (!verified) {
-            return "❌ 未能开启防检测隐身：当前缺少「修改系统安全设置」高级授权，USB 调试或无障碍仍处于开启状态，请勿直接启动风控敏感应用。请前往「🩺 体检授权」开启权限，或手动在系统开发者选项关闭调试开关。";
+            return "未能开启防检测隐身：当前缺少「修改系统安全设置」高级授权，USB 调试或无障碍仍处于开启状态，请勿直接启动风控敏感应用。请从左侧抽屉「设置」→「进阶选项」→「设备体检与 12 项零件开关」开启权限，或手动在系统开发者选项关闭调试开关。";
         }
 
         FeedbackController.pulseSuccess(ctx);
         if (forceDisableUsbAndDevOpts) {
-            return "🛡 已进入防检测隐身模式：无障碍=0、无线调试=0、USB调试=0、开发者选项=0（永久权限仍在）。";
+            return "已进入防检测隐身模式：无障碍=0、无线调试=0、USB调试=0、开发者选项=0（永久权限仍在）。";
         }
-        return "🛡 已进入防检测隐身模式：无障碍=0、无线调试=0、USB调试=0、开发者选项=0，可放心启动游戏或银行应用。";
+        return "已进入防检测隐身模式：无障碍=0、无线调试=0、USB调试=0、开发者选项=0，可放心启动游戏或银行应用。";
     }
 
     /**
@@ -377,7 +377,7 @@ public class PrivilegeSeedManager {
      */
     public static String exitCleanShieldMode(Context ctx, boolean openDevSettingsIfAdbBlocked) {
         if (ctx == null) {
-            return "❌ 未能自动恢复调试开关：上下文无效。";
+            return "未能自动恢复调试开关：上下文无效。";
         }
         try {
             ConfigManager.setCleanShieldStealthActive(ctx, false);
@@ -395,7 +395,7 @@ public class PrivilegeSeedManager {
 
         if (devOn && adbOn) {
             FeedbackController.pulseSuccess(ctx);
-            return "🔓 已退出「防检测隐身模式」：开发者选项=已恢复(1)、USB调试=已开启(1)，插线即可直接连电脑 ADB（如需后台隐身副屏可再点「本机无线调试唤醒」）。";
+            return "已退出「防检测隐身模式」：开发者选项已恢复、USB调试已开启，插线即可直接连电脑（如需后台小屏幕可再点「本机无线调试唤醒」）。";
         }
         if (devOn) {
             FeedbackController.pulseSuccess(ctx);
@@ -405,9 +405,9 @@ public class PrivilegeSeedManager {
                             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
                 } catch (Throwable ignored) {}
             }
-            return "🔓 已恢复隐藏的「开发者选项」(1)；当前系统限制应用直接打开 USB 调试开关，已自动为你打开「开发者选项」页面，请顺手拨开「USB 调试」。";
+            return "已恢复隐藏的「开发者选项」；当前系统限制应用直接打开 USB 调试开关，已自动为你打开「开发者选项」页面，请顺手拨开「USB 调试」。";
         }
-        return "❌ 未能自动恢复调试开关：当前缺少「修改系统安全设置」高级授权，请先前往「🩺 体检授权」开启权限，或前往「设置 → 关于本机」连续点击 7 次版本号开启开发者选项。";
+        return "未能自动恢复调试开关：当前缺少「修改系统安全设置」高级授权，请从左侧抽屉「设置」→「进阶选项」→「设备体检与 12 项零件开关」开启权限，或前往「设置 → 关于本机」连续点击 7 次版本号开启开发者选项。";
     }
 
     private static boolean isLocalHostAddress(InetAddress host) {
@@ -579,9 +579,9 @@ public class PrivilegeSeedManager {
         boolean root = PrivilegeExecutor.hasSuBinary();
         if (seed && shi) return "SEED+ADB (免电脑长期授权 + Shizuku)";
         if (seed && root) return "SEED+SU (免电脑长期授权 + Root)";
-        if (seed) return "SEED✓ (已开启免电脑长期授权)";
+        if (seed) return "SEED(已开启免电脑长期授权)";
         if (root) return "SU (Root 超级用户)";
-        if (shi) return "ADB✓ (Shizuku UserService)";
+        if (shi) return "ADB(Shizuku UserService)";
         return "SH (基础沙箱模式)";
     }
 }

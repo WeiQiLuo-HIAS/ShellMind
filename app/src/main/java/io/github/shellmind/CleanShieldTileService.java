@@ -23,11 +23,11 @@ public class CleanShieldTileService extends TileService {
         super.onClick();
         if (PrivilegeSeedManager.isDeveloperOptionsHidden(getApplicationContext())) {
             String msg = PrivilegeSeedManager.exitCleanShieldMode(getApplicationContext(), true);
-            OverlayHudManager.updateStatus(getApplicationContext(), "🔓 退出防检测隐身模式", msg);
+            OverlayHudManager.updateStatus(getApplicationContext(), "退出防检测隐身模式", msg);
             Toast.makeText(getApplicationContext(), msg, Toast.LENGTH_LONG).show();
         } else {
             String msg = PrivilegeSeedManager.enterCleanShieldMode(getApplicationContext(), false);
-            OverlayHudManager.updateStatus(getApplicationContext(), "🛡 防检测隐身模式", msg);
+            OverlayHudManager.updateStatus(getApplicationContext(), "防检测隐身模式", msg);
             Toast.makeText(getApplicationContext(), msg, Toast.LENGTH_LONG).show();
         }
         refreshTileState();

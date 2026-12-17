@@ -73,7 +73,7 @@ public class ShellMindBatch3Test {
         assertTrue("Must flag rolledBackBySystem", res.rolledBackBySystem);
         assertTrue("Must wait ~80ms before re-reading zen_mode, elapsed=" + elapsedMs, elapsedMs >= 65L);
         assertFalse("Must NEVER claim DND enabled on rollback", res.badge.contains("勿扰已开"));
-        assertEquals("⚠ 需开启勿扰控制权限", res.badge);
+        assertEquals("需开启勿扰控制权限", res.badge);
         assertTrue("Must guide user to system DND policy access", res.summary.contains("勿扰访问权限"));
     }
 
@@ -98,11 +98,11 @@ public class ShellMindBatch3Test {
         FastNluEngine.DndToggleOutcome onRes = FastNluEngine.executeDndToggle(false, grantedPort, 10L);
         assertTrue(onRes.ok);
         assertTrue(onRes.usedPolicyApi);
-        assertEquals("🌙 勿扰已开", onRes.badge);
+        assertEquals("勿扰已开", onRes.badge);
 
         FastNluEngine.DndToggleOutcome offRes = FastNluEngine.executeDndToggle(true, grantedPort, 10L);
         assertTrue(offRes.ok);
-        assertEquals("🌙 勿扰已关", offRes.badge);
+        assertEquals("勿扰已关", offRes.badge);
     }
 
     @Test

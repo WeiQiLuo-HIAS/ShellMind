@@ -112,7 +112,7 @@ public class HudForegroundService extends Service {
                     .setContentText("点一下直接语音控机 · 平时不挂着无障碍")
                     .setContentIntent(piVoice)
                     .setOngoing(true)
-                    .addAction(new Notification.Action.Builder(null, "🛡 游戏隐藏模式", piShield).build())
+                    .addAction(new Notification.Action.Builder(null, "游戏隐藏模式", piShield).build())
                     .build();
 
             if (Build.VERSION.SDK_INT >= 34) {

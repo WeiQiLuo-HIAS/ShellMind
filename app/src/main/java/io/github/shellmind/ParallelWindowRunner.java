@@ -57,7 +57,7 @@ public class ParallelWindowRunner {
                 String cmd = "am start --windowingMode " + WINDOWING_MODE_FREEFORM + " " + compArg;
                 String out = PrivilegeExecutor.execute(mode, cmd);
                 if (out != null && !out.contains("Error") && !out.contains("Exception")) {
-                    return "✅ 已通过特权并行小窗拉起 `" + target + "` (" + boundsPreset + ")：\n" + out.trim();
+                    return "已通过特权并行小窗拉起 `" + target + "` (" + boundsPreset + ")：\n" + out.trim();
                 }
             }
         }
@@ -71,13 +71,13 @@ public class ParallelWindowRunner {
             } catch (Throwable ignored) {}
             opts.setLaunchBounds(bounds);
             ctx.startActivity(intent, opts.toBundle());
-            return "✅ 已拉起并行小窗 `" + target + "` (区域 `" + bounds.toShortString() + "`)";
+            return "已拉起并行小窗 `" + target + "` (区域 `" + bounds.toShortString() + "`)";
         } catch (Throwable e) {
             try {
                 ctx.startActivity(intent);
-                return "✅ 已拉起 `" + target + "`（系统回落为标准窗口）";
+                return "已拉起 `" + target + "`（系统回落为标准窗口）";
             } catch (Throwable ex) {
-                return "⚠ 拉起失败 (" + target + "): " + ex.getMessage();
+                return "拉起失败 (" + target + "): " + ex.getMessage();
             }
         }
     }

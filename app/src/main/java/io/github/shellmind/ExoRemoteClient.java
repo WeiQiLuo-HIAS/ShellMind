@@ -1540,7 +1540,7 @@ public class ExoRemoteClient {
         if (ctx == null) return "未找到有效上下文";
         captureAppContext(ctx);
         if (ConfigManager.isCleanShieldStealthActive(ctx)) {
-            return "🛡 防检测隐身模式已开启，已暂停网络探测";
+            return "防检测隐身模式已开启，已暂停网络探测";
         }
         lastDiscoveryNeedsAuth = false;
         lastDiscoveredHubUrl = "";
@@ -1648,7 +1648,7 @@ public class ExoRemoteClient {
             lastDiscoveredHubUrl = hit.base;
             if (hit.isAuthRequired() || (token.isEmpty() && !hit.isAuthorized())) {
                 lastDiscoveryNeedsAuth = true;
-                return "🟠 已发现电脑端（" + hit.base + "，需确认配对完成授权）";
+                return "已发现电脑端（" + hit.base + "，需确认配对完成授权）";
             }
             lastDiscoveryNeedsAuth = false;
             markDesktopOnline();
@@ -1657,9 +1657,13 @@ public class ExoRemoteClient {
             if (!ConfigManager.isCleanShieldStealthActive(ctx)) {
                 startOrEnsureMobileWorkerLoop(ctx);
             }
-            return "✅ 已自动找到电脑工作台并切换到: " + hit.base;
+            return "已自动找到电脑工作台并切换到: " + hit.base;
         }
-        return "⚠ 暂未扫到在线的电脑工作台。请确认电脑已打开配套工作台，且手机和电脑连着同一 Wi-Fi、手机热点或 USB 数据线。";
+        return "暂未扫到在线的电脑工作台。请确认电脑已打开配套工作台，且手机和电脑连着同一 Wi-Fi、手机热点或 USB 数据线。";
+    }
+
+    private static boolean isDiscoverySuccessText(String disc) {
+        return disc != null && (disc.startsWith("✅") || disc.startsWith("已自动找到"));
     }
 
     private static ProbeHit probeFirstReachableHit(
@@ -2239,7 +2243,7 @@ public class ExoRemoteClient {
         }
         if (ConfigManager.isCleanShieldStealthActive(ctx)) {
             return new LiveConnectionProbe("OFFLINE", "", ConfigManager.getHubDesktopName(ctx),
-                    "🛡 防检测隐身模式已开启（已暂停所有网络探测，0 流量）");
+                    "防检测隐身模式已开启（已暂停所有网络探测，0 流量）");
         }
         String token = ConfigManager.getHubToken(ctx);
         boolean hasToken = !token.isEmpty();
@@ -2355,7 +2359,7 @@ public class ExoRemoteClient {
         // 3. 所有历史候选均不通，现场重搜（纯 4G 蜂窝态仅快探 127.0.0.1 USB 隧道与 Tailscale，不扫局域网）
         String disc = discoverDesktopExoUrl(ctx);
         String newUrl = trimSlash(ConfigManager.getEffectiveHubUrl(ctx));
-        if (!newUrl.isEmpty() && disc.startsWith("✅")) {
+        if (!newUrl.isEmpty() && isDiscoverySuccessText(disc)) {
             ProbeStatus healed = fetchRemoteStateOnce(
                     ctx, newUrl, token, ConfigManager.getHubWorkspace(ctx),
                     cellularOnly ? 900 : 1200, cellularOnly ? 1200 : 2500);
@@ -2493,13 +2497,13 @@ public class ExoRemoteClient {
         captureAppContext(ctx);
         if (ctx == null) {
             return new ProbeStatus(false, false, 0,
-                    "尚未配对桌面端（可在「电脑联动」自动搜寻或 1 步确认连接）", null);
+                    "尚未配对桌面端（点顶部「随身助理」或在抽屉「设置」→「连接电脑」完成配对）", null);
         }
         if (!ConfigManager.isPartEnabled(ctx, "exo-remote")) {
             return new ProbeStatus(false, false, 0, "电脑无线联动开关已关闭", null);
         }
         if (ConfigManager.isCleanShieldStealthActive(ctx)) {
-            return new ProbeStatus(false, false, 0, "🛡 防检测隐身模式已开启，已暂停网络探测", null);
+            return new ProbeStatus(false, false, 0, "防检测隐身模式已开启，已暂停网络探测", null);
         }
         if (resetSeq) lastSeq = 0;
         String ephemeralUsb = trimSlash(ConfigManager.getEphemeralUsbHubUrl());
@@ -2548,7 +2552,7 @@ public class ExoRemoteClient {
             }
             if (first != null) return first;
             return new ProbeStatus(false, false, 0,
-                    "尚未配对桌面端（可在「电脑联动」自动搜寻或 1 步确认连接）", null);
+                    "尚未配对桌面端（点顶部「随身助理」或在抽屉「设置」→「连接电脑」完成配对）", null);
         }
 
         if (shouldFastSkipLanProbe(cellularOnly, base)) {
@@ -2758,7 +2762,7 @@ public class ExoRemoteClient {
         boolean cellularOnly = isCellularOnlyWithoutLanOrHotspot(ctx);
         if (base.isEmpty()) {
             String disc = discoverDesktopExoUrl(ctx);
-            if (disc.startsWith("✅")) {
+            if (isDiscoverySuccessText(disc)) {
                 base = trimSlash(ConfigManager.getEffectiveHubUrl(ctx));
                 tryingEphemeralUsb = !base.isEmpty() && ConfigManager.isUsbLoopbackUrl(base);
             }
@@ -2777,14 +2781,14 @@ public class ExoRemoteClient {
                     return rev;
                 }
             }
-            return new DelegateResult(false, "❌ 尚未配对电脑（请先在「电脑联动」自动搜寻或确认配对）", tier);
+            return new DelegateResult(false, "尚未配对电脑（请点顶部「随身助理」或在抽屉「设置」→「连接电脑」完成配对）", tier);
         }
         String token = ConfigManager.getHubToken(ctx);
         String ws = ConfigManager.getHubWorkspace(ctx);
 
         DelegateResult firstAttempt;
         if (!tryingEphemeralUsb && shouldFastSkipLanProbe(cellularOnly, base)) {
-            firstAttempt = new DelegateResult(false, "❌ 当前仅使用移动网络且未连同一局域网/热点，暂未连上电脑", tier);
+            firstAttempt = new DelegateResult(false, "当前仅使用移动网络且未连同一局域网/热点，暂未连上电脑", tier);
         } else {
             firstAttempt = postCommandToBase(ctx, base, token, ws, command,
                     contextMode, tier, escalateToMainBrain, stripL1DraftAdvice, effectiveIdemKey,
@@ -2808,7 +2812,8 @@ public class ExoRemoteClient {
                 firstAttempt = lanRetry;
             }
         }
-        boolean shouldDiscoverOrRelay = firstAttempt.replyMarkdown.startsWith("❌")
+        boolean shouldDiscoverOrRelay = (!firstAttempt.accepted && firstAttempt.httpCode <= 0)
+                || firstAttempt.replyMarkdown.startsWith("❌")
                 || firstAttempt.httpCode >= 500
                 || firstAttempt.httpCode == 408
                 || firstAttempt.httpCode == 404
@@ -2817,7 +2822,7 @@ public class ExoRemoteClient {
                 || firstAttempt.replyMarkdown.contains("HTTP 404");
         if (shouldDiscoverOrRelay) {
             String disc = discoverDesktopExoUrl(ctx);
-            if (disc.startsWith("✅")) {
+            if (isDiscoverySuccessText(disc)) {
                 String newBase = trimSlash(ConfigManager.getEffectiveHubUrl(ctx));
                 String freshWs = ConfigManager.getHubWorkspace(ctx);
                 DelegateResult retry = postCommandToBase(ctx, newBase, token, freshWs, command,
@@ -2963,16 +2968,16 @@ public class ExoRemoteClient {
         boolean isRealAiReply = !pending && ("life".equals(desktopSessionScope) || hasPendingField);
         String finalMarkdown;
         if (pending) {
-            finalMarkdown = !shown.isEmpty() ? shown : "⏳ 电脑端 AI 正在思考中…";
+            finalMarkdown = !shown.isEmpty() ? shown : "电脑端 AI 正在思考中…";
         } else if (isRealAiReply) {
             finalMarkdown = !shown.isEmpty() ? shown : "已完成";
         } else {
             String preview = summarizeCommandPreview(command);
             String prefix = escalateToMainBrain
-                    ? "✅ 已发送给电脑端仔细思考：\n"
+                    ? "已发送给电脑端仔细思考：\n"
                     : (!preview.isEmpty()
-                            ? ("✅ 电脑工作台已接收 `" + preview + "`：\n")
-                            : "✅ 电脑工作台已接收指令：\n");
+                            ? ("电脑工作台已接收 `" + preview + "`：\n")
+                            : "电脑工作台已接收指令：\n");
             finalMarkdown = shown.isEmpty() ? prefix + "OK" : (prefix + shown);
         }
         return new DelegateResult(true, finalMarkdown, respTier, 200,
@@ -3038,7 +3043,7 @@ public class ExoRemoteClient {
                     dataStatusStr,
                     outerStatusStr);
             return new DelegateResult(false,
-                    "⚠ 电脑工作台反向通道返回错误: " + (detail.isEmpty() ? "unknown" : detail),
+                    "电脑工作台反向通道返回错误: " + (detail.isEmpty() ? "unknown" : detail),
                     tier, httpStatus,
                     false, reqId, sessId, sessScope, model,
                     normalizedKind,
@@ -3151,7 +3156,7 @@ public class ExoRemoteClient {
                 String normKind = CommandCoordinator.normalizeFailureKind(rawKind, errApprovalId, errHandoffPkg);
                 return new DelegateResult(
                         false,
-                        "⚠ 电脑工作台返回 HTTP " + code + ": " + body,
+                        "电脑工作台返回 HTTP " + code + ": " + body,
                         tier,
                         code,
                         false,
@@ -3174,15 +3179,15 @@ public class ExoRemoteClient {
                         errApprovalId
                 );
             }
-            return new DelegateResult(false, "⚠ 电脑工作台返回 HTTP " + code + ": " + body, tier, code);
+            return new DelegateResult(false, "电脑工作台返回 HTTP " + code + ": " + body, tier, code);
         } catch (IOException ioe) {
             if (allowReverseRelay && MobileCompanionServer.isRunning()) {
                 DelegateResult rev = tryReverseRelay(payload, command, tier, escalateToMainBrain);
                 if (rev != null) return rev;
             }
-            return new DelegateResult(false, "❌ 电脑工作台连接失败: " + ioe.getMessage(), tier, -1);
+            return new DelegateResult(false, "电脑工作台连接失败: " + ioe.getMessage(), tier, -1);
         } catch (Throwable e) {
-            return new DelegateResult(false, "❌ 电脑工作台连接失败: " + e.getMessage(), tier, -1);
+            return new DelegateResult(false, "电脑工作台连接失败: " + e.getMessage(), tier, -1);
         }
     }
 
@@ -3511,7 +3516,7 @@ public class ExoRemoteClient {
                     ? firstNonEmpty(artResp.optString("error", ""), "HTTP " + artResp.optInt("httpCode", -1))
                     : "请检查电脑连接";
             return new PhotoUploadWakeResult(
-                    false, false, artResp, null, wakePrompt, err, "⚠ 传图失败: " + err);
+                    false, false, artResp, null, wakePrompt, err, "传图失败: " + err);
         }
 
         if (artResp.has("coordinatorWoken")) {
@@ -3519,7 +3524,7 @@ public class ExoRemoteClient {
             if (woken) {
                 return new PhotoUploadWakeResult(
                         true, true, artResp, null, wakePrompt, "",
-                        "✅ 照片已传到电脑预览窗口并通知电脑助手");
+                        "照片已传到电脑预览窗口并通知电脑助手");
             }
             String wakeErr = firstNonEmpty(
                     artResp.optString("wakeError", ""),
@@ -3527,7 +3532,7 @@ public class ExoRemoteClient {
                     "电脑端暂未通知电脑助手");
             return new PhotoUploadWakeResult(
                     true, false, artResp, null, wakePrompt, wakeErr,
-                    "⚠ 照片已传到电脑预览窗口，但暂未通知电脑助手（" + wakeErr + "）");
+                    "照片已传到电脑预览窗口，但暂未通知电脑助手（" + wakeErr + "）");
         }
 
         // 兼容不支持原子唤醒的旧版工作台：再调 /remote/dialogue 并严格校验 ok === true
@@ -3536,7 +3541,7 @@ public class ExoRemoteClient {
         if (wakeOk) {
             return new PhotoUploadWakeResult(
                     true, true, artResp, wakeResp, wakePrompt, "",
-                    "✅ 照片已传到电脑预览窗口并通知电脑助手");
+                    "照片已传到电脑预览窗口并通知电脑助手");
         }
         String wakeErr = wakeResp != null
                 ? firstNonEmpty(wakeResp.optString("error", ""),
@@ -3545,7 +3550,7 @@ public class ExoRemoteClient {
                 : "未收到唤醒确认";
         return new PhotoUploadWakeResult(
                 true, false, artResp, wakeResp, wakePrompt, wakeErr,
-                "⚠ 照片已传到电脑预览窗口，但暂未通知电脑助手（" + wakeErr + "）");
+                "照片已传到电脑预览窗口，但暂未通知电脑助手（" + wakeErr + "）");
     }
 
     public static PhotoUploadWakeResult uploadPhotoAndWakeCoordinator(
@@ -3586,7 +3591,7 @@ public class ExoRemoteClient {
         boolean tryingEphemeralUsb = !ephemeralUsb.isEmpty();
         if (base.isEmpty()) {
             String disc = discoverDesktopExoUrl(ctx);
-            if (disc.startsWith("✅")) {
+            if (isDiscoverySuccessText(disc)) {
                 base = trimSlash(ConfigManager.getEffectiveHubUrl(ctx));
                 tryingEphemeralUsb = !base.isEmpty() && ConfigManager.isUsbLoopbackUrl(base);
             }
@@ -3633,7 +3638,7 @@ public class ExoRemoteClient {
                 }
             }
             String disc = discoverDesktopExoUrl(ctx);
-            if (disc.startsWith("✅")) {
+            if (isDiscoverySuccessText(disc)) {
                 String newBase = trimSlash(ConfigManager.getEffectiveHubUrl(ctx));
                 String freshWs = ConfigManager.getHubWorkspace(ctx);
                 try {
@@ -3920,14 +3925,14 @@ public class ExoRemoteClient {
             if (ok) {
                 CommandCoordinator.dismissApprovalAlert(appCtx, cleanId, approved);
                 OverlayHudManager.updateStatus(appCtx,
-                        approved ? "✅ 已批准电脑执行" : "🚫 已拒绝并拦截执行",
+                        approved ? "已批准电脑执行" : "已拒绝并拦截执行",
                         approved ? "电脑端将继续处理…" : "已拦截本次高危操作");
             } else if (expired) {
                 CommandCoordinator.dismissApprovalAlert(appCtx, cleanId, approved);
-                OverlayHudManager.updateStatus(appCtx, "⏱ 审批已超时", "正在自动处理或清理过期审批…");
+                OverlayHudManager.updateStatus(appCtx, "审批已超时", "正在自动处理或清理过期审批…");
             } else {
                 String err = resp != null ? resp.optString("error", "请求未成功") : "请求未成功";
-                OverlayHudManager.updateStatus(appCtx, "⚠ 审批发送异常", err);
+                OverlayHudManager.updateStatus(appCtx, "审批发送异常", err);
             }
             if (callback != null) {
                 try {
@@ -4124,7 +4129,7 @@ public class ExoRemoteClient {
         boolean tryingEphemeralUsb = !ephemeralUsb.isEmpty();
         if (base.isEmpty()) {
             String disc = discoverDesktopExoUrl(ctx);
-            if (disc.startsWith("✅")) {
+            if (isDiscoverySuccessText(disc)) {
                 base = trimSlash(ConfigManager.getEffectiveHubUrl(ctx));
                 tryingEphemeralUsb = !base.isEmpty() && ConfigManager.isUsbLoopbackUrl(base);
             }
@@ -4193,7 +4198,7 @@ public class ExoRemoteClient {
 
         if (firstErr != null || (directResp != null && directResp.optInt("httpCode", 0) >= 500)) {
             String disc = discoverDesktopExoUrl(ctx);
-            if (disc.startsWith("✅")) {
+            if (isDiscoverySuccessText(disc)) {
                 String newBase = trimSlash(ConfigManager.getEffectiveHubUrl(ctx));
                 if (!newBase.isEmpty() && !newBase.equals(base)) {
                     try {
@@ -4949,5 +4954,184 @@ public class ExoRemoteClient {
             while ((line = br.readLine()) != null) sb.append(line);
         }
         return sb.toString();
+    }
+
+    // ==================== 外置皮层双向记忆同步 (/api/exoskeleton/memory/*) ====================
+
+    public static final class MemoryCardsSyncResult {
+        public final boolean ok;
+        public final boolean fallbackLocal;
+        public final int httpCode;
+        public final List<DualMemoryVault.MemoryCard> cards;
+        public final String message;
+
+        public MemoryCardsSyncResult(
+                boolean ok,
+                boolean fallbackLocal,
+                int httpCode,
+                List<DualMemoryVault.MemoryCard> cards,
+                String message
+        ) {
+            this.ok = ok;
+            this.fallbackLocal = fallbackLocal;
+            this.httpCode = httpCode;
+            this.cards = cards != null ? cards : Collections.emptyList();
+            this.message = message != null ? message : "";
+        }
+    }
+
+    public static final class MemoryMarkStaleResult {
+        public final boolean synced;
+        public final boolean fallbackLocal;
+        public final int httpCode;
+        public final String message;
+
+        public MemoryMarkStaleResult(boolean synced, boolean fallbackLocal, int httpCode, String message) {
+            this.synced = synced;
+            this.fallbackLocal = fallbackLocal;
+            this.httpCode = httpCode;
+            this.message = message != null ? message : "";
+        }
+    }
+
+    /**
+     * 将工作台 hubUrl（如 http://192.168.1.8:8952/api/workbench-v2）规范提取为根地址（http://192.168.1.8:8952），
+     * 供外置皮层接口 /api/exoskeleton/memory/cards 与 /api/exoskeleton/memory/mark-stale 拼接。
+     */
+    public static String resolveExoskeletonOriginUrl(String hubUrl) {
+        if (hubUrl == null || hubUrl.trim().isEmpty()) return "";
+        String norm = normalizeExoBaseUrl(hubUrl);
+        if (norm.isEmpty()) return "";
+        try {
+            URL u = new URL(norm);
+            StringBuilder sb = new StringBuilder();
+            sb.append(u.getProtocol().toLowerCase(java.util.Locale.ROOT))
+                    .append("://")
+                    .append(u.getHost());
+            if (u.getPort() > 0) {
+                sb.append(':').append(u.getPort());
+            }
+            return sb.toString();
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    public static MemoryCardsSyncResult fetchExoskeletonMemoryCards(Context ctx) {
+        if (ctx == null || ConfigManager.isCleanShieldStealthActive(ctx)
+                || !ConfigManager.isExoPaired(ctx)) {
+            return new MemoryCardsSyncResult(false, true, 0, Collections.emptyList(), "offline_or_unpaired");
+        }
+        String hubUrl = ConfigManager.getEffectiveHubUrl(ctx);
+        String token = ConfigManager.getHubToken(ctx);
+        return fetchExoskeletonMemoryCardsFromUrl(ctx, hubUrl, token);
+    }
+
+    public static MemoryCardsSyncResult fetchExoskeletonMemoryCardsFromUrl(
+            Context ctx, String hubUrl, String token
+    ) {
+        String origin = resolveExoskeletonOriginUrl(hubUrl);
+        if (origin.isEmpty()) {
+            return new MemoryCardsSyncResult(false, true, 0, Collections.emptyList(), "missing_origin");
+        }
+        String endpoint = origin + "/api/exoskeleton/memory/cards";
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("Accept", "application/json");
+        if (token != null && !token.trim().isEmpty()) {
+            headers.put("Authorization", "Bearer " + token.trim());
+        }
+        try {
+            HttpWireResponse resp = executeHttpRequest(ctx, endpoint, "GET", headers, null, 1800, 3200);
+            if (resp.code >= 200 && resp.code < 300) {
+                List<DualMemoryVault.MemoryCard> cards = DualMemoryVault.parseRemoteMemoryCardsJson(resp.body);
+                return new MemoryCardsSyncResult(true, false, resp.code, cards, "synced");
+            }
+            // 旧中枢 404 或未开启接口时静默降级回本地 DualMemoryVault，绝不报错
+            return new MemoryCardsSyncResult(false, true, resp.code, Collections.emptyList(),
+                    resp.code == 404 ? "legacy_hub_404_fallback" : ("http_" + resp.code));
+        } catch (Throwable t) {
+            return new MemoryCardsSyncResult(false, true, 0, Collections.emptyList(),
+                    "network_fallback: " + (t.getMessage() != null ? t.getMessage() : "io"));
+        }
+    }
+
+    public static JSONObject buildMemoryMarkStalePayload(
+            String remotePath, String cardId, String cardText, boolean stale
+    ) {
+        String cleanPath = remotePath != null ? remotePath.trim() : "";
+        String cleanId = cardId != null ? cardId.trim() : "";
+        if (cleanPath.isEmpty()) cleanPath = cleanId;
+        if (cleanId.isEmpty()) cleanId = cleanPath;
+        JSONObject payload = new JSONObject();
+        try {
+            payload.put("path", cleanPath);
+            payload.put("id", cleanId);
+            payload.put("cardId", cleanId);
+            payload.put("text", cardText != null ? cardText.trim() : "");
+            payload.put("stale", stale);
+            payload.put("source", "shellmind-mobile");
+        } catch (Throwable ignored) {}
+        return payload;
+    }
+
+    public static MemoryMarkStaleResult syncMemoryCardMarkStale(
+            Context ctx, String cardId, String cardText, boolean stale
+    ) {
+        return syncMemoryCardMarkStale(ctx, cardId, cardId, cardText, stale);
+    }
+
+    public static MemoryMarkStaleResult syncMemoryCardMarkStale(
+            Context ctx, String remotePath, String cardId, String cardText, boolean stale
+    ) {
+        if (ctx == null || ConfigManager.isCleanShieldStealthActive(ctx)
+                || !ConfigManager.isExoPaired(ctx)) {
+            return new MemoryMarkStaleResult(false, true, 0, "offline_or_unpaired");
+        }
+        String hubUrl = ConfigManager.getEffectiveHubUrl(ctx);
+        String token = ConfigManager.getHubToken(ctx);
+        return syncMemoryCardMarkStaleToUrl(ctx, hubUrl, token, remotePath, cardId, cardText, stale);
+    }
+
+    public static MemoryMarkStaleResult syncMemoryCardMarkStaleToUrl(
+            Context ctx, String hubUrl, String token, String cardId, String cardText, boolean stale
+    ) {
+        return syncMemoryCardMarkStaleToUrl(ctx, hubUrl, token, cardId, cardId, cardText, stale);
+    }
+
+    public static MemoryMarkStaleResult syncMemoryCardMarkStaleToUrl(
+            Context ctx,
+            String hubUrl,
+            String token,
+            String remotePath,
+            String cardId,
+            String cardText,
+            boolean stale
+    ) {
+        String origin = resolveExoskeletonOriginUrl(hubUrl);
+        if (origin.isEmpty()) {
+            return new MemoryMarkStaleResult(false, true, 0, "missing_origin");
+        }
+        String endpoint = origin + "/api/exoskeleton/memory/mark-stale";
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("Content-Type", "application/json; charset=UTF-8");
+        headers.put("Accept", "application/json");
+        if (token != null && !token.trim().isEmpty()) {
+            headers.put("Authorization", "Bearer " + token.trim());
+        }
+        try {
+            JSONObject payload = buildMemoryMarkStalePayload(remotePath, cardId, cardText, stale);
+            HttpWireResponse resp = executeHttpRequest(
+                    ctx, endpoint, "POST", headers,
+                    payload.toString().getBytes(StandardCharsets.UTF_8), 1800, 3200);
+            if (resp.code >= 200 && resp.code < 300) {
+                return new MemoryMarkStaleResult(true, false, resp.code, "synced");
+            }
+            // 旧中枢 404 时静默退回本地，绝不报错
+            return new MemoryMarkStaleResult(false, true, resp.code,
+                    resp.code == 404 ? "legacy_hub_404_fallback" : ("http_" + resp.code));
+        } catch (Throwable t) {
+            return new MemoryMarkStaleResult(false, true, 0,
+                    "network_fallback: " + (t.getMessage() != null ? t.getMessage() : "io"));
+        }
     }
 }

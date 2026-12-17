@@ -48,7 +48,7 @@ public class WirelessAdbPairReceiver extends BroadcastReceiver {
         String trimmed = rawInput != null ? rawInput.toString().trim() : "";
         if (trimmed.isEmpty()) {
             WirelessAdbPairer.postPairingInputNotification(
-                    appCtx, "⚠ 配对码不能为空，请输入屏幕上显示的 6 位数字配对码。");
+                    appCtx, "配对码不能为空，请输入屏幕上显示的 6 位数字配对码。");
             return;
         }
 
@@ -60,12 +60,12 @@ public class WirelessAdbPairReceiver extends BroadcastReceiver {
                 parsedManualPort = Integer.parseInt(tokens[1].trim());
                 if (parsedManualPort <= 0 || parsedManualPort > 65535) {
                     WirelessAdbPairer.postPairingInputNotification(
-                            appCtx, "⚠ 端口号超出范围 (1-65535)，请重新输入「6位配对码」或「6位配对码 端口」。");
+                            appCtx, "端口号超出范围 (1-65535)，请重新输入「6位配对码」或「6位配对码 端口」。");
                     return;
                 }
             } catch (NumberFormatException nfe) {
                 WirelessAdbPairer.postPairingInputNotification(
-                        appCtx, "⚠ 端口号格式无效，请重新输入「6位配对码」或「6位配对码 端口」。");
+                        appCtx, "端口号格式无效，请重新输入「6位配对码」或「6位配对码 端口」。");
                 return;
             }
         }
@@ -74,7 +74,7 @@ public class WirelessAdbPairReceiver extends BroadcastReceiver {
         final PendingResult pendingResult = goAsync();
         WirelessAdbPairer.postPairingStatusNotification(
                 appCtx, "正在连接无线调试配对服务…",
-                "⏳ 正在通过 TLS 1.3 + SPAKE2 与本机 adbd 核验配对码…", true);
+                "正在通过 TLS 1.3 + SPAKE2 与本机 adbd 核验配对码…", true);
 
         PAIR_EXECUTOR.execute(() -> {
             try {
@@ -90,7 +90,7 @@ public class WirelessAdbPairReceiver extends BroadcastReceiver {
                     WirelessAdbPairer.DiscoveredEndpoint ep = WirelessAdbPairer.awaitDiscoveredEndpoint(3000L);
                     if (ep == null || ep.port <= 0) {
                         WirelessAdbPairer.postPairingInputNotification(appCtx,
-                                "⚠ 3 秒内未探测到系统配对端口，请确认「使用配对码配对设备」弹窗仍开着，或输入「配对码 端口」重试。");
+                                "3 秒内未探测到系统配对端口，请确认「使用配对码配对设备」弹窗仍开着，或输入「配对码 端口」重试。");
                         return;
                     }
                     targetHost = ep.host != null ? ep.host.getHostAddress() : "127.0.0.1";
@@ -101,15 +101,15 @@ public class WirelessAdbPairReceiver extends BroadcastReceiver {
                         WirelessAdbPairer.pairWithCode(appCtx, targetHost, targetPort, code);
                 if (!pairRes.success) {
                     WirelessAdbPairer.postPairingInputNotification(appCtx,
-                            "❌ " + pairRes.detail + "（请核对最新弹窗上的 6 位数字后重新输入）");
+                            "" + pairRes.detail + "（请核对最新弹窗上的 6 位数字后重新输入）");
                     return;
                 }
 
                 WirelessAdbPairer.stopPairingDiscovery();
                 WirelessAdbPairer.postPairingStatusNotification(
                         appCtx,
-                        "✅ 无线调试配对成功",
-                        "🟢 正在启动后台小屏幕与权限共享服务…",
+                        "无线调试配对成功",
+                        "正在启动后台小屏幕与权限共享服务…",
                         true);
 
                 int connectPort = PrivilegeSeedManager.autoReviveAndDiscoverWirelessAdbPort(appCtx, 4200);
@@ -122,8 +122,8 @@ public class WirelessAdbPairReceiver extends BroadcastReceiver {
                 if (reviveRes != null && reviveRes.hubAlive) {
                     WirelessAdbPairer.postPairingStatusNotification(
                             appCtx,
-                            "✅ 无线调试配对与后台唤醒全部成功",
-                            "🟢 本机密钥已授信且后台小屏幕服务已在线"
+                            "无线调试配对与后台唤醒全部成功",
+                            "本机密钥已授信且后台小屏幕服务已在线"
                                     + (connectPort > 0 ? "（连接端口 " + connectPort + "）" : "")
                                     + "，可直接返回 ShellMind 使用",
                             false);
@@ -131,8 +131,8 @@ public class WirelessAdbPairReceiver extends BroadcastReceiver {
                     String extra = reviveRes != null ? reviveRes.detail : "请返回应用点击「唤醒无线调试」重试。";
                     WirelessAdbPairer.postPairingStatusNotification(
                             appCtx,
-                            "✅ 无线调试配对成功",
-                            "🟢 已完成本机无线调试配对授信"
+                            "无线调试配对成功",
+                            "已完成本机无线调试配对授信"
                                     + (connectPort > 0 ? "（探测端口 " + connectPort + "）" : "")
                                     + "。" + extra,
                             false);
@@ -140,7 +140,7 @@ public class WirelessAdbPairReceiver extends BroadcastReceiver {
             } catch (Throwable t) {
                 SelfDiagnostics.log("ADB_PAIR", "Receiver error: " + t.getMessage());
                 WirelessAdbPairer.postPairingInputNotification(
-                        appCtx, "❌ 配对过程异常：" + t.getMessage() + "，请重新输入配对码重试。");
+                        appCtx, "配对过程异常：" + t.getMessage() + "，请重新输入配对码重试。");
             } finally {
                 if (pendingResult != null) {
                     pendingResult.finish();

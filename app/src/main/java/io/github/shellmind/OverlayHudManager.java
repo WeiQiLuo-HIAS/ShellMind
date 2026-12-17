@@ -73,7 +73,7 @@ public class OverlayHudManager {
     private static volatile int consecutiveSilentErrors = 0;
     private static volatile boolean manualVoiceStop = false;
     private static int savedRestingY = -1;
-    private static volatile String currentStatusBadge = "⚡ AI 助手待命";
+    private static volatile String currentStatusBadge = "AI 助手待命";
     private static volatile String currentDetailText = "请直接说话，或点右上 [⌨ 键盘] 文字输入";
 
     public static boolean isShowingAny() {
@@ -195,15 +195,15 @@ public class OverlayHudManager {
         imeAutoVoiceArmed = false;
         manualVoiceStop = false;
         if (waveView != null) waveView.setActive(true);
-        updateStatus(app, "🎙 正在准备收音…", "请直接开口说话…");
+        updateStatus(app, "正在准备收音…", "请直接开口说话…");
 
         UniversalVoiceEngine.startDirectListening(app, new UniversalVoiceEngine.VoiceCallback() {
             @Override
             public void onListeningStarted(String engineBadge) {
                 if (keyboardModeActive) switchKeyboardMode(app, false);
                 if (waveView != null) waveView.setActive(true);
-                if (btnL1Listen != null) btnL1Listen.setText("⏹ 说完了");
-                updateStatus(app, "🎙 正在聆听 (" + engineBadge + ")", "请直接说话，停顿即自动执行…");
+                if (btnL1Listen != null) btnL1Listen.setText("说完了");
+                updateStatus(app, "正在聆听 (" + engineBadge + ")", "请直接说话，停顿即自动执行…");
             }
 
             @Override
@@ -223,12 +223,12 @@ public class OverlayHudManager {
             public void onFinalTranscript(String finalText, String engineBadge) {
                 consecutiveSilentErrors = 0;
                 if (waveView != null) waveView.setActive(false);
-                if (btnL1Listen != null) btnL1Listen.setText("🎙 继续说");
+                if (btnL1Listen != null) btnL1Listen.setText("继续说");
                 if (tvL1Transcript != null) {
                     tvL1Transcript.setText("“" + finalText + "”");
                     tvL1Transcript.setTextColor(Color.WHITE);
                 }
-                updateStatus(app, "⚡ 已识别 · 正在执行", "“" + finalText + "”");
+                updateStatus(app, "已识别 · 正在执行", "“" + finalText + "”");
                 CommandCoordinator.dispatchAsync(app, finalText, true);
             }
 
@@ -236,15 +236,15 @@ public class OverlayHudManager {
             public void onRawAudioReadyForOnePass(byte[] wavBytes, String engineBadge) {
                 consecutiveSilentErrors = 0;
                 if (waveView != null) waveView.setActive(false);
-                if (btnL1Listen != null) btnL1Listen.setText("🎙 继续说");
+                if (btnL1Listen != null) btnL1Listen.setText("继续说");
                 if (tvL1Transcript != null) {
-                    tvL1Transcript.setText("🎙 语音直通一步执行中…");
+                    tvL1Transcript.setText("语音直通一步执行中…");
                     tvL1Transcript.setTextColor(Color.parseColor("#38BDF8"));
                 }
-                updateStatus(app, "⚡ " + engineBadge, "正在一步听取语音并调度工具…");
+                updateStatus(app, "" + engineBadge, "正在一步听取语音并调度工具…");
                 CommandCoordinator.dispatchMultimodalAsync(
                         app,
-                        "请结合本机资产卡听取这段语音指令，回复首行先用「🎙 听取：<你听到的原话>」简短回显，然后直接调用所需工具执行并给出结果。",
+                        "请结合本机资产卡听取这段语音指令，回复首行先用「听取：<你听到的原话>」简短回显，然后直接调用所需工具执行并给出结果。",
                         null,
                         wavBytes,
                         true);
@@ -255,19 +255,19 @@ public class OverlayHudManager {
                 // 搜狗/百度/微信输入法且无外部语音服务的机器：自动展开输入栏并毫秒点击软键盘语音键
                 imeAutoVoiceArmed = true;
                 switchKeyboardMode(app, true);
-                updateStatus(app, "🎙 输入法语音直听中", "正在调用当前输入法语音模型，说完停顿 1 秒自动执行…");
+                updateStatus(app, "输入法语音直听中", "正在调用当前输入法语音模型，说完停顿 1 秒自动执行…");
             }
 
             @Override
             public void onVoiceError(String errorMsg) {
                 if (waveView != null) waveView.setActive(false);
-                if (btnL1Listen != null) btnL1Listen.setText("🎙 重说");
+                if (btnL1Listen != null) btnL1Listen.setText("重说");
                 boolean isSilence = errorMsg != null && (errorMsg.contains("未检测到") || errorMsg.contains("未听清"));
                 if (isSilence && showingL1 && !keyboardModeActive && !manualVoiceStop
                         && ConfigManager.isContinuousVoiceMode(app)) {
                     consecutiveSilentErrors++;
                     if (consecutiveSilentErrors < 2) {
-                        updateStatus(app, "🎙 连续对话待命…", "未听到说话，即将继续下一轮聆听（再静默1次自动停止）");
+                        updateStatus(app, "连续对话待命…", "未听到说话，即将继续下一轮聆听（再静默1次自动停止）");
                         MAIN.postDelayed(() -> {
                             if (showingL1 && !keyboardModeActive && !manualVoiceStop
                                     && ConfigManager.isContinuousVoiceMode(app)
@@ -279,11 +279,11 @@ public class OverlayHudManager {
                         return;
                     }
                     consecutiveSilentErrors = 0;
-                    updateStatus(app, "🔇 连续语音已静默收起", "连续 2 次未检测到说话，点击声波可随时重启");
+                    updateStatus(app, "连续语音已静默收起", "连续 2 次未检测到说话，点击声波可随时重启");
                     return;
                 }
                 consecutiveSilentErrors = 0;
-                updateStatus(app, "🎙 待命", errorMsg);
+                updateStatus(app, "待命", errorMsg);
             }
         });
     }
@@ -354,7 +354,7 @@ public class OverlayHudManager {
                                 if (singleTapAction != null) MAIN.removeCallbacks(singleTapAction);
                                 lastTapUpTime = 0;
                                 String msg = StateSnapshotManager.undoLast(app);
-                                updateStatus(app, "↩ 已撤回", msg);
+                                updateStatus(app, "已撤回", msg);
                                 scheduleL0AutoTuck(app, ballSize);
                             } else {
                                 lastTapUpTime = now;
@@ -626,7 +626,7 @@ public class OverlayHudManager {
                 CommandCoordinator.cancelPendingContinuousVoiceTurn();
             }
             refreshContinuousChipStyle(app);
-            updateStatus(app, next ? "🗣 已开启连续语音对话" : "🔇 已关闭连续语音对话",
+            updateStatus(app, next ? "已开启连续语音对话" : "已关闭连续语音对话",
                     next ? "播报回复后将自动等待 350ms 进入下一轮聆听" : "已切回单轮按键说话模式");
         });
         l1Root.addView(btnContinuousToggle);
@@ -706,10 +706,10 @@ public class OverlayHudManager {
         actionRow.setLayoutParams(new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        btnL1Listen = makePillBtn(app, "🎙 说话", theme.accent, "#FFFFFF");
-        btnL1Undo = makePillBtn(app, "↩ 撤回", "#1E2434", "#FBBF24");
-        Button btnStop = makePillBtn(app, "⏹ 急停", "#2B1820", "#F87171");
-        Button btnShield = makePillBtn(app, "🛡 隐身", "#162A22", "#4ADE80");
+        btnL1Listen = makePillBtn(app, "说话", theme.accent, "#FFFFFF");
+        btnL1Undo = makePillBtn(app, "撤回", "#1E2434", "#FBBF24");
+        Button btnStop = makePillBtn(app, "急停", "#2B1820", "#F87171");
+        Button btnShield = makePillBtn(app, "隐身", "#162A22", "#4ADE80");
 
         Button[] rowBtns = {btnL1Listen, btnL1Undo, btnStop, btnShield};
         for (int i = 0; i < rowBtns.length; i++) {
@@ -738,7 +738,7 @@ public class OverlayHudManager {
 
         btnL1Undo.setOnClickListener(v -> {
             String res = StateSnapshotManager.undoLast(app);
-            updateStatus(app, "↩ 已撤回", res);
+            updateStatus(app, "已撤回", res);
         });
 
         btnStop.setOnClickListener(v -> {
@@ -748,7 +748,7 @@ public class OverlayHudManager {
             UniversalVoiceEngine.stopListening(app);
             if (waveView != null) waveView.setActive(false);
             switchKeyboardMode(app, false);
-            CommandCoordinator.requestEmergencyStop(app, "用户点击语音小窗 [⏹ 急停]");
+            CommandCoordinator.requestEmergencyStop(app, "用户点击语音小窗 [急停]");
         });
 
         btnShield.setOnClickListener(v -> {
@@ -756,18 +756,18 @@ public class OverlayHudManager {
             switchKeyboardMode(app, false);
             if (PrivilegeSeedManager.isDeveloperOptionsHidden(app)) {
                 String msg = PrivilegeSeedManager.exitCleanShieldMode(app, true);
-                if (msg != null && msg.startsWith("❌ ")) {
-                    updateStatus(app, "⚠ 需要先开启权限", msg);
+                if (msg != null && (msg.startsWith("❌ ") || msg.contains("未能"))) {
+                    updateStatus(app, "需要先开启权限", msg);
                 } else {
-                    updateStatus(app, "🔓 退出防检测隐身模式", msg);
+                    updateStatus(app, "退出防检测隐身模式", msg);
                 }
             } else {
                 String msg = PrivilegeSeedManager.enterCleanShieldMode(app, false);
-                if (msg != null && msg.startsWith("❌ ")) {
-                    updateStatus(app, "⚠ 需要先开启权限", msg);
+                if (msg != null && (msg.startsWith("❌ ") || msg.contains("未能"))) {
+                    updateStatus(app, "需要先开启权限", msg);
                 } else {
                     ShizukuCompatHub.stopHubQuietly();
-                    updateStatus(app, "🛡 防检测隐身模式", msg);
+                    updateStatus(app, "防检测隐身模式", msg);
                 }
             }
         });
@@ -843,7 +843,7 @@ public class OverlayHudManager {
             if (enableKeyboard) {
                 if (savedRestingY < 0) savedRestingY = l1Params.y;
                 if (boxKeyboardRow != null) boxKeyboardRow.setVisibility(View.VISIBLE);
-                if (btnToggleKeyboard != null) btnToggleKeyboard.setText("🎙语音");
+                if (btnToggleKeyboard != null) btnToggleKeyboard.setText("语音");
                 l1Params.flags &= ~(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                         | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN);
                 l1Params.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL;
@@ -923,7 +923,7 @@ public class OverlayHudManager {
     private static void refreshContinuousChipStyle(Context app) {
         if (btnContinuousToggle == null || app == null) return;
         boolean on = ConfigManager.isContinuousVoiceMode(app);
-        btnContinuousToggle.setText(on ? "🗣 连续语音对话：已开启（点击关闭）" : "🗣 连续语音对话：已关闭（点击开启）");
+        btnContinuousToggle.setText(on ? "连续语音对话：已开启（点击关闭）" : "连续语音对话：已关闭（点击开启）");
         btnContinuousToggle.setTextColor(Color.parseColor(on ? "#4ADE80" : "#94A3B8"));
         GradientDrawable gd = new GradientDrawable();
         gd.setColor(Color.parseColor(on ? "#132A20" : "#151926"));
@@ -983,7 +983,7 @@ public class OverlayHudManager {
             boxExoApproval.setVisibility(View.VISIBLE);
 
             TextView tvTitle = new TextView(app);
-            tvTitle.setText("🛡 电脑端请求安全审批" + (risk.isEmpty() ? "" : " [" + risk + "]"));
+            tvTitle.setText("电脑端请求安全审批" + (risk.isEmpty() ? "" : " [" + risk + "]"));
             tvTitle.setTextColor(Color.parseColor("#FCA5A5"));
             tvTitle.setTextSize(12f);
             tvTitle.setTypeface(null, Typeface.BOLD);
@@ -1008,20 +1008,20 @@ public class OverlayHudManager {
             btnRow.setLayoutParams(new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-            Button btnApprove = makePillBtn(app, "✅ 允许本次执行", "#166534", "#FFFFFF");
+            Button btnApprove = makePillBtn(app, "允许本次执行", "#166534", "#FFFFFF");
             LinearLayout.LayoutParams lpA = new LinearLayout.LayoutParams(
                     0, LinearLayout.LayoutParams.MATCH_PARENT, 1f);
             lpA.setMarginEnd(dp(app, 6));
             btnApprove.setLayoutParams(lpA);
 
-            Button btnReject = makePillBtn(app, "❌ 拒绝并拦截", "#7F1D1D", "#FFFFFF");
+            Button btnReject = makePillBtn(app, "拒绝并拦截", "#7F1D1D", "#FFFFFF");
             btnReject.setLayoutParams(new LinearLayout.LayoutParams(
                     0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
 
             btnApprove.setOnClickListener(v -> {
                 btnApprove.setEnabled(false);
                 btnReject.setEnabled(false);
-                btnApprove.setText("⏳ 批准中…");
+                btnApprove.setText("批准中…");
                 ExoRemoteClient.approveRemoteActionAsync(app, aid, true, (resp, expired) -> {
                     MAIN.post(() -> {
                         if (activeOverlayApprovalId.equals(aid)) {
@@ -1034,7 +1034,7 @@ public class OverlayHudManager {
                     });
                     if (expired && !origPrompt.isEmpty()) {
                         CommandCoordinator.dispatchRecoveryToExoAsync(
-                                app, origPrompt, "✅ 审批超时自动续跑", false, false, true, false);
+                                app, origPrompt, "审批超时自动续跑", false, false, true, false);
                     }
                 });
             });
@@ -1042,7 +1042,7 @@ public class OverlayHudManager {
             btnReject.setOnClickListener(v -> {
                 btnApprove.setEnabled(false);
                 btnReject.setEnabled(false);
-                btnReject.setText("⏳ 拦截中…");
+                btnReject.setText("拦截中…");
                 ExoRemoteClient.approveRemoteActionAsync(app, aid, false, (resp, expired) ->
                         MAIN.post(() -> {
                             if (activeOverlayApprovalId.equals(aid)) {
@@ -1089,7 +1089,7 @@ public class OverlayHudManager {
             boxExoQuestion.setVisibility(View.VISIBLE);
 
             TextView tvQ = new TextView(app);
-            tvQ.setText("🖥 电脑端待你拍板：" + prompt);
+            tvQ.setText("电脑端待你拍板：" + prompt);
             tvQ.setTextColor(Color.parseColor("#FBBF24"));
             tvQ.setTextSize(12f);
             tvQ.setTypeface(null, Typeface.BOLD);
@@ -1110,10 +1110,10 @@ public class OverlayHudManager {
                 b.setLayoutParams(lp);
                 b.setOnClickListener(v -> {
                     b.setEnabled(false);
-                    b.setText("⏳ 正在回传拍板...");
+                    b.setText("正在回传拍板...");
                     new Thread(() -> {
                         String res = ExoRemoteClient.decideQuestion(app, qid, oneBased);
-                        updateStatus(app, "🖥 已拍板 #" + oneBased, res);
+                        updateStatus(app, "已拍板 #" + oneBased, res);
                         MAIN.post(() -> {
                             if (boxExoQuestion != null) boxExoQuestion.setVisibility(View.GONE);
                         });
@@ -1184,11 +1184,11 @@ public class OverlayHudManager {
         }
         if (showingL1 && tvL1Title != null && tvL1Transcript != null) {
             String titleBadge = currentStatusBadge;
-            if ("⚡ AI 助手待命".equals(titleBadge) && app != null) {
+            if ("AI 助手待命".equals(titleBadge) && app != null) {
                 try {
                     HarnessSessionStore.SessionMeta meta = HarnessSessionStore.ensureActiveSession(app);
                     if (meta != null && meta.title != null && !meta.title.isEmpty()) {
-                        titleBadge = "⚡ " + meta.title;
+                        titleBadge = "" + meta.title;
                     }
                 } catch (Throwable ignored) {}
             }

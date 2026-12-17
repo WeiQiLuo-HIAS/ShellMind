@@ -7,8 +7,8 @@
     android:paddingTop="10dp"
     android:paddingBottom="10dp"
     android:gravity="center_vertical"
-    android:textColor="#F3F4F6"
+    android:textColor="@color/sm_text"
     android:textSize="13sp"
     android:singleLine="true"
     android:ellipsize="end"
-    android:background="#191C26"/>
+    android:background="@color/sm_surface" />

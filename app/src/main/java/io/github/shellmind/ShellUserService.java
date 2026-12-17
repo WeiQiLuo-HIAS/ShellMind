@@ -569,7 +569,7 @@ public class ShellUserService extends IShellService.Stub {
                     partial = new String(baos.toByteArray(), StandardCharsets.UTF_8).trim();
                 }
                 return (partial.isEmpty() ? "" : partial + "\n")
-                        + "⚠ 命令执行超过 " + timeoutSec + " 秒已自动终止（若执行 logcat/ping/top 等持续命令，请加 -d 或 -c 参数）。";
+                        + "命令执行超过 " + timeoutSec + " 秒已自动终止（若执行 logcat/ping/top 等持续命令，请加 -d 或 -c 参数）。";
             }
             reader.join(1000);
             int code = process.exitValue();
