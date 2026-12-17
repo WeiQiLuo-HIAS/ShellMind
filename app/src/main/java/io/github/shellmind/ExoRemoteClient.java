@@ -87,6 +87,7 @@ public class ExoRemoteClient {
     private static volatile Context sAppContext;
     private static volatile boolean lastDiscoveryNeedsAuth = false;
     private static volatile String lastDiscoveredHubUrl = "";
+    private static volatile boolean lastKnownDesktopOffline = false;
     private static final AtomicBoolean workerLoopStarted = new AtomicBoolean(false);
     private static volatile Thread mobileWorkerThread;
     private static volatile ConnectivityManager.NetworkCallback activeNetworkCallback;
@@ -103,6 +104,22 @@ public class ExoRemoteClient {
 
     public static String getLastDiscoveredHubUrl() {
         return lastDiscoveredHubUrl != null ? lastDiscoveredHubUrl : "";
+    }
+
+    static boolean isLastKnownDesktopOffline() {
+        return lastKnownDesktopOffline;
+    }
+
+    static void setLastKnownDesktopOfflineForTest(boolean offline) {
+        lastKnownDesktopOffline = offline;
+    }
+
+    private static void markDesktopOnline() {
+        lastKnownDesktopOffline = false;
+    }
+
+    private static void markDesktopOffline() {
+        lastKnownDesktopOffline = true;
     }
 
     public static class LocalLanInterface {
@@ -1549,6 +1566,12 @@ public class ExoRemoteClient {
             }
         }
 
+        String ephemeralUsb = trimSlash(ConfigManager.getEphemeralUsbHubUrl());
+        if (!ephemeralUsb.isEmpty()) {
+            fastCandidates.add(ephemeralUsb);
+            explicitSavedBases.add(ephemeralUsb);
+        }
+
         String rawSaved = ConfigManager.getHubUrl(ctx);
         String saved = trimSlash(rawSaved);
         if (!saved.isEmpty() && !shouldFastSkipLanProbe(cellularOnly, saved)) {
@@ -1628,6 +1651,7 @@ public class ExoRemoteClient {
                 return "🟠 已发现电脑端（" + hit.base + "，需确认配对完成授权）";
             }
             lastDiscoveryNeedsAuth = false;
+            markDesktopOnline();
             mergeAndSaveCandidateUrls(ctx, Collections.singletonList(hit.base));
             ConfigManager.saveExoPairing(ctx, hit.base, null, null);
             if (!ConfigManager.isCleanShieldStealthActive(ctx)) {
@@ -2219,6 +2243,7 @@ public class ExoRemoteClient {
         }
         String token = ConfigManager.getHubToken(ctx);
         boolean hasToken = !token.isEmpty();
+        String ephemeralUsb = trimSlash(ConfigManager.getEphemeralUsbHubUrl());
         String savedUrl = trimSlash(ConfigManager.getHubUrl(ctx));
         String desktopName = ConfigManager.getHubDesktopName(ctx);
         String ws = ConfigManager.getHubWorkspace(ctx);
@@ -2226,7 +2251,35 @@ public class ExoRemoteClient {
         int probeConnMs = cellularOnly ? 900 : 1000;
         int probeReadMs = cellularOnly ? 1200 : 2200;
 
-        // 1. 优先尝试当前主地址（纯 4G 无热点态直接快跳过局域网私网 IP，保留 127.0.0.1 USB 隧道与 Tailscale 快速探测）
+        // 1a. 优先探测存活的内存易失 USB 隧道；一旦探测不可达立即清空，回退持久 LAN 地址
+        if (!ephemeralUsb.isEmpty()) {
+            ProbeStatus usbDirect = fetchRemoteStateOnce(ctx, ephemeralUsb, token, ws, probeConnMs, probeReadMs);
+            if (usbDirect.httpCode == 404 && !ws.isEmpty()) {
+                ConfigManager.saveHubConfig(ctx, null, null, "", null);
+                ws = "";
+                usbDirect = fetchRemoteStateOnce(ctx, ephemeralUsb, token, "", probeConnMs, probeReadMs);
+            }
+            if (usbDirect.authorized) {
+                markDesktopOnline();
+                String dn = extractDesktopName(usbDirect.statePayload, desktopName);
+                if (!dn.isEmpty()) ConfigManager.setHubDesktopName(ctx, dn);
+                ConfigManager.setHubLastOnlineAt(ctx, System.currentTimeMillis());
+                return new LiveConnectionProbe("ONLINE", ephemeralUsb, dn,
+                        "电脑无线联动在线已连接" + (dn.isEmpty() ? "" : "（" + dn + "）"),
+                        usbDirect, false);
+            }
+            if (usbDirect.httpCode == 401 || usbDirect.httpCode == 403) {
+                lastDiscoveryNeedsAuth = true;
+                lastDiscoveredHubUrl = ephemeralUsb;
+                return new LiveConnectionProbe("AUTH_REQUIRED", ephemeralUsb, desktopName,
+                        "已发现电脑端（" + ephemeralUsb + "），等待确认配对完成授权", usbDirect, false);
+            }
+            if (!usbDirect.reachable) {
+                ConfigManager.clearEphemeralUsbHubUrl();
+            }
+        }
+
+        // 1b. 尝试持久局域网主地址（纯 4G 无热点态直接快跳过局域网私网 IP，保留 Tailscale 快速探测）
         if (!savedUrl.isEmpty() && !shouldFastSkipLanProbe(cellularOnly, savedUrl)) {
             ProbeStatus direct = fetchRemoteStateOnce(ctx, savedUrl, token, ws, probeConnMs, probeReadMs);
             if (direct.httpCode == 404 && !ws.isEmpty()) {
@@ -2235,6 +2288,7 @@ public class ExoRemoteClient {
                 direct = fetchRemoteStateOnce(ctx, savedUrl, token, "", probeConnMs, probeReadMs);
             }
             if (direct.authorized) {
+                markDesktopOnline();
                 String dn = extractDesktopName(direct.statePayload, desktopName);
                 if (!dn.isEmpty()) ConfigManager.setHubDesktopName(ctx, dn);
                 ConfigManager.setHubLastOnlineAt(ctx, System.currentTimeMillis());
@@ -2257,7 +2311,7 @@ public class ExoRemoteClient {
             List<String> otherCandidates = ConfigManager.getAllSeparatedHubCandidates(ctx);
             for (String cand : otherCandidates) {
                 String normCand = trimSlash(cand);
-                if (normCand.isEmpty() || normCand.equals(savedUrl)) continue;
+                if (normCand.isEmpty() || normCand.equals(savedUrl) || normCand.equals(ephemeralUsb)) continue;
                 if (shouldFastSkipLanProbe(cellularOnly, normCand)) continue;
                 ProbeStatus candProbe = fetchRemoteStateOnce(
                         ctx, normCand, token, ws, cellularOnly ? 900 : 1000, cellularOnly ? 1200 : 1500);
@@ -2268,6 +2322,7 @@ public class ExoRemoteClient {
                             ctx, normCand, token, "", cellularOnly ? 900 : 1000, cellularOnly ? 1200 : 1500);
                 }
                 if (candProbe.authorized) {
+                    markDesktopOnline();
                     ConfigManager.saveExoPairing(ctx, normCand, null, null);
                     String dn = extractDesktopName(candProbe.statePayload, desktopName);
                     if (!dn.isEmpty()) ConfigManager.setHubDesktopName(ctx, dn);
@@ -2299,12 +2354,13 @@ public class ExoRemoteClient {
 
         // 3. 所有历史候选均不通，现场重搜（纯 4G 蜂窝态仅快探 127.0.0.1 USB 隧道与 Tailscale，不扫局域网）
         String disc = discoverDesktopExoUrl(ctx);
-        String newUrl = trimSlash(ConfigManager.getHubUrl(ctx));
+        String newUrl = trimSlash(ConfigManager.getEffectiveHubUrl(ctx));
         if (!newUrl.isEmpty() && disc.startsWith("✅")) {
             ProbeStatus healed = fetchRemoteStateOnce(
                     ctx, newUrl, token, ConfigManager.getHubWorkspace(ctx),
                     cellularOnly ? 900 : 1200, cellularOnly ? 1200 : 2500);
             if (healed.authorized) {
+                markDesktopOnline();
                 String dn = extractDesktopName(healed.statePayload, desktopName);
                 if (!dn.isEmpty()) ConfigManager.setHubDesktopName(ctx, dn);
                 ConfigManager.setHubLastOnlineAt(ctx, System.currentTimeMillis());
@@ -2325,6 +2381,7 @@ public class ExoRemoteClient {
         if (allowReverseProbe) {
             ProbeStatus rev = fetchRemoteStateViaReverseRelay(ctx, ConfigManager.getHubWorkspace(ctx));
             if (rev != null && rev.authorized) {
+                markDesktopOnline();
                 String dn = extractDesktopName(rev.statePayload, desktopName);
                 if (!dn.isEmpty()) ConfigManager.setHubDesktopName(ctx, dn);
                 ConfigManager.setHubLastOnlineAt(ctx, System.currentTimeMillis());
@@ -2351,6 +2408,7 @@ public class ExoRemoteClient {
                     "已发现电脑端（" + authUrl + "），需确认配对完成授权");
         }
 
+        markDesktopOffline();
         return new LiveConnectionProbe("OFFLINE", !newUrl.isEmpty() ? newUrl : savedUrl, desktopName,
                 "电脑端当前离线或不在同一局域网/热点内");
     }
@@ -2444,27 +2502,55 @@ public class ExoRemoteClient {
             return new ProbeStatus(false, false, 0, "🛡 防检测隐身模式已开启，已暂停网络探测", null);
         }
         if (resetSeq) lastSeq = 0;
-        String base = trimSlash(ConfigManager.getHubUrl(ctx));
+        String ephemeralUsb = trimSlash(ConfigManager.getEphemeralUsbHubUrl());
+        String savedLan = trimSlash(ConfigManager.getHubUrl(ctx));
         String token = ConfigManager.getHubToken(ctx);
         String ws = ConfigManager.getHubWorkspace(ctx);
         boolean cellularOnly = isCellularOnlyWithoutLanOrHotspot(ctx);
         boolean allowReverseWhenNeeded = !token.isEmpty() && MobileCompanionServer.isRunning()
                 && (!cellularOnly || MobileCompanionServer.hasRecentDesktopContact(60_000L));
+
+        ProbeStatus first = null;
+        if (!ephemeralUsb.isEmpty()) {
+            first = fetchRemoteStateOnce(ctx, ephemeralUsb, token, ws,
+                    cellularOnly ? 900 : 1500, cellularOnly ? 1200 : 3500);
+            if (first.httpCode == 404 && !ws.isEmpty()) {
+                ConfigManager.saveHubConfig(ctx, null, null, "", null);
+                ws = "";
+                first = fetchRemoteStateOnce(ctx, ephemeralUsb, token, "",
+                        cellularOnly ? 900 : 1500, cellularOnly ? 1200 : 3500);
+            }
+            if (first.authorized) {
+                markDesktopOnline();
+                ConfigManager.setHubLastOnlineAt(ctx, System.currentTimeMillis());
+                return first;
+            }
+            if (!first.reachable) {
+                ConfigManager.clearEphemeralUsbHubUrl();
+            } else {
+                return first;
+            }
+        }
+
+        String base = savedLan;
         if (base.isEmpty()) {
             if (allowReverseWhenNeeded) {
                 ProbeStatus rev = fetchRemoteStateViaReverseRelay(ctx, ws);
-                if (rev != null) return rev;
+                if (rev != null) {
+                    if (rev.authorized) markDesktopOnline();
+                    return rev;
+                }
             }
             if (lastDiscoveryNeedsAuth && !lastDiscoveredHubUrl.isEmpty()
                     && !shouldFastSkipLanProbe(cellularOnly, lastDiscoveredHubUrl)) {
                 return fetchRemoteStateOnce(ctx, lastDiscoveredHubUrl, token, "",
                         cellularOnly ? 900 : 1500, cellularOnly ? 1200 : 3500);
             }
+            if (first != null) return first;
             return new ProbeStatus(false, false, 0,
                     "尚未配对桌面端（可在「电脑联动」自动搜寻或 1 步确认连接）", null);
         }
 
-        ProbeStatus first;
         if (shouldFastSkipLanProbe(cellularOnly, base)) {
             first = new ProbeStatus(false, false, -1,
                     "当前仅使用移动网络且未连同一局域网/热点，暂未连上电脑", null);
@@ -2478,6 +2564,7 @@ public class ExoRemoteClient {
             }
         }
         if (first.authorized) {
+            markDesktopOnline();
             ConfigManager.setHubLastOnlineAt(ctx, System.currentTimeMillis());
             return first;
         }
@@ -2487,6 +2574,7 @@ public class ExoRemoteClient {
             ProbeStatus rev = fetchRemoteStateViaReverseRelay(ctx, ConfigManager.getHubWorkspace(ctx));
             if (rev != null) {
                 if (rev.authorized) {
+                    markDesktopOnline();
                     ConfigManager.setHubLastOnlineAt(ctx, System.currentTimeMillis());
                 }
                 return rev;
@@ -2663,11 +2751,16 @@ public class ExoRemoteClient {
         final String effectiveIdemKey = (idempotencyKey != null && !idempotencyKey.trim().isEmpty())
                 ? idempotencyKey.trim()
                 : ("cmd:" + UUID.randomUUID().toString());
-        String base = trimSlash(ConfigManager.getHubUrl(ctx));
+        String ephemeralUsb = trimSlash(ConfigManager.getEphemeralUsbHubUrl());
+        String savedLan = trimSlash(ConfigManager.getHubUrl(ctx));
+        String base = !ephemeralUsb.isEmpty() ? ephemeralUsb : savedLan;
+        boolean tryingEphemeralUsb = !ephemeralUsb.isEmpty();
+        boolean cellularOnly = isCellularOnlyWithoutLanOrHotspot(ctx);
         if (base.isEmpty()) {
             String disc = discoverDesktopExoUrl(ctx);
             if (disc.startsWith("✅")) {
-                base = trimSlash(ConfigManager.getHubUrl(ctx));
+                base = trimSlash(ConfigManager.getEffectiveHubUrl(ctx));
+                tryingEphemeralUsb = !base.isEmpty() && ConfigManager.isUsbLoopbackUrl(base);
             }
         }
         if (base.isEmpty()) {
@@ -2689,11 +2782,31 @@ public class ExoRemoteClient {
         String token = ConfigManager.getHubToken(ctx);
         String ws = ConfigManager.getHubWorkspace(ctx);
 
-        DelegateResult firstAttempt = postCommandToBase(ctx, base, token, ws, command,
-                contextMode, tier, escalateToMainBrain, stripL1DraftAdvice, effectiveIdemKey,
-                requestId, mobileSessionId, mobileSessionTitle, false, options);
+        DelegateResult firstAttempt;
+        if (!tryingEphemeralUsb && shouldFastSkipLanProbe(cellularOnly, base)) {
+            firstAttempt = new DelegateResult(false, "❌ 当前仅使用移动网络且未连同一局域网/热点，暂未连上电脑", tier);
+        } else {
+            firstAttempt = postCommandToBase(ctx, base, token, ws, command,
+                    contextMode, tier, escalateToMainBrain, stripL1DraftAdvice, effectiveIdemKey,
+                    requestId, mobileSessionId, mobileSessionTitle, false, options);
+        }
         if (firstAttempt.accepted) {
+            markDesktopOnline();
             return firstAttempt;
+        }
+        if (tryingEphemeralUsb && firstAttempt.httpCode <= 0) {
+            // 临时 USB 隧道已失效：立即清掉易失地址，若有持久 LAN 地址且非纯 4G 立即回退一次
+            ConfigManager.clearEphemeralUsbHubUrl();
+            if (!savedLan.isEmpty() && !savedLan.equals(base) && !shouldFastSkipLanProbe(cellularOnly, savedLan)) {
+                DelegateResult lanRetry = postCommandToBase(ctx, savedLan, token, ConfigManager.getHubWorkspace(ctx),
+                        command, contextMode, tier, escalateToMainBrain, stripL1DraftAdvice, effectiveIdemKey,
+                        requestId, mobileSessionId, mobileSessionTitle, false, options);
+                if (lanRetry.accepted) {
+                    markDesktopOnline();
+                    return lanRetry;
+                }
+                firstAttempt = lanRetry;
+            }
         }
         boolean shouldDiscoverOrRelay = firstAttempt.replyMarkdown.startsWith("❌")
                 || firstAttempt.httpCode >= 500
@@ -2705,12 +2818,13 @@ public class ExoRemoteClient {
         if (shouldDiscoverOrRelay) {
             String disc = discoverDesktopExoUrl(ctx);
             if (disc.startsWith("✅")) {
-                String newBase = trimSlash(ConfigManager.getHubUrl(ctx));
+                String newBase = trimSlash(ConfigManager.getEffectiveHubUrl(ctx));
                 String freshWs = ConfigManager.getHubWorkspace(ctx);
                 DelegateResult retry = postCommandToBase(ctx, newBase, token, freshWs, command,
                         contextMode, tier, escalateToMainBrain, stripL1DraftAdvice, effectiveIdemKey,
                         requestId, mobileSessionId, mobileSessionTitle, false, options);
                 if (retry.accepted) {
+                    markDesktopOnline();
                     return retry;
                 }
                 firstAttempt = retry;
@@ -2725,6 +2839,7 @@ public class ExoRemoteClient {
                 }
                 DelegateResult rev = tryReverseRelay(payload, command, tier, escalateToMainBrain);
                 if (rev != null) {
+                    markDesktopOnline();
                     return rev;
                 }
             }
@@ -3144,7 +3259,9 @@ public class ExoRemoteClient {
     }
 
     private static int pollAndExecuteOnce(Context app) throws Exception {
-        String base = trimSlash(ConfigManager.getHubUrl(app));
+        String ephemeralUsb = trimSlash(ConfigManager.getEphemeralUsbHubUrl());
+        boolean usingEphemeralUsb = !ephemeralUsb.isEmpty();
+        String base = usingEphemeralUsb ? ephemeralUsb : trimSlash(ConfigManager.getHubUrl(app));
         if (base.isEmpty()) {
             return POLL_HTTP_ERR;
         }
@@ -3192,9 +3309,17 @@ public class ExoRemoteClient {
         if (token != null && !token.isEmpty()) {
             headers.put("Authorization", "Bearer " + token);
         }
-        HttpWireResponse wire = executeHttpRequest(
-                app, base + "/remote/mobile/poll", "POST", headers,
-                caps.toString().getBytes(StandardCharsets.UTF_8), 2000, 15000);
+        HttpWireResponse wire;
+        try {
+            wire = executeHttpRequest(
+                    app, base + "/remote/mobile/poll", "POST", headers,
+                    caps.toString().getBytes(StandardCharsets.UTF_8), 2000, 15000);
+        } catch (IOException ioErr) {
+            if (usingEphemeralUsb) {
+                ConfigManager.clearEphemeralUsbHubUrl();
+            }
+            throw ioErr;
+        }
         int code = wire.code;
         if (code == 401 || code == 403) {
             return POLL_AUTH_FAIL;
@@ -3204,6 +3329,7 @@ public class ExoRemoteClient {
             return POLL_HTTP_404;
         }
         if (code < 200 || code >= 300) return POLL_HTTP_ERR;
+        markDesktopOnline();
         String body = wire.body;
         if (body.isEmpty()) return POLL_OK_IDLE;
         JSONObject resp = new JSONObject(body);
@@ -3454,11 +3580,15 @@ public class ExoRemoteClient {
                 body.put("idempotencyKey", "art:" + UUID.randomUUID().toString());
             } catch (Throwable ignored) {}
         }
-        String base = trimSlash(ConfigManager.getHubUrl(ctx));
+        String ephemeralUsb = trimSlash(ConfigManager.getEphemeralUsbHubUrl());
+        String savedLan = trimSlash(ConfigManager.getHubUrl(ctx));
+        String base = !ephemeralUsb.isEmpty() ? ephemeralUsb : savedLan;
+        boolean tryingEphemeralUsb = !ephemeralUsb.isEmpty();
         if (base.isEmpty()) {
             String disc = discoverDesktopExoUrl(ctx);
             if (disc.startsWith("✅")) {
-                base = trimSlash(ConfigManager.getHubUrl(ctx));
+                base = trimSlash(ConfigManager.getEffectiveHubUrl(ctx));
+                tryingEphemeralUsb = !base.isEmpty() && ConfigManager.isUsbLoopbackUrl(base);
             }
         }
         if (base.isEmpty()) {
@@ -3475,6 +3605,7 @@ public class ExoRemoteClient {
             directResp = postArtifactOnceWithWorkspaceHeal(ctx, base, token, ws, body);
             int code = directResp.optInt("httpCode", 200);
             if (code >= 200 && code < 300) {
+                markDesktopOnline();
                 return directResp;
             }
             if (code != 404 && code < 500) {
@@ -3487,9 +3618,23 @@ public class ExoRemoteClient {
             }
             return directResp;
         } catch (IOException firstIoErr) {
+            if (tryingEphemeralUsb) {
+                ConfigManager.clearEphemeralUsbHubUrl();
+                if (!savedLan.isEmpty() && !savedLan.equals(base)) {
+                    try {
+                        JSONObject lanRes = postArtifactOnceWithWorkspaceHeal(
+                                ctx, savedLan, token, ConfigManager.getHubWorkspace(ctx), body);
+                        int lanCode = lanRes.optInt("httpCode", 200);
+                        if (lanCode >= 200 && lanCode < 300) {
+                            markDesktopOnline();
+                            return lanRes;
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            }
             String disc = discoverDesktopExoUrl(ctx);
             if (disc.startsWith("✅")) {
-                String newBase = trimSlash(ConfigManager.getHubUrl(ctx));
+                String newBase = trimSlash(ConfigManager.getEffectiveHubUrl(ctx));
                 String freshWs = ConfigManager.getHubWorkspace(ctx);
                 try {
                     JSONObject retryRes = postArtifactOnceWithWorkspaceHeal(ctx, newBase, token, freshWs, body);
@@ -3973,11 +4118,15 @@ public class ExoRemoteClient {
             JSONObject postBody,
             JSONObject relayPayload
     ) {
-        String base = trimSlash(ConfigManager.getHubUrl(ctx));
+        String ephemeralUsb = trimSlash(ConfigManager.getEphemeralUsbHubUrl());
+        String savedLan = trimSlash(ConfigManager.getHubUrl(ctx));
+        String base = !ephemeralUsb.isEmpty() ? ephemeralUsb : savedLan;
+        boolean tryingEphemeralUsb = !ephemeralUsb.isEmpty();
         if (base.isEmpty()) {
             String disc = discoverDesktopExoUrl(ctx);
             if (disc.startsWith("✅")) {
-                base = trimSlash(ConfigManager.getHubUrl(ctx));
+                base = trimSlash(ConfigManager.getEffectiveHubUrl(ctx));
+                tryingEphemeralUsb = !base.isEmpty() && ConfigManager.isUsbLoopbackUrl(base);
             }
         }
         if (base.isEmpty()) {
@@ -4017,6 +4166,7 @@ public class ExoRemoteClient {
             }
             int code = directResp.optInt("httpCode", 200);
             if (code >= 200 && code < 300) {
+                markDesktopOnline();
                 return directResp;
             }
             // Allow graceful reverse-relay fallback on HTTP 404 or 5xx (or client transport failure)
@@ -4025,12 +4175,26 @@ public class ExoRemoteClient {
             }
         } catch (Throwable err) {
             firstErr = err;
+            if (tryingEphemeralUsb) {
+                ConfigManager.clearEphemeralUsbHubUrl();
+                if (!savedLan.isEmpty() && !savedLan.equals(base)) {
+                    try {
+                        JSONObject lanResp = requestDialogueOnce(savedLan + relPath, method, token, postBody);
+                        int lanCode = lanResp.optInt("httpCode", 200);
+                        if (lanCode >= 200 && lanCode < 300) {
+                            markDesktopOnline();
+                            return lanResp;
+                        }
+                        directResp = lanResp;
+                    } catch (Throwable ignored) {}
+                }
+            }
         }
 
         if (firstErr != null || (directResp != null && directResp.optInt("httpCode", 0) >= 500)) {
             String disc = discoverDesktopExoUrl(ctx);
             if (disc.startsWith("✅")) {
-                String newBase = trimSlash(ConfigManager.getHubUrl(ctx));
+                String newBase = trimSlash(ConfigManager.getEffectiveHubUrl(ctx));
                 if (!newBase.isEmpty() && !newBase.equals(base)) {
                     try {
                         JSONObject retryResp = requestDialogueOnce(newBase + relPath, method, token, postBody);

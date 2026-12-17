@@ -16,8 +16,14 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * 外骨骼多模型容灾路由器 (AiRouterClient)：
@@ -142,6 +148,10 @@ public class AiRouterClient {
             return "模型服务当前繁忙或暂时不可用，请稍后重试或切换备用模型。";
         }
         if (low.contains("http 400") || low.contains("invalid_argument")) {
+            String detail = extractConciseHttpErrorSummary(raw, 120);
+            if (!detail.isEmpty()) {
+                return "模型接口拒绝了本次请求（HTTP 400）：" + detail;
+            }
             return "当前请求参数或附件格式不被该模型支持，请简化内容或切换模型后重试。";
         }
         if (low.contains("http 404") || low.contains("not_found")) {
@@ -163,6 +173,73 @@ public class AiRouterClient {
             return "模型请求遇到异常，请检查网络与接口配置后重试。";
         }
         return "模型请求异常：" + cleaned;
+    }
+
+    private static final Pattern ERR_MSG_FALLBACK_PATTERN =
+            Pattern.compile("\"message\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])+)\"");
+    private static final Pattern SECRET_BEARER_PATTERN =
+            Pattern.compile("(?i)Bearer\\s+[A-Za-z0-9._\\-]{6,}");
+    private static final Pattern SECRET_SK_PATTERN =
+            Pattern.compile("\\bsk-[A-Za-z0-9_\\-]{6,}\\b");
+    private static final Pattern SECRET_AIZA_PATTERN =
+            Pattern.compile("\\bAIza[A-Za-z0-9_\\-]{8,}\\b");
+    private static final Pattern SECRET_KV_PATTERN =
+            Pattern.compile("(?i)\\b(api[_-]?key|access[_-]?token|refresh[_-]?token|hub[_-]?token|token|secret|authorization)\\b\\s*[:=]\\s*['\"]?[A-Za-z0-9._\\-/+]{6,}['\"]?");
+
+    static String extractConciseHttpErrorSummary(String raw, int maxLen) {
+        if (raw == null || raw.trim().isEmpty()) return "";
+        String extracted = "";
+        int firstBrace = raw.indexOf('{');
+        int lastBrace = raw.lastIndexOf('}');
+        if (firstBrace >= 0 && lastBrace > firstBrace) {
+            String candidate = raw.substring(firstBrace, lastBrace + 1);
+            try {
+                JSONObject obj = new JSONObject(candidate);
+                Object errObj = obj.opt("error");
+                if (errObj instanceof JSONObject) {
+                    extracted = ((JSONObject) errObj).optString("message", "").trim();
+                    if (extracted.isEmpty()) {
+                        extracted = ((JSONObject) errObj).optString("detail", "").trim();
+                    }
+                } else if (errObj instanceof String) {
+                    extracted = ((String) errObj).trim();
+                }
+                if (extracted.isEmpty()) {
+                    extracted = obj.optString("message", "").trim();
+                }
+                if (extracted.isEmpty()) {
+                    extracted = obj.optString("detail", "").trim();
+                }
+                if (extracted.isEmpty()) {
+                    extracted = obj.optString("msg", "").trim();
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (extracted.isEmpty()) {
+            Matcher m = ERR_MSG_FALLBACK_PATTERN.matcher(raw);
+            if (m.find()) {
+                extracted = m.group(1)
+                        .replace("\\\"", "\"")
+                        .replace("\\n", " ")
+                        .replace("\\r", " ")
+                        .trim();
+            }
+        }
+        if (extracted.isEmpty()) return "";
+
+        String sanitized = SECRET_BEARER_PATTERN.matcher(extracted).replaceAll("Bearer [已脱敏]");
+        sanitized = SECRET_SK_PATTERN.matcher(sanitized).replaceAll("[已脱敏]");
+        sanitized = SECRET_AIZA_PATTERN.matcher(sanitized).replaceAll("[已脱敏]");
+        sanitized = SECRET_KV_PATTERN.matcher(sanitized).replaceAll("$1=[已脱敏]");
+        sanitized = sanitized.replace('{', ' ').replace('}', ' ')
+                .replaceAll("\\s+", " ")
+                .trim();
+        if (sanitized.isEmpty()) return "";
+        int limit = Math.max(16, maxLen);
+        if (sanitized.length() > limit) {
+            return sanitized.substring(0, limit - 1).trim() + "…";
+        }
+        return sanitized;
     }
 
     public static String resolveAdaptiveThinking(Context ctx, String explicitLevel, String latestUserText) {
@@ -882,9 +959,10 @@ public class AiRouterClient {
             JSONArray geminiHistory,
             JSONArray geminiDecls
     ) throws Exception {
-        JSONArray messages = new JSONArray();
-        messages.put(new JSONObject().put("role", "system").put("content", sysPrompt != null ? sysPrompt : ""));
+        List<JSONObject> rawMessages = new ArrayList<>();
+        rawMessages.add(new JSONObject().put("role", "system").put("content", sysPrompt != null ? sysPrompt : ""));
 
+        int lastUserPromptIdx = findLastPureUserPromptIndex(geminiHistory);
         ArrayDeque<String> pendingCallIds = new ArrayDeque<>();
         int len = geminiHistory != null ? geminiHistory.length() : 0;
         for (int i = 0; i < len; i++) {
@@ -896,12 +974,21 @@ public class AiRouterClient {
 
             if ("model".equals(role)) {
                 StringBuilder textBuf = new StringBuilder();
+                StringBuilder reasoningBuf = new StringBuilder();
                 JSONArray toolCalls = new JSONArray();
                 for (int p = 0; p < parts.length(); p++) {
                     JSONObject part = parts.optJSONObject(p);
                     if (part == null) continue;
-                    if (part.has("text") && !part.optBoolean("thought", false)) {
-                        textBuf.append(part.optString("text"));
+                    if (part.has("text")) {
+                        if (part.optBoolean("thought", false)) {
+                            String thoughtText = part.optString("text", "");
+                            if (!thoughtText.isEmpty()) {
+                                if (reasoningBuf.length() > 0) reasoningBuf.append('\n');
+                                reasoningBuf.append(thoughtText);
+                            }
+                        } else {
+                            textBuf.append(part.optString("text"));
+                        }
                     }
                     if (part.has("functionCall")) {
                         JSONObject fc = part.getJSONObject("functionCall");
@@ -922,8 +1009,13 @@ public class AiRouterClient {
                 }
                 JSONObject assistantMsg = new JSONObject().put("role", "assistant");
                 assistantMsg.put("content", textBuf.length() > 0 ? textBuf.toString() : JSONObject.NULL);
-                if (toolCalls.length() > 0) assistantMsg.put("tool_calls", toolCalls);
-                messages.put(assistantMsg);
+                if (toolCalls.length() > 0) {
+                    assistantMsg.put("tool_calls", toolCalls);
+                    if (i >= lastUserPromptIdx && reasoningBuf.length() > 0) {
+                        assistantMsg.put("reasoning_content", reasoningBuf.toString());
+                    }
+                }
+                rawMessages.add(assistantMsg);
             } else {
                 StringBuilder userTextOnly = new StringBuilder();
                 JSONArray multimodalContent = new JSONArray();
@@ -962,7 +1054,7 @@ public class AiRouterClient {
                         } else {
                             pendingCallIds.remove(respId);
                         }
-                        messages.put(new JSONObject()
+                        rawMessages.add(new JSONObject()
                                 .put("role", "tool")
                                 .put("tool_call_id", respId)
                                 .put("content", fr.optJSONObject("response") != null
@@ -971,12 +1063,14 @@ public class AiRouterClient {
                 }
 
                 if (hasMedia) {
-                    messages.put(new JSONObject().put("role", "user").put("content", multimodalContent));
+                    rawMessages.add(new JSONObject().put("role", "user").put("content", multimodalContent));
                 } else if (userTextOnly.length() > 0) {
-                    messages.put(new JSONObject().put("role", "user").put("content", userTextOnly.toString()));
+                    rawMessages.add(new JSONObject().put("role", "user").put("content", userTextOnly.toString()));
                 }
             }
         }
+
+        JSONArray messages = sanitizeOpenAiMessages(rawMessages);
 
         JSONObject req = new JSONObject()
                 .put("model", model)
@@ -998,6 +1092,109 @@ public class AiRouterClient {
             }
         }
         return req;
+    }
+
+    private static int findLastPureUserPromptIndex(JSONArray geminiHistory) {
+        if (geminiHistory == null) return -1;
+        int lastIdx = -1;
+        for (int i = 0; i < geminiHistory.length(); i++) {
+            JSONObject turn = geminiHistory.optJSONObject(i);
+            if (turn == null) continue;
+            if ("model".equals(turn.optString("role", "user"))) continue;
+            JSONArray parts = turn.optJSONArray("parts");
+            if (parts == null) continue;
+            boolean hasFuncResp = false;
+            boolean hasUserContent = false;
+            for (int p = 0; p < parts.length(); p++) {
+                JSONObject part = parts.optJSONObject(p);
+                if (part == null) continue;
+                if (part.has("functionResponse")) {
+                    hasFuncResp = true;
+                    break;
+                }
+                if (part.has("text") || part.has("inlineData")) {
+                    hasUserContent = true;
+                }
+            }
+            if (!hasFuncResp && hasUserContent) {
+                lastIdx = i;
+            }
+        }
+        return lastIdx;
+    }
+
+    /**
+     * 协议自愈消毒：剥离任何未完整配对 role="tool" 响应的孤立 assistant.tool_calls，
+     * 同时跳过所有缺少有效前置 tool_calls 的孤立 role="tool" 消息，防止残缺历史引发永久 HTTP 400。
+     */
+    private static JSONArray sanitizeOpenAiMessages(List<JSONObject> rawMessages) throws Exception {
+        JSONArray clean = new JSONArray();
+        if (rawMessages == null || rawMessages.isEmpty()) return clean;
+        int n = rawMessages.size();
+        for (int i = 0; i < n; i++) {
+            JSONObject msg = rawMessages.get(i);
+            if (msg == null) continue;
+            String role = msg.optString("role", "");
+            if ("tool".equals(role)) {
+                // 没有任何已接受前置 assistant.tool_calls 的孤立 tool 响应直接跳过
+                continue;
+            }
+            if ("assistant".equals(role)) {
+                JSONArray tcs = msg.optJSONArray("tool_calls");
+                if (tcs != null && tcs.length() > 0) {
+                    Set<String> expectedIds = new LinkedHashSet<>();
+                    boolean hasBlankId = false;
+                    for (int k = 0; k < tcs.length(); k++) {
+                        JSONObject tc = tcs.optJSONObject(k);
+                        String cid = tc != null ? tc.optString("id", "").trim() : "";
+                        if (cid.isEmpty()) {
+                            hasBlankId = true;
+                        } else {
+                            expectedIds.add(cid);
+                        }
+                    }
+
+                    Map<String, JSONObject> matchedTools = new LinkedHashMap<>();
+                    int j = i + 1;
+                    while (j < n) {
+                        JSONObject next = rawMessages.get(j);
+                        if (next == null || !"tool".equals(next.optString("role", ""))) {
+                            break;
+                        }
+                        String tid = next.optString("tool_call_id", "").trim();
+                        if (expectedIds.contains(tid) && !matchedTools.containsKey(tid)) {
+                            matchedTools.put(tid, next);
+                        }
+                        j++;
+                    }
+
+                    boolean complete = !hasBlankId
+                            && !expectedIds.isEmpty()
+                            && matchedTools.size() == expectedIds.size();
+                    if (complete) {
+                        clean.put(msg);
+                        for (JSONObject toolMsg : matchedTools.values()) {
+                            clean.put(toolMsg);
+                        }
+                    } else {
+                        // 存在孤立/未配对 tool_calls：剥离 tool_calls 与 reasoning_content，仅在有正文时保留
+                        boolean hasTextContent = msg.has("content")
+                                && !msg.isNull("content")
+                                && !msg.optString("content", "").trim().isEmpty();
+                        if (hasTextContent) {
+                            JSONObject stripped = new JSONObject(msg.toString());
+                            stripped.remove("tool_calls");
+                            stripped.remove("reasoning_content");
+                            clean.put(stripped);
+                        }
+                    }
+                    i = j - 1;
+                    continue;
+                }
+            }
+            clean.put(msg);
+        }
+        return clean;
     }
 
     /**

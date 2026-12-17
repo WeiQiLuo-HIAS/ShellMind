@@ -77,6 +77,7 @@ public final class SelfExplainGuide {
                 || mentionsConnectPcIssue
                 || clean.contains("后台小屏幕") || clean.contains("隐身屏幕")
                 || clean.contains("后台副屏") || clean.contains("后台屏幕")
+                || clean.contains("副屏") || clean.contains("小屏")
                 || clean.contains("悬浮球") || clean.contains("开权限") || clean.contains("权限怎么");
         if (!mentionsSelfOrFeature) return false;
 
@@ -86,6 +87,8 @@ public final class SelfExplainGuide {
                 || clean.contains("教程") || clean.contains("引导") || clean.contains("帮助")
                 || clean.contains("说明") || clean.contains("哪") || clean.contains("连不上")
                 || clean.contains("搜不到") || clean.contains("找不到")
+                || clean.contains("唤醒") || clean.contains("激活")
+                || clean.contains("为什么") || clean.contains("没反应") || clean.contains("打不开")
                 || clean.contains("？") || clean.contains("?");
         return askingHelp || clean.length() <= 16;
     }
@@ -107,7 +110,8 @@ public final class SelfExplainGuide {
                         || q.contains("搜不到") || q.contains("找不到")
                         || q.contains("没找到") || q.contains("未连接")));
         boolean askBgScreen = q.contains("后台小屏幕") || q.contains("隐身屏幕")
-                || q.contains("后台副屏") || q.contains("后台屏幕");
+                || q.contains("后台副屏") || q.contains("后台屏幕")
+                || q.contains("副屏") || q.contains("小屏");
         boolean askPerm = q.contains("权限") || q.contains("悬浮球");
         boolean askWhat = q.contains("干嘛") || q.contains("做什么") || q.contains("有什么用")
                 || q.contains("怎么用") || q.contains("不会用") || q.contains("新手")
@@ -134,9 +138,9 @@ public final class SelfExplainGuide {
         }
 
         if (askBgScreen) {
-            sb.append("后台小屏幕怎么开：\n")
-                    .append("1. 点顶部「🎛 快捷操作」，往下滑找到「后台小屏幕与权限共享」。\n")
-                    .append("2. 第一次开启点「📱 纯手机 6 位码配对无线调试」，按通知栏提示填好数字就行；以后点「⚡ 本机无线调试唤醒」就能一键恢复。\n")
+            sb.append("后台小屏幕（副屏）怎么唤醒和激活：\n")
+                    .append("1. 直接点顶部「副屏待激活」提示，或者点顶部「🎛 快捷操作」，往下滑找到「后台小屏幕与权限共享」。\n")
+                    .append("2. 第一次激活点「📱 纯手机 6 位码配对无线调试」，按通知栏提示填好数字就行；以后点「⚡ 本机无线调试唤醒」就能一键唤醒恢复。\n")
                     .append("3. 玩游戏或打开银行软件前，可以在同一页点「🛡 防检测隐身模式」一键关掉辅助和调试开关。\n\n");
         }
 

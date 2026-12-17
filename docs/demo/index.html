@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="description" content="ShellMind v3.4.0 在线交互演示：按本机窗口和字号自动排版（支持手机、平板双栏与分屏）、首页直接问 AI 怎么用、双向 1 步点允许连电脑、写入后真值核验与撤回、5 项一键补救与实时三态体检" />
-  <title>ShellMind v3.4.0 · 在线交互演示</title>
+  <meta name="description" content="ShellMind v3.4.1 在线交互演示：按本机窗口和字号自动排版（支持手机、平板双栏与分屏）、首页直接问 AI 怎么用、双向 1 步点允许连电脑、思考模型多轮工具稳定兼容与实时三态体检" />
+  <title>ShellMind v3.4.1 · 在线交互演示</title>
   <style>
     :root {
       --bg: #070a11;
@@ -1177,7 +1177,7 @@
       <div class="scenario-list" id="scenarioList"></div>
 
       <div class="philosophy-box">
-        <strong id="lblPhilosophyTitle">v3.4.0 重点体验：实测字宽平板双栏 + AI 装配模块 + 双向 1 步连电脑</strong>
+        <strong id="lblPhilosophyTitle">v3.4.1 重点体验：实测字宽平板双栏 + AI 装配模块 + 双向 1 步连电脑</strong>
         <span id="lblPhilosophyBody">按当前窗口与本机字宽实时算排版（支持平板多窗双栏与大字退回单栏），可直接让 AI 装卸界面模块；首页直接问 AI 怎么用、怎么连电脑，支持 ↩ 撤回与 5 项一键补救。</span>
       </div>
     </section>
@@ -1209,7 +1209,7 @@
           <div class="app-topbar">
             <div class="app-title-wrap">
               <span class="dot"></span>
-              <span id="appTitle">ShellMind v3.4.0</span>
+              <span id="appTitle">ShellMind v3.4.1</span>
             </div>
             <div class="app-top-btns">
               <button class="mini-btn" id="btnContinuousVoice" onclick="toggleContinuousVoice()">🗣 连续语音</button>
@@ -3150,7 +3150,7 @@
       return JSON.stringify({
         ok: true,
         name: 'ShellMind',
-        version: '3.4.0',
+        version: '3.4.1',
         contractVersion: 2,
         port: state.companionPort,
         desktopHubPort: state.desktopHubPort,
@@ -3171,7 +3171,7 @@
         'description: Operate the user\'s paired Android device in an isolated offscreen virtual display via ShellMind\'s universal MCP endpoints.',
         '---',
         '',
-        '# ShellMind Mobile Companion (v3.4.0)',
+        '# ShellMind Mobile Companion (v3.4.1)',
         '',
         '- Active HTTP Port: `' + state.companionPort + '`',
         '- Streamable HTTP MCP: `' + baseUrl + '/mcp`',
@@ -3185,7 +3185,7 @@
       return [
         '// Target endpoint: ' + baseUrl + '/mcp',
         '--> {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}',
-        '<-- {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"ShellMind","version":"3.4.0"}}}',
+        '<-- {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"ShellMind","version":"3.4.1"}}}',
         '',
         '--> {"jsonrpc":"2.0","id":2,"method":"tools/list"}',
         '<-- {"jsonrpc":"2.0","id":2,"result":{"tools":["mobile_search","mobile_open","mobile_act","mobile_snapshot","mobile_recipe","mobile_handoff","mobile_catalog","mobile_close"]}}'
@@ -3324,15 +3324,15 @@
       document.getElementById('lblScenarios').textContent = t('六大核心场景一键演练', '6 Interactive Scenarios');
       document.getElementById('lblScenariosCount').textContent = t('6 Scenarios', '6 Scenarios');
       document.getElementById('lblPhilosophyTitle').textContent = t(
-        'v3.4.0 重点体验：实测字宽平板双栏 + AI 装配模块 + 双向 1 步连电脑',
-        'v3.4.0 Highlights: Font-Measured Tablet Dual-Pane + AI Module Mounting + 1-Tap PC Link'
+        'v3.4.1 重点体验：实测字宽平板双栏 + AI 装配模块 + 双向 1 步连电脑',
+        'v3.4.1 Highlights: Font-Measured Tablet Dual-Pane + AI Module Mounting + 1-Tap PC Link'
       );
       document.getElementById('lblPhilosophyBody').textContent = t(
         '按当前窗口与本机字宽实时算排版（支持平板多窗双栏与大字退回单栏），可直接让 AI 装卸界面模块；首页直接问 AI 怎么用、怎么连电脑，支持 ↩ 撤回与 5 项一键补救。',
         'Derives phone/tablet/split-screen layout live from window pixels and real font width (including tablet multi-window), supports live AI module mounting, built-in novice guide, ↩ undo & 5-button recovery.'
       );
 
-      document.getElementById('appTitle').textContent = t('ShellMind v3.4.0', 'ShellMind v3.4.0');
+      document.getElementById('appTitle').textContent = t('ShellMind v3.4.1', 'ShellMind v3.4.1');
       document.getElementById('btnTopExport').textContent = t('📤 导出', '📤 Export');
       document.getElementById('btnSessions').textContent = t('☰ 会话', '☰ Sessions');
       document.getElementById('btnNewSession').textContent = t('＋ 新建', '＋ New');
@@ -3358,7 +3358,7 @@
       document.getElementById('btnReplay').textContent = t('↻ 重放当前场景', '↻ Replay Scenario');
       document.getElementById('devSummary').textContent = t('🔧 开发者架构与源码映射（程序员点击展开）', '🔧 Developer Architecture & Module Mapping (Click to Expand)');
       document.getElementById('devBody').innerHTML = t(
-        '<strong>核心模块映射 (v3.4.0)：</strong><br>' +
+        '<strong>核心模块映射 (v3.4.1)：</strong><br>' +
         '• <code>ScreenLayoutSpec</code> &amp; <code>WorkspaceLayoutConfig</code> &amp; <code>ModuleCraneAnimator</code>：按窗口像素与 <code>TextPaint.measureText("汉")</code> 实测字宽现算单/双栏与网格列数，支持平板多窗/外接键盘与 AI 对话实时装配模块<br>' +
         '• <code>UiLayoutInspector</code>：全 6 页实测截断/溢出自检并生成大白话汇总，配合全 App 无固定高度文字控件防大字裁切<br>' +
         '• <code>SelfExplainGuide</code>：首页零配置离线引导与内置系统使用说明，让新手直接问 AI 完成上手<br>' +
@@ -3367,7 +3367,7 @@
         '• <code>ShellMindDoctor</code>：实时三档就绪评估（基础模式 / 副屏待激活 / 完整就绪✓），适配 Android 14/15 <code>appops</code> 6/6 授权<br>' +
         '• <code>ExoRemoteClient</code> &amp; <code>MobileCompanionServer</code>：双向对称 1 步弹窗配对、6 位限时配对码、纯 4G 2 秒快判离线、日常对话隔离与 5 项一键补救<br>' +
         '• <code>ShareLinkResolver</code> &amp; <code>BgVirtualDisplayManager</code>：<code>2×2</code> 视频关键帧拼图、<code>PUBLIC</code> 离屏副屏与 0 节点截图视觉兜底',
-        '<strong>Module Mapping (v3.4.0):</strong><br>' +
+        '<strong>Module Mapping (v3.4.1):</strong><br>' +
         '• <code>ScreenLayoutSpec</code>, <code>WorkspaceLayoutConfig</code> &amp; <code>ModuleCraneAnimator</code>: Computes single/dual-pane &amp; grid columns live from window pixels and measured font width, with Android tablet multi-window and live AI module mounting<br>' +
         '• <code>UiLayoutInspector</code>: All-6-tab clipping/overflow self-check in plain language alongside wrap_content responsive text controls<br>' +
         '• <code>SelfExplainGuide</code>: Built-in zero-config novice guide and system prompt handbook<br>' +

@@ -30,6 +30,7 @@ public class ConfigManager {
     private static final int MAX_USB_CANDIDATES = 12;
     private static final int MAX_WIRELESS_CANDIDATES = 16;
     private static final SecureRandom PAIR_RNG = new SecureRandom();
+    private static volatile String ephemeralUsbHubUrl = "";
 
     public static final class PairCodeVerifyResult {
         public final boolean ok;
@@ -235,9 +236,52 @@ public class ConfigManager {
         return false;
     }
 
+    public static void setEphemeralUsbHubUrl(String url) {
+        String clean = url != null ? url.trim() : "";
+        ephemeralUsbHubUrl = (!clean.isEmpty() && isUsbLoopbackUrl(clean)) ? clean : "";
+    }
+
+    public static String getEphemeralUsbHubUrl() {
+        String cur = ephemeralUsbHubUrl;
+        return cur != null ? cur.trim() : "";
+    }
+
+    public static void clearEphemeralUsbHubUrl() {
+        ephemeralUsbHubUrl = "";
+    }
+
+    public static void setHubUrl(Context ctx, String url) {
+        String trimmed = url != null ? url.trim() : "";
+        if (trimmed.isEmpty()) {
+            if (ctx != null) {
+                prefs(ctx).edit().putString("hub_url", "").apply();
+            }
+            return;
+        }
+        if (isUsbLoopbackUrl(trimmed)) {
+            setEphemeralUsbHubUrl(trimmed);
+            return;
+        }
+        if (ctx != null) {
+            prefs(ctx).edit().putString("hub_url", trimmed).apply();
+        }
+    }
+
     public static String getHubUrl(Context ctx) {
         if (ctx == null) return "";
-        return prefs(ctx).getString("hub_url", "").trim();
+        SharedPreferences sp = prefs(ctx);
+        String raw = sp.getString("hub_url", "").trim();
+        if (!raw.isEmpty() && isUsbLoopbackUrl(raw)) {
+            sp.edit().putString("hub_url", "").apply();
+            return "";
+        }
+        return raw;
+    }
+
+    public static String getEffectiveHubUrl(Context ctx) {
+        String usb = getEphemeralUsbHubUrl();
+        if (!usb.isEmpty()) return usb;
+        return getHubUrl(ctx);
     }
 
     public static String getHubToken(Context ctx) {
@@ -269,7 +313,10 @@ public class ConfigManager {
 
     public static boolean hasUsableHubConfig(Context ctx) {
         if (ctx == null || !isPartEnabled(ctx, "exo-remote")) return false;
-        return !getHubToken(ctx).isEmpty() || !getHubUrl(ctx).isEmpty() || MobileCompanionServer.isRunning();
+        return !getHubToken(ctx).isEmpty()
+                || !getHubUrl(ctx).isEmpty()
+                || !getEphemeralUsbHubUrl().isEmpty()
+                || MobileCompanionServer.isRunning();
     }
 
     public static String getHubDesktopName(Context ctx) {
@@ -313,7 +360,11 @@ public class ConfigManager {
         SharedPreferences.Editor ed = sp.edit();
         String trimmedUrl = url != null ? url.trim() : "";
         if (!trimmedUrl.isEmpty()) {
-            ed.putString("hub_url", trimmedUrl);
+            if (isUsbLoopbackUrl(trimmedUrl)) {
+                setEphemeralUsbHubUrl(trimmedUrl);
+            } else {
+                ed.putString("hub_url", trimmedUrl);
+            }
         }
         if (token != null) {
             ed.putString("hub_token", token.trim());
@@ -338,6 +389,7 @@ public class ConfigManager {
     }
 
     public static void clearExoPairing(Context ctx) {
+        clearEphemeralUsbHubUrl();
         if (ctx == null) return;
         prefs(ctx).edit()
                 .putString("hub_url", "")
@@ -660,7 +712,14 @@ public class ConfigManager {
         }
         if (patch.has("api_protocol")) ed.putString("api_protocol", patch.optString("api_protocol", "AUTO").toUpperCase());
         if (patch.has("privacy_blacklist")) ed.putString("privacy_blacklist", patch.optString("privacy_blacklist"));
-        if (patch.has("hub_url")) ed.putString("hub_url", patch.optString("hub_url"));
+        if (patch.has("hub_url")) {
+            String patchHub = patch.optString("hub_url", "").trim();
+            if (!patchHub.isEmpty() && isUsbLoopbackUrl(patchHub)) {
+                setEphemeralUsbHubUrl(patchHub);
+            } else {
+                ed.putString("hub_url", patchHub);
+            }
+        }
         if (patch.has("hub_workspace")) {
             String dn = prefs(ctx).getString("hub_desktop_name", "").trim();
             ed.putString("hub_workspace", sanitizeHubWorkspace(patch.optString("hub_workspace"), dn));

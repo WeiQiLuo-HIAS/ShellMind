@@ -14,7 +14,7 @@ Right on the home screen, ShellMind tells you that you can ask it anything about
 
 - Type or talk to get things done: Tap the mic next to the input box or open the edge floating bubble to chat, ask about photos, save pickup codes and short-term memos, or use hands-free continuous voice mode.
 - Toggle phone settings with undo: Say "turn on flashlight", "lower brightness", "mute", or "turn on Do Not Disturb". ShellMind checks real permissions and verifies the result after changing a setting; if a permission is missing, it tells you honestly and opens the right settings screen. Tap the bottom-left `↩` button to undo.
-- Check apps on a background screen: When you ask it to compare prices or look up info inside another app, it opens a small background screen without interrupting what you are doing on your main screen. Before any login, captcha, or final payment button, it pauses and hands control back to you.
+- Check apps on a background screen: When you ask it to compare prices or look up info inside another app, it opens a small background screen without interrupting what you are doing on your main screen, reports honest real execution results with step-by-step wakeup guidance if inactive, and always pauses before any login, captcha, or final payment button to hand control back to you.
 - Summarize links and short videos: Paste an article link, screenshot, or shared short-video link to get a quick summary from its text, images, or key video frames.
 - Link wirelessly to your PC: Put your phone and PC on the same Wi-Fi (or turn on your phone's hotspot for your PC), open the **PC Link** tab, and connect with a 1-tap Allow popup or a 6-digit timed code. Once linked, you can chat using your PC's AI for free without buying a phone API key, send tasks or camera photos straight to your PC preview window, approve sensitive PC actions from a phone alert, or let your PC check phone apps in the background.
 - Adapts to phones, tablets, split-screen & voice layout edits: Layout is calculated live from your current window size and real on-device text size—staying compact on phones, opening a side-by-side chat + tools workspace on landscape tablets (and falling back to a single column when large system fonts need more room), with full multi-window and external keyboard support including HarmonyOS tablets. You can also just tell the built-in AI which module to put on the right pane, hide, or reset.
@@ -33,7 +33,7 @@ Right on the home screen, ShellMind tells you that you can ask it anything about
 1. Go to **Releases** on the right and download the latest `.apk` file to install on your Android phone or tablet (including Huawei HarmonyOS tablets). When upgrading later, install directly over the old version without uninstalling so your chats and settings stay intact.
 2. Open the app and try the flashlight or health-check starter button. If you want the floating bubble, mic input, or Do Not Disturb toggle, open **Health Check** and tap the blue shortcut buttons to open the right Android settings pages.
 3. Choose how you want AI replies:
-   - Link to your PC (no phone key needed): Run the companion [DSH Desktop Workbench](https://github.com/WeiQiLuo-HIAS/dsh-exoskeleton) on your PC, open **PC Link** on your phone, tap auto-discover, and either confirm the 4-digit "Allow" popup or enter the 6-digit timed code. No QR scanner or 32-character key copying required. When you are out on cellular data, it settles to "offline" in under 2 seconds without draining battery; before gaming or banking, turn on Stealth Mode under **Quick Ops**.
+   - Link to your PC (no phone key needed): Run the companion [DSH Desktop Workbench](https://github.com/WeiQiLuo-HIAS/dsh-exoskeleton) on your PC, open **PC Link** on your phone, tap auto-discover, and either confirm the 4-digit "Allow" popup or enter the 6-digit timed code. No QR scanner or 32-character key copying required; USB cable links stay separate from your saved Wi-Fi/LAN address, and on cellular data it settles to "offline" in under 2 seconds without bogus local-connection popups; before gaming or banking, turn on Stealth Mode under **Quick Ops**.
    - Use standalone on your phone: Tap the settings gear in the top-right corner and enter your own model key (stored only on your device).
 4. Optional: To enable the background screen for silent app lookups, Android 11+ devices can pair wireless debugging right on the phone using a 6-digit code in **Quick Ops**. Ask the built-in AI or read the [Beginner Guide (ZH)](./docs/BEGINNER_GUIDE_ZH.md) for step-by-step instructions.
 
@@ -52,7 +52,7 @@ Right on the home screen, ShellMind tells you that you can ask it anything about
 
 ```text
 +-----------------------------------------------------------------------+
-|                   ShellMind Android APK (v3.4.0)                      |
+|                   ShellMind Android APK (v3.4.1)                      |
 |                                                                       |
 |  [Floating Pod / MainActivity (🎙/🖼)] -> [FastNluEngine (<1ms ops)]  |
 |             |                             [AI Onboarding Card]        |
@@ -96,13 +96,16 @@ Right on the home screen, ShellMind tells you that you can ask it anything about
 5. **Measured-Font Adaptive Layout, Tablet Multi-Window & Live Module Mounting (v3.4.0)**:
    - `ScreenLayoutSpec.computeFromMetrics` derives tab columns, dual-pane eligibility, card grid columns, compact top-bar mode, and single-column chat max width directly from live window pixels, `density`, `fontScale`, and `TextPaint.measureText("汉")` without hardcoded device breakpoints.
    - `WorkspaceLayoutConfig`, the `configure_workspace` tool, and native `ModuleCraneAnimator` let the assistant mount, hide, reorder modules, or toggle single/dual panes live; `UiLayoutInspector` verifies all 6 tabs for text clipping; `AndroidManifest.xml` declares `resizeableActivity="true"`, `android.max_aspect`, and keyboard/density/fontScale `configChanges` for HarmonyOS/Android tablets.
-6. **Source Build**:
+6. **Thinking-Model Tool Stability & Connection Guardrails (v3.4.1)**:
+   - `AiRouterClient` and `CommandCoordinator` preserve active-turn `reasoning_content` for DeepSeek thinking models, strip orphan `tool_calls`/`tool` pairs, roll back failed mid-turn tool loops while preserving the user's prompt, and format HTTP 400 / socket errors into plain sanitized messages.
+   - `bg_app_session` auditing honors the real `ok` flag and readable failure details; `SelfExplainGuide` adds offline background-screen wakeup guidance; `ConfigManager` and `ExoRemoteClient` keep ephemeral USB `127.0.0.1` tunnels separate from persistent LAN `hubUrl` and prevent bogus local failover on 4xx or cellular-offline states.
+7. **Source Build**:
    - Build from source with **JDK 17**, **Android SDK 35**, **Gradle 8.7**:
      ```bash
      gradle testDebugUnitTest assembleDebug assembleRelease --stacktrace
      ```
    - Sign release builds with your own `.jks` keystore using Android `apksigner` (signing secrets are never committed to the repository).
-7. **Engineering Notes & Pitfalls**:
+8. **Engineering Notes & Pitfalls**:
    - See [`docs/KNOWLEDGE_BASE.md`](./docs/KNOWLEDGE_BASE.md).
 
 </details>

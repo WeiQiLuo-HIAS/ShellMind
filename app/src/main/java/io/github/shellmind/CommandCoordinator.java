@@ -424,13 +424,26 @@ public class CommandCoordinator {
         }
     }
 
-    private static synchronized JSONArray snapshotHistory() {
+    static synchronized JSONArray snapshotHistory() {
         JSONArray copy = new JSONArray();
         for (int i = 0; i < SESSION_HISTORY.length(); i++) {
             Object item = SESSION_HISTORY.opt(i);
             if (item != null) copy.put(item);
         }
         return copy;
+    }
+
+    static synchronized void rollbackSessionHistoryTo(int baseLen) {
+        if (baseLen < 0) return;
+        while (SESSION_HISTORY.length() > baseLen) {
+            SESSION_HISTORY.remove(SESSION_HISTORY.length() - 1);
+        }
+    }
+
+    static synchronized void appendRawTurnToHistoryForTest(JSONObject turn) {
+        if (turn != null) {
+            SESSION_HISTORY.put(turn);
+        }
     }
 
     private static synchronized void appendTextPairToHistory(String userText, String modelText) {
@@ -1177,6 +1190,8 @@ public class CommandCoordinator {
             OverlayHudManager.updateStatus(app, hasAudio ? "🎙 正在原生听声规划..." : "🧠 思考规划中...",
                     hasImage ? "正在分析图片并调度工具..." : text);
 
+            int turnBaseHistoryLen = -1;
+            boolean emittedAssistantReply = false;
             try {
                 org.json.JSONObject primarySlot = ModelProfileManager.getSlot(app, "primary");
                 String baseUrl = primarySlot.optString("baseUrl",
@@ -1207,10 +1222,10 @@ public class CommandCoordinator {
                     SESSION_HISTORY.put(new JSONObject()
                             .put("role", "user")
                             .put("parts", userParts));
+                    turnBaseHistoryLen = SESSION_HISTORY.length();
                 }
 
                 int stepGuard = 0;
-                boolean emittedAssistantReply = false;
                 String lastAssistantReply = "";
                 String lastTurnImageB64 = hasImage ? imageJpegB64 : null;
                 while (!emergencyStopRequested && stepGuard++ < 16) {
@@ -1389,11 +1404,16 @@ public class CommandCoordinator {
                     emitSystemNote(app, sessionId, "⚠ 本轮执行已达到步骤上限或模型未返回正文，请查看上方工具记录或直接继续追问。");
                 }
             } catch (Throwable e) {
+                if (!emittedAssistantReply && turnBaseHistoryLen >= 0) {
+                    rollbackSessionHistoryTo(turnBaseHistoryLen);
+                }
                 boolean canFailoverToExo = !bypassExoForThisTurn
                         && !emergencyStopRequested
                         && exoEnabled
                         && !"local_only".equals(routeMode)
-                        && ConfigManager.isExoPaired(app);
+                        && ConfigManager.isExoPaired(app)
+                        && isRetriableByDesktopFailover(e)
+                        && isDesktopReachableForFailover(app);
                 String exoFailNote = "";
                 if (canFailoverToExo) {
                     try {
@@ -1458,8 +1478,10 @@ public class CommandCoordinator {
                     }
                 }
                 String humanMsg = AiRouterClient.humanizeApiError(e);
+                String offlineGuide = SelfExplainGuide.tryBuildOfflineGuideReply(text);
+                String finalNotice = buildErrorNoticeWithOfflineGuide(humanMsg, exoFailNote, offlineGuide);
                 OverlayHudManager.updateStatus(app, "❌ 请求受阻", humanMsg);
-                emitSystemNote(app, sessionId, "❌ " + humanMsg + exoFailNote);
+                emitSystemNote(app, sessionId, finalNotice);
             } finally {
                 scrubBinaryInlineDataFromHistory();
                 HarnessSessionStore.saveLlmHistory(app, sessionId, snapshotHistory());
@@ -1702,9 +1724,10 @@ public class CommandCoordinator {
             if ("bg_app_session".equals(name)) {
                 String op = args.optString("op", "bg_snapshot");
                 JSONObject bgArgs = mergeBgSessionArgs(args);
-                String out = BgVirtualDisplayManager.executeMobileOp(app, op, bgArgs).toString();
-                emitToolAudit(app, sessionId, true, "📱 后台小屏幕 [" + op + "]", out);
-                return out;
+                JSONObject bgRes = BgVirtualDisplayManager.executeMobileOp(app, op, bgArgs);
+                BgToolAuditSummary audit = summarizeBgToolAudit(op, bgRes);
+                emitToolAudit(app, sessionId, audit.ok, audit.title, audit.detail);
+                return audit.rawJson;
             }
 
             if ("query_ui_tree".equals(name)) {
@@ -2234,15 +2257,194 @@ public class CommandCoordinator {
         return clean.isEmpty() ? "连接受阻" : clean;
     }
 
-    private static String simplifyFailoverReason(String raw) {
-        if (raw == null) return "电脑端连接不可用";
+    static final class BgToolAuditSummary {
+        final boolean ok;
+        final String title;
+        final String detail;
+        final String rawJson;
+
+        BgToolAuditSummary(boolean ok, String title, String detail, String rawJson) {
+            this.ok = ok;
+            this.title = title;
+            this.detail = detail;
+            this.rawJson = rawJson;
+        }
+    }
+
+    private static final String DEFAULT_BG_NOT_ACTIVATED_HINT =
+            "后台副屏尚未激活，请点顶部「副屏待激活」或「快捷操作」用 6 位码激活";
+
+    static BgToolAuditSummary summarizeBgToolAudit(String op, JSONObject bgRes) {
+        String safeOp = (op != null && !op.trim().isEmpty()) ? op.trim() : "bg_snapshot";
+        String rawJson = bgRes != null ? bgRes.toString() : "{\"ok\":false,\"error\":\"empty_result\"}";
+        boolean ok = bgRes != null && bgRes.optBoolean("ok", false);
+        if (ok) {
+            return new BgToolAuditSummary(true, "📱 后台小屏幕 [" + safeOp + "]", rawJson, rawJson);
+        }
+        String reason = extractBgFailureReason(bgRes);
+        String shortTitle = reason.length() > 28 ? reason.substring(0, 27) + "…" : reason;
+        return new BgToolAuditSummary(
+                false,
+                "📱 后台小屏幕 [" + safeOp + "] · " + shortTitle,
+                reason,
+                rawJson);
+    }
+
+    private static String extractBgFailureReason(JSONObject bgRes) {
+        if (bgRes == null) {
+            return DEFAULT_BG_NOT_ACTIVATED_HINT;
+        }
+        boolean vdNotReady = bgRes.has("virtualDisplayReady") && !bgRes.optBoolean("virtualDisplayReady", true);
+        String err = bgRes.optString("error", "").trim();
+        String hint = bgRes.optString("hint", "").trim();
+        String msg = bgRes.optString("message", "").trim();
+        boolean errIsMachineCode = !err.isEmpty() && err.matches("^[a-z0-9_\\-]+$");
+
+        String chosen = "";
+        if (!err.isEmpty() && !errIsMachineCode) {
+            chosen = err;
+        } else if (!hint.isEmpty()) {
+            chosen = hint;
+        } else if (!msg.isEmpty()) {
+            chosen = msg;
+        } else if (!err.isEmpty()) {
+            chosen = err;
+        }
+
+        if (vdNotReady) {
+            if (chosen.isEmpty() || chosen.contains("uid=2000")) {
+                return DEFAULT_BG_NOT_ACTIVATED_HINT;
+            }
+            if (!chosen.contains("激活") && !chosen.contains("唤醒")) {
+                return chosen + "（" + DEFAULT_BG_NOT_ACTIVATED_HINT + "）";
+            }
+        }
+        return chosen.isEmpty() ? DEFAULT_BG_NOT_ACTIVATED_HINT : chosen;
+    }
+
+    static boolean isRetriableByDesktopFailover(Throwable e) {
+        if (e == null) return false;
+        if (e instanceof AiRouterClient.UnsupportedModalityException) {
+            return false;
+        }
+        StringBuilder rawSb = new StringBuilder();
+        Throwable cur = e;
+        boolean hasIoException = false;
+        int depth = 0;
+        while (cur != null && depth++ < 4) {
+            if (cur instanceof java.io.IOException) {
+                hasIoException = true;
+            }
+            if (cur.getMessage() != null) {
+                rawSb.append(' ').append(cur.getMessage());
+            }
+            cur = cur.getCause();
+        }
+        String low = rawSb.toString().toLowerCase(java.util.Locale.ROOT);
+
+        // 客户端参数错误、鉴权错误、模型不存在与思考协议缺字段绝不拿去乱切电脑接力
+        if (low.contains("http 400") || low.contains("bad request")
+                || low.contains("http 401") || low.contains("http 403") || low.contains("http 404")
+                || low.contains("invalid_argument") || low.contains("reasoning_content")
+                || low.contains("unauthenticated") || low.contains("permission_denied")
+                || low.contains("not_found") || low.contains("invalid api key")
+                || low.contains("incorrect api key") || low.contains("api_key_invalid")) {
+            return false;
+        }
+
+        // 仅允许传输超时 / 断网 / 429 限流 / 5xx 服务端故障尝试切电脑接力
+        if (low.contains("http 429") || low.contains("resource_exhausted")
+                || low.contains("rate limit") || low.contains("quota")
+                || low.contains("http 500") || low.contains("http 502")
+                || low.contains("http 503") || low.contains("http 504")
+                || low.contains("unavailable") || low.contains("overloaded")
+                || low.contains("bad gateway") || low.contains("service unavailable")) {
+            return true;
+        }
+        if (hasIoException
+                || low.contains("timeout") || low.contains("timed out")
+                || low.contains("failed to connect") || low.contains("unable to resolve host")
+                || low.contains("network is unreachable") || low.contains("connection reset")
+                || low.contains("broken pipe") || low.contains("socket")) {
+            return true;
+        }
+        return false;
+    }
+
+    static boolean shouldAttemptDesktopFailoverNow(
+            boolean cellularOnly,
+            String ephemeralUsbUrl,
+            String savedHubUrl,
+            boolean hasRecentDesktopContact,
+            boolean desktopConfirmedOffline
+    ) {
+        if (desktopConfirmedOffline) {
+            return false;
+        }
+        if (cellularOnly) {
+            String usb = ephemeralUsbUrl != null ? ephemeralUsbUrl.trim() : "";
+            String saved = savedHubUrl != null ? savedHubUrl.trim() : "";
+            boolean hasUsableUsb = !usb.isEmpty();
+            boolean hasRoutableRemote = !saved.isEmpty() && !ExoRemoteClient.shouldFastSkipLanProbe(true, saved);
+            return hasUsableUsb || hasRoutableRemote || hasRecentDesktopContact;
+        }
+        return true;
+    }
+
+    static boolean isDesktopReachableForFailover(Context ctx) {
+        if (ctx == null) return false;
+        boolean cellularOnly = ExoRemoteClient.isCellularOnlyWithoutLanOrHotspot(ctx);
+        String usb = ConfigManager.getEphemeralUsbHubUrl();
+        String saved = ConfigManager.getHubUrl(ctx);
+        boolean recentDesktop = MobileCompanionServer.isRunning()
+                && MobileCompanionServer.hasRecentDesktopContact(60_000L);
+        boolean confirmedOffline = ExoRemoteClient.isLastKnownDesktopOffline();
+        return shouldAttemptDesktopFailoverNow(cellularOnly, usb, saved, recentDesktop, confirmedOffline);
+    }
+
+    static String buildErrorNoticeWithOfflineGuide(
+            String humanMsg, String exoFailNote, String offlineGuide) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("❌ ").append(humanMsg != null && !humanMsg.trim().isEmpty()
+                ? humanMsg.trim() : "模型请求暂时失败，请稍后重试。");
+        if (exoFailNote != null && !exoFailNote.isEmpty()) {
+            sb.append(exoFailNote);
+        }
+        if (offlineGuide != null && !offlineGuide.trim().isEmpty()) {
+            sb.append("\n\n📖 本机离线操作指引（无需联网）：\n").append(offlineGuide.trim());
+        }
+        return sb.toString();
+    }
+
+    static String simplifyFailoverReason(String raw) {
+        if (raw == null) return "电脑端当前未连上";
         String s = raw.replace("❌", "").replace("⚠", "").trim();
         int braceIdx = s.indexOf('{');
         if (braceIdx >= 0) {
             s = s.substring(0, braceIdx).trim();
         }
         s = s.replaceAll("\\s+", " ").trim();
-        if (s.isEmpty()) return "电脑端连接不可用";
+        if (s.isEmpty()) return "电脑端当前未连上";
+
+        String low = s.toLowerCase(java.util.Locale.ROOT);
+        if (low.contains("failed to connect") || low.contains("econnrefused")
+                || low.contains("connection refused") || low.contains("connectexception")
+                || low.contains("127.0.0.1") || low.contains("localhost") || low.contains("::1")) {
+            return "当前未连上电脑工作台（电脑可能未开机、不在同一网络或数据线已拔出）";
+        }
+        if (low.contains("timed out") || low.contains("timeout") || low.contains("sockettimeout")) {
+            return "连接电脑超时，请确认电脑工作台处于开启状态";
+        }
+        if (low.contains("network is unreachable") || low.contains("enetunreach")
+                || low.contains("ehostunreach") || low.contains("no route to host")
+                || low.contains("unable to resolve host") || low.contains("unknownhost")) {
+            return "当前网络无法访问电脑，请确认手机与电脑连在同一网络";
+        }
+        if (low.contains("connection reset") || low.contains("broken pipe")
+                || low.contains("eofexception") || low.contains("socketexception")
+                || low.contains("java.net.")) {
+            return "与电脑的连接已中断，请稍后重试";
+        }
         if (s.length() > 72) {
             return s.substring(0, 71) + "…";
         }
