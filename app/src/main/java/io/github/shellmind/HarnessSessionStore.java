@@ -30,8 +30,11 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public class HarnessSessionStore {
 
-    public static final String DEFAULT_SESSION_TITLE = "默认工作区";
-    public static final String NEW_SESSION_TITLE = "新会话";
+    public static final String DEFAULT_SESSION_TITLE = "新对话";
+    public static final String NEW_SESSION_TITLE = "新对话";
+    private static final String LEGACY_DEFAULT_SESSION_TITLE = "默认工作区";
+    private static final String LEGACY_NEW_SESSION_TITLE = "新会话";
+    private static final int MAX_SEARCH_SNIPPET_CHARS = 1200;
 
     public static final String STATUS_IDLE = "idle";
     public static final String STATUS_RUNNING = "running";
@@ -63,6 +66,7 @@ public class HarnessSessionStore {
         public String status;
         public int messageCount;
         public JSONObject checkpoint;
+        public String searchSnippet = "";
 
         public SessionMeta() {
             this.status = STATUS_IDLE;
@@ -77,6 +81,9 @@ public class HarnessSessionStore {
                 obj.put("updatedAt", updatedAt);
                 obj.put("status", status != null && !status.isEmpty() ? status : STATUS_IDLE);
                 obj.put("messageCount", Math.max(0, messageCount));
+                if (searchSnippet != null && !searchSnippet.isEmpty()) {
+                    obj.put("searchSnippet", searchSnippet);
+                }
                 if (checkpoint != null) {
                     obj.put("checkpoint", checkpoint);
                 } else {
@@ -98,6 +105,12 @@ public class HarnessSessionStore {
             meta.status = obj.optString("status", STATUS_IDLE);
             if (meta.status.trim().isEmpty()) meta.status = STATUS_IDLE;
             meta.messageCount = Math.max(0, obj.optInt("messageCount", 0));
+            meta.searchSnippet = obj.optString("searchSnippet", "");
+            if (meta.messageCount == 0
+                    && (LEGACY_DEFAULT_SESSION_TITLE.equals(meta.title.trim())
+                    || LEGACY_NEW_SESSION_TITLE.equals(meta.title.trim()))) {
+                meta.title = DEFAULT_SESSION_TITLE;
+            }
             meta.checkpoint = obj.isNull("checkpoint") ? null : obj.optJSONObject("checkpoint");
             return meta;
         }
@@ -110,6 +123,7 @@ public class HarnessSessionStore {
             c.updatedAt = this.updatedAt;
             c.status = this.status;
             c.messageCount = this.messageCount;
+            c.searchSnippet = this.searchSnippet != null ? this.searchSnippet : "";
             if (this.checkpoint != null) {
                 try {
                     c.checkpoint = new JSONObject(this.checkpoint.toString());
@@ -287,7 +301,35 @@ public class HarnessSessionStore {
     }
 
     public static SessionMeta createNewSession(Context ctx, String optionalTitle) {
-        return createNewSession(getDefaultRootDir(ctx), optionalTitle);
+        return createOrReuseEmptySession(getDefaultRootDir(ctx), optionalTitle);
+    }
+
+    public static SessionMeta findReusableEmptySession(Context ctx) {
+        if (ctx == null) return null;
+        return findReusableEmptySession(getDefaultRootDir(ctx));
+    }
+
+    public static SessionMeta createOrReuseEmptySession(Context ctx, String optionalTitle) {
+        return createOrReuseEmptySession(getDefaultRootDir(ctx), optionalTitle);
+    }
+
+    public static boolean matchesQuery(SessionMeta meta, String query) {
+        if (meta == null) return false;
+        String q = query != null ? query.trim().toLowerCase(Locale.ROOT) : "";
+        if (q.isEmpty()) return true;
+        String title = meta.title != null ? meta.title.toLowerCase(Locale.ROOT) : "";
+        if (title.contains(q)) return true;
+        String snippet = meta.searchSnippet != null ? meta.searchSnippet.toLowerCase(Locale.ROOT) : "";
+        return !snippet.isEmpty() && snippet.contains(q);
+    }
+
+    public static boolean matchesQuery(Context ctx, SessionMeta meta, String query) {
+        if (ctx == null) return matchesQuery(meta, query);
+        return matchesQuery(getDefaultRootDir(ctx), meta, query);
+    }
+
+    public static List<SessionMeta> searchSessions(Context ctx, String query) {
+        return searchSessions(getDefaultRootDir(ctx), query);
     }
 
     public static SessionMeta switchSession(Context ctx, String sessionId) {
@@ -376,13 +418,92 @@ public class HarnessSessionStore {
     }
 
     public static synchronized SessionMeta createNewSession(File rootDir, String optionalTitle) {
+        return createOrReuseEmptySession(rootDir, optionalTitle);
+    }
+
+    public static synchronized SessionMeta findReusableEmptySession(File rootDir) {
+        if (rootDir == null) return null;
         ensureDir(rootDir);
         IndexState state = loadIndex(rootDir);
-        String title = (optionalTitle != null && !optionalTitle.trim().isEmpty())
-                ? optionalTitle.trim() : NEW_SESSION_TITLE;
+        SessionMeta found = findReusableEmptySessionInternal(rootDir, state);
+        return found != null ? found.copy() : null;
+    }
+
+    /**
+     * 若未指定自定义标题且已存在空对话（0 条消息），直接切回并复用该空对话，避免无限堆积空壳会话。
+     */
+    public static synchronized SessionMeta createOrReuseEmptySession(File rootDir, String optionalTitle) {
+        ensureDir(rootDir);
+        IndexState state = loadIndex(rootDir);
+        boolean hasExplicitTitle = optionalTitle != null && !optionalTitle.trim().isEmpty();
+        if (!hasExplicitTitle) {
+            SessionMeta reusable = findReusableEmptySessionInternal(rootDir, state);
+            if (reusable != null) {
+                reusable.title = DEFAULT_SESSION_TITLE;
+                reusable.updatedAt = System.currentTimeMillis();
+                state.activeSessionId = reusable.id;
+                saveIndex(rootDir, state);
+                return reusable.copy();
+            }
+        }
+        String title = hasExplicitTitle ? optionalTitle.trim() : NEW_SESSION_TITLE;
         SessionMeta created = createSessionInternal(rootDir, state, title);
         saveIndex(rootDir, state);
         return created.copy();
+    }
+
+    public static synchronized boolean matchesQuery(File rootDir, SessionMeta meta, String query) {
+        if (meta == null) return false;
+        if (matchesQuery(meta, query)) return true;
+        if (rootDir == null || meta.id == null || meta.id.trim().isEmpty()) return false;
+        String q = query != null ? query.trim().toLowerCase(Locale.ROOT) : "";
+        if (q.isEmpty()) return true;
+        List<TimelineEvent> events = loadTimelineEvents(rootDir, meta.id);
+        for (TimelineEvent ev : events) {
+            if (ev == null) continue;
+            if (ev.body != null && ev.body.toLowerCase(Locale.ROOT).contains(q)) {
+                return true;
+            }
+            if (ev.title != null && ev.title.toLowerCase(Locale.ROOT).contains(q)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static synchronized List<SessionMeta> searchSessions(File rootDir, String query) {
+        List<SessionMeta> all = listSessions(rootDir);
+        String q = query != null ? query.trim() : "";
+        if (q.isEmpty()) return all;
+        List<SessionMeta> out = new ArrayList<>();
+        for (SessionMeta m : all) {
+            if (matchesQuery(rootDir, m, q)) {
+                out.add(m);
+            }
+        }
+        return out;
+    }
+
+    private static SessionMeta findReusableEmptySessionInternal(File rootDir, IndexState state) {
+        if (state == null || state.sessions.isEmpty()) return null;
+        SessionMeta active = findSession(state, state.activeSessionId);
+        if (isReusableEmptySession(rootDir, active)) {
+            return active;
+        }
+        SessionMeta best = null;
+        for (SessionMeta m : state.sessions) {
+            if (!isReusableEmptySession(rootDir, m)) continue;
+            if (best == null || m.updatedAt > best.updatedAt) {
+                best = m;
+            }
+        }
+        return best;
+    }
+
+    private static boolean isReusableEmptySession(File rootDir, SessionMeta m) {
+        if (m == null || m.messageCount > 0) return false;
+        if (!isPlaceholderTitle(m.title)) return false;
+        return getTimelineCount(rootDir, m.id) == 0;
     }
 
     public static synchronized SessionMeta switchSession(File rootDir, String sessionId) {
@@ -476,6 +597,9 @@ public class HarnessSessionStore {
 
         if (TYPE_USER.equals(type)) {
             autoTitleIfPlaceholder(meta, body);
+        }
+        if (TYPE_USER.equals(type) || TYPE_ASSISTANT.equals(type) || TYPE_FAST_REFLEX.equals(type)) {
+            appendSearchSnippet(meta, body);
         }
 
         saveIndex(rootDir, state);
@@ -620,6 +744,7 @@ public class HarnessSessionStore {
         meta.messageCount = 0;
         meta.status = STATUS_IDLE;
         meta.checkpoint = null;
+        meta.searchSnippet = "";
         meta.updatedAt = System.currentTimeMillis();
         saveIndex(rootDir, state);
     }
@@ -963,10 +1088,28 @@ public class HarnessSessionStore {
         return clean.isEmpty()
                 || DEFAULT_SESSION_TITLE.equals(clean)
                 || NEW_SESSION_TITLE.equals(clean)
+                || LEGACY_DEFAULT_SESSION_TITLE.equals(clean)
+                || LEGACY_NEW_SESSION_TITLE.equals(clean)
                 || "[语音指令]".equals(clean)
                 || clean.startsWith("[语音")
-                || "[语音指令]".equals(clean)
+                || "🎙 [语音指令]".equals(clean)
                 || clean.startsWith("🎙 [语音");
+    }
+
+    private static void appendSearchSnippet(SessionMeta meta, String rawBody) {
+        if (meta == null || rawBody == null) return;
+        String piece = rawBody.replaceAll("\\s+", " ").trim();
+        if (piece.isEmpty()) return;
+        if (piece.length() > 260) {
+            piece = piece.substring(0, 260);
+        }
+        String existing = meta.searchSnippet != null ? meta.searchSnippet : "";
+        if (existing.contains(piece)) return;
+        String merged = existing.isEmpty() ? piece : (existing + " " + piece);
+        if (merged.length() > MAX_SEARCH_SNIPPET_CHARS) {
+            merged = merged.substring(merged.length() - MAX_SEARCH_SNIPPET_CHARS);
+        }
+        meta.searchSnippet = merged;
     }
 
     private static void autoTitleIfPlaceholder(SessionMeta meta, String body) {

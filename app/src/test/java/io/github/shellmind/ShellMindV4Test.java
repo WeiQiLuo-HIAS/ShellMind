@@ -626,9 +626,11 @@ public class ShellMindV4Test {
             }
         }
         String warnAuto = CommandCoordinator.buildUnconfiguredFallbackWarn("auto");
-        assertTrue(warnAuto.contains("随身助理"));
-        assertTrue(warnAuto.contains("设置"));
-        assertTrue(warnAuto.contains("进阶选项"));
+        assertTrue("Unconfigured fallback warning should stay ultra-short (<= 65 chars), actual=" + warnAuto.length(),
+                warnAuto.length() <= 65);
+        assertTrue(warnAuto.contains("连上电脑"));
+        assertTrue(warnAuto.contains("手机模型"));
+        assertTrue(warnAuto.contains("不用买密钥"));
 
         // 确认 MainActivity 配对确认弹窗已去掉彩色 emoji
         String mainSrc = readMainFile("java/io/github/shellmind/MainActivity.java");

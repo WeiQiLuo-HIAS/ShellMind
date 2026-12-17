@@ -37,6 +37,7 @@ public class WirelessAdbPairReceiver extends BroadcastReceiver {
         if (ACTION_CANCEL.equals(action)) {
             WirelessAdbPairer.stopPairingDiscovery();
             WirelessAdbPairer.cancelPairingNotification(appCtx);
+            WirelessPairOverlayHud.dismiss(appCtx);
             return;
         }
         if (!ACTION_SUBMIT_CODE.equals(action)) {
@@ -112,31 +113,8 @@ public class WirelessAdbPairReceiver extends BroadcastReceiver {
                         "正在启动后台小屏幕与权限共享服务…",
                         true);
 
-                int connectPort = PrivilegeSeedManager.autoReviveAndDiscoverWirelessAdbPort(appCtx, 4200);
-                if (connectPort > 0) {
-                    SelfAdbReviver.executeLocalShellOverTls(appCtx, connectPort, ShizukuCompatHub.AUTO_GRANT_PERMISSIONS_CMD);
-                }
-                SelfAdbReviver.ReviveResult reviveRes = SelfAdbReviver.autoEnsureShizukuHub(appCtx, false);
-                SelfAdbReviver.ensurePermissionsAutoGrantedViaHub(appCtx);
-
-                if (reviveRes != null && reviveRes.hubAlive) {
-                    WirelessAdbPairer.postPairingStatusNotification(
-                            appCtx,
-                            "无线调试配对与后台唤醒全部成功",
-                            "本机密钥已授信且后台小屏幕服务已在线"
-                                    + (connectPort > 0 ? "（连接端口 " + connectPort + "）" : "")
-                                    + "，可直接返回 ShellMind 使用",
-                            false);
-                } else {
-                    String extra = reviveRes != null ? reviveRes.detail : "请返回应用点击「唤醒无线调试」重试。";
-                    WirelessAdbPairer.postPairingStatusNotification(
-                            appCtx,
-                            "无线调试配对成功",
-                            "已完成本机无线调试配对授信"
-                                    + (connectPort > 0 ? "（探测端口 " + connectPort + "）" : "")
-                                    + "。" + extra,
-                            false);
-                }
+                WirelessAdbPairer.WakeOutcome wake = WirelessAdbPairer.wakeWirelessHubAfterPairing(appCtx);
+                WirelessPairOverlayHud.onExternalPairingSuccess(appCtx, wake.hubAlive, wake.summary);
             } catch (Throwable t) {
                 SelfDiagnostics.log("ADB_PAIR", "Receiver error: " + t.getMessage());
                 WirelessAdbPairer.postPairingInputNotification(

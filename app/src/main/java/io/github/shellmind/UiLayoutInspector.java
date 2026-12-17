@@ -1,6 +1,12 @@
 package io.github.shellmind;
 
 import android.app.Activity;
+import android.content.res.ColorStateList;
+import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
 import android.os.Looper;
 import android.text.Layout;
 import android.view.View;
@@ -8,6 +14,7 @@ import android.view.ViewGroup;
 import android.view.ViewParent;
 import android.widget.AbsListView;
 import android.widget.AdapterView;
+import android.widget.Button;
 import android.widget.EditText;
 import android.widget.HorizontalScrollView;
 import android.widget.ScrollView;
@@ -288,8 +295,21 @@ public class UiLayoutInspector {
                 boolean isEditable = tv instanceof EditText;
                 if (!isEditable) {
                     float textW = tv.getPaint().measureText(txt);
-                    if (isClippedX(availW, textW, tv.getLineCount(), tv.getEllipsize() != null)) {
+                    boolean clippedX = isClippedX(availW, textW, tv.getLineCount(), tv.getEllipsize() != null);
+                    if (clippedX) {
                         pushIssue(issues, "CLIPPED_X", v, txt, w, h, padTop, padBot, availW, Math.round(textW));
+                    }
+
+                    float density = 1f;
+                    try {
+                        if (v.getResources() != null && v.getResources().getDisplayMetrics() != null) {
+                            density = v.getResources().getDisplayMetrics().density;
+                        }
+                    } catch (Throwable ignored) {}
+                    if (!clippedX && isSqueezedText(
+                            w, availW, textW, txt, tv instanceof Button, tv.getMaxLines(), density)) {
+                        pushIssue(issues, "SQUEEZED_TEXT", v, txt, w, h, padTop, padBot,
+                                Math.max(0, availW), Math.round(textW));
                     }
 
                     if (layout != null && layout.getLineCount() > 0) {
@@ -300,6 +320,17 @@ public class UiLayoutInspector {
                         if (isEllipsized(ellipsisCounts, isEllipsizeAllowed(tv))) {
                             int neededW = Math.max(availW + 1, Math.round(textW));
                             pushIssue(issues, "ELLIPSIZED", v, txt, w, h, padTop, padBot, availW, neededW);
+                        }
+                    }
+                }
+
+                if (tv.getAlpha() > 0.05f) {
+                    Integer bgColor = resolveEffectiveSolidBackgroundColor(tv);
+                    if (bgColor != null) {
+                        int fgColor = tv.getCurrentTextColor();
+                        double contrast = computeContrastRatio(fgColor, bgColor);
+                        if (isLowContrast(fgColor, bgColor)) {
+                            pushContrastIssue(issues, v, txt, w, h, padTop, padBot, contrast);
                         }
                     }
                 }
@@ -455,11 +486,144 @@ public class UiLayoutInspector {
         return simpleName.contains("HorizontalScrollView") || simpleName.contains("ViewPager");
     }
 
+    public static final double MIN_READABLE_CONTRAST = 2.2;
+
+    /**
+     * 过窄挤压检测：
+     * 1. 若控件总宽 < 32dp 却包含 3 个及以上汉字，判定为挤压截断；
+     * 2. 若属于按钮 / 单行控件 / 短文案（长度 2~10）且实际渲染或可用宽 < textW * 0.72，判定为挤压截断；
+     *    正常多行长段落（> 10 字且非按钮、非单行）不误报。
+     */
+    public static boolean isSqueezedText(
+            int viewWidthPx,
+            int availWidthPx,
+            float singleLineTextWidthPx,
+            String text,
+            boolean isButton,
+            int maxLines,
+            float density
+    ) {
+        if (text == null) return false;
+        String clean = text.trim();
+        if (clean.length() < 2 || viewWidthPx <= 0) return false;
+        float safeDensity = density > 0f ? density : 1f;
+        int dp32Px = Math.round(32f * safeDensity);
+        int cjkCount = countCjkChars(clean);
+        if (viewWidthPx < dp32Px && cjkCount >= 3) {
+            return true;
+        }
+        if (singleLineTextWidthPx <= 0f) return false;
+        boolean compactLabelOrButton = isButton || maxLines == 1 || clean.length() <= 10;
+        if (!compactLabelOrButton) return false;
+        int effectiveW = availWidthPx > 0 ? Math.min(viewWidthPx, availWidthPx) : viewWidthPx;
+        return effectiveW < singleLineTextWidthPx * 0.72f;
+    }
+
+    static int countCjkChars(String text) {
+        if (text == null || text.isEmpty()) return 0;
+        int count = 0;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c >= 0x4E00 && c <= 0x9FFF) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    /**
+     * 计算 WCAG 2.0 相对亮度对比度（支持带 Alpha 的前景色与背景色叠加合成）。
+     */
+    public static double computeContrastRatio(int fgColor, int bgColor) {
+        int opaqueBg = compositeOver(bgColor, 0xFFFFFFFF);
+        int blendedFg = compositeOver(fgColor, opaqueBg);
+        double l1 = relativeLuminance(blendedFg);
+        double l2 = relativeLuminance(opaqueBg);
+        double lighter = Math.max(l1, l2);
+        double darker = Math.min(l1, l2);
+        return (lighter + 0.05) / (darker + 0.05);
+    }
+
+    public static boolean isLowContrast(int fgColor, int bgColor) {
+        return computeContrastRatio(fgColor, bgColor) < MIN_READABLE_CONTRAST;
+    }
+
+    private static int compositeOver(int fg, int bg) {
+        int fgA = (fg >>> 24) & 0xFF;
+        if (fgA >= 255) return fg | 0xFF000000;
+        if (fgA <= 0) return bg | 0xFF000000;
+        double a = fgA / 255.0;
+        double inv = 1.0 - a;
+        int r = (int) Math.round(((fg >>> 16) & 0xFF) * a + ((bg >>> 16) & 0xFF) * inv);
+        int g = (int) Math.round(((fg >>> 8) & 0xFF) * a + ((bg >>> 8) & 0xFF) * inv);
+        int b = (int) Math.round((fg & 0xFF) * a + (bg & 0xFF) * inv);
+        return (0xFF << 24) | ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF);
+    }
+
+    private static double relativeLuminance(int argb) {
+        double r = linearizeChannel(((argb >>> 16) & 0xFF) / 255.0);
+        double g = linearizeChannel(((argb >>> 8) & 0xFF) / 255.0);
+        double b = linearizeChannel((argb & 0xFF) / 255.0);
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    }
+
+    private static double linearizeChannel(double c) {
+        return c <= 0.03928 ? (c / 12.92) : Math.pow((c + 0.055) / 1.055, 2.4);
+    }
+
+    private static Integer resolveEffectiveSolidBackgroundColor(View view) {
+        if (view == null) return null;
+        List<Integer> layers = new ArrayList<>();
+        View cur = view;
+        int depth = 0;
+        while (cur != null && depth++ < 12) {
+            Integer solid = extractSolidColor(cur.getBackground());
+            if (solid != null) {
+                int alpha = (solid >>> 24) & 0xFF;
+                if (alpha > 0) {
+                    layers.add(solid);
+                    if (alpha >= 250) {
+                        break;
+                    }
+                }
+            }
+            ViewParent p = cur.getParent();
+            cur = (p instanceof View) ? (View) p : null;
+        }
+        if (layers.isEmpty()) return null;
+        int acc = layers.get(layers.size() - 1);
+        if (((acc >>> 24) & 0xFF) < 250) {
+            return null;
+        }
+        for (int i = layers.size() - 2; i >= 0; i--) {
+            acc = compositeOver(layers.get(i), acc);
+        }
+        return acc;
+    }
+
+    private static Integer extractSolidColor(Drawable bg) {
+        if (bg == null) return null;
+        if (bg instanceof ColorDrawable) {
+            return ((ColorDrawable) bg).getColor();
+        }
+        if (bg instanceof GradientDrawable && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            try {
+                ColorStateList csl = ((GradientDrawable) bg).getColor();
+                if (csl != null) {
+                    return csl.getDefaultColor();
+                }
+            } catch (Throwable ignored) {}
+        }
+        return null;
+    }
+
     public static String describeIssueTypePlain(String type) {
         if ("CLIPPED_Y".equals(type)) return "高度不够，文字纵向被截断";
         if ("CLIPPED_X".equals(type)) return "宽度不够，文字横向超出";
         if ("ELLIPSIZED".equals(type)) return "文字显示不全，被省略号截断";
         if ("PARENT_CLIPPED".equals(type)) return "超出外框边界，被遮挡裁切";
+        if ("SQUEEZED_TEXT".equals(type)) return "挤压截断（控件过窄，文字被压碎）";
+        if ("LOW_CONTRAST".equals(type)) return "字色与背景相近，难以看清";
         return "文字显示区域不足";
     }
 
@@ -527,6 +691,33 @@ public class UiLayoutInspector {
             sb.append("\n\n其余 ").append(okPages).append(" 个页面显示正常。");
         }
         return sb.toString();
+    }
+
+    private static void pushContrastIssue(
+            JSONArray issues,
+            View v,
+            String text,
+            int w,
+            int h,
+            int padTop,
+            int padBot,
+            double contrastRatio
+    ) {
+        try {
+            String snippet = text.length() > 28 ? text.substring(0, 28) + "…" : text;
+            double rounded = Math.round(contrastRatio * 100.0) / 100.0;
+            issues.put(new JSONObject()
+                    .put("type", "LOW_CONTRAST")
+                    .put("viewClass", v.getClass().getSimpleName())
+                    .put("text", snippet)
+                    .put("widthPx", w)
+                    .put("heightPx", h)
+                    .put("padTopPx", padTop)
+                    .put("padBottomPx", padBot)
+                    .put("availPx", -1)
+                    .put("neededPx", -1)
+                    .put("contrastRatio", rounded));
+        } catch (Throwable ignored) {}
     }
 
     private static void pushIssue(

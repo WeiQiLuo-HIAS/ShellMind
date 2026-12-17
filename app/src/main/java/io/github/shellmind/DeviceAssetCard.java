@@ -31,14 +31,17 @@ import java.util.Map;
 public class DeviceAssetCard {
 
     private static final String ASSET_FILENAME = "device-assets.json";
+    private static final Object SCAN_LOCK = new Object();
     private static volatile JSONObject cachedRoot;
     private static volatile String frozenSessionPromptBlock;
     private static final Map<String, String> APP_LABEL_TO_PKG = new ConcurrentHashMap<>();
 
-    static synchronized void resetCacheForTest() {
-        cachedRoot = null;
+    static void resetCacheForTest() {
         frozenSessionPromptBlock = null;
-        APP_LABEL_TO_PKG.clear();
+        synchronized (SCAN_LOCK) {
+            cachedRoot = null;
+            APP_LABEL_TO_PKG.clear();
+        }
     }
 
     private static final String[][] KNOWN_PORTALS = {
@@ -55,34 +58,49 @@ public class DeviceAssetCard {
 
     private static final String CURRENT_SCHEMA = "shellmind-mobile-device-assets-v3.2";
 
-    public static synchronized JSONObject ensureLoaded(Context ctx) {
-        File f = new File(ctx.getFilesDir(), ASSET_FILENAME);
-        if (cachedRoot != null && f.exists()
-                && CURRENT_SCHEMA.equals(cachedRoot.optString("schema"))
-                && cachedRoot.has("staticShortcuts")
-                && cachedRoot.has("companionAiApps")) {
-            return cachedRoot;
+    public static JSONObject ensureLoaded(Context ctx) {
+        JSONObject fast = cachedRoot;
+        if (fast != null
+                && CURRENT_SCHEMA.equals(fast.optString("schema"))
+                && fast.has("staticShortcuts")
+                && fast.has("companionAiApps")) {
+            return fast;
         }
-        if (f.exists() && f.length() > 10) {
-            try (FileInputStream fis = new FileInputStream(f)) {
-                byte[] buf = new byte[(int) f.length()];
-                int n = fis.read(buf);
-                if (n > 0) {
-                    JSONObject parsed = new JSONObject(new String(buf, 0, n, StandardCharsets.UTF_8));
-                    cachedRoot = parsed;
-                    if (CURRENT_SCHEMA.equals(parsed.optString("schema"))
-                            && parsed.has("staticShortcuts")
-                            && parsed.has("companionAiApps")) {
-                        rebuildAppLookupFromLauncher(ctx);
-                        return cachedRoot;
+        synchronized (SCAN_LOCK) {
+            File f = new File(ctx.getFilesDir(), ASSET_FILENAME);
+            if (cachedRoot != null && f.exists()
+                    && CURRENT_SCHEMA.equals(cachedRoot.optString("schema"))
+                    && cachedRoot.has("staticShortcuts")
+                    && cachedRoot.has("companionAiApps")) {
+                return cachedRoot;
+            }
+            if (f.exists() && f.length() > 10) {
+                try (FileInputStream fis = new FileInputStream(f)) {
+                    byte[] buf = new byte[(int) f.length()];
+                    int n = fis.read(buf);
+                    if (n > 0) {
+                        JSONObject parsed = new JSONObject(new String(buf, 0, n, StandardCharsets.UTF_8));
+                        cachedRoot = parsed;
+                        if (CURRENT_SCHEMA.equals(parsed.optString("schema"))
+                                && parsed.has("staticShortcuts")
+                                && parsed.has("companionAiApps")) {
+                            rebuildAppLookupFromLauncher(ctx);
+                            return cachedRoot;
+                        }
                     }
-                }
-            } catch (Throwable ignored) {}
+                } catch (Throwable ignored) {}
+            }
+            return rescanAndPersistLocked(ctx);
         }
-        return rescanAndPersist(ctx);
     }
 
-    public static synchronized JSONObject rescanAndPersist(Context ctx) {
+    public static JSONObject rescanAndPersist(Context ctx) {
+        synchronized (SCAN_LOCK) {
+            return rescanAndPersistLocked(ctx);
+        }
+    }
+
+    private static JSONObject rescanAndPersistLocked(Context ctx) {
         JSONObject prevRoutes = new JSONObject();
         if (cachedRoot != null && cachedRoot.has("verifiedRoutes")) {
             prevRoutes = cachedRoot.optJSONObject("verifiedRoutes");
@@ -271,35 +289,42 @@ public class DeviceAssetCard {
     /**
      * 确定性资产写回：跑通的新应用路径或原厂助手原子指令立即写回本地 JSON（不立即污染当轮冻结前缀）
      */
-    public static synchronized void writebackVerifiedRoute(Context ctx, String intentKey, String actionSpec, String note) {
+    public static void writebackVerifiedRoute(Context ctx, String intentKey, String actionSpec, String note) {
         if (intentKey == null || intentKey.trim().isEmpty()) return;
-        JSONObject root = ensureLoaded(ctx);
-        try {
-            JSONObject routes = root.optJSONObject("verifiedRoutes");
-            if (routes == null) {
-                routes = new JSONObject();
-                root.put("verifiedRoutes", routes);
-            }
-            JSONObject item = new JSONObject();
-            item.put("actionSpec", actionSpec);
-            item.put("note", note != null ? note : "");
-            item.put("verifiedAt", System.currentTimeMillis());
-            routes.put(intentKey.trim(), item);
-            persistQuietly(ctx, root);
-            FastNluEngine.invalidateAutomaton();
-        } catch (Throwable ignored) {}
+        synchronized (SCAN_LOCK) {
+            JSONObject root = ensureLoaded(ctx);
+            try {
+                JSONObject routes = root.optJSONObject("verifiedRoutes");
+                if (routes == null) {
+                    routes = new JSONObject();
+                    root.put("verifiedRoutes", routes);
+                }
+                JSONObject item = new JSONObject();
+                item.put("actionSpec", actionSpec);
+                item.put("note", note != null ? note : "");
+                item.put("verifiedAt", System.currentTimeMillis());
+                routes.put(intentKey.trim(), item);
+                persistQuietly(ctx, root);
+                FastNluEngine.invalidateAutomaton();
+            } catch (Throwable ignored) {}
+        }
     }
 
     /**
      * 获取会话级冻结的紧凑资产前缀块（保护云端 KV Cache 96%+ 命中率）
      */
-    public static synchronized String getFrozenPromptBlock(Context ctx) {
-        if (frozenSessionPromptBlock != null) return frozenSessionPromptBlock;
-        frozenSessionPromptBlock = renderCompactMarkdown(ctx);
-        return frozenSessionPromptBlock;
+    public static String getFrozenPromptBlock(Context ctx) {
+        String cached = frozenSessionPromptBlock;
+        if (cached != null) return cached;
+        String rendered = renderCompactMarkdown(ctx);
+        frozenSessionPromptBlock = rendered;
+        return rendered;
     }
 
-    public static synchronized void resetFrozenSessionCache() {
+    /**
+     * 无锁细粒度清空冻结快照，绝不与后台 rescanAndPersist 争抢重量级 I/O 锁，消除主线程冷启动/切会话卡顿。
+     */
+    public static void resetFrozenSessionCache() {
         frozenSessionPromptBlock = null;
     }
 

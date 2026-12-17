@@ -209,6 +209,9 @@ public class CommandCoordinator {
         default void onRealtimeApprovalResolved(String approvalId, boolean approved) {}
         default void onIncomingDesktopPairRequest(MobileCompanionServer.IncomingPairRequest req) {}
         default void onStructuredFailureCard(HarnessSessionStore.FailureMeta meta) {}
+        default void onNeedAiSetupPrompt(String userText, String shortMsg) {
+            onSystemNote(shortMsg);
+        }
         default void onRemoteChannelHandoff(String message, String url, String channelLabel, String userPrompt) {}
         default void onWorkspaceLayoutUpdated(WorkspaceLayoutConfig cfg, String highlightModuleId, String actionNote) {}
         default ScreenLayoutSpec getCurrentScreenLayoutSpec() { return null; }
@@ -493,6 +496,12 @@ public class CommandCoordinator {
         HarnessSessionStore.appendTimelineEvent(app, sessionId, HarnessSessionStore.TYPE_SYSTEM, "系统提示", note, true, null);
         UiSink sink = activeSink;
         if (sink != null) sink.onSystemNote(note);
+    }
+
+    private static void emitNeedAiSetupPrompt(Context app, String sessionId, String userText, String shortMsg) {
+        HarnessSessionStore.appendTimelineEvent(app, sessionId, HarnessSessionStore.TYPE_SYSTEM, "需要连接电脑或模型", shortMsg, true, null);
+        UiSink sink = activeSink;
+        if (sink != null) sink.onNeedAiSetupPrompt(userText, shortMsg);
     }
 
     private static void emitThought(Context app, String sessionId, String thought) {
@@ -1246,8 +1255,8 @@ public class CommandCoordinator {
                     return;
                 }
                 String warn = buildUnconfiguredFallbackWarn(routeMode);
-                OverlayHudManager.updateStatus(app, "尚未连电脑或填密钥", warn);
-                emitSystemNote(app, sessionId, warn);
+                OverlayHudManager.updateStatus(app, "需要连接电脑或模型", warn);
+                emitNeedAiSetupPrompt(app, sessionId, text, warn);
                 HarnessSessionStore.updateStatus(app, sessionId, HarnessSessionStore.STATUS_IDLE, null);
                 return;
             }
@@ -1596,9 +1605,9 @@ public class CommandCoordinator {
 
     static String buildUnconfiguredFallbackWarn(String routeMode) {
         if ("local_only".equals(routeMode)) {
-            return "当前已设为仅用手机回答，但手机还没填写模型密钥。请从左侧滑开抽屉，点底部「设置」→ 展开「进阶选项」填写密钥，或点顶部「随身助理」连上电脑使用。";
+            return "当前已设为只用手机回答，但还没填手机模型密钥。点下面按钮就能填好密钥，或改连电脑使用。";
         }
-        return "记取件码、开手电筒和勿扰模式现在就能直接说；想自由聊天或整理文字，可以点顶部「随身助理」一键连电脑（手机不用填密钥），或从左侧滑开抽屉点底部「设置」→ 展开「进阶选项」填手机模型密钥。随时问我「怎么连电脑」我也能一步步带你。";
+        return "这件事需要连上电脑或配一个手机模型才能帮你查。点下面按钮就能连，手机本身不用买密钥也能借电脑的 AI。";
     }
 
     private static String describeToolInPlainChinese(String name, JSONObject args) {

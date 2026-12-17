@@ -992,6 +992,10 @@ public class ExoRemoteClient {
         return (HttpURLConnection) url.openConnection(Proxy.NO_PROXY);
     }
 
+    static boolean shouldReadProcNetArp(int sdkInt) {
+        return sdkInt < 29;
+    }
+
     static List<String> parseNeighborIpsFromArpAndIpNeigh(String procArpText, String ipNeighText) {
         Set<String> ips = new LinkedHashSet<>();
         for (String src : new String[]{procArpText, ipNeighText}) {
@@ -1233,6 +1237,29 @@ public class ExoRemoteClient {
         return "Android-Phone";
     }
 
+    static boolean isHotspotInterfaceName(String ifName) {
+        if (ifName == null) return false;
+        String n = ifName.trim().toLowerCase(java.util.Locale.ROOT);
+        if (n.isEmpty() || "lo".equals(n) || "wlan0".equals(n)) return false;
+        if (n.startsWith("eth")
+                || n.startsWith("rmnet")
+                || n.startsWith("v4-rmnet")
+                || n.startsWith("ccmni")
+                || n.startsWith("pdp")
+                || n.startsWith("tun")
+                || n.startsWith("ppp")
+                || n.startsWith("dummy")) {
+            return false;
+        }
+        return n.startsWith("ap")
+                || n.startsWith("wlan1")
+                || n.startsWith("swlan")
+                || n.startsWith("softap")
+                || n.startsWith("tether")
+                || n.startsWith("rndis")
+                || n.startsWith("bt-pan");
+    }
+
     public static boolean isMobileHotspotActive(Context ctx) {
         if (ctx != null) {
             try {
@@ -1247,19 +1274,23 @@ public class ExoRemoteClient {
                 }
             } catch (Throwable ignored) {}
         }
-        for (LocalLanInterface iface : listActiveLocalLanInterfaces()) {
-            String n = iface.name != null ? iface.name.toLowerCase(java.util.Locale.ROOT) : "";
-            if (n.startsWith("ap") || n.startsWith("swlan") || n.startsWith("softap")
-                    || "wlan1".equals(n) || n.startsWith("tether")) {
-                return true;
-            }
-            if (ctx != null && iface.inet4 != null) {
-                String ip = iface.inet4.getHostAddress();
-                if (ip != null && !hasPhysicalConnectivityNetworkForHost(ctx, ip)) {
-                    return true;
+        try {
+            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                NetworkInterface nif = ifaces.nextElement();
+                if (nif == null || !nif.isUp() || nif.isLoopback() || nif.isVirtual()) continue;
+                if (!isHotspotInterfaceName(nif.getName())) continue;
+                Enumeration<InetAddress> addrs = nif.getInetAddresses();
+                while (addrs != null && addrs.hasMoreElements()) {
+                    InetAddress addr = addrs.nextElement();
+                    if (addr instanceof Inet4Address
+                            && !addr.isLoopbackAddress()
+                            && addr.isSiteLocalAddress()) {
+                        return true;
+                    }
                 }
             }
-        }
+        } catch (Throwable ignored) {}
         return false;
     }
 
@@ -1601,8 +1632,10 @@ public class ExoRemoteClient {
 
         List<String> neighborIps = Collections.emptyList();
         if (!cellularOnly) {
-            // 2. 手机热点/Wi-Fi 邻居 ARP 秒级扫描（优先 via uid=2000 突破非 root 应用对 ip neigh 的权限限制）
-            String arpProc = readFileTextQuietly("/proc/net/arp");
+            // 2. 手机热点/Wi-Fi 邻居 ARP 秒级扫描（Android 10+ 跳过受 SELinux 限制的 /proc/net/arp，彻底清零 avc denied 告警）
+            String arpProc = shouldReadProcNetArp(Build.VERSION.SDK_INT)
+                    ? readFileTextQuietly("/proc/net/arp")
+                    : "";
             PrivilegeExecutor.Mode m = PrivilegeExecutor.detectBestMode();
             String ipNeighOut = (m == PrivilegeExecutor.Mode.SHIZUKU || m == PrivilegeExecutor.Mode.ROOT)
                     ? PrivilegeExecutor.execute(m, "ip neigh 2>/dev/null")

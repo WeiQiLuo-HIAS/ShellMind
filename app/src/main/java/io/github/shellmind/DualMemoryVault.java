@@ -113,14 +113,17 @@ public class DualMemoryVault {
             return o;
         }
     }
-    static final String DEFAULT_USER_MD = "# 个人偏好与习惯\n"
+    static final String DEFAULT_USER_MD = "";
+
+    private static final String LEGACY_PRESET_USER_MD = "# 个人偏好与习惯\n"
             + "- 回答尽量简明扼要，先给结论再列要点\n"
             + "- 查出行路线优先考虑地铁和高铁\n"
-            + "- 推荐餐厅时避开太辣的菜\n";
+            + "- 推荐餐厅时避开太辣的菜";
 
     private static volatile String frozenUserMarkdown;
     private static volatile boolean ftsNativeReady = true;
-    private static volatile String ftsTableName = "memory_fts";
+    private static volatile int ftsEngineMode = 0; // 0=未探测, 1=FTS4, 2=FALLBACK
+    private static volatile String ftsTableName = "memory_fts4";
     private static volatile String ftsEngineLabel = "FTS4 (unicode61)";
     private static final Deque<String> PENDING_PULSES = new ArrayDeque<>();
     private static final AtomicLong POCKET_SEQ = new AtomicLong(0L);
@@ -319,25 +322,32 @@ public class DualMemoryVault {
         return dir;
     }
 
+    static boolean isLegacyPresetUserMd(String content) {
+        if (content == null) return true;
+        String trimmed = content.trim();
+        if (trimmed.isEmpty()) return true;
+        String norm = trimmed.replace("\r\n", "\n");
+        return norm.equals(LEGACY_PRESET_USER_MD)
+                || norm.startsWith("# 用户画像与长期习惯 (USER.md)\n- 进度汇报铁律")
+                || norm.startsWith("# USER.md — 机主偏好与本机长期经验\n- 进度汇报铁律");
+    }
+
     public static synchronized String readUserMarkdown(Context ctx) {
         File f = new File(ensureMemDir(ctx), USER_MD_FILE);
         if (!f.exists()) {
-            writeUserMarkdown(ctx, DEFAULT_USER_MD);
-            return DEFAULT_USER_MD;
+            return "";
         }
         try (FileInputStream fis = new FileInputStream(f)) {
             byte[] buf = new byte[(int) Math.min(f.length(), 8192)];
             int n = fis.read(buf);
             String cur = n > 0 ? new String(buf, 0, n, StandardCharsets.UTF_8) : "";
-            if (cur.trim().isEmpty()
-                    || cur.startsWith("# 用户画像与长期习惯 (USER.md)\n- 进度汇报铁律")
-                    || cur.startsWith("# USER.md — 机主偏好与本机长期经验\n- 进度汇报铁律")) {
-                writeUserMarkdown(ctx, DEFAULT_USER_MD);
-                return DEFAULT_USER_MD;
+            if (isLegacyPresetUserMd(cur)) {
+                writeUserMarkdown(ctx, "");
+                return "";
             }
             return cur;
         } catch (Throwable t) {
-            return DEFAULT_USER_MD;
+            return "";
         }
     }
 
@@ -348,7 +358,11 @@ public class DualMemoryVault {
         try (FileOutputStream fos = new FileOutputStream(f)) {
             fos.write(bounded.getBytes(StandardCharsets.UTF_8));
         } catch (Throwable ignored) {}
-        indexIntoFts(ctx, "user_md", "preference", "机主长期偏好 USER.md", bounded);
+        if (bounded.trim().isEmpty()) {
+            deleteFromFtsQuietly(ctx, "user_md");
+        } else {
+            indexIntoFts(ctx, "user_md", "preference", "机主长期偏好 USER.md", bounded);
+        }
     }
 
     public static synchronized String getFrozenUserMarkdown(Context ctx) {
@@ -395,6 +409,9 @@ public class DualMemoryVault {
 
         if (alsoPinToUserMd) {
             String cur = readUserMarkdown(ctx).trim();
+            if (cur.isEmpty()) {
+                cur = "# 个人偏好与习惯";
+            }
             String bullet = "\n- [" + (title != null && !title.isEmpty() ? title : "偏好") + "] " + body.trim();
             if (!cur.contains(body.trim())) {
                 String merged = cur + bullet;
@@ -409,29 +426,37 @@ public class DualMemoryVault {
 
     private static synchronized SQLiteDatabase openMemoryDb(Context ctx) {
         SQLiteDatabase db = ctx.openOrCreateDatabase(FTS_DB_NAME, Context.MODE_PRIVATE, null);
-        try {
-            db.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts5 USING fts5("
-                    + "doc_id UNINDEXED, kind, title, body, updated_at UNINDEXED, tokenize='unicode61');");
-            ftsNativeReady = true;
-            ftsTableName = "memory_fts5";
-            ftsEngineLabel = "FTS5 (unicode61)";
-            return db;
-        } catch (Throwable ignored) {}
+        // 直接使用全 Android 版本内置的 FTS4 (unicode61)，避免向未编译 FTS5 的系统 SQLite 发起建表导致 logcat 刷报错
+        if (ftsEngineMode != 2) {
+            try {
+                db.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts4 USING fts4("
+                        + "doc_id, kind, title, body, updated_at, tokenize=unicode61);");
+                ftsEngineMode = 1;
+                ftsNativeReady = true;
+                ftsTableName = "memory_fts4";
+                ftsEngineLabel = "FTS4 (unicode61)";
+                return db;
+            } catch (Throwable fts4Err) {
+                ftsEngineMode = 2;
+            }
+        }
+        ftsNativeReady = false;
+        ftsTableName = "memory_fallback";
+        ftsEngineLabel = "LIKE-Fallback";
+        db.execSQL("CREATE TABLE IF NOT EXISTS memory_fallback ("
+                + "doc_id TEXT PRIMARY KEY, kind TEXT, title TEXT, body TEXT, updated_at TEXT);");
+        return db;
+    }
 
+    private static synchronized void deleteFromFtsQuietly(Context ctx, String docId) {
+        if (ctx == null || docId == null || docId.isEmpty()) return;
+        SQLiteDatabase db = null;
         try {
-            db.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts4 USING fts4("
-                    + "doc_id, kind, title, body, updated_at, tokenize=unicode61);");
-            ftsNativeReady = true;
-            ftsTableName = "memory_fts4";
-            ftsEngineLabel = "FTS4 (unicode61)";
-            return db;
-        } catch (Throwable fts4Err) {
-            ftsNativeReady = false;
-            ftsTableName = "memory_fallback";
-            ftsEngineLabel = "LIKE-Fallback";
-            db.execSQL("CREATE TABLE IF NOT EXISTS memory_fallback ("
-                    + "doc_id TEXT PRIMARY KEY, kind TEXT, title TEXT, body TEXT, updated_at TEXT);");
-            return db;
+            db = openMemoryDb(ctx);
+            db.execSQL("DELETE FROM " + ftsTableName + " WHERE doc_id = ?", new Object[]{docId});
+        } catch (Throwable ignored) {
+        } finally {
+            if (db != null) try { db.close(); } catch (Throwable ignored) {}
         }
     }
 
@@ -505,6 +530,10 @@ public class DualMemoryVault {
             if (db != null) try { db.close(); } catch (Throwable ignored) {}
         }
         return results;
+    }
+
+    public static synchronized boolean isFtsSupported(Context ctx) {
+        return isFts5Supported(ctx);
     }
 
     public static synchronized boolean isFts5Supported(Context ctx) {

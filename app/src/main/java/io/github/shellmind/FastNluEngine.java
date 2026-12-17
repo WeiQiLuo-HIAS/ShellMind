@@ -87,6 +87,41 @@ public class FastNluEngine {
             "^(?:请)?(?:帮我)?(?:记个取件码|记住取件码|记一下取件码|记取件码|记个待办|记一下待办|记待办|记个备忘|记一下备忘|记入跑腿账本|记进随手暂存|记入随手暂存|记一下|记个|备忘录|备忘)[：:，,\\s]*(.+)$"
     );
 
+    private static final Pattern OFFLINE_ORGANIZE_PAYLOAD_PATTERN = Pattern.compile(
+            "^(?:请)?(?:帮我)?(?:整理一下|整理这段文字|整理这段话|整理这段笔记|整理笔记|整理一下这段文字|整理一下笔记|整理待办|整理清单|把这段文字整理一下|把这段话整理一下|帮我整理一段[^：:\\n]{0,16}|整理一段[^：:\\n]{0,16}|整理)[：:，,\\s]+([\\s\\S]+)$"
+    );
+
+    private static final Pattern OFFLINE_ORGANIZE_PROMPT_ONLY_PATTERN = Pattern.compile(
+            "^(?:请)?(?:帮我)?(?:整理这段文字|整理一下这段文字|整理一段文字|整理这段笔记|整理待办|整理一下)[。！!？?\\s]*$"
+    );
+
+    private static final Pattern TIME_CUE_PATTERN = Pattern.compile(
+            "(今天|明天|后天|大后天|今晚|明早|明晚|下周|本周|这周|周末|月底|月初|上午|中午|下午|晚上|傍晚|凌晨|"
+                    + "周[一二三四五六日天]|星期[一二三四五六日天]|"
+                    + "\\d{1,2}\\s*(?:点半|点\\d{0,2}分?|[:：]\\d{2})|"
+                    + "\\d{1,2}\\s*月\\s*\\d{1,2}\\s*[日号]?|\\d{1,2}\\s*号|"
+                    + "之前|以前|截止|前要|前交|前寄|前去)"
+    );
+
+    private static final Pattern TODO_CUE_PATTERN = Pattern.compile(
+            "(记得|别忘|不要忘|千万别忘|需要|要去|要去买|去买|去取|去寄|去办|去拿|要交|交一下|买|取|寄|交|发给|发一下|"
+                    + "联系|约|预约|确认|核对|提交|准备|带|带上|回复|打给|打电话|开会|复查|续费|充值|报销|整理|安排|处理|下单|退货|缴费)"
+    );
+
+    static final class SystemSettingsTarget {
+        final String action;
+        final String fallbackAction;
+        final String badge;
+        final String summary;
+
+        SystemSettingsTarget(String action, String fallbackAction, String badge, String summary) {
+            this.action = action;
+            this.fallbackAction = fallbackAction;
+            this.badge = badge;
+            this.summary = summary;
+        }
+    }
+
     private static final Pattern NUM_PATTERN = Pattern.compile("(\\d{1,3})");
     private static final Pattern ALARM_TIME_PATTERN = Pattern.compile("(\\d{1,2})\\s*(?:点|:|：)\\s*(半|\\d{1,2})?");
     private static final Pattern TIMER_MIN_SEC_PATTERN = Pattern.compile("(\\d{1,3})\\s*(小时|分钟|分|秒)");
@@ -156,6 +191,226 @@ public class FastNluEngine {
             return null;
         }
         return body;
+    }
+
+    /**
+     * 识别高频系统设置直达指令（零网络、零密钥、零商业包名）。
+     */
+    static SystemSettingsTarget matchSystemSettingsTarget(String rawText) {
+        if (rawText == null) return null;
+        String clean = rawText.trim().replaceAll("[。！!，,？?\\s]+$", "");
+        if (clean.isEmpty() || clean.length() > 22) return null;
+        String low = clean.toLowerCase(Locale.ROOT);
+        String compact = low.replace(" ", "").replace("-", "")
+                .replaceFirst("^(?:请帮我|帮我|请给我|给我|请你|请|我想|我要|去)", "");
+
+        // 避免误拦带具体数值的调节指令（如“把声音调到50%”、“亮度调低一点”）
+        if (NUM_PATTERN.matcher(clean).find()
+                || clean.contains("调高") || clean.contains("调低")
+                || clean.contains("调大") || clean.contains("调小")
+                || clean.contains("亮一点") || clean.contains("暗一点")
+                || clean.contains("大声") || clean.contains("小声")) {
+            return null;
+        }
+
+        if (compact.equals("打开设置") || compact.equals("进系统设置") || compact.equals("进入系统设置")
+                || compact.equals("打开系统设置") || compact.equals("进入设置") || compact.equals("系统设置")
+                || compact.equals("手机设置") || compact.equals("打开手机设置")) {
+            return new SystemSettingsTarget(
+                    Settings.ACTION_SETTINGS, null, "已打开系统设置", "已直接进入手机系统设置。");
+        }
+        if (compact.equals("打开wifi") || compact.equals("连wifi") || compact.equals("连接wifi")
+                || compact.equals("wifi设置") || compact.equals("打开wifi设置")
+                || compact.equals("打开无线网") || compact.equals("无线网") || compact.equals("无线网设置")
+                || compact.equals("打开无线网络") || compact.equals("无线网络设置") || compact.equals("连无线网")) {
+            return new SystemSettingsTarget(
+                    Settings.ACTION_WIFI_SETTINGS, Settings.ACTION_SETTINGS,
+                    "已打开 Wi-Fi 设置", "已直接打开系统 Wi-Fi 设置页。");
+        }
+        if (compact.equals("打开蓝牙") || compact.equals("蓝牙设置") || compact.equals("打开蓝牙设置")
+                || compact.equals("进蓝牙设置") || compact.equals("连蓝牙") || compact.equals("连接蓝牙")) {
+            return new SystemSettingsTarget(
+                    Settings.ACTION_BLUETOOTH_SETTINGS, Settings.ACTION_SETTINGS,
+                    "已打开蓝牙设置", "已直接打开系统蓝牙设置页。");
+        }
+        if (compact.equals("打开声音设置") || compact.equals("打开音量设置") || compact.equals("声音设置")
+                || compact.equals("音量设置") || compact.equals("声音与振动设置") || compact.equals("打开声音与振动")) {
+            return new SystemSettingsTarget(
+                    Settings.ACTION_SOUND_SETTINGS, Settings.ACTION_SETTINGS,
+                    "已打开声音与音量设置", "已直接打开系统声音与音量设置页。");
+        }
+        if (compact.equals("打开显示设置") || compact.equals("打开亮度设置") || compact.equals("显示设置")
+                || compact.equals("亮度设置") || compact.equals("显示与亮度设置") || compact.equals("打开显示与亮度")) {
+            return new SystemSettingsTarget(
+                    Settings.ACTION_DISPLAY_SETTINGS, Settings.ACTION_SETTINGS,
+                    "已打开显示与亮度设置", "已直接打开系统显示与亮度设置页。");
+        }
+        if (compact.equals("打开电池设置") || compact.equals("打开电量设置") || compact.equals("电池设置")
+                || compact.equals("电量设置") || compact.equals("查看电池设置") || compact.equals("打开电池")
+                || compact.equals("电池管理") || compact.equals("打开电池管理")) {
+            return new SystemSettingsTarget(
+                    Intent.ACTION_POWER_USAGE_SUMMARY, Settings.ACTION_SETTINGS,
+                    "已打开电池与电量设置", "已直接打开系统电池与电量页面。");
+        }
+        if (compact.equals("打开应用管理") || compact.equals("应用管理") || compact.equals("应用设置")
+                || compact.equals("打开应用设置") || compact.equals("管理应用")) {
+            return new SystemSettingsTarget(
+                    Settings.ACTION_APPLICATION_SETTINGS, Settings.ACTION_SETTINGS,
+                    "已打开应用管理", "已直接打开系统应用管理页面。");
+        }
+        return null;
+    }
+
+    /**
+     * 提取明确待离线整理的文本正文（如「帮我整理这段文字：...」「整理待办：...」）。
+     */
+    static String extractOfflineOrganizePayload(String rawText) {
+        if (rawText == null) return null;
+        String text = rawText.trim();
+        if (text.isEmpty() || text.length() > 4000) return null;
+        Matcher m = OFFLINE_ORGANIZE_PAYLOAD_PATTERN.matcher(text);
+        if (!m.matches()) return null;
+        String body = m.group(1) != null ? m.group(1).trim() : "";
+        if (body.length() < 4) return null;
+        // 排除“怎么整理待办？”之类纯提问
+        if ((body.startsWith("怎么") || body.startsWith("如何") || body.startsWith("为什么"))
+                && !text.contains("：") && !text.contains(":")) {
+            return null;
+        }
+        return body;
+    }
+
+    static boolean isOfflineOrganizePromptOnly(String rawText) {
+        if (rawText == null) return false;
+        return OFFLINE_ORGANIZE_PROMPT_ONLY_PATTERN.matcher(rawText.trim()).matches();
+    }
+
+    /**
+     * 纯 Java 确定性离线文本切分与整理器：
+     * 按标点、换行与口语连接词（还有/另外/顺便/然后/明天/记得等）拆分成编号清晰的
+     * 「要点清单 + 待办事项 + 时间提醒」。
+     */
+    public static String organizeTextOffline(String rawPayload) {
+        if (rawPayload == null || rawPayload.trim().isEmpty()) {
+            return "";
+        }
+        String normalized = rawPayload.trim()
+                .replace("\r\n", "\n")
+                .replace('\r', '\n');
+
+        // 1. 按换行和中文/英文分句标点先切一次
+        String[] coarse = normalized.split("[\\n。；;！!？?]+");
+        List<String> clauses = new ArrayList<>();
+        for (String seg : coarse) {
+            if (seg == null) continue;
+            String s = seg.trim();
+            if (s.isEmpty()) continue;
+            // 2. 再按逗号与高频口语连接词切分（保留“记得/明天”等语义词，不误切“大后天”）
+            String splitByCue = s
+                    .replaceAll("[，,]+", "\n")
+                    .replaceAll("(还有|另外|顺便|此外|并且|然后|接着|对了|以及|加上|同时)", "\n$1")
+                    .replaceAll("(?<![\\n大从到在约])(记得|别忘了|不要忘了|明天|后天|今晚|下周)", "\n$1");
+            for (String sub : splitByCue.split("\\n+")) {
+                String cleaned = cleanOrganizeClause(sub);
+                if (!cleaned.isEmpty()) {
+                    clauses.add(cleaned);
+                }
+            }
+        }
+
+        if (clauses.isEmpty()) {
+            clauses.add(normalized);
+        }
+
+        // 去重保序
+        List<String> unique = new ArrayList<>(new LinkedHashSet<>(clauses));
+        List<String> timeReminders = new ArrayList<>();
+        List<String> todoItems = new ArrayList<>();
+        List<String> keyPoints = new ArrayList<>();
+
+        for (String item : unique) {
+            boolean hasTime = TIME_CUE_PATTERN.matcher(item).find();
+            boolean hasTodo = TODO_CUE_PATTERN.matcher(item).find();
+            if (hasTime) {
+                timeReminders.add(item);
+            } else if (hasTodo) {
+                todoItems.add(item);
+            } else {
+                keyPoints.add(item);
+            }
+        }
+
+        StringBuilder sb = new StringBuilder();
+        sb.append("已为你离线整理成 ").append(unique.size()).append(" 条清晰内容：\n");
+
+        if (!keyPoints.isEmpty()) {
+            sb.append("\n要点清单\n");
+            appendNumberedLines(sb, keyPoints);
+        }
+        if (!todoItems.isEmpty()) {
+            sb.append("\n待办事项\n");
+            appendNumberedLines(sb, todoItems);
+        }
+        if (!timeReminders.isEmpty()) {
+            sb.append("\n时间提醒\n");
+            appendNumberedLines(sb, timeReminders);
+        }
+
+        sb.append("\n（以上为本机离线整理，零网络、零密钥即可直接使用。）");
+        return sb.toString().trim();
+    }
+
+    private static String cleanOrganizeClause(String raw) {
+        if (raw == null) return "";
+        String s = raw.trim();
+        // 去掉句首口水衔接词，但保留“记得”“明天”等有意义的语义头
+        s = s.replaceFirst("^(?:还有就是|还有|另外|顺便|此外|并且|然后|接着|对了|以及|加上|同时|就是说|就是|那个|嗯|呃)[，,、：:\\s]*", "");
+        s = s.replaceFirst("^[\\-•·\\d]+[\\.、\\)\\s]+", "");
+        s = s.replaceAll("[，,、；;：:\\s]+$", "").trim();
+        return s.length() >= 2 ? s : "";
+    }
+
+    private static void appendNumberedLines(StringBuilder sb, List<String> lines) {
+        for (int i = 0; i < lines.size(); i++) {
+            sb.append(i + 1).append(". ").append(lines.get(i)).append('\n');
+        }
+    }
+
+    private static boolean hasAnyAiConfigured(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            ModelProfileManager.syncPrimaryFromPrefs(ctx);
+            String key = ModelProfileManager.getApiKeyForSlot(ctx, "primary");
+            if (key != null && !key.trim().isEmpty()) {
+                return true;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            if (ConfigManager.isExoPaired(ctx)) {
+                return true;
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private static boolean launchSystemSettingsTarget(Context ctx, SystemSettingsTarget target) {
+        if (ctx == null || target == null) return false;
+        try {
+            Intent i = new Intent(target.action);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(i);
+            return true;
+        } catch (Throwable ignored) {
+            if (target.fallbackAction != null) {
+                try {
+                    Intent fb = new Intent(target.fallbackAction);
+                    fb.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    ctx.startActivity(fb);
+                    return true;
+                } catch (Throwable ignored2) {}
+            }
+            return false;
+        }
     }
 
     static boolean isLearnedRouteMatch(String cleanLow, String routeKey) {
@@ -303,6 +558,39 @@ public class FastNluEngine {
                         "已记进「随手暂存」：" + quickPocketBody + "。从左侧滑开抽屉就能随时查看，过期会自动淡出。"
                 );
             } catch (Throwable ignored) {}
+        }
+
+        // 0.2 纯本地离线文字整理（无手机模型密钥且未连电脑时，零门槛直接整理成要点、待办与时间提醒）
+        if (!hasAnyAiConfigured(ctx)) {
+            String organizePayload = extractOfflineOrganizePayload(text);
+            if (organizePayload != null) {
+                String organized = organizeTextOffline(organizePayload);
+                if (!organized.isEmpty()) {
+                    try {
+                        FeedbackController.pulseSuccess(ctx);
+                    } catch (Throwable ignored) {}
+                    return done(t0, "本地离线整理", organized);
+                }
+            } else if (isOfflineOrganizePromptOnly(text)) {
+                return done(
+                        t0,
+                        "可直接离线整理文字",
+                        "把要整理的文字直接发给我即可，比如：\n"
+                                + "帮我整理这段文字：明天下午三点开会，记得交电费，顺便周六去拿干洗衣服。\n"
+                                + "不用连电脑或填密钥，我会直接帮你拆成要点清单、待办事项和时间提醒。"
+                );
+            }
+        }
+
+        // 0.5 高频系统设置直达（零网络、零密钥，早于音量/亮度模糊词匹配防止误触发调音量或亮度）
+        SystemSettingsTarget sysTarget = matchSystemSettingsTarget(text);
+        if (sysTarget != null) {
+            if (launchSystemSettingsTarget(ctx, sysTarget)) {
+                try {
+                    FeedbackController.pulseSuccess(ctx);
+                } catch (Throwable ignored) {}
+                return done(t0, sysTarget.badge, sysTarget.summary);
+            }
         }
 
         if (!ConfigManager.isPartEnabled(ctx, "fast-nlu-assets")) {

@@ -226,7 +226,7 @@ public class ShellMindV32Test {
 
     @Test
     public void visionFallbackAndDynamicVersionInPingAndMcp() throws Exception {
-        assertEquals("4.0.0", BuildConfig.VERSION_NAME);
+        assertEquals("4.0.1", BuildConfig.VERSION_NAME);
 
         // 0-node snapshot triggers visionFallback
         JSONObject zeroNodeOut = new JSONObject();
@@ -1186,7 +1186,9 @@ public class ShellMindV32Test {
 
             String fresh = DualMemoryVault.readUserMarkdown(ctx);
             assertFalse(fresh.contains("进度汇报铁律"));
-            assertTrue(fresh.contains("回答尽量简明扼要"));
+            assertTrue("Fresh install must have zero fake preset preferences", fresh.trim().isEmpty());
+            assertTrue("Fresh install must have 0 memory cards",
+                    DualMemoryVault.loadHumanMemoryCards(ctx).isEmpty());
 
             File memDir = new File(tmpDir, "memory");
             if (!memDir.exists()) memDir.mkdirs();
@@ -1196,7 +1198,14 @@ public class ShellMindV32Test {
                             .getBytes(StandardCharsets.UTF_8));
             String migrated = DualMemoryVault.readUserMarkdown(ctx);
             assertFalse(migrated.contains("进度汇报铁律"));
-            assertTrue(migrated.contains("查出行路线优先考虑地铁和高铁"));
+            assertTrue("Legacy preset USER.md should clean to empty instead of injecting fake preferences",
+                    migrated.trim().isEmpty());
+
+            // 真实写入一条习惯后可正常持久化并展示
+            DualMemoryVault.appendDreamingMemory(ctx, "preference", "出行习惯", "出差优先选靠窗座位", true);
+            String realSaved = DualMemoryVault.readUserMarkdown(ctx);
+            assertTrue(realSaved.contains("出差优先选靠窗座位"));
+            assertEquals(1, DualMemoryVault.loadHumanMemoryCards(ctx).size());
 
             JSONObject added = DualMemoryVault.addPocketItem(ctx, "errand", "取快递", "菜鸟驿站 12-3-456", 24);
             long id = added.optLong("id", 0L);

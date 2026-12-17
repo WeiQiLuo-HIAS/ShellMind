@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="#181A1F" />
+            <stroke android:width="1px" android:color="#272B33" />
+            <corners android:radius="10dp" />
+        </shape>
+    </item>
+    <item
+        android:drawable="@drawable/ic_dropdown_arrow"
+        android:width="16dp"
+        android:height="16dp"
+        android:gravity="center_vertical|end"
+        android:end="6dp" />
+</layer-list>

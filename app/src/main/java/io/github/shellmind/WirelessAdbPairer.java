@@ -9,6 +9,10 @@ import android.app.RemoteInput;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.Uri;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
 import android.net.ssl.SSLSockets;
@@ -66,7 +70,7 @@ import javax.net.ssl.SSLSocketFactory;
  */
 public class WirelessAdbPairer {
 
-    public static final String PAIRING_CHANNEL_ID = "sm_wireless_pair";
+    public static final String PAIRING_CHANNEL_ID = "sm_wireless_pair_v2";
     public static final int PAIRING_NOTIF_ID = 3072;
     public static final String PAIRING_SERVICE_TYPE = "_adb-tls-pairing._tcp.";
 
@@ -176,8 +180,41 @@ public class WirelessAdbPairer {
         }
     }
 
-    // ---- NSD Discovery Cache for Notification Flow ----
+    public enum PairingLaunchStatus {
+        LAUNCHED_OVERLAY_AND_NOTIF,
+        LAUNCHED_NOTIF_ONLY,
+        BLOCKED_ANDROID_VERSION,
+        BLOCKED_NO_WIFI,
+        BLOCKED_NO_DEV_OPTIONS,
+        BLOCKED_NO_NOTIF_PERMISSION
+    }
 
+    public interface PairCallback {
+        void onProgress(String stageText);
+        void onSuccess(PairResult pairResult, boolean hubAlive, int connectPort, String summary);
+        void onFailure(String humanReason, boolean needManualPort);
+    }
+
+    public static final class WakeOutcome {
+        public final boolean hubAlive;
+        public final int connectPort;
+        public final String summary;
+
+        public WakeOutcome(boolean hubAlive, int connectPort, String summary) {
+            this.hubAlive = hubAlive;
+            this.connectPort = connectPort;
+            this.summary = summary != null ? summary : "";
+        }
+    }
+
+    // ---- NSD Discovery Cache & Async Pair Executor ----
+
+    private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
+    private static final ExecutorService ASYNC_PAIR_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "sm-pair-async");
+        t.setDaemon(true);
+        return t;
+    });
     private static final Object NSD_LOCK = new Object();
     private static NsdManager activeNsdManager;
     private static NsdManager.DiscoveryListener activeDiscoveryListener;
@@ -674,7 +711,149 @@ public class WirelessAdbPairer {
         return (res instanceof byte[]) ? (byte[]) res : null;
     }
 
-    // ---- Android 11+ Notification RemoteInput + NSD Discovery Flow ----
+    // ---- Pre-flight Physical Checks & Targeted Settings Navigation ----
+
+    /**
+     * 判断手机当前是否真实连接着 Wi-Fi（纯 4G/5G 蜂窝网络返回 false）。
+     */
+    public static boolean isWifiConnected(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return false;
+            Network active = cm.getActiveNetwork();
+            if (active != null) {
+                NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+                if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                    return true;
+                }
+            }
+            Network[] all = cm.getAllNetworks();
+            if (all != null) {
+                for (Network net : all) {
+                    if (net == null) continue;
+                    NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                    if (caps != null
+                            && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                            && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * 判断系统「开发者选项」是否已开启。
+     */
+    public static boolean isDeveloperOptionsEnabled(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            return Settings.Global.getInt(
+                    ctx.getContentResolver(),
+                    Settings.Global.DEVELOPMENT_SETTINGS_ENABLED,
+                    0) == 1;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * 判断当前应用是否已拥有「显示在其他应用上层」悬浮窗权限。
+     */
+    public static boolean canDrawOverlays(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            return Settings.canDrawOverlays(ctx);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * 直达系统 Wi-Fi 设置页。
+     */
+    public static boolean openWifiSettings(Context ctx) {
+        if (ctx == null) return false;
+        Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        if (tryStartSettingsIntent(app, new Intent(Settings.ACTION_WIFI_SETTINGS))) {
+            return true;
+        }
+        return tryStartSettingsIntent(app, new Intent(Settings.ACTION_SETTINGS));
+    }
+
+    /**
+     * 直达系统「关于手机」页面（用于未开开发者选项时连续点击版本号）。
+     */
+    public static boolean openAboutPhoneSettings(Context ctx) {
+        if (ctx == null) return false;
+        Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        if (tryStartSettingsIntent(app, new Intent(Settings.ACTION_DEVICE_INFO_SETTINGS))) {
+            return true;
+        }
+        return tryStartSettingsIntent(app, new Intent(Settings.ACTION_SETTINGS));
+    }
+
+    /**
+     * 直达本应用专属悬浮窗授权页（不再盲跳全应用列表；ROM 不支持包 URI 时优雅降级）。
+     */
+    public static boolean openOverlayPermissionSettings(Context ctx) {
+        if (ctx == null) return false;
+        Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        String pkg = app.getPackageName();
+        if (pkg != null && !pkg.trim().isEmpty()) {
+            Intent pkgOverlay = new Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:" + pkg.trim()));
+            if (tryStartSettingsIntent(app, pkgOverlay)) {
+                return true;
+            }
+        }
+        if (tryStartSettingsIntent(app, new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION))) {
+            return true;
+        }
+        if (pkg != null && !pkg.trim().isEmpty()) {
+            Intent appDetails = new Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:" + pkg.trim()));
+            if (tryStartSettingsIntent(app, appDetails)) {
+                return true;
+            }
+        }
+        return tryStartSettingsIntent(app, new Intent(Settings.ACTION_SETTINGS));
+    }
+
+    /**
+     * 仅在已确认开启开发者选项时才打开开发者选项页；未开启绝不静默调用无效 Intent。
+     */
+    public static boolean openDeveloperOptionsSettings(Context ctx) {
+        if (ctx == null) return false;
+        Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        if (!isDeveloperOptionsEnabled(app)) {
+            SelfDiagnostics.log("ADB_PAIR", "Developer options disabled; refuse blind jump to development settings");
+            return false;
+        }
+        if (tryStartSettingsIntent(app, new Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))) {
+            return true;
+        }
+        return tryStartSettingsIntent(app, new Intent(Settings.ACTION_SETTINGS));
+    }
+
+    private static boolean tryStartSettingsIntent(Context app, Intent intent) {
+        if (app == null || intent == null) return false;
+        try {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            app.startActivity(intent);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    // ---- Android 11+ Overlay HUD + Notification RemoteInput + NSD Discovery Flow ----
 
     static boolean hasNotificationPermission(Context ctx) {
         if (ctx == null) return false;
@@ -683,34 +862,195 @@ public class WirelessAdbPairer {
     }
 
     public static void startNotificationPairingFlow(Context ctx) {
-        if (ctx == null) return;
-        final Context app = ctx.getApplicationContext();
+        startPairingFlowChecked(ctx, false);
+    }
+
+    public static PairingLaunchStatus startPairingFlowChecked(Context ctx, boolean preferOverlayHud) {
+        if (ctx == null) return PairingLaunchStatus.BLOCKED_ANDROID_VERSION;
+        final Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
 
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            showToastMain(app, "无线调试配对需要 Android 11 (API 30) 及以上系统，当前系统请使用电脑 USB 执行一次授权。");
-            return;
+            showToastMain(app, "无线调试配对需要 Android 11 及以上系统，当前系统请用电脑数据线授权一次。");
+            return PairingLaunchStatus.BLOCKED_ANDROID_VERSION;
         }
 
-        if (!hasNotificationPermission(app)) {
-            showToastMain(app, "请先授予「通知权限」，以便在通知栏输入 6 位无线配对码。");
-            return;
+        if (!isWifiConnected(app)) {
+            showToastMain(app, "请先让手机连上 Wi-Fi，系统无线调试只能在连接 Wi-Fi 时开启。");
+            return PairingLaunchStatus.BLOCKED_NO_WIFI;
         }
 
-        boolean devEnabled = true;
-        try {
-            devEnabled = Settings.Global.getInt(app.getContentResolver(), "development_settings_enabled", 0) == 1;
-        } catch (Throwable ignored) {}
-        if (!devEnabled) {
-            showToastMain(app, "请先开启「开发者选项」：在『关于手机』连续点击 7 次版本号，然后再回来点无线配对。");
-            openDeviceInfoSettings(app);
-            return;
+        if (!isDeveloperOptionsEnabled(app)) {
+            showToastMain(app, "请先开启「开发者选项」：在「关于手机」连续点 7 次版本号，再回来配对。");
+            openAboutPhoneSettings(app);
+            return PairingLaunchStatus.BLOCKED_NO_DEV_OPTIONS;
         }
 
-        ensurePairingChannel(app);
+        boolean overlayReady = preferOverlayHud && canDrawOverlays(app);
+        boolean notifReady = hasNotificationPermission(app);
+        if (!overlayReady && !notifReady) {
+            showToastMain(app, "请先允许通知权限，才能在不退出配对弹窗的情况下通过顶部通知横幅输入 6 位配对码。");
+            return PairingLaunchStatus.BLOCKED_NO_NOTIF_PERMISSION;
+        }
+
         startPairingDiscovery(app);
-        postPairingInputNotification(app, null);
-        showToastMain(app, "配对框已挂在顶部通知栏，请在无线调试里点『使用配对码配对』后下拉通知输入 6 位码");
-        openWirelessDebuggingSettings(app);
+        if (notifReady) {
+            ensurePairingChannel(app);
+            postPairingInputNotification(app, null, false);
+        }
+        if (overlayReady) {
+            WirelessPairOverlayHud.show(app);
+            showToastMain(app, "已开启通知横幅与悬浮小卡：看到 6 位配对码后别关弹窗，直接填入即可。");
+        } else {
+            showToastMain(app, "进入「无线调试」点出 6 位配对码后，屏幕顶部会自动弹出通知横幅，点「输入配对码」直接填。");
+        }
+        openDeveloperOptionsSettings(app);
+        return overlayReady
+                ? PairingLaunchStatus.LAUNCHED_OVERLAY_AND_NOTIF
+                : PairingLaunchStatus.LAUNCHED_NOTIF_ONLY;
+    }
+
+    /**
+     * 公开异步本机配对入口（供悬浮小卡与 UI 直接调用）：
+     * 封装 SPAKE2 + TLS 1.3 配对，成功后自动触发后台副屏与权限共享中枢唤醒。
+     */
+    public static void pairWithCodeAsync(
+            Context ctx,
+            String code6,
+            int explicitPortOrZero,
+            PairCallback cb
+    ) {
+        if (ctx == null) {
+            notifyPairFailure(cb, "内部上下文为空，请重试。", false);
+            return;
+        }
+        final Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        final String cleanCode = code6 != null ? code6.replaceAll("\\s+", "") : "";
+        if (!cleanCode.matches("\\d{6}")) {
+            notifyPairFailure(cb, "请输入完整的 6 位数字配对码。", false);
+            return;
+        }
+        if (explicitPortOrZero < 0 || explicitPortOrZero > 65535) {
+            notifyPairFailure(cb, "端口号无效，请检查弹窗上的 5 位数字端口。", true);
+            return;
+        }
+
+        notifyPairProgress(cb, "正在连接本机无线调试配对端口…");
+        ASYNC_PAIR_EXECUTOR.execute(() -> {
+            try {
+                String targetHost;
+                int targetPort;
+                if (explicitPortOrZero > 0) {
+                    DiscoveredEndpoint cached = getDiscoveredEndpoint();
+                    targetHost = (cached != null && cached.host != null)
+                            ? cached.host.getHostAddress()
+                            : "127.0.0.1";
+                    targetPort = explicitPortOrZero;
+                } else {
+                    DiscoveredEndpoint ep = awaitDiscoveredEndpoint(3000L);
+                    if (ep == null || ep.port <= 0) {
+                        notifyPairFailure(cb,
+                                "暂未自动扫到配对端口，请确认 6 位码弹窗仍开着，或点「手动填端口」输入 5 位端口。",
+                                true);
+                        return;
+                    }
+                    targetHost = ep.host != null ? ep.host.getHostAddress() : "127.0.0.1";
+                    targetPort = ep.port;
+                }
+
+                notifyPairProgress(cb, "正在核验 6 位配对码…");
+                PairResult pairRes = pairWithCode(app, targetHost, targetPort, cleanCode);
+                if (!pairRes.success) {
+                    String humanErr = humanizePairingFailure(pairRes.detail);
+                    if (hasNotificationPermission(app)) {
+                        postPairingInputNotification(app, humanErr);
+                    }
+                    notifyPairFailure(cb, humanErr, false);
+                    return;
+                }
+
+                stopPairingDiscovery();
+                notifyPairProgress(cb, "配对已通过，正在唤醒后台副屏…");
+                if (hasNotificationPermission(app)) {
+                    postPairingStatusNotification(
+                            app,
+                            "无线调试配对成功",
+                            "正在启动后台小屏幕与权限共享服务…",
+                            true);
+                }
+
+                WakeOutcome wake = wakeWirelessHubAfterPairing(app);
+                notifyPairSuccess(cb, pairRes, wake.hubAlive, wake.connectPort, wake.summary);
+            } catch (Throwable t) {
+                SelfDiagnostics.log("ADB_PAIR", "pairWithCodeAsync error: " + t.getMessage());
+                notifyPairFailure(cb, humanizePairingFailure(t.getMessage()), false);
+            }
+        });
+    }
+
+    static WakeOutcome wakeWirelessHubAfterPairing(Context app) {
+        int connectPort = PrivilegeSeedManager.autoReviveAndDiscoverWirelessAdbPort(app, 4200);
+        if (connectPort > 0) {
+            SelfAdbReviver.executeLocalShellOverTls(app, connectPort, ShizukuCompatHub.AUTO_GRANT_PERMISSIONS_CMD);
+        }
+        SelfAdbReviver.ReviveResult reviveRes = SelfAdbReviver.autoEnsureShizukuHub(app, false);
+        SelfAdbReviver.ensurePermissionsAutoGrantedViaHub(app);
+
+        boolean hubAlive = reviveRes != null && reviveRes.hubAlive;
+        String summary;
+        if (hubAlive) {
+            summary = "本机密钥已授信，后台副屏已就绪"
+                    + (connectPort > 0 ? "（端口 " + connectPort + "）" : "")
+                    + "，可以回到助理继续使用。";
+            postPairingStatusNotification(app, "无线调试配对与后台唤醒全部完成", summary, false);
+        } else {
+            String extra = (reviveRes != null && reviveRes.detail != null && !reviveRes.detail.trim().isEmpty())
+                    ? reviveRes.detail.trim()
+                    : "可回到应用再点一次「唤醒后台副屏」。";
+            summary = "已完成本机配对授信"
+                    + (connectPort > 0 ? "（探测端口 " + connectPort + "）" : "")
+                    + "。" + extra;
+            postPairingStatusNotification(app, "无线调试配对完成", summary, false);
+        }
+        return new WakeOutcome(hubAlive, connectPort, summary);
+    }
+
+    static String humanizePairingFailure(String rawDetail) {
+        if (rawDetail == null || rawDetail.trim().isEmpty()) {
+            return "配对码不对或已过期，请核对屏幕上最新 6 位数字。";
+        }
+        String s = rawDetail.trim();
+        String low = s.toLowerCase(java.util.Locale.ROOT);
+        if (s.contains("配对码错误") || s.contains("解密失败")
+                || low.contains("bad tag") || low.contains("aead")
+                || low.contains("eofexception") || low.contains("connection reset")) {
+            return "配对码不对或已过期，请核对屏幕上最新 6 位数字。";
+        }
+        if (low.contains("econnrefused") || low.contains("connection refused") || low.contains("timed out")) {
+            return "连接配对端口失败，请确认屏幕上的 6 位配对码弹窗没有关闭。";
+        }
+        return s;
+    }
+
+    private static void notifyPairProgress(PairCallback cb, String stageText) {
+        if (cb == null) return;
+        MAIN_HANDLER.post(() -> {
+            try { cb.onProgress(stageText); } catch (Throwable ignored) {}
+        });
+    }
+
+    private static void notifyPairSuccess(
+            PairCallback cb, PairResult res, boolean hubAlive, int connectPort, String summary) {
+        if (cb == null) return;
+        MAIN_HANDLER.post(() -> {
+            try { cb.onSuccess(res, hubAlive, connectPort, summary); } catch (Throwable ignored) {}
+        });
+    }
+
+    private static void notifyPairFailure(PairCallback cb, String reason, boolean needManualPort) {
+        if (cb == null) return;
+        MAIN_HANDLER.post(() -> {
+            try { cb.onFailure(reason, needManualPort); } catch (Throwable ignored) {}
+        });
     }
 
     public static void startPairingDiscovery(Context ctx) {
@@ -793,13 +1133,17 @@ public class WirelessAdbPairer {
                         if (si != null && si.getPort() > 0 && si.getHost() != null) {
                             if (isLocalHostAddress(si.getHost()) || discoveredEndpoint == null) {
                                 DiscoveredEndpoint ep = new DiscoveredEndpoint(si.getHost(), si.getPort());
+                                boolean shouldForceHeadsUp;
                                 synchronized (NSD_LOCK) {
+                                    shouldForceHeadsUp = shouldTriggerHeadsUpOnEndpointUpdate(discoveredEndpoint, ep);
                                     discoveredEndpoint = ep;
                                     NSD_LOCK.notifyAll();
                                 }
                                 SelfDiagnostics.log("ADB_PAIR", "Resolved _adb-tls-pairing._tcp: "
-                                        + ep.host.getHostAddress() + ":" + ep.port);
-                                postPairingInputNotification(app, null);
+                                        + ep.host.getHostAddress() + ":" + ep.port
+                                        + " headsUp=" + shouldForceHeadsUp);
+                                postPairingInputNotification(app, null, shouldForceHeadsUp);
+                                WirelessPairOverlayHud.onEndpointDiscovered(ep);
                             }
                         }
                     } finally {
@@ -867,17 +1211,46 @@ public class WirelessAdbPairer {
         }
     }
 
+    static boolean shouldTriggerHeadsUpOnEndpointUpdate(DiscoveredEndpoint prev, DiscoveredEndpoint next) {
+        if (next == null || next.port <= 0) return false;
+        return prev == null || prev.port != next.port;
+    }
+
+    static String buildPairingNotifTitle(DiscoveredEndpoint ep) {
+        return ep != null
+                ? "已找到配对窗口 · 点下方填 6 位码"
+                : "无线调试配对 · 等待系统 6 位配对码";
+    }
+
+    static String buildPairingNotifBody(DiscoveredEndpoint ep, String errorHint) {
+        if (errorHint != null && !errorHint.trim().isEmpty()) {
+            return errorHint.trim();
+        }
+        if (ep != null) {
+            return "别切回助理！直接点「输入配对码」填屏幕上这 6 位数字";
+        }
+        return "点开「无线调试」→「使用配对码配对设备」看到 6 位数字后，别切回这里，直接点「输入配对码」填进 6 位数字。";
+    }
+
     static void ensurePairingChannel(Context ctx) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
         NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm == null) return;
         NotificationChannel ch = new NotificationChannel(
-                PAIRING_CHANNEL_ID, "无线调试本机配对", NotificationManager.IMPORTANCE_HIGH);
-        ch.setDescription("在通知栏直接输入 6 位无线调试配对码完成本机免电脑授权");
+                PAIRING_CHANNEL_ID, "无线调试本机配对（高优横幅）", NotificationManager.IMPORTANCE_HIGH);
+        ch.setDescription("发现系统 6 位配对码弹窗时立即在顶部弹横幅，无需切回应用即可输入配对码");
+        ch.enableVibration(true);
+        ch.setVibrationPattern(new long[]{0L, 120L});
+        ch.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
         nm.createNotificationChannel(ch);
     }
 
     static void postPairingInputNotification(Context ctx, String errorHint) {
+        postPairingInputNotification(ctx, errorHint, errorHint != null);
+    }
+
+    @SuppressWarnings("deprecation")
+    static void postPairingInputNotification(Context ctx, String errorHint, boolean forceHeadsUp) {
         if (ctx == null) return;
         if (!hasNotificationPermission(ctx)) {
             SelfDiagnostics.log("ADB_PAIR", "POST_NOTIFICATIONS missing; skip input notification");
@@ -888,17 +1261,8 @@ public class WirelessAdbPairer {
         if (nm == null) return;
 
         DiscoveredEndpoint ep = discoveredEndpoint;
-        String title = ep != null
-                ? "无线调试配对 · 已发现端口 " + ep.port
-                : "无线调试配对 · 等待系统配对弹窗";
-        String body;
-        if (errorHint != null && !errorHint.trim().isEmpty()) {
-            body = errorHint.trim();
-        } else if (ep != null) {
-            body = "请展开本通知点「输入配对码」，填入屏幕上显示的 6 位数字配对码即可完成本机授权。";
-        } else {
-            body = "请在开发者选项→无线调试中点「使用配对码配对设备」，然后直接在本通知输入 6 位配对码（若未自动发现端口可输入「配对码 端口」）。";
-        }
+        String title = buildPairingNotifTitle(ep);
+        String body = buildPairingNotifBody(ep, errorHint);
 
         RemoteInput remoteInput = new RemoteInput.Builder(WirelessAdbPairReceiver.KEY_PAIRING_CODE)
                 .setLabel("输入屏幕上的 6 位配对码")
@@ -925,16 +1289,24 @@ public class WirelessAdbPairer {
         Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                 ? new Notification.Builder(ctx, PAIRING_CHANNEL_ID)
                 : new Notification.Builder(ctx);
-        Notification n = builder
-                .setSmallIcon(R.drawable.ic_tile_shield)
+        builder.setSmallIcon(R.drawable.ic_tile_shield)
                 .setContentTitle(title)
                 .setContentText(body)
                 .setStyle(new Notification.BigTextStyle().bigText(body))
+                .setCategory(Notification.CATEGORY_MESSAGE)
+                .setPriority(Notification.PRIORITY_HIGH)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
                 .setOngoing(true)
-                .setOnlyAlertOnce(errorHint == null)
+                .setOnlyAlertOnce(!forceHeadsUp)
                 .addAction(replyAction)
-                .addAction(cancelAction)
-                .build();
+                .addAction(cancelAction);
+        if (forceHeadsUp && Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            builder.setDefaults(Notification.DEFAULT_ALL);
+        }
+        Notification n = builder.build();
+        if (forceHeadsUp) {
+            nm.cancel(PAIRING_NOTIF_ID);
+        }
         nm.notify(PAIRING_NOTIF_ID, n);
     }
 
@@ -970,38 +1342,10 @@ public class WirelessAdbPairer {
         }
     }
 
-    private static void openDeviceInfoSettings(Context app) {
-        try {
-            Intent info = new Intent(Settings.ACTION_DEVICE_INFO_SETTINGS);
-            info.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            app.startActivity(info);
-        } catch (Throwable t) {
-            try {
-                Intent fallback = new Intent(Settings.ACTION_SETTINGS);
-                fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                app.startActivity(fallback);
-            } catch (Throwable ignored) {}
-        }
-    }
-
-    private static void openWirelessDebuggingSettings(Context app) {
-        try {
-            Intent dev = new Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS);
-            dev.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            app.startActivity(dev);
-        } catch (Throwable t) {
-            try {
-                Intent fallback = new Intent(Settings.ACTION_SETTINGS);
-                fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                app.startActivity(fallback);
-            } catch (Throwable ignored) {}
-        }
-    }
-
     private static void showToastMain(Context app, String msg) {
         if (app == null || msg == null) return;
         final Context toastCtx = app.getApplicationContext() != null ? app.getApplicationContext() : app;
-        new Handler(Looper.getMainLooper()).post(() ->
+        MAIN_HANDLER.post(() ->
                 Toast.makeText(toastCtx, msg, Toast.LENGTH_LONG).show());
     }
 

@@ -487,7 +487,7 @@ public class AiRouterClient {
         StringBuilder sb = new StringBuilder();
         sb.append("你是 ShellMind（v").append(BuildConfig.VERSION_NAME).append("）手机 AI 助手。\n")
                 .append("## 核心工作准则（后台查软件不打断主屏 · 参数直传 · 诚实可靠）\n")
-                .append("0. 自身状态与自检：本应用自带免电脑长期授权 (`SEED`)，无需原版 Shizuku；排查自身运行故障时先调 `inspect_self_diagnostics`。\n")
+                .append("0. 自身状态与自检：本应用自带免电脑长期授权 (`SEED`)，无需原版 Shizuku；排查自身运行故障时先调 `inspect_self_diagnostics`。引导机主配对本机无线调试开启后台副屏时，必须先提醒完成 3 关前置（连着任意 Wi-Fi、开启开发者选项、允许通知权限），看到系统 6 位配对码弹窗后绝不切回 ShellMind，直接在屏幕顶部自动弹出的通知横幅（或下拉通知栏第一条）点「输入配对码」填入 6 位数字完成。\n")
                 .append("1. 后台小屏幕优先，不抢当前屏幕：查价格、查房态、比价或读取分享链接与第三方 App 内容，优先用 `read_share_link` 和 `bg_app_session(op=\"search\"|\"open\")` 在后台小屏幕里静默完成，不要前台 `am start` 抢屏幕；只有机主明确要求“帮我打开某个 App 给我看”时才切到前台。\n")
                 .append("2. 一步搜与直传操作：在后台小屏幕里支持直接传 `app` 中文名；查词直接调 `bg_app_session(op=\"search\", app=..., query=...)`（自动跳过开屏弹窗并返回 `pageDigest` 摘要）；单步点选、输入或翻页直接传 `click_text` / `input_text` / `key_action`。\n")
                 .append("3. 付款红线与人工交接：遇到登录滑块、人脸、密码或最终付款确认按钮时，若页面阻塞或需本人付款，调用 `bg_app_session(op=\"handoff\")` 交由机主确认；价格与商品详情照常读取。\n")
@@ -501,8 +501,11 @@ public class AiRouterClient {
         // 会话级冻结资产卡快照 + 机主长期记忆快照放在动态尾部之前（最大化前缀 KV Cache 命中率）
         sb.append(DeviceAssetCard.getFrozenPromptBlock(ctx)).append("\n");
         if (ConfigManager.isPartEnabled(ctx, "dual-memory")) {
-            sb.append("### 机主长期偏好快照 (USER.md)\n")
-                    .append(DualMemoryVault.getFrozenUserMarkdown(ctx)).append("\n");
+            String frozenMd = DualMemoryVault.getFrozenUserMarkdown(ctx);
+            if (frozenMd != null && !frozenMd.trim().isEmpty()) {
+                sb.append("### 机主长期偏好快照 (USER.md)\n")
+                        .append(frozenMd).append("\n");
+            }
         }
 
         // 动态尾段（放在冻结前缀之后）
