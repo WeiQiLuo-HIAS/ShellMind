@@ -1168,4 +1168,66 @@ public class DualMemoryVault {
                 || "不要".equals(bi) || "保留".equals(bi) || "支持".equals(bi)
                 || "可以".equals(bi) || "使用".equals(bi) || "时候".equals(bi);
     }
+
+    /**
+     * 将已同步的桌面外置皮层活跃卡片格式化为精简冻结提示词块（过滤已标过时条目，上限 maxChars 字符）。
+     */
+    public static String buildDesktopCortexPromptBlock(List<MemoryCard> desktopCards, int maxChars) {
+        if (desktopCards == null || desktopCards.isEmpty()) return "";
+        int limit = Math.max(200, Math.min(4000, maxChars));
+        StringBuilder sb = new StringBuilder();
+        for (MemoryCard c : desktopCards) {
+            if (c == null || c.stale || c.text.isEmpty()) continue;
+            String flat = MonoIcons.stripColorEmoji(c.text)
+                    .replace('\r', ' ')
+                    .replace('\n', ' ')
+                    .replaceAll("\\s+", " ")
+                    .trim();
+            if (flat.isEmpty()) continue;
+            if (flat.length() > 220) {
+                flat = flat.substring(0, 219).trim() + "…";
+            }
+            String cat = (c.category != null && !c.category.trim().isEmpty())
+                    ? MonoIcons.stripColorEmoji(c.category).trim()
+                    : "桌面记忆";
+            String line = "- [" + cat + "] " + flat;
+            if (sb.length() + line.length() + 1 > limit) {
+                break;
+            }
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(line);
+        }
+        return sb.toString();
+    }
+
+    /**
+     * 单真值记忆源选择（纯函数，纯 JVM 可单测）：
+     * - 当已绑定主机且本地已有桌面外置皮层镜像卡片时，严格以桌面外置皮层现行认知作为唯一记忆源，绝不同时拼接旧手机私有 USER.md；
+     * - 仅在未绑定主机或纯离线且尚无桌面镜像卡片时，回退使用本机 USER.md 只读缓存。
+     */
+    static String resolveSingleTruthMemoryPromptBlock(
+            boolean hostBound,
+            List<MemoryCard> cachedDesktopCards,
+            String frozenLocalUserMd
+    ) {
+        boolean hasDesktopMirror = hostBound && cachedDesktopCards != null && !cachedDesktopCards.isEmpty();
+        if (hasDesktopMirror) {
+            String desktopBlock = buildDesktopCortexPromptBlock(cachedDesktopCards, 2000);
+            if (desktopBlock.isEmpty()) {
+                return "";
+            }
+            return "### 桌面外置皮层现行认知（唯一记忆源）\n" + desktopBlock + "\n";
+        }
+        if (frozenLocalUserMd != null && !frozenLocalUserMd.trim().isEmpty()) {
+            return "### 机主长期偏好快照 (USER.md，本地只读缓存)\n" + frozenLocalUserMd.trim() + "\n";
+        }
+        return "";
+    }
+
+    public static synchronized String resolveSingleTruthMemoryPromptBlock(Context ctx, boolean hostBound) {
+        if (ctx == null) return "";
+        List<MemoryCard> desktopMirror = hostBound ? loadCachedRemoteMemoryCards(ctx) : java.util.Collections.emptyList();
+        String localUserMd = (hostBound && !desktopMirror.isEmpty()) ? "" : getFrozenUserMarkdown(ctx);
+        return resolveSingleTruthMemoryPromptBlock(hostBound, desktopMirror, localUserMd);
+    }
 }

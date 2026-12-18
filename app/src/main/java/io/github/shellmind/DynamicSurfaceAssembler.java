@@ -547,10 +547,12 @@ public final class DynamicSurfaceAssembler {
 
             switch (mod) {
                 case REMOTE:
-                    gate = snap.remoteChannelGate;
-                    statusSummary = snap.remoteChannelConfigured
-                            ? ("已配置 · " + snap.remoteChannelLabel + "（本机免密直达）")
-                            : "尚未配置远程地址，点「去配置」贴入官网链接";
+                    gate = snap.remoteEngineGate;
+                    statusSummary = snap.remoteEngineOnline
+                            ? ("远程加密直连在线 · " + (!snap.activeHostName.isEmpty() ? snap.activeHostName : "我的电脑"))
+                            : (snap.remoteEngineConfigured
+                                    ? ("已配置远程引擎 · " + (!snap.activeHostName.isEmpty() ? snap.activeHostName : "点此连接"))
+                                    : "支持 4G/5G 远程加密直连电脑，不依赖 Wi-Fi");
                     break;
                 case STEALTH:
                     gate = ConnectionStateEngine.CapabilityGate.ready("1 级手动一键真隐身随时可用");
@@ -579,14 +581,19 @@ public final class DynamicSurfaceAssembler {
                     gate = snap.lanDirectGate;
                     if (snap.lanDirectGate.isLocked()) {
                         statusSummary = "当前未连 Wi-Fi · 连上 Wi-Fi 自动亮起";
+                    } else if (snap.usbTunnelReady && !snap.desktopOnline) {
+                        statusSummary = "已检测到 USB 有线直连 · 点此一键连接";
                     } else if (snap.desktopOnline) {
+                        String prefix = (snap.hotspotActive && !snap.wifiConnected) ? "热点已连上 " : "已连上 ";
                         statusSummary = !snap.desktopName.isEmpty()
-                                ? ("已连上 " + snap.desktopName)
-                                : "已连上同网电脑";
+                                ? (prefix + snap.desktopName)
+                                : (snap.hotspotActive && !snap.wifiConnected ? "热点已连上电脑" : "已连上同网电脑");
                     } else if (!snap.discoveredLanUrl.isEmpty()) {
                         statusSummary = !snap.desktopName.isEmpty()
                                 ? ("发现同网电脑 · 连上 " + snap.desktopName)
                                 : "已发现同网电脑 · 点此一键直连";
+                    } else if (snap.hotspotActive && !snap.wifiConnected) {
+                        statusSummary = "个人热点局域网已就绪 · 6 位码：" + snap.precomputedPairCode;
                     } else {
                         statusSummary = "本机 6 位连接码：" + snap.precomputedPairCode;
                     }

@@ -6,10 +6,11 @@ import android.content.SharedPreferences;
 import java.security.SecureRandom;
 
 /**
- * ShellMind v4.1.0 单一物理状态真值与能力门控引擎 (ConnectionStateEngine)：
- * 1. 全应用唯一采集与推导 Wi-Fi/热点/USB/配对/远程通道/本地模型/副屏/权限状态的真值底座，消除多真值打架；
- * 2. 严格贯彻「可见但防误触」原则：每一项受限能力均明确输出 READY 或 LOCKED_VISIBLE + 唯一解锁提示；
- * 3. 纯函数 evaluate(RawInputs) 100% 脱离 Android 框架，可直接纯 JVM 单元测试。
+ * ShellMind v4.2.0 单一物理状态真值、五态自动路由与能力门控引擎 (ConnectionStateEngine)：
+ * 1. 五态严格自动路由优先级：USB_DIRECT > LAN_WIFI > REMOTE_TUNNEL > LOCAL_AI > OFFLINE；
+ * 2. 彻底修复无 Wi-Fi 误锁死：USB 有线直连、个人热点局域网、4G/5G 远程加密直连均不受「未连 Wi-Fi」锁死；
+ * 3. 顶栏状态胶囊严格去重（杜绝「远程通道 · 远程通道」重复拼接），支持多宿主目标清晰展示；
+ * 4. 纯函数 evaluate(RawInputs) 100% 脱离 Android 框架，支持全场景纯 JVM 单测。
  */
 public final class ConnectionStateEngine {
 
@@ -18,6 +19,19 @@ public final class ConnectionStateEngine {
             "记取件码、整理文字或开开关（点顶部连电脑可问答）";
 
     private static final SecureRandom FALLBACK_CODE_RNG = new SecureRandom();
+
+    public enum RouteTier {
+        /** 1. USB 有线直连（最高优先级，插线即用，不受无 Wi-Fi 影响） */
+        USB_DIRECT,
+        /** 2. 局域网 Wi-Fi 或个人热点直连 */
+        LAN_WIFI,
+        /** 3. 远程加密直连引擎（Tailscale / IPv6 / Cloudflare 隧道，4G/5G 畅通） */
+        REMOTE_TUNNEL,
+        /** 4. 手机独立本地模型 */
+        LOCAL_AI,
+        /** 5. 纯离线快反 */
+        OFFLINE
+    }
 
     public enum GateStatus {
         /** 当前物理条件全部满足，界面亮起可直接操作。 */
@@ -79,6 +93,14 @@ public final class ConnectionStateEngine {
         public final boolean usageStatsPermGranted;
         public final String precomputedPairCode;
 
+        // v4.2.0 外骨骼引擎多主机 + 远程加密直连 + 多宿主选择真值字段
+        public final boolean remoteEngineConfigured;
+        public final boolean remoteEngineOnline;
+        public final String activeHostName;
+        public final String selectedAgentHostId;
+        public final String selectedAgentHostLabel;
+        public final int savedHostCount;
+
         public RawInputs(
                 boolean wifiConnected,
                 boolean hotspotActive,
@@ -99,7 +121,8 @@ public final class ConnectionStateEngine {
             this(wifiConnected, hotspotActive, usbTunnelReady, desktopPaired, desktopOnline,
                     desktopName, discoveredLanUrl, remoteChannelConfigured, remoteChannelLabel,
                     localModelConfigured, bgDisplayReady, overlayPermGranted, notifPermGranted,
-                    devOptionsEnabled, false, precomputedPairCode);
+                    devOptionsEnabled, false, precomputedPairCode,
+                    false, false, "", "", "", 0);
         }
 
         public RawInputs(
@@ -120,6 +143,37 @@ public final class ConnectionStateEngine {
                 boolean usageStatsPermGranted,
                 String precomputedPairCode
         ) {
+            this(wifiConnected, hotspotActive, usbTunnelReady, desktopPaired, desktopOnline,
+                    desktopName, discoveredLanUrl, remoteChannelConfigured, remoteChannelLabel,
+                    localModelConfigured, bgDisplayReady, overlayPermGranted, notifPermGranted,
+                    devOptionsEnabled, usageStatsPermGranted, precomputedPairCode,
+                    false, false, "", "", "", 0);
+        }
+
+        public RawInputs(
+                boolean wifiConnected,
+                boolean hotspotActive,
+                boolean usbTunnelReady,
+                boolean desktopPaired,
+                boolean desktopOnline,
+                String desktopName,
+                String discoveredLanUrl,
+                boolean remoteChannelConfigured,
+                String remoteChannelLabel,
+                boolean localModelConfigured,
+                boolean bgDisplayReady,
+                boolean overlayPermGranted,
+                boolean notifPermGranted,
+                boolean devOptionsEnabled,
+                boolean usageStatsPermGranted,
+                String precomputedPairCode,
+                boolean remoteEngineConfigured,
+                boolean remoteEngineOnline,
+                String activeHostName,
+                String selectedAgentHostId,
+                String selectedAgentHostLabel,
+                int savedHostCount
+        ) {
             this.wifiConnected = wifiConnected;
             this.hotspotActive = hotspotActive;
             this.usbTunnelReady = usbTunnelReady;
@@ -139,6 +193,12 @@ public final class ConnectionStateEngine {
             this.devOptionsEnabled = devOptionsEnabled;
             this.usageStatsPermGranted = usageStatsPermGranted;
             this.precomputedPairCode = ensureNonEmptyPairCode(precomputedPairCode);
+            this.remoteEngineConfigured = remoteEngineConfigured;
+            this.remoteEngineOnline = remoteEngineOnline;
+            this.activeHostName = cleanText(activeHostName);
+            this.selectedAgentHostId = cleanText(selectedAgentHostId);
+            this.selectedAgentHostLabel = cleanText(selectedAgentHostLabel);
+            this.savedHostCount = Math.max(0, savedHostCount);
         }
 
         public static Builder builder() {
@@ -162,6 +222,12 @@ public final class ConnectionStateEngine {
             private boolean devOptionsEnabled;
             private boolean usageStatsPermGranted;
             private String precomputedPairCode = "";
+            private boolean remoteEngineConfigured;
+            private boolean remoteEngineOnline;
+            private String activeHostName = "";
+            private String selectedAgentHostId = "";
+            private String selectedAgentHostLabel = "";
+            private int savedHostCount;
 
             public Builder wifiConnected(boolean val) { this.wifiConnected = val; return this; }
             public Builder hotspotActive(boolean val) { this.hotspotActive = val; return this; }
@@ -179,6 +245,12 @@ public final class ConnectionStateEngine {
             public Builder devOptionsEnabled(boolean val) { this.devOptionsEnabled = val; return this; }
             public Builder usageStatsPermGranted(boolean val) { this.usageStatsPermGranted = val; return this; }
             public Builder precomputedPairCode(String val) { this.precomputedPairCode = val; return this; }
+            public Builder remoteEngineConfigured(boolean val) { this.remoteEngineConfigured = val; return this; }
+            public Builder remoteEngineOnline(boolean val) { this.remoteEngineOnline = val; return this; }
+            public Builder activeHostName(String val) { this.activeHostName = val; return this; }
+            public Builder selectedAgentHostId(String val) { this.selectedAgentHostId = val; return this; }
+            public Builder selectedAgentHostLabel(String val) { this.selectedAgentHostLabel = val; return this; }
+            public Builder savedHostCount(int val) { this.savedHostCount = val; return this; }
 
             public RawInputs build() {
                 return new RawInputs(
@@ -197,7 +269,13 @@ public final class ConnectionStateEngine {
                         notifPermGranted,
                         devOptionsEnabled,
                         usageStatsPermGranted,
-                        precomputedPairCode
+                        precomputedPairCode,
+                        remoteEngineConfigured,
+                        remoteEngineOnline,
+                        activeHostName,
+                        selectedAgentHostId,
+                        selectedAgentHostLabel,
+                        savedHostCount
                 );
             }
         }
@@ -207,6 +285,7 @@ public final class ConnectionStateEngine {
         // ---- 物理事实字段 ----
         public final boolean wifiConnected;
         public final boolean hotspotActive;
+        public final boolean lanCapable;
         public final boolean usbTunnelReady;
         public final boolean desktopPaired;
         public final boolean desktopOnline;
@@ -214,6 +293,12 @@ public final class ConnectionStateEngine {
         public final String discoveredLanUrl;
         public final boolean remoteChannelConfigured;
         public final String remoteChannelLabel;
+        public final boolean remoteEngineConfigured;
+        public final boolean remoteEngineOnline;
+        public final String activeHostName;
+        public final String selectedAgentHostId;
+        public final String selectedAgentHostLabel;
+        public final int savedHostCount;
         public final boolean localModelConfigured;
         public final boolean bgDisplayReady;
         public final boolean overlayPermGranted;
@@ -222,8 +307,13 @@ public final class ConnectionStateEngine {
         public final boolean usageStatsPermGranted;
         public final String precomputedPairCode;
 
-        // ---- 派生能力门控字段 ----
+        // ---- 派生路由与能力门控字段 ----
+        public final RouteTier activeRouteTier;
+        public final String engineChannelLabel;
+        public final CapabilityGate usbDirectGate;
         public final CapabilityGate lanDirectGate;
+        public final CapabilityGate lanPairingGate;
+        public final CapabilityGate remoteEngineGate;
         public final CapabilityGate remoteChannelGate;
         public final CapabilityGate bgRelayGate;
         public final CapabilityGate overlayBallGate;
@@ -239,7 +329,13 @@ public final class ConnectionStateEngine {
 
         public Snapshot(
                 RawInputs raw,
+                boolean lanCapable,
+                RouteTier activeRouteTier,
+                String engineChannelLabel,
+                CapabilityGate usbDirectGate,
                 CapabilityGate lanDirectGate,
+                CapabilityGate lanPairingGate,
+                CapabilityGate remoteEngineGate,
                 CapabilityGate remoteChannelGate,
                 CapabilityGate bgRelayGate,
                 CapabilityGate overlayBallGate,
@@ -255,6 +351,7 @@ public final class ConnectionStateEngine {
         ) {
             this.wifiConnected = raw.wifiConnected;
             this.hotspotActive = raw.hotspotActive;
+            this.lanCapable = lanCapable;
             this.usbTunnelReady = raw.usbTunnelReady;
             this.desktopPaired = raw.desktopPaired;
             this.desktopOnline = raw.desktopOnline;
@@ -262,6 +359,12 @@ public final class ConnectionStateEngine {
             this.discoveredLanUrl = raw.discoveredLanUrl;
             this.remoteChannelConfigured = raw.remoteChannelConfigured;
             this.remoteChannelLabel = raw.remoteChannelLabel;
+            this.remoteEngineConfigured = raw.remoteEngineConfigured;
+            this.remoteEngineOnline = raw.remoteEngineOnline;
+            this.activeHostName = raw.activeHostName;
+            this.selectedAgentHostId = raw.selectedAgentHostId;
+            this.selectedAgentHostLabel = raw.selectedAgentHostLabel;
+            this.savedHostCount = raw.savedHostCount;
             this.localModelConfigured = raw.localModelConfigured;
             this.bgDisplayReady = raw.bgDisplayReady;
             this.overlayPermGranted = raw.overlayPermGranted;
@@ -270,7 +373,12 @@ public final class ConnectionStateEngine {
             this.usageStatsPermGranted = raw.usageStatsPermGranted;
             this.precomputedPairCode = raw.precomputedPairCode;
 
+            this.activeRouteTier = activeRouteTier != null ? activeRouteTier : RouteTier.OFFLINE;
+            this.engineChannelLabel = engineChannelLabel != null ? engineChannelLabel : "";
+            this.usbDirectGate = usbDirectGate;
             this.lanDirectGate = lanDirectGate;
+            this.lanPairingGate = lanPairingGate;
+            this.remoteEngineGate = remoteEngineGate;
             this.remoteChannelGate = remoteChannelGate;
             this.bgRelayGate = bgRelayGate;
             this.overlayBallGate = overlayBallGate;
@@ -285,6 +393,10 @@ public final class ConnectionStateEngine {
             this.inputHintText = inputHintText;
         }
 
+        public boolean isEngineConnected() {
+            return desktopOnline || remoteEngineOnline;
+        }
+
         public int wirelessPairReadyStepsCount() {
             int count = 0;
             if (wifiConnected) count++;
@@ -297,41 +409,85 @@ public final class ConnectionStateEngine {
     private ConnectionStateEngine() {}
 
     /**
-     * 纯函数求值入口：根据物理事实一次性推导出所有能力门控、排序策略、顶栏与输入栏诚实文案。
+     * 拼接顶栏两段短文案并严格去重（杜绝「远程通道 · 远程通道」重复显示）。
+     */
+    public static String formatDedupedPill(String primary, String secondary) {
+        String a = cleanText(primary);
+        String b = cleanText(secondary);
+        if (a.isEmpty()) return b;
+        if (b.isEmpty() || a.equalsIgnoreCase(b)) return a;
+        return a + " · " + b;
+    }
+
+    /**
+     * 纯函数求值入口：根据物理事实一次性推导出五态自动路由、全部能力门控、顶栏与输入栏诚实文案。
      */
     public static Snapshot evaluate(RawInputs rawInput) {
         RawInputs raw = rawInput != null ? rawInput : RawInputs.builder().build();
 
-        // 1. 局域网/同网直连门控
+        // 0. 局域网能力判定：Wi-Fi 或 个人热点开启 均视为同网局域网就绪！
+        boolean lanCapable = raw.wifiConnected || raw.hotspotActive;
+        boolean hotspotOnlyLan = raw.hotspotActive && !raw.wifiConnected;
+
+        // 1. USB 有线直连门控（完全独立于 Wi-Fi 状态）
+        CapabilityGate usbDirectGate = raw.usbTunnelReady
+                ? CapabilityGate.ready("已检测到 USB 有线直连，无需 Wi-Fi")
+                : CapabilityGate.locked("插上数据线并开启端口转发后自动亮起", "");
+
+        // 2. 局域网/热点/有线直连门控（插 USB 或开热点均不锁死！）
         CapabilityGate lanDirectGate;
-        if (raw.wifiConnected || raw.hotspotActive || raw.usbTunnelReady) {
+        if (raw.usbTunnelReady) {
+            lanDirectGate = CapabilityGate.ready("已检测到 USB 有线直连");
+        } else if (hotspotOnlyLan) {
+            String hsReason = !raw.discoveredLanUrl.isEmpty()
+                    ? "个人热点已发现电脑"
+                    : "个人热点局域网已就绪";
+            lanDirectGate = CapabilityGate.ready(hsReason);
+        } else if (raw.wifiConnected) {
             String lanReason = !raw.discoveredLanUrl.isEmpty() ? "已发现同网电脑" : "已就绪";
             lanDirectGate = CapabilityGate.ready(lanReason);
         } else {
             lanDirectGate = CapabilityGate.locked("当前未连 Wi-Fi，连上 Wi-Fi 后自动亮起", "去连 Wi-Fi");
         }
 
-        // 2. 远程通道门控（永远 READY）
+        // 2.5 同局域网快速配对门控（明确说明不影响 USB 与远程直连）
+        CapabilityGate lanPairingGate;
+        if (hotspotOnlyLan) {
+            lanPairingGate = CapabilityGate.ready("个人热点局域网已就绪");
+        } else if (raw.wifiConnected) {
+            lanPairingGate = CapabilityGate.ready(!raw.discoveredLanUrl.isEmpty() ? "已发现同网电脑" : "同局域网已就绪");
+        } else {
+            lanPairingGate = CapabilityGate.locked("需连 Wi-Fi · 不影响 USB 与远程直连", "去连 Wi-Fi");
+        }
+
+        // 3. 外骨骼远程加密直连门控（4G/5G/Wi-Fi 全场景永远 READY，绝不受无 Wi-Fi 锁死）
+        CapabilityGate remoteEngineGate = (raw.remoteEngineOnline || raw.remoteEngineConfigured)
+                ? CapabilityGate.ready(raw.remoteEngineOnline
+                        ? "远程加密直连在线，4G/5G 原生对话可用"
+                        : "已配置远程加密地址，4G/5G 下可直接连接")
+                : CapabilityGate.ready("支持 4G/5G 远程加密直连，不依赖 Wi-Fi");
+
+        // 3.5 旧版远程网页书签通道兼容门控（保留兼容以不破坏既有单测）
         CapabilityGate remoteChannelGate = raw.remoteChannelConfigured
                 ? CapabilityGate.ready("已就绪，4G 在外可直接免密打开")
                 : CapabilityGate.ready("贴入官方远程地址，4G 出门免服务器直连");
 
-        // 3. 后台副屏中继门控
+        // 4. 后台副屏中继门控
         CapabilityGate bgRelayGate = raw.bgDisplayReady
                 ? CapabilityGate.ready("后台副屏已就绪，允许家里电脑安全回呼")
                 : CapabilityGate.locked("激活后台副屏后解锁", "去激活");
 
-        // 4. 悬浮球门控
+        // 5. 悬浮球门控
         CapabilityGate overlayBallGate = raw.overlayPermGranted
                 ? CapabilityGate.ready("悬浮球已授权，可随时开启贴边呼出")
                 : CapabilityGate.locked("允许「显示在其他应用上层」后启用", "去开启");
 
-        // 4.5 两级银行/游戏自动隐身门控（2 级自动隐身必须获 PACKAGE_USAGE_STATS 授权，未授权物理置灰）
+        // 5.5 两级银行/游戏自动隐身门控
         CapabilityGate autoStealthGate = raw.usageStatsPermGranted
                 ? CapabilityGate.ready("已授权使用情况访问，进入银行或游戏时自动真隐身")
                 : CapabilityGate.locked("授权「使用情况访问」后自动隐身（未授权时可点下方手动一键隐身）", "去开启");
 
-        // 5. 纯手机无线调试配对 3 关前置门控（严格按序指出当前唯一缺失的第 1 关）
+        // 6. 纯手机无线调试配对 3 关前置门控（系统无线调试确实要求 Wi-Fi）
         CapabilityGate wirelessPairLaunchGate;
         WirelessPairBlocker blocker;
         if (raw.wifiConnected && raw.devOptionsEnabled && raw.notifPermGranted) {
@@ -349,34 +505,94 @@ public final class ConnectionStateEngine {
             blocker = WirelessPairBlocker.NOTIFICATION;
         }
 
-        // 6. 排序策略与大脑状态
-        boolean preferRemotePrimary = !lanDirectGate.isReady();
-        boolean hasAnyBrain = raw.desktopOnline || raw.remoteChannelConfigured || raw.localModelConfigured;
+        // 7. 严格五态自动路由优先级：USB_DIRECT > LAN_WIFI > REMOTE_TUNNEL > LOCAL_AI > OFFLINE
+        RouteTier routeTier;
+        String channelLabel;
+        if (raw.usbTunnelReady) {
+            routeTier = RouteTier.USB_DIRECT;
+            channelLabel = "USB 有线";
+        } else if (raw.desktopOnline && lanCapable) {
+            routeTier = RouteTier.LAN_WIFI;
+            channelLabel = hotspotOnlyLan ? "热点直连" : "局域网直连";
+        } else if (raw.desktopOnline && !raw.remoteEngineOnline && !raw.remoteEngineConfigured) {
+            routeTier = RouteTier.LAN_WIFI;
+            channelLabel = "局域网直连";
+        } else if (raw.remoteEngineOnline || raw.remoteEngineConfigured) {
+            routeTier = RouteTier.REMOTE_TUNNEL;
+            channelLabel = "远程加密直连";
+        } else if (lanCapable && !raw.discoveredLanUrl.isEmpty()) {
+            routeTier = RouteTier.LAN_WIFI;
+            channelLabel = hotspotOnlyLan ? "热点局域网" : "局域网";
+        } else if (raw.localModelConfigured) {
+            routeTier = RouteTier.LOCAL_AI;
+            channelLabel = "本机模型";
+        } else {
+            routeTier = RouteTier.OFFLINE;
+            channelLabel = "纯离线";
+        }
 
-        // 7. 顶栏状态胶囊文案（单一真值优先级）
+        boolean preferRemotePrimary = !lanDirectGate.isReady();
+        boolean hasAnyBrain = raw.desktopOnline
+                || raw.remoteEngineOnline
+                || raw.remoteEngineConfigured
+                || raw.remoteChannelConfigured
+                || raw.localModelConfigured;
+
+        // 8. 顶栏状态胶囊文案（严格单一真值优先级 + 防重复拼接）
         String topPillText;
         String dotColorHex;
         boolean showBorder;
-        if (raw.usbTunnelReady && raw.desktopOnline) {
-            topPillText = "已连电脑 · 有线";
+        String agentLabel = raw.selectedAgentHostLabel;
+
+        if (raw.usbTunnelReady && (raw.desktopOnline || raw.remoteEngineOnline)) {
+            topPillText = !agentLabel.isEmpty()
+                    ? formatDedupedPill("USB 直连", agentLabel)
+                    : "已连电脑 · 有线";
+            dotColorHex = ThemeManager.SEMANTIC_GREEN;
+            showBorder = true;
+        } else if (raw.desktopOnline && hotspotOnlyLan) {
+            String tail = !agentLabel.isEmpty()
+                    ? agentLabel
+                    : (!raw.desktopName.isEmpty() ? raw.desktopName : "已连接");
+            topPillText = formatDedupedPill("热点直连", tail);
             dotColorHex = ThemeManager.SEMANTIC_GREEN;
             showBorder = true;
         } else if (raw.desktopOnline) {
-            topPillText = !raw.desktopName.isEmpty()
-                    ? ("已连电脑 · " + raw.desktopName)
-                    : "已连电脑 · 局域网";
+            if (!agentLabel.isEmpty()) {
+                topPillText = formatDedupedPill("已连电脑", agentLabel);
+            } else {
+                topPillText = !raw.desktopName.isEmpty()
+                        ? formatDedupedPill("已连电脑", raw.desktopName)
+                        : "已连电脑 · 局域网";
+            }
             dotColorHex = ThemeManager.SEMANTIC_GREEN;
             showBorder = true;
-        } else if (!lanDirectGate.isReady() && raw.remoteChannelConfigured) {
-            topPillText = "远程通道 · " + raw.remoteChannelLabel;
+        } else if (raw.remoteEngineOnline) {
+            String tail = !agentLabel.isEmpty()
+                    ? agentLabel
+                    : (!raw.activeHostName.isEmpty() ? raw.activeHostName : "远程加密");
+            topPillText = formatDedupedPill("已连电脑", tail);
+            dotColorHex = ThemeManager.SEMANTIC_GREEN;
+            showBorder = true;
+        } else if (raw.usbTunnelReady) {
+            topPillText = "USB 已就绪 · 点此连接";
             dotColorHex = ThemeManager.SEMANTIC_AMBER;
             showBorder = true;
         } else if (!raw.discoveredLanUrl.isEmpty() && lanDirectGate.isReady()) {
-            topPillText = "发现电脑 · 点此连接";
+            topPillText = hotspotOnlyLan ? "热点发现电脑 · 点此连接" : "发现电脑 · 点此连接";
+            dotColorHex = ThemeManager.SEMANTIC_AMBER;
+            showBorder = true;
+        } else if (raw.remoteEngineConfigured) {
+            String hostTail = !raw.activeHostName.isEmpty() ? raw.activeHostName : "点此连接";
+            topPillText = formatDedupedPill("远程引擎", hostTail);
+            dotColorHex = ThemeManager.SEMANTIC_AMBER;
+            showBorder = true;
+        } else if (!lanDirectGate.isReady() && raw.remoteChannelConfigured) {
+            topPillText = formatDedupedPill("远程通道", raw.remoteChannelLabel);
             dotColorHex = ThemeManager.SEMANTIC_AMBER;
             showBorder = true;
         } else if (raw.remoteChannelConfigured) {
-            topPillText = "远程通道 · " + raw.remoteChannelLabel;
+            topPillText = formatDedupedPill("远程通道", raw.remoteChannelLabel);
             dotColorHex = ThemeManager.SEMANTIC_AMBER;
             showBorder = true;
         } else if (raw.localModelConfigured) {
@@ -389,12 +605,17 @@ public final class ConnectionStateEngine {
             showBorder = true;
         }
 
-        // 8. 输入框前置诚实引导文案
         String inputHintText = hasAnyBrain ? INPUT_HINT_BRAIN_READY : INPUT_HINT_OFFLINE_BARE;
 
         return new Snapshot(
                 raw,
+                lanCapable,
+                routeTier,
+                channelLabel,
+                usbDirectGate,
                 lanDirectGate,
+                lanPairingGate,
+                remoteEngineGate,
                 remoteChannelGate,
                 bgRelayGate,
                 overlayBallGate,
@@ -411,11 +632,21 @@ public final class ConnectionStateEngine {
     }
 
     /**
-     * 运行态采集入口：统一从系统与配置中心抓取物理事实并生成不可变快照。
+     * 运行态采集入口：统一从系统、多主机档案库与探活真值抓取物理事实并生成不可变快照。
      */
     public static Snapshot capture(
             Context ctx,
             boolean desktopOnline,
+            String discoveredLanUrl,
+            String discoveredDesktopName
+    ) {
+        return capture(ctx, desktopOnline, false, discoveredLanUrl, discoveredDesktopName);
+    }
+
+    public static Snapshot capture(
+            Context ctx,
+            boolean desktopOnline,
+            boolean remoteEngineOnline,
             String discoveredLanUrl,
             String discoveredDesktopName
     ) {
@@ -425,11 +656,17 @@ public final class ConnectionStateEngine {
         boolean wifiConnected = false;
         boolean hotspotActive = false;
         boolean usbTunnelReady = !ConfigManager.getEphemeralUsbHubUrl().isEmpty()
-                || ConfigManager.isUsbLoopbackUrl(cleanDiscoveredUrl);
+                || ConfigManager.isUsbLoopbackUrl(cleanDiscoveredUrl)
+                || ExoRemoteClient.isUsbDirectDetected();
         boolean desktopPaired = false;
         String desktopName = cleanDiscoveredName;
         boolean remoteChannelConfigured = false;
         String remoteChannelLabel = RemoteWebChannelManager.DEFAULT_LABEL;
+        boolean remoteEngineConfigured = false;
+        String activeHostName = "";
+        String selectedAgentHostId = "";
+        String selectedAgentHostLabel = "";
+        int savedHostCount = 0;
         boolean localModelConfigured = false;
         boolean bgDisplayReady = false;
         boolean overlayPermGranted = false;
@@ -445,6 +682,22 @@ public final class ConnectionStateEngine {
             desktopPaired = ConfigManager.isExoPaired(app);
             if (desktopName.isEmpty()) {
                 desktopName = ConfigManager.getDesktopName(app);
+            }
+
+            java.util.List<ExoHostProfileStore.HostProfile> hosts = ExoHostProfileStore.listHosts(app);
+            savedHostCount = hosts.size();
+            ExoHostProfileStore.HostProfile activeHost = ExoHostProfileStore.getActiveHost(app);
+            if (activeHost != null) {
+                activeHostName = activeHost.hostName;
+                if (desktopName.isEmpty()) desktopName = activeHost.hostName;
+                remoteEngineConfigured = activeHost.hasRemoteEngine();
+                if (activeHost.hasToken() || activeHost.hasAnyEndpoint()) {
+                    desktopPaired = true;
+                }
+                if (desktopOnline || remoteEngineOnline) {
+                    selectedAgentHostId = activeHost.selectedAgentHostId;
+                    selectedAgentHostLabel = activeHost.selectedAgentHostName;
+                }
             }
 
             RemoteWebChannelManager.Config remoteCfg = RemoteWebChannelManager.loadConfig(app);
@@ -477,7 +730,13 @@ public final class ConnectionStateEngine {
                 notifPermGranted,
                 devOptionsEnabled,
                 usageStatsPermGranted,
-                precomputedPairCode
+                precomputedPairCode,
+                remoteEngineConfigured,
+                remoteEngineOnline,
+                activeHostName,
+                selectedAgentHostId,
+                selectedAgentHostLabel,
+                savedHostCount
         );
         return evaluate(raw);
     }
@@ -488,7 +747,7 @@ public final class ConnectionStateEngine {
     public static Snapshot capture(Context ctx, boolean desktopOnline) {
         String discoveredUrl = desktopOnline ? "" : ExoRemoteClient.getLastDiscoveredHubUrl();
         String savedDesktopName = ctx != null ? ConfigManager.getDesktopName(ctx) : "";
-        return capture(ctx, desktopOnline, discoveredUrl, savedDesktopName);
+        return capture(ctx, desktopOnline, false, discoveredUrl, savedDesktopName);
     }
 
     private static boolean hasLocalModelApiKey(Context ctx) {

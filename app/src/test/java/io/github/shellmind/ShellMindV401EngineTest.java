@@ -313,9 +313,9 @@ public class ShellMindV401EngineTest {
 
     @Test
     public void v401UiAuditInvariantsAndZeroCrashColdStartChips() throws Exception {
-        // 1. 版本号升级至 4.1.0 (versionCode 34)
-        assertEquals("4.1.0", BuildConfig.VERSION_NAME);
-        assertEquals(34, BuildConfig.VERSION_CODE);
+        // 1. 版本号升级至 4.2.0 (versionCode 35)
+        assertEquals("4.2.0", BuildConfig.VERSION_NAME);
+        assertEquals(35, BuildConfig.VERSION_CODE);
 
         // 2. 远程通道名称默认回退
         assertEquals(RemoteWebChannelManager.DEFAULT_LABEL, MainActivity.resolveRemoteChannelLabel(null));
@@ -383,12 +383,13 @@ public class ShellMindV401EngineTest {
         assertTrue(mainSrc.contains("createThemedSingleChoiceAdapter("));
         assertFalse("OnboardingWizard must have zero color emoji", MonoIcons.containsColorEmoji(wizSrc));
 
-        // 5. CHANGELOG 与在线演示页同步至 4.1.0 且零彩色 emoji
+        // 5. CHANGELOG 与在线演示页同步至 4.2.0 且零彩色 emoji
         String changelog = readRepoFile("CHANGELOG.md");
         String demoHtml = readRepoFile("docs/demo/index.html");
         assertTrue(changelog.contains("## [4.0.1]"));
         assertTrue(changelog.contains("## [4.1.0]"));
-        assertTrue(demoHtml.contains("ShellMind v4.1.0"));
+        assertTrue(changelog.contains("## [4.2.0]"));
+        assertTrue(demoHtml.contains("ShellMind v4.2.0"));
         assertFalse("docs/demo/index.html must contain zero color emoji", MonoIcons.containsColorEmoji(demoHtml));
     }
 

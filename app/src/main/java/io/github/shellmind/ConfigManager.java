@@ -25,6 +25,8 @@ import java.util.Set;
 public class ConfigManager {
 
     public static final String PREFS_NAME = "shellmind_cfg";
+    public static final String DEFAULT_UPDATE_FEED_URL =
+            "https://api.github.com/repos/WeiQiLuo-HIAS/ShellMind/releases/latest";
     public static final long PAIR_CODE_TTL_MS = 5L * 60L * 1000L;
     public static final int PAIR_CODE_MAX_FAILURES = 5;
     private static final int MAX_USB_CANDIDATES = 12;
@@ -149,6 +151,26 @@ public class ConfigManager {
 
     public static float getHudAlpha(Context ctx) {
         return Math.max(0.45f, Math.min(1.0f, prefs(ctx).getFloat("hud_alpha", 0.92f)));
+    }
+
+    public static final int DEFAULT_AGENT_MAX_STEPS = 64;
+    public static final int MIN_AGENT_MAX_STEPS = 16;
+    public static final int MAX_AGENT_MAX_STEPS = 128;
+
+    public static int getAgentMaxSteps(Context ctx) {
+        if (ctx == null) return DEFAULT_AGENT_MAX_STEPS;
+        SharedPreferences sp = prefs(ctx);
+        if (sp == null) return DEFAULT_AGENT_MAX_STEPS;
+        int raw = sp.getInt("agent_max_steps", DEFAULT_AGENT_MAX_STEPS);
+        return Math.max(MIN_AGENT_MAX_STEPS, Math.min(MAX_AGENT_MAX_STEPS, raw));
+    }
+
+    public static void setAgentMaxSteps(Context ctx, int maxSteps) {
+        if (ctx == null) return;
+        SharedPreferences sp = prefs(ctx);
+        if (sp == null) return;
+        int clamped = Math.max(MIN_AGENT_MAX_STEPS, Math.min(MAX_AGENT_MAX_STEPS, maxSteps));
+        sp.edit().putInt("agent_max_steps", clamped).apply();
     }
 
     public static String getThinkingPolicy(Context ctx) {
@@ -758,6 +780,10 @@ public class ConfigManager {
         if (patch.has("hud_default_level")) ed.putString("hud_default_level", patch.optString("hud_default_level", "L0").toUpperCase());
         if (patch.has("hud_alpha")) ed.putFloat("hud_alpha", (float) patch.optDouble("hud_alpha", 0.92));
         if (patch.has("thinking_policy")) ed.putString("thinking_policy", patch.optString("thinking_policy", "AUTO").toUpperCase());
+        if (patch.has("agent_max_steps")) {
+            int rawSteps = patch.optInt("agent_max_steps", DEFAULT_AGENT_MAX_STEPS);
+            ed.putInt("agent_max_steps", Math.max(MIN_AGENT_MAX_STEPS, Math.min(MAX_AGENT_MAX_STEPS, rawSteps)));
+        }
         if (patch.has("exo_route_mode")) {
             ed.putString("exo_route_mode", normalizeExoRouteMode(patch.optString("exo_route_mode", "auto")));
         }
@@ -838,6 +864,22 @@ public class ConfigManager {
             out.put("redacted_secrets", new JSONArray().put("api_key").put("hub_token"));
         } catch (Exception ignored) {}
         return out;
+    }
+
+    public static String getUpdateFeedUrl(Context ctx) {
+        if (ctx == null) return DEFAULT_UPDATE_FEED_URL;
+        SharedPreferences sp = prefs(ctx);
+        if (sp == null) return DEFAULT_UPDATE_FEED_URL;
+        String custom = sp.getString("update_feed_url", "").trim();
+        return custom.isEmpty() ? DEFAULT_UPDATE_FEED_URL : custom;
+    }
+
+    public static void setUpdateFeedUrl(Context ctx, String url) {
+        if (ctx == null) return;
+        SharedPreferences sp = prefs(ctx);
+        if (sp == null) return;
+        String clean = url != null ? url.trim() : "";
+        sp.edit().putString("update_feed_url", clean).apply();
     }
 
     public static void importSanitizedJson(Context ctx, JSONObject json) {

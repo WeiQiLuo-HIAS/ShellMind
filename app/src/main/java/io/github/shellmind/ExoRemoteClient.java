@@ -797,6 +797,23 @@ public class ExoRemoteClient {
         }
     }
 
+    private static final class HttpDispatchException extends IOException {
+        final boolean requestSent;
+
+        HttpDispatchException(boolean requestSent, Throwable cause) {
+            super(cause != null && cause.getMessage() != null
+                    ? cause.getMessage()
+                    : (cause != null ? cause.getClass().getSimpleName() : "http_io_error"), cause);
+            this.requestSent = requestSent;
+        }
+    }
+
+    static boolean isIdempotentReadMethod(String method) {
+        if (method == null) return true;
+        String m = method.trim().toUpperCase(java.util.Locale.ROOT);
+        return "GET".equals(m) || "HEAD".equals(m) || "OPTIONS".equals(m);
+    }
+
     private static HttpWireResponse executeBoundInterfaceHttp(
             URL url,
             String method,
@@ -811,6 +828,7 @@ public class ExoRemoteClient {
         String path = url.getFile();
         if (path == null || path.isEmpty()) path = "/";
 
+        boolean requestSent = false;
         try (Socket sock = new Socket()) {
             sock.bind(new InetSocketAddress(iface.inet4, 0));
             sock.connect(new InetSocketAddress(url.getHost(), port), connectTimeoutMs);
@@ -838,6 +856,7 @@ public class ExoRemoteClient {
                 os.write(body);
             }
             os.flush();
+            requestSent = true;
 
             BufferedInputStream bis = new BufferedInputStream(sock.getInputStream());
             String statusLine = readHttpLine(bis);
@@ -881,6 +900,9 @@ public class ExoRemoteClient {
                 respBytes = readAllBytes(bis);
             }
             return new HttpWireResponse(code, new String(respBytes, StandardCharsets.UTF_8));
+        } catch (Throwable t) {
+            if (t instanceof HttpDispatchException) throw (HttpDispatchException) t;
+            throw new HttpDispatchException(requestSent, t);
         }
     }
 
@@ -902,6 +924,7 @@ public class ExoRemoteClient {
             }
         }
         HttpURLConnection conn = null;
+        boolean requestSent = false;
         try {
             conn = openLanAwareConnection(u);
             conn.setRequestMethod(method);
@@ -916,13 +939,24 @@ public class ExoRemoteClient {
             }
             if (body != null) {
                 conn.setDoOutput(true);
+                conn.connect();
                 try (OutputStream os = conn.getOutputStream()) {
                     os.write(body);
+                    os.flush();
+                }
+                requestSent = true;
+            } else {
+                conn.connect();
+                if (!isIdempotentReadMethod(method)) {
+                    requestSent = true;
                 }
             }
             int code = conn.getResponseCode();
             String respBody = readStream(code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream());
             return new HttpWireResponse(code, respBody);
+        } catch (Throwable t) {
+            if (t instanceof HttpDispatchException) throw (HttpDispatchException) t;
+            throw new HttpDispatchException(requestSent, t);
         } finally {
             if (conn != null) conn.disconnect();
         }
@@ -1288,11 +1322,22 @@ public class ExoRemoteClient {
         }
         return n.startsWith("ap")
                 || n.startsWith("wlan1")
+                || n.startsWith("wlan2")
+                || n.startsWith("wlan3")
+                || n.startsWith("sap")
                 || n.startsWith("swlan")
                 || n.startsWith("softap")
                 || n.startsWith("tether")
                 || n.startsWith("rndis")
+                || n.startsWith("ncm")
+                || n.startsWith("bridge")
                 || n.startsWith("bt-pan");
+    }
+
+    static boolean isWlanOrHotspotInterfaceName(String ifName) {
+        if (ifName == null) return false;
+        String n = ifName.trim().toLowerCase(java.util.Locale.ROOT);
+        return n.startsWith("wlan") || isHotspotInterfaceName(n);
     }
 
     public static boolean isMobileHotspotActive(Context ctx) {
@@ -1309,12 +1354,17 @@ public class ExoRemoteClient {
                 }
             } catch (Throwable ignored) {}
         }
+        boolean wifiConnected = ctx != null && WirelessAdbPairer.isWifiConnected(ctx);
         try {
             Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
             while (ifaces != null && ifaces.hasMoreElements()) {
                 NetworkInterface nif = ifaces.nextElement();
                 if (nif == null || !nif.isUp() || nif.isLoopback() || nif.isVirtual()) continue;
-                if (!isHotspotInterfaceName(nif.getName())) continue;
+                String name = nif.getName();
+                boolean explicitHotspot = isHotspotInterfaceName(name);
+                // 真机高通/Android 14+ 开个人热点时可能复用 wlan0，此时 wifiConnected==false 且 wlan0 持有私网 IPv4
+                boolean softApReusedWlan = !wifiConnected && isWlanOrHotspotInterfaceName(name);
+                if (!explicitHotspot && !softApReusedWlan) continue;
                 Enumeration<InetAddress> addrs = nif.getInetAddresses();
                 while (addrs != null && addrs.hasMoreElements()) {
                     InetAddress addr = addrs.nextElement();
@@ -5201,8 +5251,23 @@ public class ExoRemoteClient {
             boolean stale,
             boolean confirmed
     ) {
-        if (ctx == null || ConfigManager.isCleanShieldStealthActive(ctx)
-                || !ConfigManager.isExoPaired(ctx)) {
+        if (ctx == null || ConfigManager.isCleanShieldStealthActive(ctx)) {
+            return new MemoryMarkStaleResult(false, true, 0, "offline_or_unpaired");
+        }
+        // 优先走多通道外骨骼引擎（支持 USB / 局域网 / 4G 远程 E2EE），失败再回退旧单机 hubUrl
+        ExoHostProfileStore.HostProfile activeHost = ExoHostProfileStore.getActiveHost(ctx);
+        if (activeHost != null && activeHost.hasAnyEndpoint()) {
+            JSONObject payload = buildMemoryMarkStalePayload(remotePath, cardId, cardText, stale, confirmed, "human");
+            EngineJsonResponse er = requestEngineJson(
+                    ctx, activeHost, "POST", "/api/exoskeleton/memory/mark-stale", payload);
+            if (er.ok) {
+                return new MemoryMarkStaleResult(true, false, er.status, "synced");
+            }
+            if (er.outcomeUnknown) {
+                return new MemoryMarkStaleResult(false, true, er.status, "unknown_timeout");
+            }
+        }
+        if (!ConfigManager.isExoPaired(ctx)) {
             return new MemoryMarkStaleResult(false, true, 0, "offline_or_unpaired");
         }
         String hubUrl = ConfigManager.getEffectiveHubUrl(ctx);
@@ -5556,6 +5621,65 @@ public class ExoRemoteClient {
             }
         }
 
+        // 4.5 若包含多主机/E2EE 字段或基础配对信息，同步写入 ExoHostProfileStore
+        try {
+            String hostId = pickBootstrapString(inner, dataObj, bundle, "hostId", "deviceId");
+            String e2eeKey = pickBootstrapString(inner, dataObj, bundle, "e2eeKey");
+            String keyId = pickBootstrapString(inner, dataObj, bundle, "keyId");
+            String usbUrl = pickBootstrapString(inner, dataObj, bundle, "usbUrl");
+            List<String> remoteEngineUrls = new ArrayList<>();
+            JSONArray remArr = inner.optJSONArray("remoteUrls");
+            if (remArr == null && dataObj != null) remArr = dataObj.optJSONArray("remoteUrls");
+            if (remArr == null) remArr = bundle.optJSONArray("remoteUrls");
+            if (remArr != null) {
+                for (int i = 0; i < remArr.length(); i++) {
+                    String u = ExoE2eeCrypto.normalizeEngineOriginOrBase(remArr.optString(i, ""));
+                    if (!u.isEmpty() && !remoteEngineUrls.contains(u)) remoteEngineUrls.add(u);
+                }
+            }
+            String singleRem = ExoE2eeCrypto.normalizeEngineOriginOrBase(
+                    pickBootstrapString(inner, dataObj, bundle, "remoteEngineUrl"));
+            if (!singleRem.isEmpty() && !remoteEngineUrls.contains(singleRem)) {
+                remoteEngineUrls.add(singleRem);
+            }
+            if (!resolvedLanUrl.isEmpty() || !remoteEngineUrls.isEmpty() || !e2eeKey.isEmpty() || tokenUpdated) {
+                List<String> lanEngineUrls = new ArrayList<>();
+                if (!resolvedLanUrl.isEmpty()) {
+                    String normLan = ExoE2eeCrypto.normalizeEngineOriginOrBase(resolvedLanUrl);
+                    if (!normLan.isEmpty()) lanEngineUrls.add(normLan);
+                }
+                for (String u : allUrls) {
+                    String norm = ExoE2eeCrypto.normalizeEngineOriginOrBase(u);
+                    if (!norm.isEmpty() && !ConfigManager.isUsbLoopbackUrl(norm)
+                            && isRfc1918PrivateLanHost(norm) && !lanEngineUrls.contains(norm)) {
+                        lanEngineUrls.add(norm);
+                    }
+                }
+                ExoHostProfileStore.HostProfile cur = ExoHostProfileStore.getActiveHost(ctx);
+                String targetHostId = !hostId.isEmpty()
+                        ? hostId
+                        : (cur != null ? cur.hostId : "legacy-default");
+                String effectiveName = !resolvedHostName.isEmpty()
+                        ? resolvedHostName
+                        : (cur != null ? cur.hostName : ExoHostProfileStore.DEFAULT_HOST_NAME);
+                ExoHostProfileStore.HostProfile synced = new ExoHostProfileStore.HostProfile(
+                        targetHostId,
+                        effectiveName,
+                        usbUrl,
+                        lanEngineUrls,
+                        remoteEngineUrls,
+                        tokenUpdated ? apiToken : "",
+                        ExoE2eeCrypto.isValidKeyBase64(e2eeKey) ? e2eeKey : "",
+                        ExoE2eeCrypto.isValidKeyId(keyId) ? keyId : "",
+                        cur != null ? cur.selectedAgentHostId : ExoHostProfileStore.DEFAULT_AGENT_HOST_ID,
+                        cur != null ? cur.selectedAgentHostName : ExoHostProfileStore.DEFAULT_AGENT_HOST_NAME,
+                        cur != null ? cur.lastActiveChannel : ExoHostProfileStore.CHANNEL_OFFLINE,
+                        cur != null ? cur.lastOnlineAtMs : 0L
+                );
+                ExoHostProfileStore.upsertHost(ctx, synced, true);
+            }
+        } catch (Throwable ignored) {}
+
         if (applied) {
             try {
                 CommandCoordinator.notifyConfigUpdated();
@@ -5670,5 +5794,1266 @@ public class ExoRemoteClient {
         }
         LAST_BOOTSTRAP_SYNC_MS.put(base, now);
         fetchAndApplyBootstrapBundleAsync(ctx, base, token);
+    }
+
+    // ==================== v4.2.0 外骨骼引擎原生多宿主 API、E2EE 透明传输、USB 独立探活与 UDP 8956 自动发现 ====================
+
+    public static final int DEFAULT_ENGINE_PORT = 8955;
+    public static final int EXO_UDP_DISCOVERY_PORT = 8956;
+    private static final long USB_DETECT_TTL_MS = 45_000L;
+
+    private static volatile String lastDetectedUsbOrigin = "";
+    private static volatile long lastUsbDetectedAtMs = 0L;
+    private static volatile Boolean testUsbDirectOverride = null;
+    static volatile int testEngineReadTimeoutMsOverride = 0;
+    private static volatile List<DiscoveredEngineHost> lastDiscoveredEngineHosts = Collections.emptyList();
+    private static final Pattern INTERNAL_URL_PATTERN = Pattern.compile("(?i)https?://[^\\s\\)\\]\"',}]+");
+    private static final Pattern LOOPBACK_HOST_PATTERN = Pattern.compile("(?i)\\b(?:127\\.0\\.0\\.1|localhost)(?::\\d+)?(?:/[^\\s\"',}]*)?");
+
+    public static final class MemoryRef {
+        public final String id;
+        public final String path;
+        public final String title;
+        public final String summary;
+        public final String category;
+        public final boolean stale;
+
+        public MemoryRef(String id, String path, String title, String summary, String category, boolean stale) {
+            this.id = id != null ? id.trim() : "";
+            this.path = path != null ? path.trim() : "";
+            this.title = title != null ? MonoIcons.stripColorEmoji(title).trim() : "";
+            this.summary = summary != null ? MonoIcons.stripColorEmoji(summary).trim() : "";
+            this.category = category != null ? MonoIcons.stripColorEmoji(category).trim() : "";
+            this.stale = stale;
+        }
+
+        public String displayTitle() {
+            if (!title.isEmpty()) return title;
+            if (!category.isEmpty()) return category;
+            if (!path.isEmpty()) {
+                int slash = path.lastIndexOf('/');
+                return slash >= 0 && slash + 1 < path.length() ? path.substring(slash + 1) : path;
+            }
+            return !id.isEmpty() ? id : "桌面记忆";
+        }
+
+        public String displayExcerpt() {
+            return !summary.isEmpty() ? summary : displayTitle();
+        }
+
+        public DualMemoryVault.MemoryCard toMemoryCard() {
+            String cardId = !path.isEmpty() ? path : (!id.isEmpty() ? id : displayTitle());
+            String text = !title.isEmpty() && !summary.isEmpty() && !summary.equals(title)
+                    ? (title + "\n" + summary)
+                    : displayExcerpt();
+            return new DualMemoryVault.MemoryCard(
+                    cardId,
+                    text,
+                    !category.isEmpty() ? category : "电脑记忆",
+                    "desktop",
+                    stale,
+                    System.currentTimeMillis(),
+                    path
+            );
+        }
+    }
+
+    public static final class AgentHostInfo {
+        public final String hostId;
+        public final String hostName;
+        public final boolean callable;
+        public final List<String> provides;
+        public final String mode;
+        public final String status;
+
+        public AgentHostInfo(
+                String hostId,
+                String hostName,
+                boolean callable,
+                List<String> provides,
+                String mode,
+                String status
+        ) {
+            this.hostId = hostId != null ? hostId.trim() : "";
+            String cleanName = hostName != null ? MonoIcons.stripColorEmoji(hostName).trim() : "";
+            this.hostName = !cleanName.isEmpty() ? cleanName : ExoHostProfileStore.resolveDefaultAgentLabel(this.hostId);
+            this.callable = callable;
+            List<String> safeProvides = new ArrayList<>();
+            if (provides != null) {
+                for (String p : provides) {
+                    String cleanP = sanitizeProvideLabel(p);
+                    if (!cleanP.isEmpty() && !safeProvides.contains(cleanP)) {
+                        safeProvides.add(cleanP);
+                    }
+                }
+            }
+            this.provides = Collections.unmodifiableList(safeProvides);
+            this.mode = cleanHumanHostMeta(mode);
+            this.status = status != null ? MonoIcons.stripColorEmoji(status).trim() : "";
+        }
+    }
+
+    public static final class EngineQuestion {
+        public final String questionId;
+        public final String title;
+        public final String detail;
+        public final String hostName;
+        public final List<String> options;
+
+        public EngineQuestion(String questionId, String title, String detail, String hostName, List<String> options) {
+            this.questionId = questionId != null ? questionId.trim() : "";
+            this.title = title != null ? MonoIcons.stripColorEmoji(title).trim() : "";
+            this.detail = detail != null ? MonoIcons.stripColorEmoji(detail).trim() : "";
+            this.hostName = hostName != null ? MonoIcons.stripColorEmoji(hostName).trim() : "";
+            this.options = options != null
+                    ? Collections.unmodifiableList(new ArrayList<>(options))
+                    : Collections.emptyList();
+        }
+    }
+
+    public static final class TaskGlassInfo {
+        public final boolean active;
+        public final String hostName;
+        public final String summary;
+        public final String detail;
+        public final long elapsedMs;
+        public final int progressCurrent;
+        public final int progressMax;
+
+        public TaskGlassInfo(boolean active, String hostName, String summary, String detail, long elapsedMs) {
+            this(active, hostName, summary, detail, elapsedMs, 0, 0);
+        }
+
+        public TaskGlassInfo(
+                boolean active,
+                String hostName,
+                String summary,
+                String detail,
+                long elapsedMs,
+                int progressCurrent,
+                int progressMax
+        ) {
+            this.active = active;
+            this.hostName = hostName != null ? MonoIcons.stripColorEmoji(hostName).trim() : "";
+            this.summary = summary != null ? MonoIcons.stripColorEmoji(summary).trim() : "";
+            this.detail = detail != null ? MonoIcons.stripColorEmoji(detail).trim() : "";
+            this.elapsedMs = Math.max(0L, elapsedMs);
+            this.progressMax = Math.max(0, progressMax);
+            this.progressCurrent = this.progressMax > 0
+                    ? Math.max(0, Math.min(this.progressMax, progressCurrent))
+                    : 0;
+        }
+    }
+
+    public static final class EngineJsonResponse {
+        public final boolean ok;
+        public final int status;
+        public final JSONObject data;
+        public final String channelUsed; // "USB" | "LAN" | "REMOTE" | "NONE"
+        public final String endpointUsed;
+        public final boolean encrypted;
+        public final String error;
+        public final boolean outcomeUnknown;
+
+        public EngineJsonResponse(
+                boolean ok,
+                int status,
+                JSONObject data,
+                String channelUsed,
+                String endpointUsed,
+                boolean encrypted,
+                String error
+        ) {
+            this(ok, status, data, channelUsed, endpointUsed, encrypted, error, false);
+        }
+
+        public EngineJsonResponse(
+                boolean ok,
+                int status,
+                JSONObject data,
+                String channelUsed,
+                String endpointUsed,
+                boolean encrypted,
+                String error,
+                boolean outcomeUnknown
+        ) {
+            this.ok = ok;
+            this.status = status;
+            this.data = data != null ? data : new JSONObject();
+            this.channelUsed = channelUsed != null ? channelUsed : "NONE";
+            this.endpointUsed = endpointUsed != null ? endpointUsed : "";
+            this.encrypted = encrypted;
+            this.error = error != null ? error : "";
+            this.outcomeUnknown = outcomeUnknown;
+        }
+    }
+
+    public static final class EngineStatusResult {
+        public final boolean ok;
+        public final int status;
+        public final String hostId;
+        public final String hostName;
+        public final String channelUsed;
+        public final boolean encrypted;
+        public final List<AgentHostInfo> hosts;
+        public final TaskGlassInfo taskGlass;
+        public final List<EngineQuestion> questions;
+        public final List<String> recentlyResolvedApprovals;
+        public final String error;
+
+        public EngineStatusResult(
+                boolean ok,
+                int status,
+                String hostId,
+                String hostName,
+                String channelUsed,
+                boolean encrypted,
+                List<AgentHostInfo> hosts,
+                TaskGlassInfo taskGlass,
+                List<EngineQuestion> questions,
+                String error
+        ) {
+            this(ok, status, hostId, hostName, channelUsed, encrypted,
+                    hosts, taskGlass, questions, Collections.emptyList(), error);
+        }
+
+        public EngineStatusResult(
+                boolean ok,
+                int status,
+                String hostId,
+                String hostName,
+                String channelUsed,
+                boolean encrypted,
+                List<AgentHostInfo> hosts,
+                TaskGlassInfo taskGlass,
+                List<EngineQuestion> questions,
+                List<String> recentlyResolvedApprovals,
+                String error
+        ) {
+            this.ok = ok;
+            this.status = status;
+            this.hostId = hostId != null ? hostId.trim() : "";
+            this.hostName = hostName != null ? MonoIcons.stripColorEmoji(hostName).trim() : "";
+            this.channelUsed = channelUsed != null ? channelUsed : "NONE";
+            this.encrypted = encrypted;
+            this.hosts = hosts != null ? Collections.unmodifiableList(hosts) : Collections.emptyList();
+            this.taskGlass = taskGlass;
+            this.questions = questions != null ? Collections.unmodifiableList(questions) : Collections.emptyList();
+            this.recentlyResolvedApprovals = recentlyResolvedApprovals != null
+                    ? Collections.unmodifiableList(new ArrayList<>(recentlyResolvedApprovals))
+                    : Collections.emptyList();
+            this.error = error != null ? error : "";
+        }
+    }
+
+    public static final class EngineHostsResult {
+        public final boolean ok;
+        public final int status;
+        public final String channelUsed;
+        public final boolean encrypted;
+        public final List<AgentHostInfo> hosts;
+        public final String error;
+
+        public EngineHostsResult(
+                boolean ok,
+                int status,
+                String channelUsed,
+                boolean encrypted,
+                List<AgentHostInfo> hosts,
+                String error
+        ) {
+            this.ok = ok;
+            this.status = status;
+            this.channelUsed = channelUsed != null ? channelUsed : "NONE";
+            this.encrypted = encrypted;
+            this.hosts = hosts != null ? Collections.unmodifiableList(hosts) : Collections.emptyList();
+            this.error = error != null ? error : "";
+        }
+    }
+
+    public static final class EngineChatResult {
+        public final boolean ok;
+        public final int status;
+        public final String hostId;
+        public final String hostName;
+        public final String reply;
+        public final boolean queued;
+        public final String taskId;
+        public final String channelUsed;
+        public final boolean encrypted;
+        public final List<EngineQuestion> questions;
+        public final List<MemoryRef> memoryRefs;
+        public final boolean outcomeUnknown;
+        public final String error;
+
+        public EngineChatResult(
+                boolean ok,
+                int status,
+                String hostId,
+                String hostName,
+                String reply,
+                boolean queued,
+                String taskId,
+                String channelUsed,
+                boolean encrypted,
+                List<EngineQuestion> questions,
+                String error
+        ) {
+            this(ok, status, hostId, hostName, reply, queued, taskId,
+                    channelUsed, encrypted, questions, Collections.emptyList(), false, error);
+        }
+
+        public EngineChatResult(
+                boolean ok,
+                int status,
+                String hostId,
+                String hostName,
+                String reply,
+                boolean queued,
+                String taskId,
+                String channelUsed,
+                boolean encrypted,
+                List<EngineQuestion> questions,
+                List<MemoryRef> memoryRefs,
+                boolean outcomeUnknown,
+                String error
+        ) {
+            this.ok = ok;
+            this.status = status;
+            this.hostId = hostId != null ? hostId.trim() : "";
+            this.hostName = hostName != null ? MonoIcons.stripColorEmoji(hostName).trim() : "";
+            this.reply = reply != null ? reply : "";
+            this.queued = queued;
+            this.taskId = taskId != null ? taskId.trim() : "";
+            this.channelUsed = channelUsed != null ? channelUsed : "NONE";
+            this.encrypted = encrypted;
+            this.questions = questions != null ? Collections.unmodifiableList(questions) : Collections.emptyList();
+            this.memoryRefs = memoryRefs != null
+                    ? Collections.unmodifiableList(new ArrayList<>(memoryRefs))
+                    : Collections.emptyList();
+            this.outcomeUnknown = outcomeUnknown;
+            this.error = error != null ? error : "";
+        }
+    }
+
+    public static final class EngineApprovalResult {
+        public final boolean ok;
+        public final int status;
+        public final String message;
+        public final String error;
+
+        public EngineApprovalResult(boolean ok, int status, String message, String error) {
+            this.ok = ok;
+            this.status = status;
+            this.message = message != null ? MonoIcons.stripColorEmoji(message).trim() : "";
+            this.error = error != null ? error : "";
+        }
+    }
+
+    public static final class DiscoveredEngineHost {
+        public final String hostId;
+        public final String hostName;
+        public final String keyId;
+        public final List<String> lanUrls;
+        public final String usbUrl;
+        public final List<String> remoteUrls;
+        public final String senderIp;
+
+        public DiscoveredEngineHost(
+                String hostId,
+                String hostName,
+                String keyId,
+                List<String> lanUrls,
+                String usbUrl,
+                List<String> remoteUrls,
+                String senderIp
+        ) {
+            this.hostId = hostId != null ? hostId.trim() : "";
+            String cleanName = hostName != null ? MonoIcons.stripColorEmoji(hostName).trim() : "";
+            this.hostName = !cleanName.isEmpty() ? cleanName : (senderIp != null ? senderIp : "电脑主机");
+            this.keyId = keyId != null ? keyId.trim().toLowerCase(java.util.Locale.ROOT) : "";
+            this.lanUrls = lanUrls != null ? Collections.unmodifiableList(new ArrayList<>(lanUrls)) : Collections.emptyList();
+            this.usbUrl = usbUrl != null ? usbUrl.trim() : "";
+            this.remoteUrls = remoteUrls != null ? Collections.unmodifiableList(new ArrayList<>(remoteUrls)) : Collections.emptyList();
+            this.senderIp = senderIp != null ? senderIp.trim() : "";
+        }
+
+        public String primaryLanUrl() {
+            return lanUrls.isEmpty() ? "" : lanUrls.get(0);
+        }
+    }
+
+    public static final class AutoReconnectResult {
+        public final boolean autoReconnected;
+        public final ExoHostProfileStore.HostProfile matchedHost;
+        public final EngineStatusResult statusResult;
+        public final List<DiscoveredEngineHost> discoveredHosts;
+
+        public AutoReconnectResult(
+                boolean autoReconnected,
+                ExoHostProfileStore.HostProfile matchedHost,
+                EngineStatusResult statusResult,
+                List<DiscoveredEngineHost> discoveredHosts
+        ) {
+            this.autoReconnected = autoReconnected;
+            this.matchedHost = matchedHost;
+            this.statusResult = statusResult;
+            this.discoveredHosts = discoveredHosts != null
+                    ? Collections.unmodifiableList(new ArrayList<>(discoveredHosts))
+                    : Collections.emptyList();
+        }
+    }
+
+    static void setUsbDirectOverrideForTest(Boolean override) {
+        testUsbDirectOverride = override;
+    }
+
+    public static void clearUsbDirectCache() {
+        lastDetectedUsbOrigin = "";
+        lastUsbDetectedAtMs = 0L;
+        ConfigManager.clearEphemeralUsbHubUrl();
+    }
+
+    public static boolean isUsbDirectDetected() {
+        Boolean ov = testUsbDirectOverride;
+        if (ov != null) return ov;
+        if (!ConfigManager.getEphemeralUsbHubUrl().isEmpty()) return true;
+        return !lastDetectedUsbOrigin.isEmpty()
+                && (System.currentTimeMillis() - lastUsbDetectedAtMs) <= USB_DETECT_TTL_MS;
+    }
+
+    public static String getLastDetectedUsbOrigin() {
+        if (!lastDetectedUsbOrigin.isEmpty()
+                && (System.currentTimeMillis() - lastUsbDetectedAtMs) <= USB_DETECT_TTL_MS) {
+            return lastDetectedUsbOrigin;
+        }
+        String eph = ConfigManager.getEphemeralUsbHubUrl();
+        return !eph.isEmpty() ? ExoE2eeCrypto.normalizeEngineOriginOrBase(eph) : "";
+    }
+
+    public static List<DiscoveredEngineHost> getLastDiscoveredEngineHosts() {
+        return lastDiscoveredEngineHosts;
+    }
+
+    /**
+     * 独立短超时探测 USB 有线回环端点（127.0.0.1:8955 / 8952 或主机 usbUrl），
+     * 绝不检查或依赖 Wi-Fi 状态，插 USB 线即自动亮起。
+     */
+    public static String probeUsbDirectEndpoint(Context ctx, ExoHostProfileStore.HostProfile host) {
+        if (ctx != null && ConfigManager.isCleanShieldStealthActive(ctx)) {
+            return "";
+        }
+        Set<String> usbCandidates = new LinkedHashSet<>();
+        if (host != null && !host.usbUrl.isEmpty()) {
+            usbCandidates.add(ExoE2eeCrypto.normalizeEngineOriginOrBase(host.usbUrl));
+        }
+        String eph = ConfigManager.getEphemeralUsbHubUrl();
+        if (!eph.isEmpty()) {
+            usbCandidates.add(ExoE2eeCrypto.normalizeEngineOriginOrBase(eph));
+        }
+        if (!testDisableLocalhostDefaultPortsDiscovery) {
+            usbCandidates.add("http://127.0.0.1:" + DEFAULT_ENGINE_PORT);
+            usbCandidates.add("http://127.0.0.1:" + DEFAULT_PORT);
+        }
+
+        String token = host != null && !host.token.isEmpty()
+                ? host.token
+                : (ctx != null ? ConfigManager.getHubToken(ctx) : "");
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("Accept", "application/json");
+        if (!token.isEmpty()) {
+            headers.put("Authorization", "Bearer " + token);
+        }
+
+        for (String origin : usbCandidates) {
+            if (origin == null || origin.isEmpty()) continue;
+            String[] probePaths = {"/api/exoskeleton/mobile/status", "/api/exoskeleton/health", "/api/workbench-v2/state"};
+            for (String p : probePaths) {
+                try {
+                    HttpWireResponse r = executeHttpRequest(ctx, origin + p, "GET", headers, null, 350, 700);
+                    if (r.code == 200 || r.code == 401 || r.code == 403) {
+                        lastDetectedUsbOrigin = origin;
+                        lastUsbDetectedAtMs = System.currentTimeMillis();
+                        ConfigManager.setEphemeralUsbHubUrl(normalizeExoBaseUrl(origin));
+                        return origin;
+                    }
+                    if (r.code == 404) {
+                        continue;
+                    }
+                    break;
+                } catch (Throwable ignored) {
+                    break;
+                }
+            }
+        }
+        clearUsbDirectCache();
+        return "";
+    }
+
+    /**
+     * 透明多通道外骨骼引擎请求封装（含高可靠防重放守卫）：
+     * 1. 按 USB -> LAN -> REMOTE(E2EE) 严格优先级自动路由；
+     * 2. USB 与 REMOTE 通道均不受「当前未连 Wi-Fi」影响，4G/5G 畅通无阻；
+     * 3. 命中 REMOTE 通道且主机已配置 e2eeKey/keyId 时，自动使用 ExoE2eeCrypto 封装 POST /api/exoskeleton/v1/e2ee 并校验解包响应；
+     * 4. 高可靠防重放：GET/HEAD/OPTIONS 只读请求允许故障转移切路重试；POST/PUT/PATCH/DELETE 一旦已发出后读超时/状态未知，绝不自动换路重放！
+     * 5. 通道缓存同步：从 USB 故障转移到 LAN/REMOTE 成功后立即清空旧 USB 缓存，杜绝顶栏滞留「USB 直连」。
+     */
+    public static EngineJsonResponse requestEngineJson(
+            Context ctx,
+            ExoHostProfileStore.HostProfile hostProfile,
+            String method,
+            String path,
+            JSONObject bodyJson
+    ) {
+        captureAppContext(ctx);
+        if (ctx != null && ConfigManager.isCleanShieldStealthActive(ctx)) {
+            return new EngineJsonResponse(false, 0, new JSONObject(), "NONE", "", false, "stealth_active");
+        }
+        ExoHostProfileStore.HostProfile host = hostProfile != null
+                ? hostProfile
+                : (ctx != null ? ExoHostProfileStore.getActiveHost(ctx) : null);
+        if (host == null) {
+            return new EngineJsonResponse(false, 0, new JSONObject(), "NONE", "", false, "no_host_profile");
+        }
+        String normMethod = (method != null && !method.trim().isEmpty())
+                ? method.trim().toUpperCase(java.util.Locale.ROOT) : "GET";
+        boolean idempotentRead = isIdempotentReadMethod(normMethod);
+        String normPath = (path != null && path.startsWith("/")) ? path : ("/" + (path != null ? path : ""));
+        String token = !host.token.isEmpty() ? host.token : (ctx != null ? ConfigManager.getHubToken(ctx) : "");
+        boolean cellularOnly = isCellularOnlyWithoutLanOrHotspot(ctx);
+        String lastErr = "unreachable";
+        int lastStatus = 0;
+        boolean usbAttemptedAndFailed = false;
+        int overrideReadMs = testEngineReadTimeoutMsOverride;
+
+        // 通道 1：USB 有线直连（最高优先级，绝不因未连 Wi-Fi 跳过）
+        List<String> usbTargets = new ArrayList<>();
+        if (host.hasUsb()) usbTargets.add(host.usbUrl);
+        String detectedUsb = getLastDetectedUsbOrigin();
+        if (!detectedUsb.isEmpty() && !usbTargets.contains(detectedUsb)) {
+            usbTargets.add(detectedUsb);
+        }
+        for (String usbBase : usbTargets) {
+            int usbReadMs = overrideReadMs > 0 ? overrideReadMs : 12_000;
+            EngineJsonResponse r = executePlainEngineRequest(
+                    ctx, usbBase, normMethod, normPath, bodyJson, token,
+                    ExoHostProfileStore.CHANNEL_USB, 450, usbReadMs);
+            if (r.ok || r.status == 401 || r.status == 403) {
+                if (r.ok) {
+                    lastDetectedUsbOrigin = usbBase;
+                    lastUsbDetectedAtMs = System.currentTimeMillis();
+                    markEngineHostOnline(ctx, host.hostId, ExoHostProfileStore.CHANNEL_USB);
+                }
+                return r;
+            }
+            if (!idempotentRead && r.outcomeUnknown) {
+                return r;
+            }
+            usbAttemptedAndFailed = true;
+            if (r.status > 0) lastStatus = r.status;
+            if (!r.error.isEmpty()) lastErr = r.error;
+        }
+        if (usbAttemptedAndFailed) {
+            clearUsbDirectCache();
+        }
+
+        // 通道 2：局域网 Wi-Fi / 个人热点直连（纯蜂窝无热点时快跳过私网 IP 省时，热点下正常直连）
+        for (String lanBase : host.lanUrls) {
+            if (shouldFastSkipLanProbe(cellularOnly, lanBase)) continue;
+            int lanReadMs = overrideReadMs > 0 ? overrideReadMs : 15_000;
+            EngineJsonResponse r = executePlainEngineRequest(
+                    ctx, lanBase, normMethod, normPath, bodyJson, token,
+                    ExoHostProfileStore.CHANNEL_LAN, 700, lanReadMs);
+            if (r.ok || r.status == 401 || r.status == 403) {
+                if (r.ok) {
+                    clearUsbDirectCache();
+                    markEngineHostOnline(ctx, host.hostId, ExoHostProfileStore.CHANNEL_LAN);
+                }
+                return r;
+            }
+            if (!idempotentRead && r.outcomeUnknown) {
+                return r;
+            }
+            if (r.status > 0) lastStatus = r.status;
+            if (!r.error.isEmpty()) lastErr = r.error;
+        }
+
+        // 通道 3：远程加密直连引擎（Tailscale / IPv6 / Cloudflare 隧道，4G/5G 畅通无阻）
+        for (String remoteBase : host.remoteUrls) {
+            int remReadMs = overrideReadMs > 0 ? overrideReadMs : 20_000;
+            EngineJsonResponse r = host.hasE2ee()
+                    ? executeE2eeEngineRequest(ctx, remoteBase, host.e2eeKey, host.keyId, token, normMethod, normPath, bodyJson)
+                    : executePlainEngineRequest(ctx, remoteBase, normMethod, normPath, bodyJson, token,
+                            ExoHostProfileStore.CHANNEL_REMOTE, 2500, remReadMs);
+            if (r.ok || r.status == 401 || r.status == 403) {
+                if (r.ok) {
+                    clearUsbDirectCache();
+                    markEngineHostOnline(ctx, host.hostId, ExoHostProfileStore.CHANNEL_REMOTE);
+                }
+                return r;
+            }
+            if (!idempotentRead && r.outcomeUnknown) {
+                return r;
+            }
+            if (r.status > 0) lastStatus = r.status;
+            if (!r.error.isEmpty()) lastErr = r.error;
+        }
+
+        return new EngineJsonResponse(false, lastStatus, new JSONObject(), "NONE", "", false, lastErr);
+    }
+
+    private static EngineJsonResponse executePlainEngineRequest(
+            Context ctx,
+            String baseOrigin,
+            String method,
+            String path,
+            JSONObject bodyJson,
+            String token,
+            String channelTag,
+            int connectMs,
+            int readMs
+    ) {
+        String safeBase = ExoE2eeCrypto.normalizeEngineOriginOrBase(baseOrigin);
+        if (safeBase.isEmpty()) {
+            return new EngineJsonResponse(false, 0, new JSONObject(), channelTag, "", false, "invalid_endpoint");
+        }
+        String endpoint = safeBase + path;
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("Accept", "application/json");
+        if (token != null && !token.isEmpty()) {
+            headers.put("Authorization", "Bearer " + token);
+        }
+        byte[] payload = null;
+        if ("POST".equals(method) || "PUT".equals(method) || "PATCH".equals(method)) {
+            headers.put("Content-Type", "application/json; charset=utf-8");
+            payload = (bodyJson != null ? bodyJson.toString() : "{}").getBytes(StandardCharsets.UTF_8);
+        }
+        try {
+            HttpWireResponse resp = executeHttpRequest(ctx, endpoint, method, headers, payload, connectMs, readMs);
+            JSONObject parsed = parseJsonSafe(resp.body);
+            if (parsed == null) parsed = new JSONObject();
+            boolean ok = resp.code >= 200 && resp.code < 300;
+            String err = ok ? "" : parsed.optString("error", "http_" + resp.code);
+            return new EngineJsonResponse(ok, resp.code, parsed, channelTag, safeBase, false, err, false);
+        } catch (HttpDispatchException hde) {
+            boolean unknown = hde.requestSent && !isIdempotentReadMethod(method);
+            String msg = hde.getMessage() != null ? hde.getMessage() : "io_error";
+            String err = unknown ? ("post_outcome_unknown: " + msg) : msg;
+            return new EngineJsonResponse(false, 0, new JSONObject(), channelTag, safeBase, false, err, unknown);
+        } catch (Throwable t) {
+            return new EngineJsonResponse(false, 0, new JSONObject(), channelTag, safeBase, false,
+                    t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName(), false);
+        }
+    }
+
+    private static EngineJsonResponse executeE2eeEngineRequest(
+            Context ctx,
+            String remoteBase,
+            String e2eeKeyB64,
+            String keyId,
+            String token,
+            String method,
+            String path,
+            JSONObject bodyJson
+    ) {
+        String safeBase = ExoE2eeCrypto.normalizeEngineOriginOrBase(remoteBase);
+        if (safeBase.isEmpty()) {
+            return new EngineJsonResponse(false, 0, new JSONObject(), ExoHostProfileStore.CHANNEL_REMOTE, "", true, "invalid_remote_url");
+        }
+        try {
+            ExoE2eeCrypto.EncryptedEnvelope env = ExoE2eeCrypto.encryptRequestEnvelope(
+                    e2eeKeyB64, keyId, token, method, path, bodyJson);
+            String endpoint = safeBase + ExoE2eeCrypto.E2EE_ENDPOINT_PATH;
+            byte[] wireBytes = env.bodyJson.toString().getBytes(StandardCharsets.UTF_8);
+            int readMs = testEngineReadTimeoutMsOverride > 0 ? testEngineReadTimeoutMsOverride : 22_000;
+            HttpWireResponse resp = executeHttpRequest(ctx, endpoint, "POST", env.headers, wireBytes, 2500, readMs);
+            JSONObject wireJson = parseJsonSafe(resp.body);
+            if (resp.code == 401 || resp.code == 403) {
+                return new EngineJsonResponse(false, resp.code, wireJson != null ? wireJson : new JSONObject(),
+                        ExoHostProfileStore.CHANNEL_REMOTE, safeBase, true,
+                        wireJson != null ? wireJson.optString("error", "unauthorized") : "unauthorized");
+            }
+            if (resp.code < 200 || resp.code >= 300 || wireJson == null) {
+                return new EngineJsonResponse(false, resp.code, wireJson != null ? wireJson : new JSONObject(),
+                        ExoHostProfileStore.CHANNEL_REMOTE, safeBase, true, "http_" + resp.code);
+            }
+            ExoE2eeCrypto.DecryptedResponse dec = ExoE2eeCrypto.decryptResponseEnvelope(
+                    e2eeKeyB64, keyId, env.nonce, wireJson);
+            boolean ok = dec.status >= 200 && dec.status < 300;
+            String err = ok ? "" : dec.data.optString("error", "engine_status_" + dec.status);
+            return new EngineJsonResponse(ok, dec.status, dec.data,
+                    ExoHostProfileStore.CHANNEL_REMOTE, safeBase, true, err);
+        } catch (SecurityException se) {
+            return new EngineJsonResponse(false, 0, new JSONObject(),
+                    ExoHostProfileStore.CHANNEL_REMOTE, safeBase, true,
+                    se.getMessage() != null ? se.getMessage() : "e2ee_security_error");
+        } catch (HttpDispatchException hde) {
+            boolean unknown = hde.requestSent && !isIdempotentReadMethod(method);
+            String msg = hde.getMessage() != null ? hde.getMessage() : "io_error";
+            String err = unknown ? ("post_outcome_unknown: " + msg) : msg;
+            return new EngineJsonResponse(false, 0, new JSONObject(),
+                    ExoHostProfileStore.CHANNEL_REMOTE, safeBase, true, err, unknown);
+        } catch (Throwable t) {
+            return new EngineJsonResponse(false, 0, new JSONObject(),
+                    ExoHostProfileStore.CHANNEL_REMOTE, safeBase, true,
+                    t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
+        }
+    }
+
+    private static void markEngineHostOnline(Context ctx, String hostId, String channel) {
+        markDesktopOnline();
+        long now = System.currentTimeMillis();
+        if (ctx != null) {
+            ConfigManager.setHubLastOnlineAt(ctx, now);
+            ExoHostProfileStore.updateLastChannelStatus(ctx, hostId, channel, now);
+        }
+    }
+
+    // ---- 4 个引擎级原生多宿主 API ----
+
+    public static EngineStatusResult fetchEngineStatus(Context ctx, ExoHostProfileStore.HostProfile hostProfile) {
+        EngineJsonResponse r = requestEngineJson(ctx, hostProfile, "GET", "/api/exoskeleton/mobile/status", null);
+        if (!r.ok) {
+            return new EngineStatusResult(false, r.status, "", "", r.channelUsed, r.encrypted,
+                    Collections.emptyList(), null, Collections.emptyList(), Collections.emptyList(), r.error);
+        }
+        JSONObject d = r.data;
+        String hostId = d.optString("hostId", hostProfile != null ? hostProfile.hostId : "");
+        String hostName = d.optString("hostName", d.optString("desktopName",
+                hostProfile != null ? hostProfile.hostName : ""));
+        if (ctx != null && !hostName.trim().isEmpty()) {
+            ConfigManager.saveDesktopName(ctx, hostName.trim());
+        }
+        List<AgentHostInfo> hosts = parseAgentHostsArray(d.optJSONArray("hosts"));
+        TaskGlassInfo glass = parseTaskGlass(d.optJSONObject("taskGlass"));
+        List<EngineQuestion> questions = parseEngineQuestions(d.optJSONArray("questions"));
+        JSONArray resolvedArr = d.optJSONArray("recentlyResolvedApprovals");
+        if (resolvedArr == null) resolvedArr = d.optJSONArray("resolvedApprovals");
+        if (resolvedArr == null) resolvedArr = d.optJSONArray("resolvedQuestionIds");
+        List<String> resolvedIds = parseResolvedApprovalIds(resolvedArr);
+        return new EngineStatusResult(true, r.status, hostId, hostName, r.channelUsed, r.encrypted,
+                hosts, glass, questions, resolvedIds, "");
+    }
+
+    public static EngineHostsResult fetchEngineHosts(Context ctx, ExoHostProfileStore.HostProfile hostProfile) {
+        EngineJsonResponse r = requestEngineJson(ctx, hostProfile, "GET", "/api/exoskeleton/mobile/hosts", null);
+        if (!r.ok) {
+            return new EngineHostsResult(false, r.status, r.channelUsed, r.encrypted, Collections.emptyList(), r.error);
+        }
+        JSONArray arr = r.data.optJSONArray("hosts");
+        if (arr == null && r.data.opt("value") instanceof JSONArray) {
+            arr = (JSONArray) r.data.opt("value");
+        }
+        List<AgentHostInfo> hosts = parseAgentHostsArray(arr);
+        return new EngineHostsResult(true, r.status, r.channelUsed, r.encrypted, hosts, "");
+    }
+
+    public static EngineChatResult sendEngineChat(
+            Context ctx,
+            ExoHostProfileStore.HostProfile hostProfile,
+            String targetHostId,
+            String text
+    ) {
+        String cleanTarget = (targetHostId != null && !targetHostId.trim().isEmpty())
+                ? targetHostId.trim() : ExoHostProfileStore.DEFAULT_AGENT_HOST_ID;
+        JSONObject body = new JSONObject();
+        try {
+            body.put("targetHostId", cleanTarget);
+            body.put("text", text != null ? text : "");
+        } catch (Throwable ignored) {}
+        EngineJsonResponse r = requestEngineJson(ctx, hostProfile, "POST", "/api/exoskeleton/mobile/chat", body);
+        if (!r.ok) {
+            return new EngineChatResult(false, r.status, "", "", "", false, "",
+                    r.channelUsed, r.encrypted, Collections.emptyList(), Collections.emptyList(),
+                    r.outcomeUnknown, r.error);
+        }
+        JSONObject d = r.data;
+        boolean ok = d.optBoolean("ok", true);
+        String respHostId = d.optString("hostId", cleanTarget);
+        String respHostName = resolveFriendlyAgentHostName(d, respHostId);
+        if (respHostName.isEmpty()) {
+            respHostName = ExoHostProfileStore.resolveDefaultAgentLabel(respHostId);
+        }
+        String reply = d.optString("reply", d.optString("message", ""));
+        boolean queued = d.optBoolean("queued", false);
+        String taskId = d.optString("taskId", d.optString("requestId", ""));
+        List<EngineQuestion> questions = parseEngineQuestions(d.optJSONArray("questions"));
+        JSONArray memRefArr = d.optJSONArray("memoryRefs");
+        if (memRefArr == null) memRefArr = d.optJSONArray("memory_refs");
+        List<MemoryRef> memoryRefs = parseMemoryRefs(memRefArr);
+        String err = ok ? "" : d.optString("error", "chat_rejected");
+        return new EngineChatResult(ok, r.status, respHostId, respHostName, reply, queued, taskId,
+                r.channelUsed, r.encrypted, questions, memoryRefs, false, err);
+    }
+
+    public static EngineApprovalResult submitEngineApproval(
+            Context ctx,
+            ExoHostProfileStore.HostProfile hostProfile,
+            String questionId,
+            String choice,
+            String note
+    ) {
+        JSONObject body = new JSONObject();
+        try {
+            body.put("questionId", questionId != null ? questionId.trim() : "");
+            body.put("choice", choice != null ? choice.trim() : "");
+            body.put("note", note != null ? note.trim() : "");
+        } catch (Throwable ignored) {}
+        EngineJsonResponse r = requestEngineJson(ctx, hostProfile, "POST", "/api/exoskeleton/mobile/approve", body);
+        if (!r.ok) {
+            return new EngineApprovalResult(false, r.status, "", r.error);
+        }
+        boolean ok = r.data.optBoolean("ok", true);
+        String msg = r.data.optString("message", ok ? "已提交你的选择" : "");
+        String err = ok ? "" : r.data.optString("error", "approve_failed");
+        return new EngineApprovalResult(ok, r.status, msg, err);
+    }
+
+    static String cleanHumanHostMeta(String raw) {
+        if (raw == null) return "";
+        String s = MonoIcons.stripColorEmoji(raw).trim();
+        if (s.isEmpty()) return "";
+        if ((s.startsWith("{") && s.endsWith("}")) || (s.startsWith("[") && s.endsWith("]"))) {
+            return "";
+        }
+        s = INTERNAL_URL_PATTERN.matcher(s).replaceAll("");
+        s = LOOPBACK_HOST_PATTERN.matcher(s).replaceAll("");
+        s = s.replace("{", "").replace("}", "").replaceAll("\\s+", " ").trim();
+        if (s.endsWith(":") || s.endsWith("·") || s.endsWith("/")) {
+            s = s.substring(0, s.length() - 1).trim();
+        }
+        return s;
+    }
+
+    static String sanitizeProvideLabel(Object rawElement) {
+        if (rawElement == null || JSONObject.NULL.equals(rawElement)) return "";
+        JSONObject obj = null;
+        if (rawElement instanceof JSONObject) {
+            obj = (JSONObject) rawElement;
+        } else {
+            String s = String.valueOf(rawElement).trim();
+            if (s.isEmpty()) return "";
+            if (s.startsWith("{") && s.endsWith("}")) {
+                obj = parseJsonSafe(s);
+                if (obj == null) return "";
+            } else {
+                String cleaned = cleanHumanHostMeta(s);
+                if (cleaned.isEmpty() || cleaned.contains("\":")) return "";
+                return cleaned.length() > 36 ? cleaned.substring(0, 35).trim() + "…" : cleaned;
+            }
+        }
+        if (obj != null) {
+            String[] keys = {"label", "title", "description", "name", "id"};
+            for (String k : keys) {
+                String val = obj.optString(k, "").trim();
+                if (val.isEmpty()) continue;
+                String cleaned = cleanHumanHostMeta(val);
+                if (!cleaned.isEmpty() && !cleaned.contains("\":")) {
+                    return cleaned.length() > 36 ? cleaned.substring(0, 35).trim() + "…" : cleaned;
+                }
+            }
+        }
+        return "";
+    }
+
+    public static String formatHostSubtitle(AgentHostInfo item) {
+        if (item == null) return "";
+        String mode = cleanHumanHostMeta(item.mode);
+        List<String> labels = new ArrayList<>();
+        for (String p : item.provides) {
+            String clean = sanitizeProvideLabel(p);
+            if (!clean.isEmpty() && !labels.contains(clean)) {
+                labels.add(clean);
+            }
+        }
+        String capSummary = "";
+        if (labels.size() == 1) {
+            capSummary = labels.get(0);
+        } else if (labels.size() == 2 && (labels.get(0).length() + labels.get(1).length()) <= 24) {
+            capSummary = labels.get(0) + " / " + labels.get(1);
+        } else if (labels.size() >= 2) {
+            capSummary = "支持 " + labels.size() + " 项能力";
+        }
+        if (!mode.isEmpty() && !capSummary.isEmpty()) {
+            return mode + " · " + capSummary;
+        }
+        return !capSummary.isEmpty() ? capSummary : mode;
+    }
+
+    static String resolveFriendlyAgentHostName(JSONObject item, String hostId) {
+        String cleanId = hostId != null ? hostId.trim() : "";
+        if (item == null) {
+            return cleanId;
+        }
+        String[] keys = {"displayName", "display_name", "hostName", "label", "name"};
+        String firstNonEmpty = "";
+        for (String k : keys) {
+            String raw = item.optString(k, "");
+            String cleaned = MonoIcons.stripColorEmoji(raw).trim();
+            if (cleaned.isEmpty()) continue;
+            if (firstNonEmpty.isEmpty()) firstNonEmpty = cleaned;
+            if (cleanId.isEmpty() || !cleaned.equalsIgnoreCase(cleanId)) {
+                return cleaned;
+            }
+        }
+        return !firstNonEmpty.isEmpty() ? firstNonEmpty : cleanId;
+    }
+
+    static List<AgentHostInfo> parseAgentHostsArray(JSONArray arr) {
+        List<AgentHostInfo> out = new ArrayList<>();
+        if (arr == null) return out;
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject item = arr.optJSONObject(i);
+            if (item == null) continue;
+            String id = item.optString("hostId", item.optString("id", "")).trim();
+            if (id.isEmpty()) continue;
+            String name = resolveFriendlyAgentHostName(item, id);
+            boolean callable = item.optBoolean("callable", true);
+            List<String> provides = new ArrayList<>();
+            JSONArray pa = item.optJSONArray("provides");
+            if (pa != null) {
+                for (int j = 0; j < pa.length(); j++) {
+                    String pv = sanitizeProvideLabel(pa.opt(j));
+                    if (!pv.isEmpty() && !provides.contains(pv)) {
+                        provides.add(pv);
+                    }
+                }
+            }
+            String mode = cleanHumanHostMeta(item.optString("mode", ""));
+            String status = item.optString("status", callable ? "在线" : "离线");
+            out.add(new AgentHostInfo(id, name, callable, provides, mode, status));
+        }
+        return out;
+    }
+
+    static List<MemoryRef> parseMemoryRefs(JSONArray arr) {
+        List<MemoryRef> out = new ArrayList<>();
+        if (arr == null) return out;
+        Set<String> seen = new LinkedHashSet<>();
+        for (int i = 0; i < arr.length(); i++) {
+            Object raw = arr.opt(i);
+            if (raw == null || JSONObject.NULL.equals(raw)) continue;
+            if (raw instanceof JSONObject) {
+                JSONObject o = (JSONObject) raw;
+                String id = o.optString("id", o.optString("cardId", "")).trim();
+                String path = o.optString("path", o.optString("remotePath", "")).trim();
+                String title = o.optString("title", o.optString("label", "")).trim();
+                String summary = o.optString("summary",
+                        o.optString("excerpt", o.optString("text", o.optString("content", "")))).trim();
+                String category = o.optString("category", o.optString("domain", "")).trim();
+                boolean stale = o.optBoolean("stale", false);
+                if (id.isEmpty() && path.isEmpty() && title.isEmpty() && summary.isEmpty()) continue;
+                String key = !path.isEmpty() ? path : (!id.isEmpty() ? id : (title + "|" + summary));
+                if (!seen.add(key)) continue;
+                out.add(new MemoryRef(id, path, title, summary, category, stale));
+            } else {
+                String s = MonoIcons.stripColorEmoji(String.valueOf(raw)).trim();
+                if (s.isEmpty() || !seen.add(s)) continue;
+                String path = s.startsWith("cortex/") ? s : "";
+                out.add(new MemoryRef(s, path, s, s, "电脑记忆", false));
+            }
+        }
+        return out;
+    }
+
+    static List<String> parseResolvedApprovalIds(JSONArray arr) {
+        List<String> out = new ArrayList<>();
+        if (arr == null) return out;
+        Set<String> seen = new LinkedHashSet<>();
+        for (int i = 0; i < arr.length(); i++) {
+            Object raw = arr.opt(i);
+            if (raw == null || JSONObject.NULL.equals(raw)) continue;
+            String id = "";
+            if (raw instanceof JSONObject) {
+                JSONObject o = (JSONObject) raw;
+                id = o.optString("questionId", o.optString("approvalId", o.optString("id", ""))).trim();
+            } else {
+                id = String.valueOf(raw).trim();
+            }
+            if (!id.isEmpty() && seen.add(id)) {
+                out.add(id);
+            }
+        }
+        return out;
+    }
+
+    private static TaskGlassInfo parseTaskGlass(JSONObject obj) {
+        if (obj == null) return null;
+        boolean active = obj.optBoolean("active", false);
+        String hostName = obj.optString("displayName",
+                obj.optString("hostName", obj.optString("actor", "")));
+        String summary = obj.optString("summary", obj.optString("title", ""));
+        String detail = obj.optString("detail", obj.optString("step", ""));
+        long elapsedMs = obj.optLong("elapsedMs", 0L);
+        int progressMax = obj.optInt("progressMax", obj.optInt("totalSteps", obj.optInt("max", 0)));
+        int progressCur = obj.optInt("progressCurrent", obj.optInt("currentStep", obj.optInt("progress", 0)));
+        if (!active && summary.isEmpty()) return null;
+        return new TaskGlassInfo(active, hostName, summary, detail, elapsedMs, progressCur, progressMax);
+    }
+
+    private static List<EngineQuestion> parseEngineQuestions(JSONArray arr) {
+        List<EngineQuestion> out = new ArrayList<>();
+        if (arr == null) return out;
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject q = arr.optJSONObject(i);
+            if (q == null) continue;
+            String qid = q.optString("questionId", q.optString("id", "")).trim();
+            if (qid.isEmpty()) continue;
+            String title = q.optString("title", q.optString("question", q.optString("prompt", "")));
+            String detail = q.optString("detail", q.optString("context", ""));
+            String hostName = q.optString("displayName",
+                    q.optString("hostName", q.optString("sourceHost", "")));
+            List<String> opts = new ArrayList<>();
+            JSONArray oa = q.optJSONArray("options");
+            if (oa != null) {
+                for (int j = 0; j < oa.length(); j++) {
+                    Object rawOpt = oa.opt(j);
+                    if (rawOpt instanceof JSONObject) {
+                        String lbl = ((JSONObject) rawOpt).optString("label",
+                                ((JSONObject) rawOpt).optString("value", "")).trim();
+                        if (!lbl.isEmpty()) opts.add(lbl);
+                    } else if (rawOpt != null) {
+                        String lbl = String.valueOf(rawOpt).trim();
+                        if (!lbl.isEmpty()) opts.add(lbl);
+                    }
+                }
+            }
+            if (opts.isEmpty()) {
+                opts.add("同意继续");
+                opts.add("暂不执行");
+            }
+            out.add(new EngineQuestion(qid, title, detail, hostName, opts));
+        }
+        return out;
+    }
+
+    // ---- UDP 8956 热点/Wi-Fi 零延迟发现与已配对自动重连 ----
+
+    public static String buildExoDiscoverPacket(String nonce) {
+        String safeNonce = (nonce != null && !nonce.trim().isEmpty())
+                ? nonce.trim() : ExoE2eeCrypto.generateRandomNonceHex();
+        JSONObject obj = new JSONObject();
+        try {
+            obj.put("type", "exo_discover");
+            obj.put("v", 1);
+            obj.put("nonce", safeNonce);
+        } catch (Throwable ignored) {}
+        return obj.toString();
+    }
+
+    public static DiscoveredEngineHost parseExoDiscoverAck(String jsonBody, String senderIp, String expectedNonce) {
+        if (jsonBody == null || jsonBody.trim().isEmpty()) return null;
+        JSONObject obj = parseJsonSafe(jsonBody);
+        if (obj == null) return null;
+        String type = obj.optString("type", "").trim();
+        if (!"exo_discover_ack".equals(type)) return null;
+        String ackNonce = obj.optString("nonce", "").trim();
+        if (expectedNonce != null && !expectedNonce.trim().isEmpty() && !ackNonce.isEmpty()
+                && !expectedNonce.trim().equals(ackNonce)) {
+            return null;
+        }
+
+        String hostId = obj.optString("hostId", "").trim();
+        String hostName = obj.optString("hostName", obj.optString("desktopName", "")).trim();
+        String keyId = obj.optString("keyId", "").trim().toLowerCase(java.util.Locale.ROOT);
+        String usbUrl = ExoE2eeCrypto.normalizeEngineOriginOrBase(obj.optString("usbUrl", ""));
+
+        Set<String> lanSet = new LinkedHashSet<>();
+        JSONArray lanArr = obj.optJSONArray("lanUrls");
+        if (lanArr != null) {
+            for (int i = 0; i < lanArr.length(); i++) {
+                String u = ExoE2eeCrypto.normalizeEngineOriginOrBase(lanArr.optString(i, ""));
+                if (!u.isEmpty() && !ConfigManager.isUsbLoopbackUrl(u)) lanSet.add(u);
+            }
+        }
+        int port = obj.optInt("port", 0);
+        if (senderIp != null && !senderIp.trim().isEmpty() && isLocalOrVirtualLanHost(senderIp)) {
+            int p = port > 0 ? port : DEFAULT_ENGINE_PORT;
+            String fromSender = "http://" + senderIp.trim() + ":" + p;
+            if (lanSet.isEmpty()) {
+                lanSet.add(fromSender);
+            }
+        }
+
+        Set<String> remSet = new LinkedHashSet<>();
+        JSONArray remArr = obj.optJSONArray("remoteUrls");
+        if (remArr != null) {
+            for (int i = 0; i < remArr.length(); i++) {
+                String u = ExoE2eeCrypto.normalizeEngineOriginOrBase(remArr.optString(i, ""));
+                if (!u.isEmpty() && !ConfigManager.isUsbLoopbackUrl(u)) remSet.add(u);
+            }
+        }
+
+        if (lanSet.isEmpty() && remSet.isEmpty() && hostId.isEmpty()) return null;
+        return new DiscoveredEngineHost(
+                hostId,
+                hostName,
+                keyId,
+                new ArrayList<>(lanSet),
+                usbUrl,
+                new ArrayList<>(remSet),
+                senderIp
+        );
+    }
+
+    /**
+     * 向所有热点/Wi-Fi 活跃 IPv4 网卡的子网广播地址与 255.255.255.255 发送 UDP:8956 exo_discover，
+     * 短超时 1200ms 内收集桌面引擎回包（彻底绕开 Android 10+ /proc/net/arp 限制与 TUN VPN 劫持）。
+     */
+    public static List<DiscoveredEngineHost> discoverEnginesViaUdp8956(Context ctx, int timeoutMs) {
+        if (ctx != null && ConfigManager.isCleanShieldStealthActive(ctx)) {
+            return Collections.emptyList();
+        }
+        int effectiveTimeout = Math.max(300, Math.min(3000, timeoutMs));
+        String nonce = ExoE2eeCrypto.generateRandomNonceHex();
+        byte[] packetBytes = buildExoDiscoverPacket(nonce).getBytes(StandardCharsets.UTF_8);
+        Map<String, DiscoveredEngineHost> deduped = new LinkedHashMap<>();
+
+        List<LocalLanInterface> ifaces = listActiveLocalLanInterfaces();
+        Set<String> selfIps = new LinkedHashSet<>();
+        for (LocalLanInterface li : ifaces) {
+            if (li.inet4 != null) selfIps.add(li.inet4.getHostAddress());
+        }
+
+        // 1. 按网卡绑定发送子网广播（热点 SoftAP + VPN 开启时直穿热点网段，不被 TUN 吞掉）
+        int perSocketTimeout = ifaces.isEmpty()
+                ? effectiveTimeout
+                : Math.max(350, effectiveTimeout / Math.max(1, Math.min(3, ifaces.size() + 1)));
+
+        for (LocalLanInterface li : ifaces) {
+            if (li.inet4 == null) continue;
+            try (DatagramSocket ds = new DatagramSocket(new InetSocketAddress(li.inet4, 0))) {
+                ds.setBroadcast(true);
+                ds.setSoTimeout(220);
+                if (li.broadcast != null) {
+                    ds.send(new DatagramPacket(packetBytes, packetBytes.length, li.broadcast, EXO_UDP_DISCOVERY_PORT));
+                }
+                try {
+                    ds.send(new DatagramPacket(packetBytes, packetBytes.length,
+                            InetAddress.getByName("255.255.255.255"), EXO_UDP_DISCOVERY_PORT));
+                } catch (Throwable ignored) {}
+                collectUdp8956Replies(ds, nonce, selfIps, perSocketTimeout, deduped);
+            } catch (Throwable ignored) {}
+        }
+
+        // 2. 兜底通用套接字发往 255.255.255.255（兼顾模拟器与未枚举出的热点桥接）
+        if (deduped.isEmpty()) {
+            try (DatagramSocket ds = new DatagramSocket()) {
+                ds.setBroadcast(true);
+                bindDatagramSocketToPhysicalLan(ctx, ds);
+                ds.setSoTimeout(250);
+                for (InetAddress bcast : collectBroadcastAddresses()) {
+                    try {
+                        ds.send(new DatagramPacket(packetBytes, packetBytes.length, bcast, EXO_UDP_DISCOVERY_PORT));
+                    } catch (Throwable ignored) {}
+                }
+                collectUdp8956Replies(ds, nonce, selfIps, Math.min(effectiveTimeout, 800), deduped);
+            } catch (Throwable ignored) {}
+        }
+
+        List<DiscoveredEngineHost> result = new ArrayList<>(deduped.values());
+        lastDiscoveredEngineHosts = Collections.unmodifiableList(result);
+        if (!result.isEmpty() && !result.get(0).primaryLanUrl().isEmpty()) {
+            lastDiscoveredHubUrl = normalizeExoBaseUrl(result.get(0).primaryLanUrl());
+        }
+        return result;
+    }
+
+    private static void collectUdp8956Replies(
+            DatagramSocket ds,
+            String nonce,
+            Set<String> selfIps,
+            int budgetMs,
+            Map<String, DiscoveredEngineHost> out
+    ) {
+        long deadline = System.currentTimeMillis() + budgetMs;
+        byte[] buf = new byte[4096];
+        while (System.currentTimeMillis() < deadline) {
+            try {
+                DatagramPacket pkt = new DatagramPacket(buf, buf.length);
+                ds.receive(pkt);
+                String senderIp = pkt.getAddress() != null ? pkt.getAddress().getHostAddress() : "";
+                if (!senderIp.isEmpty() && selfIps.contains(senderIp)) continue;
+                String body = new String(pkt.getData(), pkt.getOffset(), pkt.getLength(), StandardCharsets.UTF_8);
+                DiscoveredEngineHost host = parseExoDiscoverAck(body, senderIp, nonce);
+                if (host != null) {
+                    String key = !host.hostId.isEmpty() ? host.hostId : (!host.primaryLanUrl().isEmpty() ? host.primaryLanUrl() : senderIp);
+                    out.put(key, host);
+                }
+            } catch (java.net.SocketTimeoutException ignored) {
+                // 继续等到 budgetMs 结束
+            } catch (Throwable ignored) {
+                break;
+            }
+        }
+    }
+
+    /**
+     * 将 UDP 发现到的电脑与本地已保存主机档案匹配：
+     * 命中（按 hostId 或 keyId）即把当前热点/Wi-Fi 网段的新 lanUrls 置顶合并并持久化，保留原 Token 与 E2EE 密钥零丢失。
+     */
+    public static ExoHostProfileStore.HostProfile matchAndMergeDiscoveredHost(
+            Context ctx, DiscoveredEngineHost discovered) {
+        if (ctx == null || discovered == null) return null;
+        List<ExoHostProfileStore.HostProfile> savedList = ExoHostProfileStore.listHosts(ctx);
+        ExoHostProfileStore.HostProfile matched = null;
+        for (ExoHostProfileStore.HostProfile saved : savedList) {
+            if (!discovered.hostId.isEmpty() && discovered.hostId.equals(saved.hostId)) {
+                matched = saved;
+                break;
+            }
+            if (!discovered.keyId.isEmpty() && !saved.keyId.isEmpty()
+                    && discovered.keyId.equalsIgnoreCase(saved.keyId)) {
+                matched = saved;
+                break;
+            }
+        }
+        if (matched == null && savedList.size() == 1) {
+            ExoHostProfileStore.HostProfile only = savedList.get(0);
+            if ("legacy-default".equals(only.hostId)
+                    || (!discovered.hostName.isEmpty() && discovered.hostName.equalsIgnoreCase(only.hostName))) {
+                matched = only;
+            }
+        }
+        if (matched == null) return null;
+
+        ExoHostProfileStore.HostProfile patch = new ExoHostProfileStore.HostProfile(
+                matched.hostId,
+                !discovered.hostName.isEmpty() ? discovered.hostName : matched.hostName,
+                !discovered.usbUrl.isEmpty() ? discovered.usbUrl : matched.usbUrl,
+                discovered.lanUrls,
+                discovered.remoteUrls,
+                "",
+                "",
+                "",
+                matched.selectedAgentHostId,
+                matched.selectedAgentHostName,
+                matched.lastActiveChannel,
+                matched.lastOnlineAtMs
+        );
+        return ExoHostProfileStore.upsertHost(ctx, patch, true);
+    }
+
+    /**
+     * 热点/Wi-Fi 零延迟发现 + 已配对主机自动直连闭环：
+     * 1. 发 UDP 8956 发现当前局域网/热点里的桌面引擎；
+     * 2. 若匹配本地已保存电脑主机，自动更新其热点网段 IP 并调用 fetchEngineStatus 验活直连；
+     * 3. 同步返回所有发现到的电脑清单供连接页直接点选配对。
+     */
+    public static AutoReconnectResult discoverAndAutoReconnectEngines(Context ctx) {
+        if (ctx == null || ConfigManager.isCleanShieldStealthActive(ctx)) {
+            return new AutoReconnectResult(false, null, null, Collections.emptyList());
+        }
+        List<DiscoveredEngineHost> discovered = discoverEnginesViaUdp8956(ctx, 1200);
+        for (DiscoveredEngineHost d : discovered) {
+            ExoHostProfileStore.HostProfile updated = matchAndMergeDiscoveredHost(ctx, d);
+            if (updated != null) {
+                EngineStatusResult st = fetchEngineStatus(ctx, updated);
+                if (st.ok) {
+                    return new AutoReconnectResult(true, updated, st, discovered);
+                }
+            }
+        }
+        return new AutoReconnectResult(false, null, null, discovered);
     }
 }

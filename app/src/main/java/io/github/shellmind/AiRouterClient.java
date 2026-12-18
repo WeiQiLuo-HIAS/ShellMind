@@ -307,6 +307,21 @@ public class AiRouterClient {
                 modeDesc, currentThemeJson, history, sensitiveScreenConfinement, latestUserText, 1);
     }
 
+    public static RouteResponse generateSummaryWithoutTools(
+            Context ctx,
+            String baseUrl,
+            String apiKey,
+            String preferredModel,
+            String modeDesc,
+            String currentThemeJson,
+            JSONArray history,
+            boolean sensitiveScreenConfinement,
+            String latestUserText
+    ) throws Exception {
+        return generateWithFailover(ctx, baseUrl, apiKey, preferredModel, "LOW",
+                modeDesc, currentThemeJson, history, sensitiveScreenConfinement, latestUserText, 1, true);
+    }
+
     public static RouteResponse generateWithFailover(
             Context ctx,
             String baseUrl,
@@ -320,6 +335,24 @@ public class AiRouterClient {
             String latestUserText,
             int toolLoopStep
     ) throws Exception {
+        return generateWithFailover(ctx, baseUrl, apiKey, preferredModel, thinkingLevel,
+                modeDesc, currentThemeJson, history, sensitiveScreenConfinement, latestUserText, toolLoopStep, false);
+    }
+
+    public static RouteResponse generateWithFailover(
+            Context ctx,
+            String baseUrl,
+            String apiKey,
+            String preferredModel,
+            String thinkingLevel,
+            String modeDesc,
+            String currentThemeJson,
+            JSONArray history,
+            boolean sensitiveScreenConfinement,
+            String latestUserText,
+            int toolLoopStep,
+            boolean disableTools
+    ) throws Exception {
         ModelProfileManager.syncPrimaryFromPrefs(ctx);
         JSONObject primarySlot = ModelProfileManager.getSlot(ctx, "primary");
         String slotRoute = primarySlot.optString("networkRoute", "auto");
@@ -328,7 +361,9 @@ public class AiRouterClient {
         String effectiveThink = resolveAdaptiveThinking(ctx, thinkingLevel, latestUserText, toolLoopStep);
         String sysPrompt = buildFrozenSystemInstruction(
                 ctx, modeDesc, currentThemeJson, sensitiveScreenConfinement);
-        JSONArray toolDecls = buildToolDeclarations(ctx, sensitiveScreenConfinement, latestUserText);
+        JSONArray toolDecls = disableTools
+                ? new JSONArray()
+                : buildToolDeclarations(ctx, sensitiveScreenConfinement, latestUserText);
         String mediaModality = detectLatestUserModality(history);
 
         if (openAiMode) {
@@ -499,13 +534,14 @@ public class AiRouterClient {
         // 随身外骨骼完全自解释活说明书（放于冻结前缀，兼顾新手自助引导与 KV Cache 命中率）
         sb.append(SelfExplainGuide.buildSystemPromptGuideBlock()).append("\n");
 
-        // 会话级冻结资产卡快照 + 机主长期记忆快照放在动态尾部之前（最大化前缀 KV Cache 命中率）
+        // 会话级冻结资产卡快照 + 单真值长期记忆快照放在动态尾部之前（最大化前缀 KV Cache 命中率）
         sb.append(DeviceAssetCard.getFrozenPromptBlock(ctx)).append("\n");
         if (ConfigManager.isPartEnabled(ctx, "dual-memory")) {
-            String frozenMd = DualMemoryVault.getFrozenUserMarkdown(ctx);
-            if (frozenMd != null && !frozenMd.trim().isEmpty()) {
-                sb.append("### 机主长期偏好快照 (USER.md)\n")
-                        .append(frozenMd).append("\n");
+            boolean hasBoundHost = ctx != null
+                    && (ExoHostProfileStore.getActiveHost(ctx) != null || ConfigManager.isExoPaired(ctx));
+            String singleTruthMemBlock = DualMemoryVault.resolveSingleTruthMemoryPromptBlock(ctx, hasBoundHost);
+            if (!singleTruthMemBlock.isEmpty()) {
+                sb.append(singleTruthMemBlock);
             }
         }
 
@@ -554,7 +590,11 @@ public class AiRouterClient {
             } catch (Throwable ignored) {}
         }
         ConnectionStateEngine.Snapshot snap = ConnectionStateEngine.capture(ctx, desktopOnline);
-        return buildDeviceCapabilitiesBrief(snap, notifAccessEnabled, level1StealthActive, level2AutoSwitchEnabled);
+        boolean localOcrReady = LocalOcrEngine.isAvailable(ctx);
+        String localOcrEngine = LocalOcrEngine.getActiveEngineName();
+        return buildDeviceCapabilitiesBrief(
+                snap, notifAccessEnabled, level1StealthActive, level2AutoSwitchEnabled,
+                localOcrReady, localOcrEngine);
     }
 
     static String buildDeviceCapabilitiesBrief(
@@ -562,6 +602,19 @@ public class AiRouterClient {
             boolean notifAccessEnabled,
             boolean level1StealthActive,
             boolean level2AutoSwitchEnabled
+    ) {
+        return buildDeviceCapabilitiesBrief(
+                snapshot, notifAccessEnabled, level1StealthActive, level2AutoSwitchEnabled,
+                LocalOcrEngine.isAvailable(null), LocalOcrEngine.getActiveEngineName());
+    }
+
+    static String buildDeviceCapabilitiesBrief(
+            ConnectionStateEngine.Snapshot snapshot,
+            boolean notifAccessEnabled,
+            boolean level1StealthActive,
+            boolean level2AutoSwitchEnabled,
+            boolean localOcrAvailable,
+            String localOcrEngineName
     ) {
         ConnectionStateEngine.Snapshot snap = snapshot != null
                 ? snapshot
@@ -602,6 +655,10 @@ public class AiRouterClient {
                 ? "已就绪（本地与电脑记忆已共享）"
                 : "已就绪（本地习惯记忆可用，连电脑后自动同步）";
 
+        String ocrState = localOcrAvailable
+                ? "已就绪（无障碍节点不足时自动本地离线中文识字，敏感支付与密码屏自动跳过）"
+                : "暂不可用";
+
         return "### 本机实时能力简报（请如实参考）\n"
                 + "1. 临时备忘与快递通知自动收取件码（pocket）：" + pocketState + "。\n"
                 + "2. 银行与游戏隐身（stealth）：" + level1State + "；" + level2State + "。\n"
@@ -609,6 +666,7 @@ public class AiRouterClient {
                 + "4. 出门免服务器远程连接电脑（remote）：" + remoteState + "。\n"
                 + "5. 后台副屏替你查软件（bg_display）：" + bgState + "。\n"
                 + "6. 我的记忆（memory）：" + memoryState + "。\n"
+                + "7. 本地离线中文识字（local_ocr）：" + ocrState + "。\n"
                 + "私人顾问工作方式：首次连通或用户表达日常需求时，不要背功能菜单，先简短问清用户平时最常用什么、最烦哪类琐事；听懂后针对性推荐，并调用 `assemble_surface` 把最顺手的 1~2 张功能卡直接摆到用户眼前。";
     }
 
@@ -796,7 +854,7 @@ public class AiRouterClient {
 
         decls.put(new JSONObject()
                 .put("name", "bg_scroll_collect")
-                .put("description", "在后台虚拟副屏中执行无图优先的结构化批量滚屏采集：自动复用或拉起副屏，逐页采集无障碍语义树（空树时回退 uiautomator XML 解析），按文本行规范化指纹去重合并，连续两页无新增即到底自动停，命中 stopKeywords 提前停，默认不返回图片")
+                .put("description", "在后台虚拟副屏中执行无图优先的结构化批量滚屏采集：自动复用或拉起副屏，逐页优先采集无障碍语义树，节点过少时在非敏感页面自动启用本地离线中文 OCR 识字兜底，按文本行规范化指纹去重合并，连续两页无新增即到底自动停，命中 stopKeywords 提前停，默认不返回图片")
                 .put("parameters", new JSONObject().put("type", "OBJECT")
                         .put("properties", new JSONObject()
                                 .put("app", prop("STRING", "目标应用中文名或包名"))
@@ -1008,7 +1066,32 @@ public class AiRouterClient {
                                 .put("layout", prop("STRING", "set_layout 时的布局模式：auto | dual | single")))
                         .put("required", new JSONArray().put("action"))));
 
+        decls.put(buildShellmindControlToolDeclaration());
+
         return decls;
+    }
+
+    static JSONObject buildShellmindControlToolDeclaration() throws Exception {
+        JSONArray actionEnum = new JSONArray()
+                .put("inspect_capabilities")
+                .put("discover_engines")
+                .put("connect_host")
+                .put("switch_agent_host")
+                .put("revive_bg_display");
+        return new JSONObject()
+                .put("name", "shellmind_control")
+                .put("description", "通用声明式手机端自控原语：一次性读取当前设备实时连接态/主机清单/权限与副屏现状、动态发现局域网与热点中的桌面外骨骼引擎、按最优通道连接电脑主机、按引擎实际返回清单切换目标宿主，或按本机已授权限合法唤醒后台副屏（无需翻找配置文件）")
+                .put("parameters", new JSONObject().put("type", "OBJECT")
+                        .put("properties", new JSONObject()
+                                .put("action", new JSONObject()
+                                        .put("type", "STRING")
+                                        .put("description", "自控动作：inspect_capabilities | discover_engines | connect_host | switch_agent_host | revive_bg_display")
+                                        .put("enum", actionEnum))
+                                .put("host_id", prop("STRING", "可选：目标电脑主机 hostId（留空则使用当前活跃主机或自动选择最优通道）"))
+                                .put("agent_host_id", prop("STRING", "switch_agent_host 时要切换的目标执行宿主 ID（支持 auto 或引擎实际返回的任一 hostId）"))
+                                .put("agent_host_name", prop("STRING", "可选：目标执行宿主的显示名称"))
+                                .put("timeout_ms", prop("INTEGER", "discover_engines 时的探测毫秒数（300~3000，默认 1200）")))
+                        .put("required", new JSONArray().put("action")));
     }
 
     static JSONObject buildExoRemoteToolDeclaration() throws Exception {

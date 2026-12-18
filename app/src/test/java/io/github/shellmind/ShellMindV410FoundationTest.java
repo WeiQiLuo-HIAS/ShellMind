@@ -602,19 +602,20 @@ public class ShellMindV410FoundationTest {
         }
     }
 
-    // 13. 验证 BuildConfig.VERSION_NAME == "4.1.0" (versionCode 34) 与文档/Demo/远程剪贴板别名
+    // 13. 验证 BuildConfig.VERSION_NAME == "4.2.0" (versionCode 35) 与文档/Demo/远程剪贴板别名
     @Test
     public void v410VersionAndClipboardExtractorAligned() throws Exception {
-        assertEquals("4.1.0", BuildConfig.VERSION_NAME);
-        assertEquals(34, BuildConfig.VERSION_CODE);
+        assertEquals("4.2.0", BuildConfig.VERSION_NAME);
+        assertEquals(35, BuildConfig.VERSION_CODE);
         assertEquals("https://remote.example.org/desk",
                 RemoteWebChannelManager.extractUrlFromClipboardText("电脑远程链接：https://remote.example.org/desk，复制即用"));
         assertEquals("", RemoteWebChannelManager.extractUrlFromClipboardText("没有链接的普通消息"));
 
         String changelog = readRepoFile("CHANGELOG.md");
         String demoHtml = readRepoFile("docs/demo/index.html");
+        assertTrue(changelog.contains("## [4.2.0]"));
         assertTrue(changelog.contains("## [4.1.0]"));
-        assertTrue(demoHtml.contains("ShellMind v4.1.0"));
+        assertTrue(demoHtml.contains("ShellMind v4.2.0"));
         assertFalse("Demo HTML must remain zero color emoji", MonoIcons.containsColorEmoji(demoHtml));
     }
 
@@ -660,7 +661,7 @@ public class ShellMindV410FoundationTest {
         assertTrue(mainSrc.contains("captureCurrentConnectionSnapshot()"));
         assertTrue(mainSrc.contains("\"开启语音\""));
         assertTrue(mainSrc.contains("\"连电脑或填模型密钥解锁\""));
-        assertTrue(mainSrc.contains("\"当前未连 Wi-Fi · 连上 Wi-Fi 后自动亮起\""));
+        assertTrue(mainSrc.contains("当前未连 Wi-Fi 或个人热点 · 连上后自动亮起"));
         assertTrue(mainSrc.contains("\"完成上面 3 关后自动点亮\""));
         assertTrue(mainSrc.contains("\"先在旧手机点「导出加密备份」复制到剪贴板，这里会自动亮起\""));
         assertTrue(mainSrc.contains("\"让 AI 处理\""));

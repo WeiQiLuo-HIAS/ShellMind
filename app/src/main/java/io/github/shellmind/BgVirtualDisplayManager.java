@@ -655,6 +655,8 @@ public class BgVirtualDisplayManager {
             manifest.put("mcpPath", "/mcp");
             manifest.put("skillPath", "/companion/skill.md");
             manifest.put("virtualDisplayReady", vdReady);
+            manifest.put("localOcrReady", LocalOcrEngine.isAvailable(ctx));
+            manifest.put("localOcrEngine", LocalOcrEngine.getActiveEngineName());
             manifest.put("companionUrls", companionUrls != null ? companionUrls : new JSONArray());
             manifest.put("summary",
                     "ShellMind exposes an isolated offscreen Android virtual display that keeps Display 0 untouched. "
@@ -680,11 +682,11 @@ public class BgVirtualDisplayManager {
             String searchDesc = "Launch an app by natural display name on the offscreen display, dismiss splash popups, and search query.";
             String openDesc = "Open an app or deep-link URI on the offscreen virtual display.";
             String actDesc = "Execute batched UI steps (click_text, tap_xy, set_text, swipe, back, enter, wait) offscreen.";
-            String snapDesc = "Capture the offscreen UI tree digest and JPEG screenshot.";
+            String snapDesc = "Capture the offscreen UI tree digest (with automatic offline local Chinese OCR fallback on sparse non-sensitive screens) and optional JPEG screenshot.";
             String recipeDesc = "List, get, save, or delete device-local app navigation recipes.";
             String handoffDesc = "Hand off login, verification, or manual confirmation safely to the phone user.";
             String catalogDesc = "On-demand lookup of saved recipes and installed launchable apps filtered by query.";
-            String scrollCollectDesc = "Text-first structured collection across multiple offscreen scroll pages with deduplication and bottom detection (no screenshots by default).";
+            String scrollCollectDesc = "Text-first structured collection across multiple offscreen scroll pages with automatic local offline Chinese OCR fallback on sparse non-sensitive screens, deduplication, and bottom detection (no screenshots by default).";
             String closeDesc = "Release the offscreen virtual display session.";
 
             JSONArray opsArr = new JSONArray();
@@ -1379,17 +1381,62 @@ public class BgVirtualDisplayManager {
                 } catch (Throwable ignored) {}
                 if (tree == null) tree = new JSONObject();
                 String guardState = tree.optString("guardState", "normal");
+                String snapPkg = tree.optString("package", "").trim();
+                String effectivePkg = !snapPkg.isEmpty() ? snapPkg : preferPkg;
+                List<String> a11yLines = extractReadableLinesFromSnapshot(tree);
+
+                String capturedB64 = null;
+                boolean ocrFallbackUsed = false;
+                LocalOcrEngine.OcrResult ocrResult = null;
+                boolean sensitiveForOcr = isSensitiveForOcr(app, tree, effectivePkg, a11yLines);
+                if (!sensitiveForOcr
+                        && isTextTooSparseForAccessibilityOnly(a11yLines)
+                        && LocalOcrEngine.isAvailable(app)) {
+                    try {
+                        capturedB64 = PrivilegeExecutor.captureBgDisplayJpegBase64(
+                                LocalOcrEngine.DEFAULT_MAX_LONG_SIDE_PX, 82);
+                    } catch (Throwable ignored) {}
+                    if (capturedB64 != null && !capturedB64.trim().isEmpty()) {
+                        int bgW = PrivilegeExecutor.getBgDisplayWidth();
+                        int bgH = PrivilegeExecutor.getBgDisplayHeight();
+                        ocrResult = LocalOcrEngine.recognizeJpegBase64Sync(
+                                app, capturedB64, bgW, bgH, LocalOcrEngine.recommendedFallbackTimeoutMs());
+                        if (isOcrResultSensitive(ocrResult)) {
+                            guardState = "payment_blocked";
+                            tree.put("guardState", guardState);
+                            tree.put("guardReason", "离线识字检测到支付/密码敏感画面，已安全中止");
+                            tree.put("nodeCount", 0);
+                            tree.put("nodes", new JSONArray());
+                            capturedB64 = null;
+                            ocrResult = null;
+                        } else if (ocrResult != null && ocrResult.hasReadableText()) {
+                            tree = mergeOcrResultIntoSnapshot(tree, ocrResult);
+                            ocrFallbackUsed = true;
+                        }
+                    }
+                }
 
                 out.put("ok", true);
                 out.put("displayId", displayId);
                 attachSnapshotSummary(out, tree, preferPkg);
+                out.put("source", ocrFallbackUsed ? "ocr_fallback" : "accessibility");
+                out.put("ocrFallbackUsed", ocrFallbackUsed);
+                if (ocrFallbackUsed && ocrResult != null) {
+                    out.put("ocrEngine", ocrResult.engineName);
+                    out.put("ocrLineCount", ocrResult.lineCount());
+                    out.put("ocrElapsedMs", ocrResult.elapsedMs);
+                    out.put("ocrText", ocrResult.compactText);
+                    out.put("ocrNodes", LocalOcrEngine.toCompactNodesJson(ocrResult));
+                }
                 out.put("uiTree", tree);
 
                 if (wantScreenshot && !"payment_blocked".equals(guardState)) {
-                    String b64 = null;
-                    try {
-                        b64 = PrivilegeExecutor.captureBgDisplayJpegBase64(1024, 76);
-                    } catch (Throwable ignored) {}
+                    String b64 = (capturedB64 != null && !capturedB64.trim().isEmpty()) ? capturedB64.trim() : null;
+                    if (b64 == null) {
+                        try {
+                            b64 = PrivilegeExecutor.captureBgDisplayJpegBase64(1024, 76);
+                        } catch (Throwable ignored) {}
+                    }
                     if (b64 != null && !b64.isEmpty()) {
                         out.put("imageJpegB64", b64);
                         out.put("screenshotJpegB64", b64);
@@ -1746,8 +1793,192 @@ public class BgVirtualDisplayManager {
 
     // ==================== 无图优先结构化采集与端侧批量滚屏 (bg_scroll_collect) ====================
 
+    static final int OCR_FALLBACK_MIN_TEXT_NODES = 4;
+    static final int OCR_FALLBACK_MIN_TOTAL_CHARS = 24;
+
     private static final Pattern XML_TEXT_OR_DESC_ATTR =
             Pattern.compile("\\b(?:text|content-desc)=\"([^\"]+)\"");
+
+    /**
+     * 判断当前无障碍提取文本是否过于稀疏，需要自动启用本地离线中文 OCR 兜底（纯 JVM 可单测）：
+     * 有效行数 < 4 或总字符数 < 24 时判定需要 OCR 补齐。
+     */
+    static boolean isTextTooSparseForAccessibilityOnly(List<String> lines) {
+        if (lines == null || lines.isEmpty()) return true;
+        int validCount = 0;
+        int totalChars = 0;
+        for (String raw : lines) {
+            String clean = normalizeCollectLine(raw);
+            if (!clean.isEmpty()) {
+                validCount++;
+                totalChars += clean.length();
+            }
+        }
+        return validCount < OCR_FALLBACK_MIN_TEXT_NODES || totalChars < OCR_FALLBACK_MIN_TOTAL_CHARS;
+    }
+
+    /**
+     * 隐私与敏感页面安全门控（纯 JVM 可单测）：
+     * 支付/密码/银行/用户黑名单/隐身保护态下严禁触发截帧与 OCR。
+     */
+    static boolean isSensitivePackageOrScreenForOcr(
+            String guardState,
+            String packageName,
+            String appLabel,
+            int appCategory,
+            Set<String> customProtectedSet,
+            boolean manualStealthActive,
+            boolean autoStealthActive,
+            List<String> a11yLines
+    ) {
+        if ("payment_blocked".equals(guardState)) return true;
+        if (manualStealthActive || autoStealthActive) return true;
+        if (a11yLines != null) {
+            for (String line : a11yLines) {
+                if (line == null || line.trim().isEmpty()) continue;
+                if ("payment_blocked".equals(ShellMindAccessibilityService.classifyGuardState(false, line))) {
+                    return true;
+                }
+            }
+        }
+        String pkg = packageName != null ? packageName.trim() : "";
+        if (!pkg.isEmpty()) {
+            AutoStealthGuard.Decision d = AutoStealthGuard.evaluate(pkg, appCategory, appLabel, customProtectedSet);
+            if (d.shouldStealth && ("finance".equals(d.category) || "custom".equals(d.category))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 综合决定当前页面是否允许且需要自动启用本地离线中文 OCR 兜底（纯 JVM 可单测）。
+     */
+    static boolean shouldTriggerOcrFallback(
+            String guardState,
+            String packageName,
+            String appLabel,
+            int appCategory,
+            Set<String> customProtectedSet,
+            boolean manualStealthActive,
+            boolean autoStealthActive,
+            List<String> a11yLines
+    ) {
+        if (isSensitivePackageOrScreenForOcr(guardState, packageName, appLabel, appCategory,
+                customProtectedSet, manualStealthActive, autoStealthActive, a11yLines)) {
+            return false;
+        }
+        return isTextTooSparseForAccessibilityOnly(a11yLines);
+    }
+
+    /**
+     * 运行态隐私安全门控：结合无障碍 guardState、AutoStealthGuard 与隐私黑名单，
+     * 严禁在敏感支付/银行/密码屏触发本地 OCR。
+     */
+    static boolean isSensitiveForOcr(Context app, JSONObject snap, String pkg, List<String> a11yLines) {
+        String guardState = snap != null ? snap.optString("guardState", "normal") : "normal";
+        if ("payment_blocked".equals(guardState)) return true;
+
+        String cleanPkg = pkg != null ? pkg.trim() : "";
+        if (cleanPkg.isEmpty() && snap != null) {
+            cleanPkg = snap.optString("package", "").trim();
+        }
+        boolean manualStealth = app != null && AutoStealthGuard.isLevel1ManualStealthActive(app);
+        boolean autoStealth = AutoStealthGuard.isAutoStealthCurrentlyActive();
+        if (manualStealth || autoStealth) return true;
+        if (app != null && !cleanPkg.isEmpty() && ConfigManager.isPackageBlacklisted(app, cleanPkg)) {
+            return true;
+        }
+
+        String appLabel = "";
+        int appCategory = AutoStealthGuard.CATEGORY_UNDEFINED_COMPAT;
+        Set<String> customSet = Collections.emptySet();
+        if (app != null) {
+            customSet = AutoStealthGuard.parseCustomProtectedSet(ConfigManager.getPrivacyBlacklist(app));
+            if (!cleanPkg.isEmpty()) {
+                try {
+                    PackageManager pm = app.getPackageManager();
+                    if (pm != null) {
+                        ApplicationInfo ai = pm.getApplicationInfo(cleanPkg, 0);
+                        if (ai != null) {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                appCategory = ai.category;
+                            }
+                            CharSequence cs = pm.getApplicationLabel(ai);
+                            if (cs != null) appLabel = cs.toString().trim();
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }
+        return isSensitivePackageOrScreenForOcr(
+                guardState, cleanPkg, appLabel, appCategory, customSet, manualStealth, autoStealth, a11yLines);
+    }
+
+    /**
+     * OCR 识字后二次敏感筛查：若自绘画面本身为支付密码弹窗，立刻阻断并清空结果。
+     */
+    static boolean isOcrResultSensitive(LocalOcrEngine.OcrResult ocrResult) {
+        if (ocrResult == null || !ocrResult.ok || ocrResult.compactText.isEmpty()) return false;
+        return "payment_blocked".equals(
+                ShellMindAccessibilityService.classifyGuardState(false, ocrResult.compactText));
+    }
+
+    /**
+     * 将本地 OCR 识别出的行与坐标节点按无障碍语义树统一风格去重合入快照 JSON（纯 JVM 可单测）。
+     */
+    static JSONObject mergeOcrResultIntoSnapshot(JSONObject baseSnap, LocalOcrEngine.OcrResult ocrResult) {
+        JSONObject merged = new JSONObject();
+        try {
+            if (baseSnap != null) {
+                java.util.Iterator<String> keys = baseSnap.keys();
+                while (keys.hasNext()) {
+                    String k = keys.next();
+                    merged.put(k, baseSnap.opt(k));
+                }
+            }
+            JSONArray outNodes = new JSONArray();
+            Set<String> seenFp = new LinkedHashSet<>();
+            JSONArray existing = baseSnap != null ? baseSnap.optJSONArray("nodes") : null;
+            if (existing != null) {
+                for (int i = 0; i < existing.length(); i++) {
+                    JSONObject n = existing.optJSONObject(i);
+                    if (n == null) continue;
+                    outNodes.put(n);
+                    String fpT = computeCollectFingerprint(n.optString("text", ""));
+                    String fpD = computeCollectFingerprint(n.optString("desc", ""));
+                    if (!fpT.isEmpty()) seenFp.add(fpT);
+                    if (!fpD.isEmpty()) seenFp.add(fpD);
+                }
+            }
+            int addedOcrNodes = 0;
+            if (ocrResult != null && ocrResult.ok) {
+                JSONObject compact = LocalOcrEngine.toCompactNodesJson(ocrResult);
+                JSONArray ocrNodes = compact.optJSONArray("nodes");
+                if (ocrNodes != null) {
+                    for (int i = 0; i < ocrNodes.length(); i++) {
+                        JSONObject on = ocrNodes.optJSONObject(i);
+                        if (on == null) continue;
+                        String text = normalizeCollectLine(on.optString("text", ""));
+                        String fp = computeCollectFingerprint(text);
+                        if (fp.isEmpty() || !seenFp.add(fp)) continue;
+                        outNodes.put(on);
+                        addedOcrNodes++;
+                    }
+                }
+                merged.put("ocrEngine", ocrResult.engineName);
+                merged.put("ocrLineCount", ocrResult.lineCount());
+                merged.put("ocrElapsedMs", ocrResult.elapsedMs);
+            }
+            merged.put("nodes", outNodes);
+            merged.put("nodeCount", outNodes.length());
+            if (addedOcrNodes > 0 || (ocrResult != null && ocrResult.hasReadableText())) {
+                merged.put("source", "ocr_fallback");
+                merged.put("ocrFallbackUsed", true);
+            }
+        } catch (Throwable ignored) {}
+        return merged;
+    }
 
     static String normalizeCollectLine(String raw) {
         if (raw == null) return "";
@@ -1877,16 +2108,21 @@ public class BgVirtualDisplayManager {
     }
 
     /**
-     * 端侧批量滚屏去重合并器与触底判定器（纯 JVM 可直接单测）。
+     * 端侧批量滚屏去重合并器与触底判定器（纯 JVM 可直接单测，支持无障碍与本地 OCR 兜底融合去重）。
      */
     static final class ScrollCollectAccumulator {
         private final Set<String> seenFingerprints = new LinkedHashSet<>();
         private final List<String> uniqueLines = new ArrayList<>();
+        private final List<JSONObject> ocrNodes = new ArrayList<>();
+        private final Set<String> seenOcrNodeFingerprints = new LinkedHashSet<>();
         private final int maxTotalLines;
         int pagesScanned = 0;
         int consecutiveNoNewPages = 0;
         boolean reachedBottom = false;
         String stoppedByKeyword = "";
+        int ocrFallbackPages = 0;
+        int ocrExtractedLines = 0;
+        String lastOcrEngine = "";
 
         ScrollCollectAccumulator(int maxTotalLines) {
             this.maxTotalLines = Math.max(20, Math.min(800, maxTotalLines));
@@ -1928,6 +2164,57 @@ public class BgVirtualDisplayManager {
             return added;
         }
 
+        /**
+         * 将本页稀疏无障碍文本与本地离线 OCR 识别结果融合去重后喂入累计器，并保留带坐标 OCR 节点摘要。
+         */
+        int mergePageWithOcrFallback(
+                List<String> a11yLines,
+                LocalOcrEngine.OcrResult ocrResult,
+                List<String> stopKeywords
+        ) {
+            List<String> combined = new ArrayList<>();
+            Set<String> pageSeen = new LinkedHashSet<>();
+            if (a11yLines != null) {
+                for (String raw : a11yLines) {
+                    String norm = normalizeCollectLine(raw);
+                    String fp = computeCollectFingerprint(norm);
+                    if (!fp.isEmpty() && pageSeen.add(fp)) {
+                        combined.add(norm);
+                    }
+                }
+            }
+            if (ocrResult != null && ocrResult.hasReadableText()) {
+                int ocrUniqueInPage = 0;
+                for (LocalOcrEngine.OcrLine line : ocrResult.lines) {
+                    if (line == null) continue;
+                    String norm = normalizeCollectLine(line.text);
+                    String fp = computeCollectFingerprint(norm);
+                    if (fp.isEmpty()) continue;
+                    if (pageSeen.add(fp)) {
+                        combined.add(norm);
+                        ocrUniqueInPage++;
+                    }
+                    if (ocrNodes.size() < 45 && seenOcrNodeFingerprints.add(fp)) {
+                        ocrNodes.add(line.toNodeJson());
+                    }
+                }
+                if (ocrUniqueInPage > 0 || (a11yLines == null || a11yLines.isEmpty())) {
+                    ocrFallbackPages++;
+                    ocrExtractedLines += Math.max(ocrUniqueInPage, ocrResult.lineCount());
+                    lastOcrEngine = ocrResult.engineName;
+                }
+            }
+            return mergePage(combined, stopKeywords);
+        }
+
+        boolean usedOcrFallback() {
+            return ocrFallbackPages > 0 && ocrExtractedLines > 0;
+        }
+
+        String resolveSourceLabel() {
+            return usedOcrFallback() ? "ocr_fallback" : "accessibility";
+        }
+
         boolean shouldStop() {
             return reachedBottom || !stoppedByKeyword.isEmpty() || uniqueLines.size() >= maxTotalLines;
         }
@@ -1940,6 +2227,14 @@ public class BgVirtualDisplayManager {
             JSONArray arr = new JSONArray();
             for (String line : uniqueLines) {
                 arr.put(line);
+            }
+            return arr;
+        }
+
+        JSONArray toOcrNodesJsonArray() {
+            JSONArray arr = new JSONArray();
+            for (JSONObject n : ocrNodes) {
+                arr.put(n);
             }
             return arr;
         }
@@ -2036,6 +2331,7 @@ public class BgVirtualDisplayManager {
         int highY = (int) Math.round(bgH * 0.24);
 
         final boolean hasA11yPulse = PrivilegeSeedManager.hasWriteSecureSettings(app);
+        final boolean localOcrAvailable = LocalOcrEngine.isAvailable(app);
         if (hasA11yPulse) {
             PrivilegeSeedManager.withAccessibilityPulse(app, 2500, svc -> {
                 for (int page = 0; page < maxPages; page++) {
@@ -2053,7 +2349,30 @@ public class BgVirtualDisplayManager {
                     if (lines.isEmpty() && isUiAutomatorDumpAllowedForDisplay(displayId)) {
                         lines = trySupplementViaUiAutomatorDump(mode, displayId);
                     }
-                    acc.mergePage(lines, stopKeywords);
+                    boolean sensitiveForOcr = isSensitiveForOcr(app, snap, detectedPkgHolder[0], lines);
+                    if (!sensitiveForOcr
+                            && isTextTooSparseForAccessibilityOnly(lines)
+                            && localOcrAvailable) {
+                        String frameB64 = null;
+                        try {
+                            frameB64 = PrivilegeExecutor.captureBgDisplayJpegBase64(
+                                    LocalOcrEngine.DEFAULT_MAX_LONG_SIDE_PX, 80);
+                        } catch (Throwable ignored) {}
+                        if (frameB64 != null && !frameB64.trim().isEmpty()) {
+                            LocalOcrEngine.OcrResult ocrRes = LocalOcrEngine.recognizeJpegBase64Sync(
+                                    app, frameB64, bgW, bgH, LocalOcrEngine.recommendedFallbackTimeoutMs());
+                            if (isOcrResultSensitive(ocrRes)) {
+                                guardStateHolder[0] = "payment_blocked";
+                                guardReasonHolder[0] = "离线识字检测到支付/密码敏感画面，已安全中止";
+                                break;
+                            }
+                            acc.mergePageWithOcrFallback(lines, ocrRes, stopKeywords);
+                        } else {
+                            acc.mergePage(lines, stopKeywords);
+                        }
+                    } else {
+                        acc.mergePage(lines, stopKeywords);
+                    }
                     if (acc.shouldStop() || page == maxPages - 1) {
                         break;
                     }
@@ -2068,8 +2387,43 @@ public class BgVirtualDisplayManager {
                 }
                 return null;
             });
+        } else if (localOcrAvailable
+                && !isSensitiveForOcr(app, null, detectedPkgHolder[0], Collections.emptyList())) {
+            // 未授无障碍脉冲权限时，对非敏感后台副屏自动走本地离线中文 OCR 逐页去重采集（不回退抓主屏）
+            SelfDiagnostics.log("BG_DISPLAY",
+                    "bg_scroll_collect using local offline OCR fallback on displayId=" + displayId);
+            for (int page = 0; page < maxPages; page++) {
+                if (isSensitiveForOcr(app, null, detectedPkgHolder[0], Collections.emptyList())) {
+                    break;
+                }
+                String frameB64 = null;
+                try {
+                    frameB64 = PrivilegeExecutor.captureBgDisplayJpegBase64(
+                            LocalOcrEngine.DEFAULT_MAX_LONG_SIDE_PX, 80);
+                } catch (Throwable ignored) {}
+                if (frameB64 == null || frameB64.trim().isEmpty()) {
+                    acc.mergePage(Collections.emptyList(), stopKeywords);
+                } else {
+                    LocalOcrEngine.OcrResult ocrRes = LocalOcrEngine.recognizeJpegBase64Sync(
+                            app, frameB64, bgW, bgH, LocalOcrEngine.recommendedFallbackTimeoutMs());
+                    if (isOcrResultSensitive(ocrRes)) {
+                        guardStateHolder[0] = "payment_blocked";
+                        guardReasonHolder[0] = "离线识字检测到支付/密码敏感画面，已安全中止";
+                        break;
+                    }
+                    acc.mergePageWithOcrFallback(Collections.emptyList(), ocrRes, stopKeywords);
+                }
+                if (acc.shouldStop() || page == maxPages - 1) {
+                    break;
+                }
+                int y1 = scrollUp ? highY : lowY;
+                int y2 = scrollUp ? lowY : highY;
+                PrivilegeExecutor.execute(mode,
+                        "input -d " + displayId + " swipe " + defX + " " + y1 + " " + defX + " " + y2 + " 340");
+                Thread.sleep(420);
+            }
         } else {
-            // 后台副屏拿不到无障碍节点时，绝不回退抓取主屏 Display 0，改为诚实返回结构化提示
+            // 后台副屏拿不到无障碍节点且不满足离线 OCR 兜底条件时，绝不回退抓取主屏 Display 0
             SelfDiagnostics.log("BG_DISPLAY",
                     "bg_scroll_collect skipped uiautomator dump on displayId=" + displayId + " (missing pulse a11y)");
         }
@@ -2089,6 +2443,14 @@ public class BgVirtualDisplayManager {
         if (!guardReasonHolder[0].isEmpty()) {
             out.put("guardReason", guardReasonHolder[0]);
         }
+        out.put("source", acc.resolveSourceLabel());
+        out.put("ocrFallbackUsed", acc.usedOcrFallback());
+        out.put("ocrFallbackPages", acc.ocrFallbackPages);
+        out.put("ocrExtractedLines", acc.ocrExtractedLines);
+        if (acc.usedOcrFallback()) {
+            out.put("ocrEngine", acc.lastOcrEngine);
+            out.put("ocrNodes", acc.toOcrNodesJsonArray());
+        }
         out.put("pagesScanned", acc.pagesScanned);
         out.put("uniqueLinesCount", uniqueCount);
         out.put("items", acc.toItemsJsonArray());
@@ -2103,8 +2465,8 @@ public class BgVirtualDisplayManager {
             out.put("mainScreenDumpBlocked", true);
             out.put("suggestedNextAction", "bg_snapshot_or_handoff");
             out.put("message", hasA11yPulse
-                    ? "当前后台副屏目标页未暴露无障碍节点，为避免错抓主屏已停止文字采集；建议改用单次 bg_snapshot 或交由机主处理。"
-                    : "当前尚未授予后台副屏无障碍脉冲权限，为避免错抓主屏已跳过文字采集；建议改用单次 bg_snapshot 或交由机主处理。");
+                    ? "当前后台副屏目标页未提取到可读文字（已跳过抓主屏），建议改用单次 bg_snapshot 或交由机主处理。"
+                    : "当前尚未授予后台副屏无障碍脉冲权限且离线识字未提取到文字，为避免错抓主屏已停止采集；建议改用单次 bg_snapshot 或交由机主处理。");
         }
 
         if (!paymentBlocked && shouldAttachScrollCollectFallbackImage(uniqueCount, safeArgs)) {

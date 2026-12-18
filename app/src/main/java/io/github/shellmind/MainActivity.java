@@ -132,13 +132,15 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
     private LinearLayout layoutAssembledDeck;
     private LinearLayout tabletPreviewPane, previewHeader, layoutTabPanel, mobileDrawerHost;
     private LinearLayout bgProgressBanner, bgPeekPanel, handoffResumeBanner, realtimeApprovalContainer;
+    private LinearLayout engineHostStrip, engineHostChipBtn, compactProgressBar, compactProgressDetailBox, engineQuestionsContainer;
     private LinearLayout drawerContentRoot, drawerTempList, drawerMemList, drawerHistoryList;
     private LinearLayout drawerRemoteShortcutRow, drawerOrganDeckRow;
     private View tabletDrawerDivider, topBarDivider, composerDivider, splitDivider, previewHeaderDivider;
-    private View viewConnDot, drawerScrim, bgProgressDot;
+    private View viewConnDot, drawerScrim, bgProgressDot, engineHostDot, compactProgressDot;
     private ImageView btnDrawerToggle, btnPreviewToggle, btnNewSession, btnPlus, ivVoiceSendIcon;
     private ImageView ivPreviewHeadIcon, btnClosePreview, drawerThemeBtn;
     private TextView tvConnStatus, tvVoiceSendLabel, tvPreviewTitle, tvBgProgressPill, tvBgPeekDetail, tvBgStopLink;
+    private TextView tvEngineChannelBadge, tvEngineHostChipLabel, tvCompactProgressSummary, tvCompactProgressToggle, tvCompactProgressDetail;
     private TextView activePendingStatusView, drawerTempCount, drawerMemSyncLabel, tvDrawerRemoteLabel, tvDrawerDeckMeta;
     private java.lang.ref.WeakReference<AlertDialog> wirelessPairWizardDialogRef;
     private Runnable wirelessPairWizardRefreshAction;
@@ -166,7 +168,30 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
     private static final String FIRST_CONSULTANT_GREETING_FALLBACK =
             "我已经连上了。你平时用手机和电脑最常干什么、最烦哪类琐事？直接说就行，我按你的习惯把最顺手的功能摆到眼前。";
     private final AtomicBoolean firstConsultantGreetingClaimed = new AtomicBoolean(false);
+    private boolean usbConnectedCached = false;
     private boolean desktopConnectedCached = false;
+    private boolean remoteEngineOnlineCached = false;
+    private final OfflineDemoController offlineDemoController = new OfflineDemoController();
+    private List<ExoRemoteClient.AgentHostInfo> cachedEngineHosts = Collections.emptyList();
+    private List<ExoRemoteClient.DiscoveredEngineHost> cachedUdpDiscoveredHosts = Collections.emptyList();
+    private final List<ExoRemoteClient.EngineQuestion> activeEngineQuestions = new ArrayList<>();
+    static final long RESUME_ENGINE_SYNC_DELAY_MS = 300L;
+    static final long RESUME_ENGINE_SYNC_DEBOUNCE_MS = 3_000L;
+    private volatile long lastEngineStatusSuccessMs = 0L;
+    private final AtomicBoolean resumeEngineStatusSyncInFlight = new AtomicBoolean(false);
+    private final Runnable resumeEngineStatusSyncRunnable = this::triggerSilentEngineStatusSyncOnResume;
+    private final android.os.Handler compactProgressHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private boolean compactProgressActive = false;
+    private long compactProgressStartedMs = 0L;
+    private String compactProgressBaseText = "";
+    private final Runnable compactProgressTickRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!compactProgressActive || isFinishing() || isDestroyed()) return;
+            updateCompactProgressElapsedText();
+            compactProgressHandler.postDelayed(this, 1000L);
+        }
+    };
     private String drawerSearchQuery = "";
     private final List<DualMemoryVault.MemoryCard> cachedMemoryCards = new ArrayList<>();
     private boolean remoteMemoryCacheLoaded = false;
@@ -425,6 +450,12 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
     }
 
     private void handleIncomingTabIntent(Intent intent) {
+        if (intent != null && Intent.ACTION_VIEW.equals(intent.getAction()) && intent.getData() != null) {
+            Uri dataUri = intent.getData();
+            if ("exo".equalsIgnoreCase(dataUri.getScheme()) && "pair".equalsIgnoreCase(dataUri.getHost())) {
+                importExoPairUriAndConnect(dataUri.toString(), true);
+            }
+        }
         if (intent != null && Intent.ACTION_SEND.equals(intent.getAction())) {
             handleShareSendIntent(intent);
         }
@@ -811,13 +842,25 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                         activeExoProbeRunner.run();
                     }
                 }));
-                probeDesktopConnectionStatusAsync();
+                if (!offlineDemoController.isActive()) {
+                    ExoHostProfileStore.HostProfile savedHost = ExoHostProfileStore.getActiveHost(getApplicationContext());
+                    boolean alreadyConnected = usbConnectedCached || desktopConnectedCached || remoteEngineOnlineCached;
+                    if (savedHost == null || !savedHost.hasAnyEndpoint() || !alreadyConnected) {
+                        probeDesktopConnectionStatusAsync();
+                    }
+                }
             }
         };
         if (decorForResume != null) {
             decorForResume.post(resumeNetworkInit);
         } else {
             resumeNetworkInit.run();
+        }
+        compactProgressHandler.removeCallbacks(resumeEngineStatusSyncRunnable);
+        compactProgressHandler.postDelayed(resumeEngineStatusSyncRunnable, RESUME_ENGINE_SYNC_DELAY_MS);
+        ExoHostProfileStore.HostProfile resumeActiveHost = ExoHostProfileStore.getActiveHost(this);
+        if (resumeActiveHost != null && !cachedEngineHosts.isEmpty()) {
+            syncSelectedAgentHostDisplayNameFromLiveHosts(resumeActiveHost, cachedEngineHosts);
         }
         AutoStealthGuard.syncWatcherLifecycle(getApplicationContext());
         applySystemBarAppearance();
@@ -850,6 +893,8 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         sActivityVisible = false;
         updateChatForegroundVisible();
         cancelActivePairApprovalPoll();
+        compactProgressHandler.removeCallbacks(resumeEngineStatusSyncRunnable);
+        stopCompactProgressTicker();
         if (rootContainer != null) rootContainer.removeCallbacks(viewportRelayoutRunnable);
         ModuleCraneAnimator.cancelAndReset(layoutTabPanel);
         ExoRemoteClient.unregisterNetworkChangeListener(getApplicationContext());
@@ -862,6 +907,8 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         sActivityVisible = false;
         updateChatForegroundVisible();
         cancelActivePairApprovalPoll();
+        compactProgressHandler.removeCallbacks(resumeEngineStatusSyncRunnable);
+        stopCompactProgressTicker();
         if (rootContainer != null) rootContainer.removeCallbacks(viewportRelayoutRunnable);
         ModuleCraneAnimator.cancelAndReset(layoutTabPanel);
         ExoRemoteClient.unregisterNetworkChangeListener(getApplicationContext());
@@ -4950,12 +4997,97 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         tvNoviceLink.setTextColor(textMuted);
         tvNoviceLink.setTextSize(12f * theme.fontScale);
         tvNoviceLink.setGravity(Gravity.CENTER);
-        tvNoviceLink.setPadding(dp(12), dp(14), dp(12), dp(8));
+        tvNoviceLink.setPadding(dp(12), dp(14), dp(12), dp(4));
         tvNoviceLink.setOnClickListener(v -> CommandCoordinator.dispatchAsync(
                 this, SelfExplainGuide.WELCOME_NOVICE_PROMPT, false));
         emptyWrap.addView(tvNoviceLink);
 
+        TextView tvOfflineDemoLink = new TextView(this);
+        tvOfflineDemoLink.setText("先体验离线演示");
+        tvOfflineDemoLink.setTextColor(textSub);
+        tvOfflineDemoLink.setTextSize(12.2f * theme.fontScale);
+        tvOfflineDemoLink.setGravity(Gravity.CENTER);
+        tvOfflineDemoLink.setPadding(dp(14), dp(6), dp(14), dp(10));
+        tvOfflineDemoLink.setOnClickListener(v -> enterOfflineDemoMode());
+        emptyWrap.addView(tvOfflineDemoLink);
+
         layoutMessages.addView(emptyWrap);
+    }
+
+    private void enterOfflineDemoMode() {
+        offlineDemoController.enterDemo();
+        if (layoutMessages != null) {
+            layoutMessages.removeAllViews();
+        }
+        renderOfflineDemoBanner();
+        OfflineDemoController.DemoProgressStep prog = offlineDemoController.getCurrentProgress();
+        if (prog != null && prog.active) {
+            showCompactProgressBar(prog.summary, prog.detail);
+        }
+        for (OfflineDemoController.DemoMessage dm : offlineDemoController.getMessages()) {
+            addBubble(dm.sender, dm.body, dm.isUser, false, dm.memoryRefs);
+        }
+        activeEngineQuestions.clear();
+        activeEngineQuestions.addAll(offlineDemoController.getPendingQuestions());
+        renderEngineQuestionsUi();
+        scrollToBottom();
+    }
+
+    private void renderOfflineDemoBanner() {
+        if (layoutMessages == null || theme == null) return;
+        LinearLayout banner = makeCard(theme.surface, theme.border, 12);
+        banner.setTag("offline_demo_banner");
+        banner.setOrientation(LinearLayout.HORIZONTAL);
+        banner.setBaselineAligned(false);
+        banner.setGravity(Gravity.CENTER_VERTICAL);
+        banner.setPadding(dp(12), dp(9), dp(12), dp(9));
+
+        TextView tvInfo = new TextView(this);
+        tvInfo.setText("当前为离线演示 · 不保存任何真实记录");
+        tvInfo.setTextColor(ThemeManager.parseColorSafe(theme.textSecondary, Color.GRAY));
+        tvInfo.setTextSize(12f);
+        tvInfo.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        banner.addView(tvInfo);
+
+        TextView tvExit = new TextView(this);
+        tvExit.setText("退出演示");
+        tvExit.setTextColor(ThemeManager.parseColorSafe(theme.textPrimary, Color.BLACK));
+        tvExit.setTextSize(12.2f);
+        tvExit.setTypeface(null, Typeface.BOLD);
+        tvExit.setPadding(dp(10), dp(4), dp(4), dp(4));
+        tvExit.setOnClickListener(v -> exitOfflineDemoMode());
+        banner.addView(tvExit);
+
+        layoutMessages.addView(banner);
+    }
+
+    private void handleOfflineDemoApprovalClick(String choice) {
+        if (!offlineDemoController.isActive()) return;
+        OfflineDemoController.DemoMessage reply = offlineDemoController.resolveDemoApproval(choice);
+        for (int i = activeEngineQuestions.size() - 1; i >= 0; i--) {
+            if (OfflineDemoController.DEMO_QUESTION_ID.equals(activeEngineQuestions.get(i).questionId)) {
+                activeEngineQuestions.remove(i);
+            }
+        }
+        renderEngineQuestionsUi();
+        hideCompactProgressBar();
+        if (reply != null) {
+            addBubble(reply.sender, reply.body, false, true, reply.memoryRefs);
+        }
+        toast("演示选择已生效：" + choice);
+    }
+
+    private void exitOfflineDemoMode() {
+        if (!offlineDemoController.isActive()) return;
+        offlineDemoController.exitDemo();
+        for (int i = activeEngineQuestions.size() - 1; i >= 0; i--) {
+            if (OfflineDemoController.DEMO_QUESTION_ID.equals(activeEngineQuestions.get(i).questionId)) {
+                activeEngineQuestions.remove(i);
+            }
+        }
+        renderEngineQuestionsUi();
+        hideCompactProgressBar();
+        renderActiveHarnessTimeline();
     }
 
     private void runLocalZeroApiCapabilityScan() {
@@ -5332,7 +5464,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                     boolean done = stageDone[i];
                     boolean active = (snap.wirelessPairBlocker == stageBlockers[i]);
                     TextView tvRow = new TextView(MainActivity.this);
-                    String prefix = done ? "✓  " : (active ? "●  " : "○  ");
+                    String prefix = done ? "[已完成] " : (active ? "[进行中] " : "[未完成] ");
                     tvRow.setText(prefix + stageTitles[i]);
                     tvRow.setTextSize(12.8f);
                     if (done) {
@@ -6041,6 +6173,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
     @Override
     public void onUserTurn(String text) {
         runOnUiThread(() -> {
+            if (offlineDemoController.isActive()) {
+                exitOfflineDemoMode();
+            }
             if (!"chat".equals(activeTab)) switchTab("chat");
             removeWelcomeCardIfPresent();
             activePendingStatusView = null;
@@ -6191,11 +6326,25 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
     @Override
     public void onAssistantMessage(String markdown, String modelTag) {
+        onAssistantMessageWithMemoryRefs(markdown, modelTag, Collections.emptyList());
+    }
+
+    @Override
+    public void onAssistantMessageWithMemoryRefs(
+            final String markdown, final String modelTag, final List<ExoRemoteClient.MemoryRef> memoryRefs) {
         runOnUiThread(() -> {
             activePendingStatusView = null;
             if (bgProgressBanner != null) bgProgressBanner.setVisibility(View.GONE);
-            addBubble("ShellMind · " + modelTag, markdown, false);
+            addBubble("ShellMind · " + modelTag, markdown, false, true, memoryRefs);
             syncSessionBarFromDiskQuietly();
+        });
+    }
+
+    @Override
+    public void onEngineChannelUsed(final String channelUsed, final boolean encrypted) {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            applyEngineChannelSuccess(channelUsed);
         });
     }
 
@@ -6249,6 +6398,33 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                     if (bgPeekPanel != null) bgPeekPanel.setVisibility(View.GONE);
                 }
             }
+        });
+    }
+
+    @Override
+    public void onEngineProgressState(
+            final boolean active, final String actorLabel, final String summary, final String detail) {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            if (active) {
+                String cleanSummary = MonoIcons.stripColorEmoji(summary != null ? summary.trim() : "");
+                if (cleanSummary.isEmpty()) {
+                    String cleanActor = MonoIcons.stripColorEmoji(actorLabel != null ? actorLabel.trim() : "");
+                    cleanSummary = !cleanActor.isEmpty() ? ("正在由 " + cleanActor + " 处理") : "正在处理中";
+                }
+                showCompactProgressBar(cleanSummary, detail);
+            } else {
+                hideCompactProgressBar();
+            }
+        });
+    }
+
+    @Override
+    public void onEngineQuestionsReceived(final List<ExoRemoteClient.EngineQuestion> questions) {
+        if (questions == null || questions.isEmpty()) return;
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            mergeAndRenderEngineQuestions(questions);
         });
     }
 
@@ -6516,8 +6692,13 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         this.busy = isBusy;
         runOnUiThread(() -> {
             updateVoiceSendButtonUi();
-            if (!isBusy) {
+            if (isBusy) {
+                if (!compactProgressActive) {
+                    showCompactProgressBar("正在思考处理", "正在为你规划与整理回答");
+                }
+            } else {
                 activePendingStatusView = null;
+                hideCompactProgressBar();
                 if (bgProgressBanner != null) bgProgressBanner.setVisibility(View.GONE);
                 if (bgPeekPanel != null) bgPeekPanel.setVisibility(View.GONE);
             }
@@ -7233,6 +7414,12 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             showBackupManageDialog();
         });
 
+        // 6. 关于与更新（应用内 SHA-256 验签一键覆盖更新）
+        addSettingsActionRow(basicGroup, "关于与更新", "v" + BuildConfig.VERSION_NAME, true, v -> {
+            if (dlgRef[0] != null) dlgRef[0].dismiss();
+            showAboutAndUpdateDialog();
+        });
+
         // 进阶选项（极客模式）折叠触发栏
         LinearLayout advTrigger = new LinearLayout(this);
         advTrigger.setOrientation(LinearLayout.HORIZONTAL);
@@ -7292,6 +7479,12 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         addSettingsActionRow(advBody, "运行诊断日志", auditLogs.size() + " 条", true, v -> {
             if (dlgRef[0] != null) dlgRef[0].dismiss();
             showAuditLogs();
+        });
+        RemoteWebChannelManager.Config legacyBookmark = RemoteWebChannelManager.loadConfig(this);
+        addSettingsActionRow(advBody, "外部网页书签",
+                legacyBookmark.hasValidUrl() ? legacyBookmark.effectiveLabel() : "未设置", true, v -> {
+            if (dlgRef[0] != null) dlgRef[0].dismiss();
+            showExternalWebBookmarkDialog();
         });
 
         advTrigger.setOnClickListener(v -> {
@@ -7491,6 +7684,137 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
         showThemedDialog(createThemedDialogBuilder()
                 .setTitle("换机与记忆备份")
+                .setView(box)
+                .setNegativeButton("关闭", null));
+    }
+
+    /**
+     * 设置 -> 关于与更新：支持应用内检查开源最新版本、下载并严格校验 SHA-256 后拉起系统安装器原地覆盖升级。
+     */
+    private void showAboutAndUpdateDialog() {
+        int textPrimary = ThemeManager.parseColorSafe(theme.textPrimary, Color.BLACK);
+        int textSub = ThemeManager.parseColorSafe(theme.textSecondary, Color.GRAY);
+        int greenText = ThemeManager.parseColorSafe(theme.greenTextHex(), Color.DKGRAY);
+        int redText = ThemeManager.parseColorSafe(theme.redTextHex(), Color.RED);
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(14), dp(20), dp(10));
+
+        TextView tvVer = new TextView(this);
+        tvVer.setText("ShellMind v" + BuildConfig.VERSION_NAME + " (" + BuildConfig.VERSION_CODE + ")");
+        tvVer.setTextColor(textPrimary);
+        tvVer.setTextSize(15f);
+        tvVer.setTypeface(null, Typeface.BOLD);
+        box.addView(tvVer);
+
+        TextView tvDesc = new TextView(this);
+        tvDesc.setText("开源随身外骨骼伴侣。点击下方按钮可检查最新发布包，下载后自动核对 SHA-256 完整性，校验通过后原地覆盖升级，不清空配置与记忆。");
+        tvDesc.setTextColor(textSub);
+        tvDesc.setTextSize(12.4f);
+        tvDesc.setLineSpacing(dp(2), 1.0f);
+        tvDesc.setPadding(0, dp(6), 0, dp(12));
+        box.addView(tvDesc);
+
+        final TextView tvStatus = new TextView(this);
+        tvStatus.setText("当前尚未检查更新");
+        tvStatus.setTextColor(textSub);
+        tvStatus.setTextSize(12.2f);
+        tvStatus.setLineSpacing(dp(2), 1.0f);
+        tvStatus.setPadding(0, 0, 0, dp(10));
+        box.addView(tvStatus);
+
+        final Button btnAction = makeActionBtn("检查更新", theme.primaryBtnBg, theme.primaryBtnFg);
+        applyBtnHeightSpec(btnAction, 42, 14, 8);
+        btnAction.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        box.addView(btnAction);
+
+        final AppSelfUpdater.ReleaseInfo[] foundRelease = new AppSelfUpdater.ReleaseInfo[1];
+        final java.io.File[] verifiedApkRef = new java.io.File[1];
+
+        btnAction.setOnClickListener(v -> {
+            if (verifiedApkRef[0] != null && verifiedApkRef[0].exists()) {
+                AppSelfUpdater.InstallLaunchResult ir =
+                        AppSelfUpdater.launchSystemInstaller(this, verifiedApkRef[0]);
+                tvStatus.setText(ir.message);
+                tvStatus.setTextColor(ir.launched ? greenText : redText);
+                toast(ir.message);
+                return;
+            }
+            if (foundRelease[0] != null) {
+                final AppSelfUpdater.ReleaseInfo rel = foundRelease[0];
+                btnAction.setEnabled(false);
+                btnAction.setAlpha(0.55f);
+                tvStatus.setText("正在获取 SHA-256 校验清单并下载更新包…");
+                tvStatus.setTextColor(textSub);
+                new Thread(() -> {
+                    AppSelfUpdater.DownloadVerifyResult dr = AppSelfUpdater.downloadAndVerifyApk(
+                            getApplicationContext(),
+                            rel,
+                            (downloaded, total, label) -> runOnUiThread(() -> {
+                                if (!isFinishing() && !isDestroyed()) {
+                                    tvStatus.setText(label);
+                                }
+                            }));
+                    runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        btnAction.setEnabled(true);
+                        btnAction.setAlpha(1.0f);
+                        if (dr.ok && dr.apkFile != null) {
+                            verifiedApkRef[0] = dr.apkFile;
+                            tvStatus.setText("SHA-256 校验通过，正在拉起系统安装器覆盖升级…");
+                            tvStatus.setTextColor(greenText);
+                            btnAction.setText("立即覆盖安装");
+                            AppSelfUpdater.InstallLaunchResult ir =
+                                    AppSelfUpdater.launchSystemInstaller(MainActivity.this, dr.apkFile);
+                            tvStatus.setText(ir.message);
+                            tvStatus.setTextColor(ir.launched ? greenText : textSub);
+                        } else {
+                            tvStatus.setText(dr.message);
+                            tvStatus.setTextColor(redText);
+                            btnAction.setText("重新下载并校验");
+                        }
+                    });
+                }, "sm-app-update-dl").start();
+                return;
+            }
+
+            btnAction.setEnabled(false);
+            btnAction.setAlpha(0.55f);
+            tvStatus.setText("正在检查公开版本发布信息…");
+            tvStatus.setTextColor(textSub);
+            new Thread(() -> {
+                AppSelfUpdater.UpdateCheckResult res = AppSelfUpdater.checkLatestRelease(getApplicationContext());
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    btnAction.setEnabled(true);
+                    btnAction.setAlpha(1.0f);
+                    if (!res.ok) {
+                        tvStatus.setText(res.message);
+                        tvStatus.setTextColor(redText);
+                        return;
+                    }
+                    if (!res.hasUpdate || res.latestRelease == null) {
+                        tvStatus.setText(res.message);
+                        tvStatus.setTextColor(greenText);
+                        btnAction.setText("再次检查更新");
+                        return;
+                    }
+                    foundRelease[0] = res.latestRelease;
+                    String notes = res.latestRelease.releaseNotes;
+                    if (notes.length() > 160) notes = notes.substring(0, 159).trim() + "…";
+                    String summary = "发现新版本 v" + res.latestRelease.versionName
+                            + (!notes.isEmpty() ? ("\n" + notes) : "");
+                    tvStatus.setText(summary);
+                    tvStatus.setTextColor(greenText);
+                    btnAction.setText("下载并校验更新");
+                });
+            }, "sm-app-update-check").start();
+        });
+
+        showThemedDialog(createThemedDialogBuilder()
+                .setTitle("关于与更新")
                 .setView(box)
                 .setNegativeButton("关闭", null));
     }
@@ -8301,8 +8625,1085 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         realtimeApprovalContainer.setOrientation(LinearLayout.VERTICAL);
         realtimeApprovalContainer.setVisibility(View.GONE);
         bannerHost.addView(realtimeApprovalContainer, insertIdx + 3);
+
+        // 3. 顶栏下方极轻单行「多宿主切换条」（仅在连上电脑或已有主机时显示，裸机完全 GONE 0px 占位）
+        engineHostStrip = new LinearLayout(this);
+        engineHostStrip.setOrientation(LinearLayout.HORIZONTAL);
+        engineHostStrip.setBaselineAligned(false);
+        engineHostStrip.setGravity(Gravity.CENTER_VERTICAL);
+        engineHostStrip.setPadding(dp(12), dp(6), dp(10), dp(6));
+        LinearLayout.LayoutParams hsLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        hsLp.setMargins(dp(14), dp(6), dp(14), dp(2));
+        engineHostStrip.setLayoutParams(hsLp);
+        engineHostStrip.setVisibility(View.GONE);
+
+        engineHostDot = new View(this);
+        int hDotPx = dp(6);
+        LinearLayout.LayoutParams hdLp = new LinearLayout.LayoutParams(hDotPx, hDotPx);
+        hdLp.setMarginEnd(dp(7));
+        engineHostDot.setLayoutParams(hdLp);
+        engineHostStrip.addView(engineHostDot);
+
+        tvEngineChannelBadge = new TextView(this);
+        tvEngineChannelBadge.setText("已连电脑");
+        tvEngineChannelBadge.setTextSize(12f);
+        tvEngineChannelBadge.setSingleLine(true);
+        tvEngineChannelBadge.setEllipsize(TextUtils.TruncateAt.END);
+        tvEngineChannelBadge.setLayoutParams(new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        engineHostStrip.addView(tvEngineChannelBadge);
+
+        engineHostChipBtn = new LinearLayout(this);
+        engineHostChipBtn.setOrientation(LinearLayout.HORIZONTAL);
+        engineHostChipBtn.setBaselineAligned(false);
+        engineHostChipBtn.setGravity(Gravity.CENTER_VERTICAL);
+        engineHostChipBtn.setPadding(dp(10), dp(4), dp(8), dp(4));
+        engineHostChipBtn.setMinimumHeight(dp(28));
+        engineHostChipBtn.setClickable(true);
+        engineHostChipBtn.setFocusable(true);
+
+        tvEngineHostChipLabel = new TextView(this);
+        tvEngineHostChipLabel.setText("自动分派 ▾");
+        tvEngineHostChipLabel.setTextSize(11.8f);
+        tvEngineHostChipLabel.setTypeface(null, Typeface.BOLD);
+        tvEngineHostChipLabel.setSingleLine(true);
+        tvEngineHostChipLabel.setEllipsize(TextUtils.TruncateAt.END);
+        engineHostChipBtn.addView(tvEngineHostChipLabel);
+        engineHostChipBtn.setOnClickListener(v -> showAgentHostSwitcherDialog());
+
+        LinearLayout.LayoutParams chipLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        chipLp.setMarginStart(dp(8));
+        engineHostStrip.addView(engineHostChipBtn, chipLp);
+        bannerHost.addView(engineHostStrip, insertIdx);
+
+        // 4. 对话流底部原生「一键拍板卡片容器」与「克制单行可折叠进度条」（紧贴输入框上方，不遮挡消息）
+        int composerIdx = composerWrap != null ? bannerHost.indexOfChild(composerWrap) : bannerHost.getChildCount();
+        if (composerIdx < 0) composerIdx = bannerHost.getChildCount();
+
+        engineQuestionsContainer = new LinearLayout(this);
+        engineQuestionsContainer.setOrientation(LinearLayout.VERTICAL);
+        engineQuestionsContainer.setVisibility(View.GONE);
+        LinearLayout.LayoutParams eqLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        eqLp.setMargins(dp(14), dp(4), dp(14), dp(4));
+        bannerHost.addView(engineQuestionsContainer, composerIdx, eqLp);
+
+        compactProgressBar = new LinearLayout(this);
+        compactProgressBar.setOrientation(LinearLayout.HORIZONTAL);
+        compactProgressBar.setBaselineAligned(false);
+        compactProgressBar.setGravity(Gravity.CENTER_VERTICAL);
+        compactProgressBar.setPadding(dp(12), dp(7), dp(12), dp(7));
+        compactProgressBar.setVisibility(View.GONE);
+
+        compactProgressDot = new View(this);
+        int cpDotPx = dp(6);
+        LinearLayout.LayoutParams cpDotLp = new LinearLayout.LayoutParams(cpDotPx, cpDotPx);
+        cpDotLp.setMarginEnd(dp(8));
+        compactProgressBar.addView(compactProgressDot, cpDotLp);
+
+        tvCompactProgressSummary = new TextView(this);
+        tvCompactProgressSummary.setText("正在处理中 · 已用 0 秒");
+        tvCompactProgressSummary.setTextSize(12f);
+        tvCompactProgressSummary.setSingleLine(true);
+        tvCompactProgressSummary.setEllipsize(TextUtils.TruncateAt.END);
+        tvCompactProgressSummary.setLayoutParams(new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        compactProgressBar.addView(tvCompactProgressSummary);
+
+        tvCompactProgressToggle = new TextView(this);
+        tvCompactProgressToggle.setText("展开");
+        tvCompactProgressToggle.setTextSize(11.8f);
+        tvCompactProgressToggle.setTypeface(null, Typeface.BOLD);
+        tvCompactProgressToggle.setPadding(dp(8), dp(2), dp(2), dp(2));
+        compactProgressBar.addView(tvCompactProgressToggle);
+
+        View.OnClickListener toggleCompactDetail = v -> {
+            if (compactProgressDetailBox == null) return;
+            boolean open = compactProgressDetailBox.getVisibility() != View.VISIBLE;
+            compactProgressDetailBox.setVisibility(open ? View.VISIBLE : View.GONE);
+            if (tvCompactProgressToggle != null) {
+                tvCompactProgressToggle.setText(open ? "收起" : "展开");
+            }
+        };
+        compactProgressBar.setOnClickListener(toggleCompactDetail);
+        tvCompactProgressToggle.setOnClickListener(toggleCompactDetail);
+
+        LinearLayout.LayoutParams cpbLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        cpbLp.setMargins(dp(14), dp(2), dp(14), dp(4));
+        bannerHost.addView(compactProgressBar, composerIdx + 1, cpbLp);
+
+        compactProgressDetailBox = new LinearLayout(this);
+        compactProgressDetailBox.setOrientation(LinearLayout.VERTICAL);
+        compactProgressDetailBox.setPadding(dp(12), dp(8), dp(12), dp(8));
+        compactProgressDetailBox.setVisibility(View.GONE);
+
+        tvCompactProgressDetail = new TextView(this);
+        tvCompactProgressDetail.setText("正在与外骨骼引擎通信");
+        tvCompactProgressDetail.setTextSize(11.8f);
+        tvCompactProgressDetail.setLineSpacing(dp(2), 1.0f);
+        compactProgressDetailBox.addView(tvCompactProgressDetail);
+
+        LinearLayout.LayoutParams cpdbLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        cpdbLp.setMargins(dp(14), 0, dp(14), dp(6));
+        bannerHost.addView(compactProgressDetailBox, composerIdx + 2, cpdbLp);
+
         syncActiveRealtimeApprovalsUi();
         styleOverlayBanners();
+    }
+
+    private void showCompactProgressBar(String baseSummary, String detail) {
+        compactProgressBaseText = (baseSummary != null && !baseSummary.trim().isEmpty())
+                ? MonoIcons.stripColorEmoji(baseSummary).trim()
+                : "正在处理中";
+        if (!compactProgressActive) {
+            compactProgressStartedMs = System.currentTimeMillis();
+            compactProgressActive = true;
+            compactProgressHandler.removeCallbacks(compactProgressTickRunnable);
+            compactProgressHandler.postDelayed(compactProgressTickRunnable, 1000L);
+        }
+        if (tvCompactProgressDetail != null) {
+            String cleanDetail = MonoIcons.stripColorEmoji(detail != null ? detail.trim() : "");
+            tvCompactProgressDetail.setText(!cleanDetail.isEmpty() ? cleanDetail : "任务正在进行，完成后会自动显示在对话中。");
+        }
+        updateCompactProgressElapsedText();
+        if (compactProgressBar != null) {
+            compactProgressBar.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private void updateCompactProgressElapsedText() {
+        if (tvCompactProgressSummary == null || !compactProgressActive) return;
+        long sec = Math.max(0L, (System.currentTimeMillis() - compactProgressStartedMs) / 1000L);
+        tvCompactProgressSummary.setText(compactProgressBaseText + " · 已用 " + sec + " 秒");
+    }
+
+    private void hideCompactProgressBar() {
+        stopCompactProgressTicker();
+        if (compactProgressBar != null) compactProgressBar.setVisibility(View.GONE);
+        if (compactProgressDetailBox != null) compactProgressDetailBox.setVisibility(View.GONE);
+        if (tvCompactProgressToggle != null) tvCompactProgressToggle.setText("展开");
+    }
+
+    private void stopCompactProgressTicker() {
+        compactProgressActive = false;
+        compactProgressHandler.removeCallbacks(compactProgressTickRunnable);
+    }
+
+    private void updateEngineHostStripUi(ConnectionStateEngine.Snapshot snap) {
+        if (engineHostStrip == null || tvEngineChannelBadge == null || tvEngineHostChipLabel == null || theme == null) {
+            return;
+        }
+        ExoHostProfileStore.HostProfile activeHost = ExoHostProfileStore.getActiveHost(this);
+        if (AutoStealthGuard.isLevel1ManualStealthActive(this) || activeHost == null) {
+            engineHostStrip.setVisibility(View.GONE);
+            return;
+        }
+        boolean connected = snap != null && snap.isEngineConnected();
+        if (!connected && cachedEngineHosts.isEmpty() && !activeHost.hasAnyEndpoint()) {
+            engineHostStrip.setVisibility(View.GONE);
+            return;
+        }
+        engineHostStrip.setVisibility(View.VISIBLE);
+
+        String channelLbl = connected
+                ? (snap.engineChannelLabel.isEmpty() ? activeHost.channelDisplayLabel() : snap.engineChannelLabel)
+                : activeHost.channelDisplayLabel();
+        tvEngineChannelBadge.setText(ConnectionStateEngine.formatDedupedPill(channelLbl, activeHost.hostName));
+
+        String chipName = ExoHostProfileStore.resolvePreferredAgentHostDisplayName(
+                activeHost.selectedAgentHostId,
+                activeHost.selectedAgentHostName,
+                cachedEngineHosts);
+        tvEngineHostChipLabel.setText(chipName + " ▾");
+
+        if (engineHostDot != null) {
+            GradientDrawable d = new GradientDrawable();
+            d.setShape(GradientDrawable.OVAL);
+            String dotHex = connected
+                    ? ThemeManager.SEMANTIC_GREEN
+                    : (activeHost.hasRemoteEngine() || (snap != null && snap.usbTunnelReady)
+                            ? ThemeManager.SEMANTIC_AMBER
+                            : theme.textMuted);
+            d.setColor(ThemeManager.parseColorSafe(dotHex, Color.GRAY));
+            engineHostDot.setBackground(d);
+        }
+        styleOverlayBanners();
+    }
+
+    static final class ChannelSyncState {
+        final boolean usbConnected;
+        final boolean desktopConnected;
+        final boolean remoteEngineOnline;
+
+        ChannelSyncState(boolean usbConnected, boolean desktopConnected, boolean remoteEngineOnline) {
+            this.usbConnected = usbConnected;
+            this.desktopConnected = desktopConnected;
+            this.remoteEngineOnline = remoteEngineOnline;
+        }
+    }
+
+    /**
+     * F2 通道切换缓存同步纯函数（纯 JVM 可单测）：
+     * 当从 USB 故障转移到 REMOTE 或 LAN 通信成功时，立即清除旧的 usbConnected 标志，
+     * 避免顶栏胶囊与主机条继续滞留「USB 直连」。
+     */
+    static ChannelSyncState reconcileChannelCacheAfterEngineSuccess(
+            boolean prevUsbCached,
+            boolean prevDesktopCached,
+            boolean prevRemoteCached,
+            String channelUsed
+    ) {
+        String ch = channelUsed != null ? channelUsed.trim().toUpperCase(Locale.ROOT) : "";
+        if (ExoHostProfileStore.CHANNEL_USB.equals(ch)) {
+            return new ChannelSyncState(true, true, false);
+        }
+        if (ExoHostProfileStore.CHANNEL_REMOTE.equals(ch)) {
+            return new ChannelSyncState(false, false, true);
+        }
+        if (ExoHostProfileStore.CHANNEL_LAN.equals(ch)) {
+            return new ChannelSyncState(false, true, false);
+        }
+        return new ChannelSyncState(prevUsbCached, prevDesktopCached, prevRemoteCached);
+    }
+
+    static boolean shouldTriggerResumeEngineSync(
+            boolean hasSavedEngineConfig,
+            boolean networkReachable,
+            boolean offlineDemoActive,
+            boolean stealthActive,
+            long nowMs,
+            long lastSuccessMs,
+            long debounceMs
+    ) {
+        if (!hasSavedEngineConfig || !networkReachable || offlineDemoActive || stealthActive) {
+            return false;
+        }
+        long safeDebounce = Math.max(0L, debounceMs);
+        return lastSuccessMs <= 0L
+                || nowMs < lastSuccessMs
+                || (nowMs - lastSuccessMs) >= safeDebounce;
+    }
+
+    private static boolean isGeneralNetworkConnected(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            android.net.ConnectivityManager cm = (android.net.ConnectivityManager)
+                    ctx.getApplicationContext().getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return true;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                android.net.Network active = cm.getActiveNetwork();
+                if (active == null) return false;
+                android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+                if (caps == null) return false;
+                return caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET);
+            }
+            @SuppressWarnings("deprecation")
+            android.net.NetworkInfo info = cm.getActiveNetworkInfo();
+            return info != null && info.isConnected();
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    private boolean isAnyEngineChannelReachable(Context ctx, ExoHostProfileStore.HostProfile host) {
+        if (ctx == null || host == null) return false;
+        if (ExoRemoteClient.isUsbDirectDetected() || host.hasUsb()) {
+            return true;
+        }
+        if (host.hasLan() && (WirelessAdbPairer.isWifiConnected(ctx)
+                || ExoRemoteClient.isMobileHotspotActive(ctx))) {
+            return true;
+        }
+        return host.hasRemoteEngine() && isGeneralNetworkConnected(ctx);
+    }
+
+    private void syncSelectedAgentHostDisplayNameFromLiveHosts(
+            ExoHostProfileStore.HostProfile activeHost,
+            List<ExoRemoteClient.AgentHostInfo> liveHosts
+    ) {
+        if (activeHost == null) return;
+        String resolvedName = ExoHostProfileStore.resolvePreferredAgentHostDisplayName(
+                activeHost.selectedAgentHostId,
+                activeHost.selectedAgentHostName,
+                liveHosts);
+        if (!resolvedName.isEmpty() && !resolvedName.equals(activeHost.selectedAgentHostName)) {
+            ExoHostProfileStore.updateSelectedAgentHost(
+                    getApplicationContext(),
+                    activeHost.hostId,
+                    activeHost.selectedAgentHostId,
+                    resolvedName);
+        }
+    }
+
+    private void applySuccessfulEngineStatusOnUiThread(ExoRemoteClient.EngineStatusResult status) {
+        if (status == null || !status.ok) return;
+        applyEngineChannelSuccess(status.channelUsed);
+        if (status.taskGlass != null && status.taskGlass.active) {
+            String actor = !status.taskGlass.hostName.isEmpty()
+                    ? status.taskGlass.hostName : "电脑引擎";
+            String sum = !status.taskGlass.summary.isEmpty()
+                    ? status.taskGlass.summary : ("正在由 " + actor + " 处理");
+            showCompactProgressBar(sum, status.taskGlass.detail);
+            ExoNotificationSync.showTaskProgress(
+                    getApplicationContext(),
+                    "engine_status",
+                    sum,
+                    status.taskGlass.detail,
+                    status.taskGlass.progressMax,
+                    status.taskGlass.progressCurrent,
+                    status.taskGlass.progressMax <= 0);
+        } else if (!offlineDemoController.isActive()) {
+            ExoNotificationSync.cancelTaskProgress(getApplicationContext(), "engine_status");
+        }
+        reconcileEngineQuestionsWithServer(
+                status.questions, status.recentlyResolvedApprovals);
+    }
+
+    private void triggerSilentEngineStatusSyncOnResume() {
+        if (isFinishing() || isDestroyed() || !activityVisible) return;
+        final Context app = getApplicationContext();
+        final ExoHostProfileStore.HostProfile activeHost = ExoHostProfileStore.getActiveHost(app);
+        boolean hasSavedEngineConfig = activeHost != null
+                && (activeHost.hasAnyEndpoint() || ExoRemoteClient.isUsbDirectDetected());
+        boolean networkReachable = isAnyEngineChannelReachable(app, activeHost);
+        boolean stealth = AutoStealthGuard.isLevel1ManualStealthActive(this);
+        long nowMs = System.currentTimeMillis();
+        if (!shouldTriggerResumeEngineSync(
+                hasSavedEngineConfig,
+                networkReachable,
+                offlineDemoController.isActive(),
+                stealth,
+                nowMs,
+                lastEngineStatusSuccessMs,
+                RESUME_ENGINE_SYNC_DEBOUNCE_MS)) {
+            return;
+        }
+        if (!resumeEngineStatusSyncInFlight.compareAndSet(false, true)) {
+            return;
+        }
+        new Thread(() -> {
+            try {
+                ExoRemoteClient.EngineStatusResult st = ExoRemoteClient.fetchEngineStatus(app, activeHost);
+                if (st.ok) {
+                    lastEngineStatusSuccessMs = System.currentTimeMillis();
+                    if (!st.hosts.isEmpty()) {
+                        cachedEngineHosts = st.hosts;
+                        syncSelectedAgentHostDisplayNameFromLiveHosts(activeHost, st.hosts);
+                    }
+                    runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed() || offlineDemoController.isActive()) return;
+                        applySuccessfulEngineStatusOnUiThread(st);
+                    });
+                } else {
+                    boolean lanCapableNow = WirelessAdbPairer.isWifiConnected(app)
+                            || ExoRemoteClient.isMobileHotspotActive(app);
+                    if (lanCapableNow && !offlineDemoController.isActive()
+                            && !AutoStealthGuard.isLevel1ManualStealthActive(app)) {
+                        runOnUiThread(() -> {
+                            if (isFinishing() || isDestroyed() || !activityVisible) return;
+                            probeDesktopConnectionStatusAsync();
+                        });
+                    }
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                resumeEngineStatusSyncInFlight.set(false);
+            }
+        }, "sm-resume-engine-sync").start();
+    }
+
+    private void applyEngineChannelSuccess(String channelUsed) {
+        ChannelSyncState next = reconcileChannelCacheAfterEngineSuccess(
+                usbConnectedCached, desktopConnectedCached, remoteEngineOnlineCached, channelUsed);
+        usbConnectedCached = next.usbConnected;
+        desktopConnectedCached = next.desktopConnected;
+        remoteEngineOnlineCached = next.remoteEngineOnline;
+        if (!usbConnectedCached) {
+            ExoRemoteClient.clearUsbDirectCache();
+        }
+        updateTopConnectionPill();
+        renderAssembledDeck(Collections.emptySet());
+        refreshDrawerData();
+    }
+
+    private void reconcileEngineQuestionsWithServer(
+            List<ExoRemoteClient.EngineQuestion> serverQuestions,
+            List<String> recentlyResolvedApprovals
+    ) {
+        if (offlineDemoController.isActive()) return;
+        List<String> localIds = new ArrayList<>();
+        for (ExoRemoteClient.EngineQuestion q : activeEngineQuestions) {
+            if (q != null && !q.questionId.isEmpty()) localIds.add(q.questionId);
+        }
+        java.util.Set<String> resolvedIds = ExoNotificationSync.reconcileDesktopApprovals(
+                getApplicationContext(), localIds, serverQuestions, recentlyResolvedApprovals);
+        if (!resolvedIds.isEmpty()) {
+            for (int i = activeEngineQuestions.size() - 1; i >= 0; i--) {
+                ExoRemoteClient.EngineQuestion cur = activeEngineQuestions.get(i);
+                if (cur != null && resolvedIds.contains(cur.questionId)) {
+                    activeEngineQuestions.remove(i);
+                }
+            }
+        }
+        if (serverQuestions != null && !serverQuestions.isEmpty()) {
+            mergeAndRenderEngineQuestions(serverQuestions);
+        } else {
+            renderEngineQuestionsUi();
+        }
+    }
+
+    private void mergeAndRenderEngineQuestions(List<ExoRemoteClient.EngineQuestion> incoming) {
+        if (incoming == null) return;
+        for (ExoRemoteClient.EngineQuestion q : incoming) {
+            if (q == null || q.questionId.isEmpty()) continue;
+            boolean exists = false;
+            for (int i = 0; i < activeEngineQuestions.size(); i++) {
+                if (q.questionId.equals(activeEngineQuestions.get(i).questionId)) {
+                    activeEngineQuestions.set(i, q);
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists) activeEngineQuestions.add(q);
+        }
+        renderEngineQuestionsUi();
+    }
+
+    private void renderEngineQuestionsUi() {
+        if (engineQuestionsContainer == null || theme == null) return;
+        engineQuestionsContainer.removeAllViews();
+        if (activeEngineQuestions.isEmpty()) {
+            engineQuestionsContainer.setVisibility(View.GONE);
+            return;
+        }
+        engineQuestionsContainer.setVisibility(View.VISIBLE);
+        int textPrimary = ThemeManager.parseColorSafe(theme.textPrimary, Color.BLACK);
+        int textSub = ThemeManager.parseColorSafe(theme.textSecondary, Color.GRAY);
+        int amberText = ThemeManager.parseColorSafe(theme.amberTextHex(), Color.DKGRAY);
+
+        for (final ExoRemoteClient.EngineQuestion q : new ArrayList<>(activeEngineQuestions)) {
+            LinearLayout card = makeCard(theme.surface, ThemeManager.SEMANTIC_AMBER, 14);
+            card.setPadding(dp(13), dp(11), dp(13), dp(11));
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            clp.bottomMargin = dp(6);
+            card.setLayoutParams(clp);
+
+            TextView tvTag = new TextView(this);
+            String hostPrefix = !q.hostName.isEmpty() ? ("待你拍板 · " + q.hostName) : "待你拍板";
+            tvTag.setText(hostPrefix);
+            tvTag.setTextColor(amberText);
+            tvTag.setTextSize(11.2f);
+            tvTag.setTypeface(null, Typeface.BOLD);
+            card.addView(tvTag);
+
+            TextView tvQ = new TextView(this);
+            tvQ.setText(!q.title.isEmpty() ? q.title : "电脑引擎正在等你确认下一步");
+            tvQ.setTextColor(textPrimary);
+            tvQ.setTextSize(13.2f);
+            tvQ.setTypeface(null, Typeface.BOLD);
+            tvQ.setPadding(0, dp(4), 0, dp(2));
+            card.addView(tvQ);
+
+            if (!q.detail.isEmpty()) {
+                TextView tvD = new TextView(this);
+                tvD.setText(q.detail);
+                tvD.setTextColor(textSub);
+                tvD.setTextSize(12f);
+                tvD.setPadding(0, 0, 0, dp(8));
+                card.addView(tvD);
+            }
+
+            LinearLayout optRow = new LinearLayout(this);
+            optRow.setOrientation(LinearLayout.HORIZONTAL);
+            optRow.setBaselineAligned(false);
+            optRow.setGravity(Gravity.CENTER_VERTICAL);
+            LinearLayout.LayoutParams orLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            orLp.topMargin = dp(6);
+            optRow.setLayoutParams(orLp);
+
+            int maxOpts = Math.min(3, q.options.size());
+            for (int i = 0; i < maxOpts; i++) {
+                final String choice = q.options.get(i);
+                boolean isPrimary = (i == 0);
+                addFlexBtn(optRow, choice,
+                        isPrimary ? theme.primaryBtnBg : theme.bg,
+                        isPrimary ? theme.primaryBtnFg : theme.textPrimary,
+                        v -> submitEngineQuestionChoiceAsync(q, choice));
+            }
+            card.addView(optRow);
+            engineQuestionsContainer.addView(card);
+        }
+    }
+
+    private void submitEngineQuestionChoiceAsync(final ExoRemoteClient.EngineQuestion q, final String choice) {
+        if (q == null || q.questionId.isEmpty()) return;
+        if (offlineDemoController.isActive() && OfflineDemoController.DEMO_QUESTION_ID.equals(q.questionId)) {
+            handleOfflineDemoApprovalClick(choice);
+            return;
+        }
+        toast("正在提交：" + choice);
+        new Thread(() -> {
+            ExoHostProfileStore.HostProfile host = ExoHostProfileStore.getActiveHost(getApplicationContext());
+            ExoRemoteClient.EngineApprovalResult res = ExoRemoteClient.submitEngineApproval(
+                    getApplicationContext(), host, q.questionId, choice, "");
+            if (res.ok) {
+                ExoNotificationSync.cancelApprovalNotification(getApplicationContext(), q.questionId);
+            }
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (res.ok) {
+                    for (int i = activeEngineQuestions.size() - 1; i >= 0; i--) {
+                        if (q.questionId.equals(activeEngineQuestions.get(i).questionId)) {
+                            activeEngineQuestions.remove(i);
+                        }
+                    }
+                    renderEngineQuestionsUi();
+                    toast(!res.message.isEmpty() ? res.message : ("已提交选择：" + choice));
+                } else {
+                    toastLong("提交未成功，请检查电脑连接后重试");
+                }
+            });
+        }, "sm-engine-approve").start();
+    }
+
+    /**
+     * 纯函数构建多宿主切换器条目（严格动态开放、零硬编码宿主名、零离线假绿灯）：
+     * - 第 1 项固定为「自动分派」，在线状态严格跟随 engineConnected 真值；
+     * - 其余条目全部来自外骨骼引擎实时接口 /api/exoskeleton/mobile/hosts 返回值，未连上绝不伪造静态宿主。
+     */
+    static List<ExoRemoteClient.AgentHostInfo> buildDynamicHostSwitcherItems(
+            boolean engineConnected,
+            List<ExoRemoteClient.AgentHostInfo> liveHosts
+    ) {
+        List<ExoRemoteClient.AgentHostInfo> items = new ArrayList<>();
+        items.add(new ExoRemoteClient.AgentHostInfo(
+                ExoHostProfileStore.DEFAULT_AGENT_HOST_ID,
+                ExoHostProfileStore.DEFAULT_AGENT_HOST_NAME,
+                engineConnected,
+                Collections.singletonList("由电脑外骨骼引擎按当前在线宿主自动路由"),
+                "智能调度",
+                engineConnected ? "在线" : "未连电脑"));
+        if (liveHosts != null) {
+            for (ExoRemoteClient.AgentHostInfo h : liveHosts) {
+                if (h != null && !h.hostId.isEmpty()
+                        && !ExoHostProfileStore.DEFAULT_AGENT_HOST_ID.equalsIgnoreCase(h.hostId)) {
+                    items.add(h);
+                }
+            }
+        }
+        return items;
+    }
+
+    /**
+     * 主界面原生竖屏「多宿主切换器」弹窗：
+     * 完全动态开放，仅展示「自动分派」及外骨骼引擎实时接口返回的所有在线宿主，绝不写死任何单一宿主，绝不画离线假绿灯。
+     */
+    private void showAgentHostSwitcherDialog() {
+        final ExoHostProfileStore.HostProfile activeHost = ExoHostProfileStore.getActiveHost(this);
+        if (activeHost == null) {
+            showPairConnectDialog();
+            return;
+        }
+        int bgColor = ThemeManager.parseColorSafe(theme.bg, Color.WHITE);
+        int surfaceColor = ThemeManager.parseColorSafe(theme.surface, Color.LTGRAY);
+        int borderColor = ThemeManager.parseColorSafe(theme.border, Color.GRAY);
+        int borderStrong = ThemeManager.parseColorSafe(theme.borderStrong, Color.GRAY);
+        int textPrimary = ThemeManager.parseColorSafe(theme.textPrimary, Color.BLACK);
+        int textSub = ThemeManager.parseColorSafe(theme.textSecondary, Color.GRAY);
+        int textMuted = ThemeManager.parseColorSafe(theme.textMuted, Color.GRAY);
+        int greenColor = ThemeManager.parseColorSafe(ThemeManager.SEMANTIC_GREEN, Color.GREEN);
+        int amberColor = ThemeManager.parseColorSafe(ThemeManager.SEMANTIC_AMBER, Color.GRAY);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(Color.TRANSPARENT);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(18), dp(16), dp(18), dp(10));
+        scroll.addView(box);
+
+        TextView tvTitle = new TextView(this);
+        tvTitle.setText("选择执行宿主");
+        tvTitle.setTextColor(textPrimary);
+        tvTitle.setTextSize(16f);
+        tvTitle.setTypeface(null, Typeface.BOLD);
+        box.addView(tvTitle);
+
+        TextView tvSub = new TextView(this);
+        tvSub.setText("当前电脑：" + activeHost.hostName + " · 切换后对话继续在本页原生展示");
+        tvSub.setTextColor(textSub);
+        tvSub.setTextSize(12f);
+        tvSub.setPadding(0, dp(4), 0, dp(12));
+        box.addView(tvSub);
+
+        final LinearLayout listContainer = new LinearLayout(this);
+        listContainer.setOrientation(LinearLayout.VERTICAL);
+        box.addView(listContainer);
+
+        final AlertDialog[] dlgRef = new AlertDialog[1];
+        final Runnable[] renderRef = new Runnable[1];
+
+        final java.util.function.Consumer<Boolean> refreshHostsFromEngine = showFeedbackToast -> {
+            new Thread(() -> {
+                ExoRemoteClient.EngineHostsResult hr =
+                        ExoRemoteClient.fetchEngineHosts(getApplicationContext(), activeHost);
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (hr.ok) {
+                        cachedEngineHosts = hr.hosts;
+                        syncSelectedAgentHostDisplayNameFromLiveHosts(activeHost, hr.hosts);
+                        applyEngineChannelSuccess(hr.channelUsed);
+                        if (showFeedbackToast) {
+                            toast(hr.hosts.isEmpty()
+                                    ? "已连上电脑引擎，当前暂无额外在线宿主"
+                                    : ("已刷新 " + hr.hosts.size() + " 个在线宿主"));
+                        }
+                    } else if (showFeedbackToast) {
+                        toast("暂未连上电脑外骨骼引擎，请先确认电脑已连接");
+                    }
+                    if (dlgRef[0] != null && dlgRef[0].isShowing() && renderRef[0] != null) {
+                        renderRef[0].run();
+                    }
+                });
+            }, "sm-fetch-hosts").start();
+        };
+
+        renderRef[0] = () -> {
+            listContainer.removeAllViews();
+            ExoHostProfileStore.HostProfile curHost = ExoHostProfileStore.getActiveHost(this);
+            String curAgentId = curHost != null ? curHost.selectedAgentHostId : ExoHostProfileStore.DEFAULT_AGENT_HOST_ID;
+            ConnectionStateEngine.Snapshot liveSnap = captureCurrentConnectionSnapshot();
+            boolean connectedNow = liveSnap.isEngineConnected();
+
+            List<ExoRemoteClient.AgentHostInfo> items =
+                    buildDynamicHostSwitcherItems(connectedNow, connectedNow ? cachedEngineHosts : Collections.emptyList());
+
+            for (final ExoRemoteClient.AgentHostInfo item : items) {
+                boolean selected = item.hostId.equalsIgnoreCase(curAgentId);
+                boolean isAutoRow = ExoHostProfileStore.DEFAULT_AGENT_HOST_ID.equalsIgnoreCase(item.hostId);
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.VERTICAL);
+                row.setPadding(dp(13), dp(11), dp(13), dp(11));
+                GradientDrawable rbg = new GradientDrawable();
+                rbg.setColor(selected ? bgColor : surfaceColor);
+                rbg.setStroke(selected ? Math.max(2, dp(1)) : Math.max(1, dp(1) / 2),
+                        selected ? borderStrong : borderColor);
+                rbg.setCornerRadius(dp(12));
+                row.setBackground(rbg);
+                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                rlp.bottomMargin = dp(8);
+                row.setLayoutParams(rlp);
+
+                LinearLayout top = new LinearLayout(this);
+                top.setOrientation(LinearLayout.HORIZONTAL);
+                top.setBaselineAligned(false);
+                top.setGravity(Gravity.CENTER_VERTICAL);
+
+                // 严格按实时真值着色：在线且可调用才亮绿点；离线态一律琥珀/灰点，绝不画假绿灯
+                View dot = new View(this);
+                int dotPx = dp(7);
+                GradientDrawable dotBg = new GradientDrawable();
+                dotBg.setShape(GradientDrawable.OVAL);
+                int dotColor = item.callable
+                        ? greenColor
+                        : (isAutoRow ? amberColor : textMuted);
+                dotBg.setColor(dotColor);
+                dot.setBackground(dotBg);
+                LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dotPx, dotPx);
+                dlp.setMarginEnd(dp(8));
+                top.addView(dot, dlp);
+
+                TextView tvName = new TextView(this);
+                tvName.setText(item.hostName);
+                tvName.setTextColor(textPrimary);
+                tvName.setTextSize(14f);
+                tvName.setTypeface(null, Typeface.BOLD);
+                tvName.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                top.addView(tvName);
+
+                TextView tvState = new TextView(this);
+                String stText;
+                if (selected) {
+                    stText = connectedNow ? "当前使用" : "当前默认";
+                } else {
+                    stText = !item.status.isEmpty() ? item.status : (item.callable ? "在线" : "离线");
+                }
+                tvState.setText(stText);
+                tvState.setTextColor(selected ? textPrimary : textMuted);
+                tvState.setTextSize(11.5f);
+                tvState.setTypeface(null, selected ? Typeface.BOLD : Typeface.NORMAL);
+                top.addView(tvState);
+                row.addView(top);
+
+                String subMeta = ExoRemoteClient.formatHostSubtitle(item);
+                if (!subMeta.isEmpty()) {
+                    TextView tvMeta = new TextView(this);
+                    tvMeta.setText(subMeta);
+                    tvMeta.setTextColor(textSub);
+                    tvMeta.setTextSize(11.8f);
+                    tvMeta.setPadding(dp(15), dp(4), 0, 0);
+                    row.addView(tvMeta);
+                }
+
+                row.setOnClickListener(v -> {
+                    String chosenName = ExoHostProfileStore.resolvePreferredAgentHostDisplayName(
+                            item.hostId, item.hostName, cachedEngineHosts);
+                    ExoHostProfileStore.updateSelectedAgentHost(
+                            MainActivity.this, activeHost.hostId, item.hostId, chosenName);
+                    updateTopConnectionPill();
+                    toast("已切换为：" + chosenName);
+                    if (dlgRef[0] != null) dlgRef[0].dismiss();
+                });
+                listContainer.addView(row);
+            }
+
+            // 尚未连上或暂未拉取到额外宿主列表时：诚实展示动态提示卡 + 「刷新在线宿主」按钮，绝不写死静态宿主名
+            if (items.size() == 1) {
+                LinearLayout emptyBox = new LinearLayout(this);
+                emptyBox.setOrientation(LinearLayout.VERTICAL);
+                emptyBox.setPadding(dp(13), dp(11), dp(13), dp(11));
+                emptyBox.setBackground(makeDashedCardBg(surfaceColor, borderColor, 12));
+                LinearLayout.LayoutParams eLp = new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                eLp.topMargin = dp(2);
+                emptyBox.setLayoutParams(eLp);
+
+                TextView tvEmptyTip = new TextView(this);
+                tvEmptyTip.setText("连上电脑外骨骼引擎后，将自动列出该电脑上已接入的所有 AI 宿主与工具。");
+                tvEmptyTip.setTextColor(textSub);
+                tvEmptyTip.setTextSize(12f);
+                tvEmptyTip.setLineSpacing(dp(2), 1.0f);
+                emptyBox.addView(tvEmptyTip);
+
+                Button btnRefreshHosts = makeActionBtn("刷新在线宿主", theme.bg, theme.textPrimary);
+                btnRefreshHosts.setTextSize(12f);
+                applyBtnHeightSpec(btnRefreshHosts, 34, 12, 5);
+                LinearLayout.LayoutParams rfLp = new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                rfLp.topMargin = dp(9);
+                btnRefreshHosts.setLayoutParams(rfLp);
+                btnRefreshHosts.setOnClickListener(v -> {
+                    toast("正在刷新在线宿主…");
+                    refreshHostsFromEngine.accept(true);
+                });
+                emptyBox.addView(btnRefreshHosts);
+                listContainer.addView(emptyBox);
+            }
+        };
+
+        renderRef[0].run();
+        refreshHostsFromEngine.accept(false);
+
+        dlgRef[0] = showThemedDialog(createThemedDialogBuilder()
+                .setView(scroll)
+                .setNeutralButton("连接管理", (d, w) -> showPairConnectDialog())
+                .setNegativeButton("关闭", null));
+    }
+
+    /**
+     * 极简外部网页书签（仅收容于 设置 → 进阶选项，不在主界面与连接弹窗露出）。
+     */
+    private void showExternalWebBookmarkDialog() {
+        int textPrimary = ThemeManager.parseColorSafe(theme.textPrimary, Color.BLACK);
+        int textSub = ThemeManager.parseColorSafe(theme.textSecondary, Color.GRAY);
+        int inputBgColor = ThemeManager.parseColorSafe(theme.inputBg, Color.LTGRAY);
+        int borderColor = ThemeManager.parseColorSafe(theme.border, Color.GRAY);
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(18), dp(16), dp(18), dp(8));
+
+        TextView tvHead = new TextView(this);
+        tvHead.setText("外部网页书签");
+        tvHead.setTextColor(textPrimary);
+        tvHead.setTextSize(15.5f);
+        tvHead.setTypeface(null, Typeface.BOLD);
+        box.addView(tvHead);
+
+        TextView tvSub = new TextView(this);
+        tvSub.setText("仅用于保存备用网页入口；日常连接电脑请在「连接我的电脑」使用原生加密引擎。");
+        tvSub.setTextColor(textSub);
+        tvSub.setTextSize(12f);
+        tvSub.setPadding(0, dp(4), 0, dp(10));
+        box.addView(tvSub);
+
+        RemoteWebChannelManager.Config cur = RemoteWebChannelManager.loadConfig(this);
+        final EditText etUrl = makeStyledEdit(cur.url, "https://...", false);
+        box.addView(etUrl);
+
+        final EditText etLabel = makeStyledEdit(
+                RemoteWebChannelManager.DEFAULT_LABEL.equals(cur.label) ? "" : cur.label,
+                "书签名称（选填）", false);
+        LinearLayout.LayoutParams lpLbl = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lpLbl.topMargin = dp(8);
+        box.addView(etLabel, lpLbl);
+
+        final AlertDialog[] dlgRef = new AlertDialog[1];
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnRow.setBaselineAligned(false);
+        btnRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams brLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        brLp.topMargin = dp(10);
+        btnRow.setLayoutParams(brLp);
+
+        addFlexBtn(btnRow, "保存书签", theme.surface, theme.textPrimary, v -> {
+            String valid = RemoteWebChannelManager.sanitizeAndValidateUrl(etUrl.getText().toString().trim());
+            if (valid.isEmpty()) {
+                toast("请输入以 https:// 开头的有效网址");
+                return;
+            }
+            RemoteWebChannelManager.saveConfig(this, valid, resolveRemoteChannelLabel(etLabel.getText().toString()), false, cur.preferredBrowserPackage);
+            toast("已保存网页书签");
+            if (dlgRef[0] != null) dlgRef[0].dismiss();
+        });
+        addFlexBtn(btnRow, "浏览器打开", theme.primaryBtnBg, theme.primaryBtnFg, v -> {
+            String valid = RemoteWebChannelManager.sanitizeAndValidateUrl(etUrl.getText().toString().trim());
+            if (valid.isEmpty()) {
+                toast("请先填写有效网址");
+                return;
+            }
+            RemoteWebChannelManager.saveConfig(this, valid, resolveRemoteChannelLabel(etLabel.getText().toString()), false, cur.preferredBrowserPackage);
+            if (dlgRef[0] != null) dlgRef[0].dismiss();
+            if (!RemoteWebChannelManager.openInCustomTab(this, valid, theme.isDark, cur.preferredBrowserPackage)) {
+                toastLong("未能拉起本机浏览器");
+            }
+        });
+        box.addView(btnRow);
+
+        dlgRef[0] = showThemedDialog(createThemedDialogBuilder()
+                .setView(box)
+                .setNeutralButton("清空", (d, w) -> {
+                    RemoteWebChannelManager.clearConfig(this);
+                    toast("已清空外部网页书签");
+                })
+                .setNegativeButton("关闭", null));
+    }
+
+    /**
+     * 解析并导入 exo://pair?... / JSON / 远程引擎地址，立刻切换为活跃主机并触发原生引擎连通性检测。
+     */
+    private boolean importExoPairUriAndConnect(String rawText, boolean showFeedbackToast) {
+        ExoE2eeCrypto.PairPayload parsed = ExoE2eeCrypto.parsePairUri(rawText);
+        if (parsed == null || !parsed.ok) {
+            if (showFeedbackToast) {
+                toastLong(parsed != null && !parsed.error.isEmpty()
+                        ? parsed.error
+                        : "未识别到有效的配对链接或远程地址");
+            }
+            return false;
+        }
+        if ("pair_code".equals(parsed.sourceKind)) {
+            submitDesktopSixDigitCodeAsync(exoDiscoveredTargetUrl, parsed.pairCode);
+            return true;
+        }
+        ExoHostProfileStore.HostProfile imported = ExoHostProfileStore.importPairPayload(this, parsed, true);
+        if (imported == null) {
+            if (showFeedbackToast) toastLong("导入电脑配置失败，请重试");
+            return false;
+        }
+        if (!AutoStealthGuard.isLevel1ManualStealthActive(this)) {
+            ExoRemoteClient.startOrEnsureMobileWorkerLoop(getApplicationContext());
+        }
+        updateTopConnectionPill();
+        refreshDrawerData();
+        if (showFeedbackToast) {
+            String suffix = imported.hasE2ee() ? "（端到端加密已就绪）" : "";
+            toast("已导入主机「" + imported.hostName + "」" + suffix + "，正在测试连接…");
+        }
+        testHostConnectionAsync(imported, false);
+        return true;
+    }
+
+    private void showPasteExoPairDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(18), dp(14), dp(18), dp(8));
+
+        TextView tvTip = new TextView(this);
+        tvTip.setText("粘贴电脑端外骨骼引擎复制的 exo://pair?... 配对链接、配置 JSON 或远程引擎地址。");
+        tvTip.setTextColor(ThemeManager.parseColorSafe(theme.textSecondary, Color.GRAY));
+        tvTip.setTextSize(12f);
+        tvTip.setPadding(0, 0, 0, dp(8));
+        box.addView(tvTip);
+
+        final EditText et = makeStyledEdit("", "exo://pair?v=1&d=... 或 https://...", false);
+        et.setSingleLine(false);
+        et.setMinLines(3);
+        box.addView(et);
+
+        showThemedDialog(createThemedDialogBuilder()
+                .setTitle("粘贴配对链接")
+                .setView(box)
+                .setPositiveButton("导入并连接", (d, w) -> {
+                    if (importExoPairUriAndConnect(et.getText().toString(), true)) {
+                        refreshPairConnectDialogIfNeeded(false);
+                    }
+                })
+                .setNegativeButton("取消", null));
+    }
+
+    /**
+     * 原生「远程地址接入」弹窗：手工填写 Tailscale / IPv6 / Cloudflare 隧道地址与访问令牌，直接走原生加密通信，绝不跳浏览器。
+     */
+    private void showRemoteEngineManualDialog() {
+        int textPrimary = ThemeManager.parseColorSafe(theme.textPrimary, Color.BLACK);
+        int textSub = ThemeManager.parseColorSafe(theme.textSecondary, Color.GRAY);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(Color.TRANSPARENT);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(18), dp(16), dp(18), dp(8));
+        scroll.addView(box);
+
+        TextView tvTitle = new TextView(this);
+        tvTitle.setText("远程地址接入");
+        tvTitle.setTextColor(textPrimary);
+        tvTitle.setTextSize(16f);
+        tvTitle.setTypeface(null, Typeface.BOLD);
+        box.addView(tvTitle);
+
+        TextView tvDesc = new TextView(this);
+        tvDesc.setText("填入电脑外骨骼引擎的 Tailscale、IPv6 或加密隧道地址，4G/5G 下直接原生加密通信，不打开网页。");
+        tvDesc.setTextColor(textSub);
+        tvDesc.setTextSize(12f);
+        tvDesc.setPadding(0, dp(4), 0, dp(10));
+        box.addView(tvDesc);
+
+        final EditText etName = makeStyledEdit("", "电脑名称（如：书房主机）", false);
+        final EditText etRemoteUrl = makeStyledEdit("", "远程引擎地址（https://... 或 Tailscale）", false);
+        final EditText etToken = makeStyledEdit("", "访问令牌 Token", false);
+        final EditText etE2eeKey = makeStyledEdit("", "端到端密钥 Base64（选填，推荐由配对链接导入）", false);
+        final EditText etKeyId = makeStyledEdit("", "密钥 ID（8 位十六进制，选填）", false);
+
+        LinearLayout.LayoutParams fieldLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        fieldLp.topMargin = dp(8);
+        box.addView(etName);
+        box.addView(etRemoteUrl, fieldLp);
+        box.addView(etToken, fieldLp);
+        box.addView(etE2eeKey, fieldLp);
+        box.addView(etKeyId, fieldLp);
+
+        showThemedDialog(createThemedDialogBuilder()
+                .setView(scroll)
+                .setPositiveButton("保存并连接", (d, w) -> {
+                    String rawUrl = etRemoteUrl.getText().toString().trim();
+                    String safeUrl = ExoE2eeCrypto.normalizeEngineOriginOrBase(rawUrl);
+                    if (safeUrl.isEmpty()) {
+                        toastLong("请输入有效的 https://、Tailscale 或局域网引擎地址");
+                        return;
+                    }
+                    String keyB64 = etE2eeKey.getText().toString().trim();
+                    String keyId = etKeyId.getText().toString().trim().toLowerCase(Locale.ROOT);
+                    if (!keyB64.isEmpty() && !ExoE2eeCrypto.isValidKeyBase64(keyB64)) {
+                        toastLong("端到端密钥格式无效（需 32 字节 Base64）");
+                        return;
+                    }
+                    if (!keyId.isEmpty() && !ExoE2eeCrypto.isValidKeyId(keyId)) {
+                        toastLong("密钥 ID 格式无效（需 8 位十六进制）");
+                        return;
+                    }
+                    String name = etName.getText().toString().trim();
+                    if (name.isEmpty()) {
+                        String hostStr = ExoRemoteClient.extractHostFromUrlOrHost(safeUrl);
+                        name = !hostStr.isEmpty() ? hostStr : "远程主机";
+                    }
+                    List<String> lanUrls = new ArrayList<>();
+                    List<String> remoteUrls = new ArrayList<>();
+                    String usbUrl = "";
+                    if (ConfigManager.isUsbLoopbackUrl(safeUrl)) {
+                        usbUrl = safeUrl;
+                    } else if (ExoRemoteClient.isRfc1918PrivateLanHost(safeUrl)) {
+                        lanUrls.add(safeUrl);
+                    } else {
+                        remoteUrls.add(safeUrl);
+                    }
+                    ExoHostProfileStore.HostProfile profile = new ExoHostProfileStore.HostProfile(
+                            "",
+                            name,
+                            usbUrl,
+                            lanUrls,
+                            remoteUrls,
+                            etToken.getText().toString().trim(),
+                            keyB64,
+                            keyId,
+                            ExoHostProfileStore.DEFAULT_AGENT_HOST_ID
+                    );
+                    ExoHostProfileStore.HostProfile saved = ExoHostProfileStore.upsertHost(this, profile, true);
+                    updateTopConnectionPill();
+                    refreshDrawerData();
+                    if (saved != null) {
+                        toast("已保存「" + saved.hostName + "」，正在测通…");
+                        testHostConnectionAsync(saved, true);
+                    }
+                })
+                .setNegativeButton("取消", null));
+    }
+
+    private void testHostConnectionAsync(final ExoHostProfileStore.HostProfile host, final boolean reopenConnectDialogOnDone) {
+        if (host == null) return;
+        new Thread(() -> {
+            ExoRemoteClient.probeUsbDirectEndpoint(getApplicationContext(), host);
+            ExoRemoteClient.EngineStatusResult st = ExoRemoteClient.fetchEngineStatus(getApplicationContext(), host);
+            boolean online = st.ok;
+            boolean viaRemote = online && ExoHostProfileStore.CHANNEL_REMOTE.equals(st.channelUsed);
+            if (!online && !host.token.isEmpty()) {
+                ExoRemoteClient.LiveConnectionProbe legacy = ExoRemoteClient.probeLiveConnectionWithAutoHeal(getApplicationContext());
+                online = legacy != null && "ONLINE".equals(legacy.status);
+            }
+            final boolean finalOnline = online;
+            final boolean finalViaRemote = viaRemote;
+            final String chLabel = st.ok
+                    ? (ExoHostProfileStore.CHANNEL_USB.equals(st.channelUsed) ? "USB 有线"
+                            : (ExoHostProfileStore.CHANNEL_REMOTE.equals(st.channelUsed)
+                                    ? (st.encrypted ? "远程加密直连" : "远程直连")
+                                    : "局域网直连"))
+                    : "";
+            if (st.ok) {
+                lastEngineStatusSuccessMs = System.currentTimeMillis();
+                if (!st.hosts.isEmpty()) {
+                    cachedEngineHosts = st.hosts;
+                    syncSelectedAgentHostDisplayNameFromLiveHosts(host, st.hosts);
+                }
+            }
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (st.ok) {
+                    applySuccessfulEngineStatusOnUiThread(st);
+                } else {
+                    usbConnectedCached = false;
+                    desktopConnectedCached = finalOnline && !finalViaRemote;
+                    remoteEngineOnlineCached = finalViaRemote;
+                    updateTopConnectionPill();
+                    renderAssembledDeck(Collections.emptySet());
+                    refreshDrawerData();
+                }
+                if (finalOnline) {
+                    toast("已连上「" + host.hostName + "」" + (!chLabel.isEmpty() ? (" · " + chLabel) : ""));
+                    syncRemoteMemoryCardsAsync();
+                    maybeTriggerFirstAiConsultantGreeting();
+                } else {
+                    String errTip = (st.status == 401 || st.status == 403)
+                            ? "令牌校验未通过，请重新粘贴配对链接"
+                            : "暂未连上「" + host.hostName + "」，请确认电脑引擎已运行";
+                    toastLong(errTip);
+                }
+                AlertDialog dlg = activePairConnectDialogRef != null ? activePairConnectDialogRef.get() : null;
+                if ((dlg != null && dlg.isShowing()) || reopenConnectDialogOnDone) {
+                    showPairConnectDialog();
+                }
+            });
+        }, "sm-test-host").start();
     }
 
     private void styleOverlayBanners() {
@@ -8346,6 +9747,48 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 ((TextView) handoffResumeBanner.getChildAt(0)).setTextColor(textPrimary);
             }
         }
+        int bgColor = ThemeManager.parseColorSafe(theme.bg, Color.WHITE);
+        int borderStrong = ThemeManager.parseColorSafe(theme.borderStrong, Color.GRAY);
+        if (engineHostStrip != null) {
+            GradientDrawable hsBg = new GradientDrawable();
+            hsBg.setColor(surfaceColor);
+            hsBg.setStroke(Math.max(1, dp(1) / 2), borderColor);
+            hsBg.setCornerRadius(dp(11));
+            engineHostStrip.setBackground(hsBg);
+            if (tvEngineChannelBadge != null) tvEngineChannelBadge.setTextColor(textSub);
+            if (engineHostChipBtn != null) {
+                GradientDrawable cBg = new GradientDrawable();
+                cBg.setColor(bgColor);
+                cBg.setStroke(Math.max(1, dp(1) / 2), borderStrong);
+                cBg.setCornerRadius(dp(99));
+                engineHostChipBtn.setBackground(cBg);
+            }
+            if (tvEngineHostChipLabel != null) tvEngineHostChipLabel.setTextColor(textPrimary);
+        }
+        if (compactProgressBar != null) {
+            GradientDrawable cpBg = new GradientDrawable();
+            cpBg.setColor(surfaceColor);
+            cpBg.setStroke(Math.max(1, dp(1) / 2), borderColor);
+            cpBg.setCornerRadius(dp(11));
+            compactProgressBar.setBackground(cpBg);
+            if (compactProgressDot != null) {
+                GradientDrawable d = new GradientDrawable();
+                d.setShape(GradientDrawable.OVAL);
+                d.setColor(ThemeManager.parseColorSafe(ThemeManager.SEMANTIC_GREEN, Color.GREEN));
+                compactProgressDot.setBackground(d);
+            }
+            if (tvCompactProgressSummary != null) tvCompactProgressSummary.setTextColor(textPrimary);
+            if (tvCompactProgressToggle != null) tvCompactProgressToggle.setTextColor(textSub);
+        }
+        if (compactProgressDetailBox != null) {
+            GradientDrawable cpdBg = new GradientDrawable();
+            cpdBg.setColor(surfaceColor);
+            cpdBg.setStroke(Math.max(1, dp(1) / 2), borderColor);
+            cpdBg.setCornerRadius(dp(11));
+            compactProgressDetailBox.setBackground(cpdBg);
+            if (tvCompactProgressDetail != null) tvCompactProgressDetail.setTextColor(textSub);
+        }
+        renderEngineQuestionsUi();
     }
 
     private void refreshTimelineFromDiskIfStale() {
@@ -8580,7 +10023,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                     isCur ? theme.borderStrong : theme.border,
                     12);
             TextView tvTitle = new TextView(this);
-            tvTitle.setText((isCur ? "▶ " : "") + s.title);
+            tvTitle.setText((isCur ? "[当前] " : "") + s.title);
             tvTitle.setTextColor(ThemeManager.parseColorSafe(theme.textPrimary, Color.BLACK));
             tvTitle.setTextSize(13f);
             tvTitle.setTypeface(null, Typeface.BOLD);
@@ -8942,10 +10385,20 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
     }
 
     private void addBubble(String sender, String text, boolean isUser) {
-        addBubble(sender, text, isUser, true);
+        addBubble(sender, text, isUser, true, Collections.emptyList());
     }
 
     private void addBubble(String sender, String text, boolean isUser, boolean scroll) {
+        addBubble(sender, text, isUser, scroll, Collections.emptyList());
+    }
+
+    private void addBubble(
+            String sender,
+            String text,
+            boolean isUser,
+            boolean scroll,
+            final List<ExoRemoteClient.MemoryRef> memoryRefs
+    ) {
         final String associatedUserPrompt = lastTrackedUserPrompt;
         final String cleanSender = MonoIcons.stripColorEmoji(sender != null ? sender : "");
         final String rawText = text != null ? text : "";
@@ -9039,6 +10492,15 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             actionsRow.setLayoutParams(new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
             populateResultCardActions(actionsRow, cardTitle, safeText);
+            if (memoryRefs != null && !memoryRefs.isEmpty()) {
+                TextView tvMemRef = makeSubtleTextLink(formatMemoryRefsFootprintLabel(memoryRefs.size()));
+                LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                mlp.setMarginStart(dp(10));
+                tvMemRef.setLayoutParams(mlp);
+                tvMemRef.setOnClickListener(v -> showMemoryRefsSheetDialog(memoryRefs, offlineDemoController.isActive()));
+                actionsRow.addView(tvMemRef);
+            }
             resultCard.addView(actionsRow);
 
             layoutMessages.addView(resultCard);
@@ -9081,6 +10543,16 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 tvPrev.setOnClickListener(v -> openResultPreviewPane(
                         cleanSender.isEmpty() ? "内容详情" : cleanSender, safeText));
                 footRow.addView(tvPrev);
+            }
+
+            if (memoryRefs != null && !memoryRefs.isEmpty()) {
+                TextView tvMemRef = makeSubtleTextLink(formatMemoryRefsFootprintLabel(memoryRefs.size()));
+                LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                mlp.setMarginStart(dp(10));
+                tvMemRef.setLayoutParams(mlp);
+                tvMemRef.setOnClickListener(v -> showMemoryRefsSheetDialog(memoryRefs, offlineDemoController.isActive()));
+                footRow.addView(tvMemRef);
             }
 
             if (ConfigManager.isPartEnabled(this, "exo-remote") && desktopConnectedCached) {
@@ -9143,6 +10615,102 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
         actionsRow.addView(btnCopy);
         actionsRow.addView(btnDetail);
+    }
+
+    static String formatMemoryRefsFootprintLabel(int count) {
+        return String.format(Locale.ROOT, "参考了 %d 条记忆", Math.max(0, count));
+    }
+
+    /**
+     * 真实记忆出处脚印弹窗：展示本条回复引用的外置皮层记忆摘要，支持一键「标为过时」同步桌面。
+     */
+    private void showMemoryRefsSheetDialog(
+            final List<ExoRemoteClient.MemoryRef> refs,
+            final boolean isDemoOnly
+    ) {
+        if (refs == null || refs.isEmpty() || theme == null) return;
+        int textPrimary = ThemeManager.parseColorSafe(theme.textPrimary, Color.BLACK);
+        int textSub = ThemeManager.parseColorSafe(theme.textSecondary, Color.GRAY);
+        int textMuted = ThemeManager.parseColorSafe(theme.textMuted, Color.GRAY);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(Color.TRANSPARENT);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(18), dp(14), dp(18), dp(8));
+        scroll.addView(box);
+
+        TextView tvSub = new TextView(this);
+        tvSub.setText(isDemoOnly
+                ? "以下为演示用的示例记忆出处，点「标为过时」仅在演示中体验，不会改写真实记忆。"
+                : "以下为电脑外置皮层在本次回答中实际引用的记忆条目，若某条已不再适用可一键标为过时。");
+        tvSub.setTextColor(textSub);
+        tvSub.setTextSize(12f);
+        tvSub.setLineSpacing(dp(2), 1.0f);
+        tvSub.setPadding(0, 0, 0, dp(10));
+        box.addView(tvSub);
+
+        final List<ExoRemoteClient.MemoryRef> workingRefs = isDemoOnly
+                ? new ArrayList<>(offlineDemoController.getDemoMemoryRefs())
+                : new ArrayList<>(refs);
+
+        for (final ExoRemoteClient.MemoryRef ref : workingRefs) {
+            if (ref == null) continue;
+            LinearLayout card = makeCard(theme.surface, theme.border, 12);
+            card.setPadding(dp(12), dp(10), dp(12), dp(10));
+
+            LinearLayout head = new LinearLayout(this);
+            head.setOrientation(LinearLayout.HORIZONTAL);
+            head.setBaselineAligned(false);
+            head.setGravity(Gravity.CENTER_VERTICAL);
+
+            TextView tvTitle = new TextView(this);
+            tvTitle.setText(ref.displayTitle());
+            tvTitle.setTextColor(textPrimary);
+            tvTitle.setTextSize(13.2f);
+            tvTitle.setTypeface(null, Typeface.BOLD);
+            tvTitle.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            head.addView(tvTitle);
+
+            final boolean[] staleFlag = new boolean[]{ref.stale};
+            final TextView tvStaleBtn = makeSubtleTextLink(staleFlag[0] ? "已标过时" : "标为过时");
+            tvStaleBtn.setOnClickListener(v -> {
+                boolean nextStale = !staleFlag[0];
+                staleFlag[0] = nextStale;
+                tvStaleBtn.setText(nextStale ? "已标过时" : "标为过时");
+                if (isDemoOnly) {
+                    offlineDemoController.markDemoMemoryStale(ref.id, nextStale);
+                    toast(nextStale ? "演示体验：已标为过时（未写入真实记忆）" : "演示体验：已恢复有效");
+                } else {
+                    confirmAndMarkMemoryCardStale(ref.toMemoryCard(), nextStale);
+                }
+            });
+            head.addView(tvStaleBtn);
+            card.addView(head);
+
+            TextView tvBody = new TextView(this);
+            tvBody.setText(ref.displayExcerpt());
+            tvBody.setTextColor(textSub);
+            tvBody.setTextSize(12.2f);
+            tvBody.setLineSpacing(dp(2), 1.0f);
+            tvBody.setPadding(0, dp(5), 0, 0);
+            card.addView(tvBody);
+
+            if (!ref.path.isEmpty()) {
+                TextView tvPath = new TextView(this);
+                tvPath.setText(ref.path);
+                tvPath.setTextColor(textMuted);
+                tvPath.setTextSize(11f);
+                tvPath.setPadding(0, dp(4), 0, 0);
+                card.addView(tvPath);
+            }
+            box.addView(card);
+        }
+
+        showThemedDialog(createThemedDialogBuilder()
+                .setTitle("本次参考的记忆（" + workingRefs.size() + " 条）")
+                .setView(scroll)
+                .setNegativeButton("关闭", null));
     }
 
     private TextView makeSemanticStatusPill(String text, String softBgHex, String fgHex) {
@@ -9359,24 +10927,29 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
     private ConnectionStateEngine.Snapshot captureCurrentConnectionSnapshot() {
         boolean stealth = AutoStealthGuard.isLevel1ManualStealthActive(this);
-        boolean desktopOnline = !stealth && desktopConnectedCached && ConfigManager.isExoPaired(this);
+        ExoHostProfileStore.HostProfile activeHost = ExoHostProfileStore.getActiveHost(this);
+        boolean hasPairedOrHost = ConfigManager.isExoPaired(this)
+                || (activeHost != null && activeHost.hasAnyEndpoint());
+        boolean desktopOnline = !stealth && desktopConnectedCached && hasPairedOrHost;
+        boolean remoteOnline = !stealth && remoteEngineOnlineCached && activeHost != null;
         String discoveredUrl = "";
-        if (!stealth && !desktopOnline) {
-            if (exoDiscoveredTargetUrl != null && !exoDiscoveredTargetUrl.trim().isEmpty()) {
+        if (!stealth && !desktopOnline && !remoteOnline) {
+            if (!cachedUdpDiscoveredHosts.isEmpty() && !cachedUdpDiscoveredHosts.get(0).primaryLanUrl().isEmpty()) {
+                discoveredUrl = cachedUdpDiscoveredHosts.get(0).primaryLanUrl();
+            } else if (exoDiscoveredTargetUrl != null && !exoDiscoveredTargetUrl.trim().isEmpty()) {
                 discoveredUrl = exoDiscoveredTargetUrl.trim();
             } else {
                 discoveredUrl = ExoRemoteClient.getLastDiscoveredHubUrl();
             }
         }
-        String desktopName = ConfigManager.getDesktopName(this);
+        String desktopName = activeHost != null && !activeHost.hostName.isEmpty()
+                ? activeHost.hostName
+                : ConfigManager.getDesktopName(this);
         if (stealth) {
-            RemoteWebChannelManager.Config rc = RemoteWebChannelManager.loadConfig(this);
             return ConnectionStateEngine.evaluate(
                     ConnectionStateEngine.RawInputs.builder()
                             .wifiConnected(WirelessAdbPairer.isWifiConnected(this))
                             .hotspotActive(ExoRemoteClient.isMobileHotspotActive(this))
-                            .remoteChannelConfigured(rc != null && rc.hasValidUrl())
-                            .remoteChannelLabel(rc != null ? rc.effectiveLabel() : RemoteWebChannelManager.DEFAULT_LABEL)
                             .localModelConfigured(!ModelProfileManager.getApiKeyForSlot(this, "primary").isEmpty()
                                     || !getApiKey().isEmpty())
                             .overlayPermGranted(WirelessAdbPairer.canDrawOverlays(this))
@@ -9386,7 +10959,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                             .precomputedPairCode(ConfigManager.ensurePrecomputedPairCode(this))
                             .build());
         }
-        return ConnectionStateEngine.capture(this, desktopOnline, discoveredUrl, desktopName);
+        return ConnectionStateEngine.capture(this, desktopOnline, remoteOnline, discoveredUrl, desktopName);
     }
 
     private void updateTopConnectionPill() {
@@ -9424,39 +10997,107 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         if (etInput != null && !UniversalVoiceEngine.isListening()) {
             etInput.setHint(snap.inputHintText);
         }
+        updateEngineHostStripUi(snap);
         buildPlusSheet(snap);
     }
 
     private void probeDesktopConnectionStatusAsync() {
+        if (offlineDemoController.isActive()) {
+            return;
+        }
         if (AutoStealthGuard.isLevel1ManualStealthActive(this)) {
+            usbConnectedCached = false;
             desktopConnectedCached = false;
+            remoteEngineOnlineCached = false;
             updateTopConnectionPill();
             return;
         }
-        if (!ConfigManager.isExoPaired(this)) {
-            desktopConnectedCached = false;
-            updateTopConnectionPill();
-            return;
-        }
+        final Context app = getApplicationContext();
         new Thread(() -> {
-            ExoRemoteClient.LiveConnectionProbe probe = ExoRemoteClient.probeLiveConnectionWithAutoHeal(getApplicationContext());
-            boolean online = probe != null && "ONLINE".equals(probe.status);
-            if (probe != null && probe.desktopName != null && !probe.desktopName.trim().isEmpty()) {
-                ConfigManager.saveDesktopName(getApplicationContext(), probe.desktopName.trim());
+            ExoHostProfileStore.HostProfile activeHost = ExoHostProfileStore.getActiveHost(app);
+
+            // 1. 独立短超时探测 USB 有线回环（完全不受无 Wi-Fi 影响！）
+            ExoRemoteClient.probeUsbDirectEndpoint(app, activeHost);
+
+            boolean localOrLanOnline = false;
+            boolean remoteOnline = false;
+            ExoRemoteClient.EngineStatusResult engineSt = null;
+
+            // 2. 若有已保存主机，优先调用原生多通道引擎状态接口（USB > LAN > REMOTE E2EE）
+            if (activeHost != null && (activeHost.hasAnyEndpoint() || ExoRemoteClient.isUsbDirectDetected())) {
+                engineSt = ExoRemoteClient.fetchEngineStatus(app, activeHost);
+                if (engineSt.ok) {
+                    lastEngineStatusSuccessMs = System.currentTimeMillis();
+                    if (ExoHostProfileStore.CHANNEL_REMOTE.equals(engineSt.channelUsed)) {
+                        remoteOnline = true;
+                    } else {
+                        localOrLanOnline = true;
+                    }
+                    if (!engineSt.hosts.isEmpty()) {
+                        cachedEngineHosts = engineSt.hosts;
+                        syncSelectedAgentHostDisplayNameFromLiveHosts(activeHost, engineSt.hosts);
+                    }
+                }
             }
-            if (probe != null && probe.hubUrl != null && !probe.hubUrl.trim().isEmpty() && !online) {
-                exoDiscoveredTargetUrl = probe.hubUrl.trim();
+
+            // 3. 若未连通且手机连着 Wi-Fi 或开着个人热点，静默发 UDP 8956 广播自动发现并自连已配对主机！
+            boolean lanCapableNow = WirelessAdbPairer.isWifiConnected(app)
+                    || ExoRemoteClient.isMobileHotspotActive(app);
+            if (!localOrLanOnline && !remoteOnline && lanCapableNow) {
+                ExoRemoteClient.AutoReconnectResult autoRes = ExoRemoteClient.discoverAndAutoReconnectEngines(app);
+                cachedUdpDiscoveredHosts = autoRes.discoveredHosts;
+                if (autoRes.autoReconnected && autoRes.statusResult != null && autoRes.statusResult.ok) {
+                    engineSt = autoRes.statusResult;
+                    lastEngineStatusSuccessMs = System.currentTimeMillis();
+                    localOrLanOnline = true;
+                    if (!engineSt.hosts.isEmpty()) {
+                        cachedEngineHosts = engineSt.hosts;
+                        ExoHostProfileStore.HostProfile reconnectedHost = ExoHostProfileStore.getActiveHost(app);
+                        syncSelectedAgentHostDisplayNameFromLiveHosts(reconnectedHost, engineSt.hosts);
+                    }
+                } else if (!autoRes.discoveredHosts.isEmpty()) {
+                    String firstLan = autoRes.discoveredHosts.get(0).primaryLanUrl();
+                    if (!firstLan.isEmpty()) {
+                        exoDiscoveredTargetUrl = ExoRemoteClient.normalizeExoBaseUrl(firstLan);
+                    }
+                }
             }
-            desktopConnectedCached = online || MobileCompanionServer.hasRecentDesktopContact(60_000L);
+
+            // 4. 兼容旧版 /api/workbench-v2 工作台探活
+            if (!localOrLanOnline && !remoteOnline && ConfigManager.isExoPaired(app)) {
+                ExoRemoteClient.LiveConnectionProbe probe = ExoRemoteClient.probeLiveConnectionWithAutoHeal(app);
+                boolean online = probe != null && "ONLINE".equals(probe.status);
+                if (probe != null && probe.desktopName != null && !probe.desktopName.trim().isEmpty()) {
+                    ConfigManager.saveDesktopName(app, probe.desktopName.trim());
+                }
+                if (probe != null && probe.hubUrl != null && !probe.hubUrl.trim().isEmpty() && !online) {
+                    exoDiscoveredTargetUrl = probe.hubUrl.trim();
+                }
+                localOrLanOnline = online || MobileCompanionServer.hasRecentDesktopContact(60_000L);
+            }
+
+            final boolean finalLocalOnline = localOrLanOnline;
+            final boolean finalRemoteOnline = remoteOnline;
+            final ExoRemoteClient.EngineStatusResult finalStatus = engineSt;
+
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) return;
-                updateTopConnectionPill();
-                if (desktopConnectedCached) {
+                if (finalStatus != null && finalStatus.ok) {
+                    applySuccessfulEngineStatusOnUiThread(finalStatus);
+                } else {
+                    usbConnectedCached = ExoRemoteClient.isUsbDirectDetected();
+                    desktopConnectedCached = finalLocalOnline;
+                    remoteEngineOnlineCached = finalRemoteOnline;
+                    updateTopConnectionPill();
+                    renderAssembledDeck(Collections.emptySet());
+                }
+                refreshPairConnectDialogIfNeeded(false);
+                if (finalLocalOnline || finalRemoteOnline) {
                     syncRemoteMemoryCardsAsync();
                     maybeTriggerFirstAiConsultantGreeting();
                 }
             });
-        }).start();
+        }, "sm-probe-engine").start();
     }
 
     /**
@@ -9610,12 +11251,16 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         lastPairConnectLanReady = snap.lanDirectGate.isReady();
         lastPairConnectPreferRemotePrimary = snap.preferRemotePrimary;
         pairConnectDialogShouldReopenOnResume = false;
+
+        int bgColor = ThemeManager.parseColorSafe(theme.bg, Color.WHITE);
         int surfaceColor = ThemeManager.parseColorSafe(theme.surface, Color.LTGRAY);
         int borderColor = ThemeManager.parseColorSafe(theme.border, Color.GRAY);
+        int borderStrong = ThemeManager.parseColorSafe(theme.borderStrong, Color.GRAY);
         int textPrimary = ThemeManager.parseColorSafe(theme.textPrimary, Color.BLACK);
         int textSub = ThemeManager.parseColorSafe(theme.textSecondary, Color.GRAY);
         int textMuted = ThemeManager.parseColorSafe(theme.textMuted, Color.GRAY);
         int inputBgColor = ThemeManager.parseColorSafe(theme.inputBg, Color.LTGRAY);
+        int greenColor = ThemeManager.parseColorSafe(ThemeManager.SEMANTIC_GREEN, Color.GREEN);
         int greenText = ThemeManager.parseColorSafe(theme.greenTextHex(), Color.DKGRAY);
         int amberText = ThemeManager.parseColorSafe(theme.amberTextHex(), Color.DKGRAY);
 
@@ -9623,25 +11268,342 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         scroll.setBackgroundColor(Color.TRANSPARENT);
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(18), dp(16), dp(18), dp(16));
+        box.setPadding(dp(18), dp(16), dp(18), dp(14));
         scroll.addView(box);
 
         final AlertDialog[] dlgRef = new AlertDialog[1];
-        final boolean lanReady = snap.lanDirectGate.isReady();
-        final boolean preferRemotePrimary = snap.preferRemotePrimary;
 
-        // ==================== 卡片 A：在家局域网直连 ====================
+        // 弹窗主标题
+        TextView tvDialogTitle = new TextView(this);
+        tvDialogTitle.setText("连接我的电脑");
+        tvDialogTitle.setTextColor(textPrimary);
+        tvDialogTitle.setTextSize(17f);
+        tvDialogTitle.setTypeface(null, Typeface.BOLD);
+        box.addView(tvDialogTitle);
+
+        TextView tvDialogSub = new TextView(this);
+        tvDialogSub.setText("通过电脑外骨骼引擎原生直连，支持 USB、热点、局域网与 4G 加密通道");
+        tvDialogSub.setTextColor(textSub);
+        tvDialogSub.setTextSize(12f);
+        tvDialogSub.setLineSpacing(dp(2), 1.0f);
+        tvDialogSub.setPadding(0, dp(3), 0, dp(12));
+        box.addView(tvDialogSub);
+
+        // 顶部 USB 有线直连高亮条（插线即显，绝不因未连 Wi-Fi 锁死）
+        if (snap.usbTunnelReady) {
+            LinearLayout usbBanner = new LinearLayout(this);
+            usbBanner.setOrientation(LinearLayout.HORIZONTAL);
+            usbBanner.setBaselineAligned(false);
+            usbBanner.setGravity(Gravity.CENTER_VERTICAL);
+            usbBanner.setPadding(dp(12), dp(9), dp(10), dp(9));
+            GradientDrawable uBg = new GradientDrawable();
+            uBg.setColor(ThemeManager.parseColorSafe(theme.greenSoftHex(), surfaceColor));
+            uBg.setStroke(Math.max(1, dp(1) / 2), greenColor);
+            uBg.setCornerRadius(dp(12));
+            usbBanner.setBackground(uBg);
+
+            View uDot = new View(this);
+            int uDotPx = dp(7);
+            GradientDrawable udBg = new GradientDrawable();
+            udBg.setShape(GradientDrawable.OVAL);
+            udBg.setColor(greenColor);
+            uDot.setBackground(udBg);
+            LinearLayout.LayoutParams udlp = new LinearLayout.LayoutParams(uDotPx, uDotPx);
+            udlp.setMarginEnd(dp(8));
+            usbBanner.addView(uDot, udlp);
+
+            TextView tvUsb = new TextView(this);
+            tvUsb.setText("已检测到 USB 有线直连");
+            tvUsb.setTextColor(greenText);
+            tvUsb.setTextSize(12.5f);
+            tvUsb.setTypeface(null, Typeface.BOLD);
+            tvUsb.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            usbBanner.addView(tvUsb);
+
+            Button btnUsbNow = makeActionBtn("一键连接", theme.primaryBtnBg, theme.primaryBtnFg);
+            btnUsbNow.setTextSize(11.5f);
+            applyBtnHeightSpec(btnUsbNow, 30, 11, 5);
+            btnUsbNow.setOnClickListener(v -> {
+                ExoHostProfileStore.HostProfile cur = ExoHostProfileStore.getActiveHost(this);
+                if (cur != null) {
+                    testHostConnectionAsync(cur, true);
+                } else {
+                    String usbOrigin = ExoRemoteClient.getLastDetectedUsbOrigin();
+                    if (usbOrigin.isEmpty()) usbOrigin = "http://127.0.0.1:" + ExoRemoteClient.DEFAULT_ENGINE_PORT;
+                    ExoHostProfileStore.HostProfile usbHost = ExoHostProfileStore.upsertHost(this,
+                            new ExoHostProfileStore.HostProfile(
+                                    "usb-direct", "有线连接电脑", usbOrigin,
+                                    Collections.emptyList(), Collections.emptyList(),
+                                    ConfigManager.getHubToken(this), "", "",
+                                    ExoHostProfileStore.DEFAULT_AGENT_HOST_ID), true);
+                    if (usbHost != null) testHostConnectionAsync(usbHost, true);
+                }
+            });
+            usbBanner.addView(btnUsbNow, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+            LinearLayout.LayoutParams ubLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            ubLp.bottomMargin = dp(10);
+            box.addView(usbBanner, ubLp);
+        }
+
+        // ==================== 区块 1：我的电脑主机（支持多主机切换） ====================
+        LinearLayout hostsCard = makeCard(theme.bg, theme.borderStrong, 14);
+        hostsCard.setPadding(dp(14), dp(12), dp(14), dp(12));
+        LinearLayout.LayoutParams hclp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        hostsCard.setLayoutParams(hclp);
+
+        TextView tvHostsHead = new TextView(this);
+        tvHostsHead.setText("我的电脑主机");
+        tvHostsHead.setTextColor(textPrimary);
+        tvHostsHead.setTextSize(14.5f);
+        tvHostsHead.setTypeface(null, Typeface.BOLD);
+        hostsCard.addView(tvHostsHead);
+
+        List<ExoHostProfileStore.HostProfile> savedHosts = ExoHostProfileStore.listHosts(this);
+        ExoHostProfileStore.HostProfile activeHost = ExoHostProfileStore.getActiveHost(this);
+        String activeHostId = activeHost != null ? activeHost.hostId : "";
+
+        if (savedHosts.isEmpty()) {
+            TextView tvEmpty = new TextView(this);
+            tvEmpty.setText("还没有保存电脑主机，从下方粘贴配对链接或用 6 位码一键接入。");
+            tvEmpty.setTextColor(textSub);
+            tvEmpty.setTextSize(12f);
+            tvEmpty.setPadding(0, dp(6), 0, dp(2));
+            hostsCard.addView(tvEmpty);
+        } else {
+            for (final ExoHostProfileStore.HostProfile host : savedHosts) {
+                boolean isCurrent = host.hostId.equals(activeHostId);
+                boolean isOnlineNow = isCurrent && snap.isEngineConnected();
+
+                LinearLayout itemCard = new LinearLayout(this);
+                itemCard.setOrientation(LinearLayout.VERTICAL);
+                itemCard.setPadding(dp(12), dp(10), dp(12), dp(10));
+                GradientDrawable icBg = new GradientDrawable();
+                icBg.setColor(surfaceColor);
+                icBg.setStroke(isCurrent ? Math.max(2, dp(1)) : Math.max(1, dp(1) / 2),
+                        isCurrent ? borderStrong : borderColor);
+                icBg.setCornerRadius(dp(11));
+                itemCard.setBackground(icBg);
+                LinearLayout.LayoutParams icLp = new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                icLp.topMargin = dp(8);
+                itemCard.setLayoutParams(icLp);
+
+                LinearLayout topRow = new LinearLayout(this);
+                topRow.setOrientation(LinearLayout.HORIZONTAL);
+                topRow.setBaselineAligned(false);
+                topRow.setGravity(Gravity.CENTER_VERTICAL);
+
+                View stDot = new View(this);
+                int stDotPx = dp(7);
+                GradientDrawable stDotBg = new GradientDrawable();
+                stDotBg.setShape(GradientDrawable.OVAL);
+                stDotBg.setColor(isOnlineNow ? greenColor
+                        : (host.hasRemoteEngine() || (isCurrent && snap.usbTunnelReady)
+                                ? ThemeManager.parseColorSafe(ThemeManager.SEMANTIC_AMBER, Color.YELLOW)
+                                : textMuted));
+                stDot.setBackground(stDotBg);
+                LinearLayout.LayoutParams sdl = new LinearLayout.LayoutParams(stDotPx, stDotPx);
+                sdl.setMarginEnd(dp(8));
+                topRow.addView(stDot, sdl);
+
+                TextView tvName = new TextView(this);
+                tvName.setText(host.hostName + (isCurrent ? " · 当前" : ""));
+                tvName.setTextColor(textPrimary);
+                tvName.setTextSize(13.5f);
+                tvName.setTypeface(null, Typeface.BOLD);
+                tvName.setSingleLine(true);
+                tvName.setEllipsize(TextUtils.TruncateAt.END);
+                tvName.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                topRow.addView(tvName);
+
+                String chText = isOnlineNow
+                        ? (snap.engineChannelLabel.isEmpty() ? host.channelDisplayLabel() : snap.engineChannelLabel)
+                        : host.channelDisplayLabel();
+                TextView tvCh = new TextView(this);
+                tvCh.setText(chText);
+                tvCh.setTextColor(isOnlineNow ? greenText : textSub);
+                tvCh.setTextSize(11.5f);
+                tvCh.setTypeface(null, isOnlineNow ? Typeface.BOLD : Typeface.NORMAL);
+                topRow.addView(tvCh);
+                itemCard.addView(topRow);
+
+                StringBuilder subInfo = new StringBuilder();
+                if (host.hasE2ee()) subInfo.append("端到端加密已就绪");
+                if (host.hasRemoteEngine()) {
+                    if (subInfo.length() > 0) subInfo.append(" · ");
+                    subInfo.append("支持 4G 远程直连");
+                }
+                if (host.hasLan()) {
+                    if (subInfo.length() > 0) subInfo.append(" · ");
+                    subInfo.append("局域网已记");
+                }
+                if (subInfo.length() > 0) {
+                    TextView tvMeta = new TextView(this);
+                    tvMeta.setText(subInfo.toString());
+                    tvMeta.setTextColor(textMuted);
+                    tvMeta.setTextSize(11.2f);
+                    tvMeta.setPadding(dp(15), dp(3), 0, 0);
+                    itemCard.addView(tvMeta);
+                }
+
+                LinearLayout actRow = new LinearLayout(this);
+                actRow.setOrientation(LinearLayout.HORIZONTAL);
+                actRow.setBaselineAligned(false);
+                actRow.setGravity(Gravity.CENTER_VERTICAL);
+                LinearLayout.LayoutParams arLp = new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                arLp.topMargin = dp(8);
+                actRow.setLayoutParams(arLp);
+
+                if (!isCurrent) {
+                    addFlexBtn(actRow, "切换使用", theme.primaryBtnBg, theme.primaryBtnFg, v -> {
+                        ExoHostProfileStore.setActiveHost(this, host.hostId);
+                        desktopConnectedCached = false;
+                        remoteEngineOnlineCached = false;
+                        updateTopConnectionPill();
+                        testHostConnectionAsync(host, true);
+                    });
+                } else {
+                    addFlexBtn(actRow, "切换宿主", theme.bg, theme.textPrimary, v -> {
+                        if (dlgRef[0] != null) dlgRef[0].dismiss();
+                        showAgentHostSwitcherDialog();
+                    });
+                }
+                addFlexBtn(actRow, "测试连接", theme.bg, theme.textPrimary, v -> {
+                    toast("正在检测「" + host.hostName + "」…");
+                    testHostConnectionAsync(host, true);
+                });
+                addFlexBtn(actRow, "删除", theme.surface, theme.redTextHex(), v -> {
+                    showThemedDialog(createThemedDialogBuilder()
+                            .setTitle("删除主机")
+                            .setMessage("确定移除「" + host.hostName + "」的连接配置吗？")
+                            .setPositiveButton("删除", (d2, w2) -> {
+                                ExoHostProfileStore.removeHost(this, host.hostId);
+                                desktopConnectedCached = false;
+                                remoteEngineOnlineCached = false;
+                                updateTopConnectionPill();
+                                refreshDrawerData();
+                                showPairConnectDialog();
+                            })
+                            .setNegativeButton("取消", null));
+                });
+                itemCard.addView(actRow);
+                hostsCard.addView(itemCard);
+            }
+        }
+        box.addView(hostsCard);
+
+        // ==================== 区块 2：一键接入新主机（4G / Wi-Fi / 热点 / USB 全场景永远亮起可用） ====================
+        LinearLayout addCard = makeCard(theme.bg, theme.borderStrong, 14);
+        addCard.setPadding(dp(14), dp(12), dp(14), dp(12));
+        LinearLayout.LayoutParams aclp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        aclp.topMargin = dp(12);
+        addCard.setLayoutParams(aclp);
+
+        TextView tvAddHead = new TextView(this);
+        tvAddHead.setText("一键接入新主机");
+        tvAddHead.setTextColor(textPrimary);
+        tvAddHead.setTextSize(14.5f);
+        tvAddHead.setTypeface(null, Typeface.BOLD);
+        addCard.addView(tvAddHead);
+
+        final String clipText = readClipboardPlainText();
+        final boolean hasPairClip = ExoE2eeCrypto.looksLikePairClipboardText(clipText);
+        TextView tvAddSub = new TextView(this);
+        if (hasPairClip) {
+            tvAddSub.setText("已检测到剪贴板里的配对链接，点下方按钮即可一键导入全部通道与加密密钥。");
+            tvAddSub.setTextColor(greenText);
+        } else {
+            tvAddSub.setText("4G、Wi-Fi、热点与 USB 全场景可用。电脑复制配对链接后，点此一键导入。");
+            tvAddSub.setTextColor(textSub);
+        }
+        tvAddSub.setTextSize(12f);
+        tvAddSub.setLineSpacing(dp(2), 1.0f);
+        tvAddSub.setPadding(0, dp(4), 0, dp(10));
+        addCard.addView(tvAddSub);
+
+        Button btnPasteLink = makeActionBtn("粘贴配对链接", theme.primaryBtnBg, theme.primaryBtnFg);
+        applyBtnHeightSpec(btnPasteLink, 42, 12, 8);
+        btnPasteLink.setOnClickListener(v -> {
+            String curClip = readClipboardPlainText();
+            if (ExoE2eeCrypto.looksLikePairClipboardText(curClip)) {
+                if (importExoPairUriAndConnect(curClip, true)) {
+                    if (dlgRef[0] != null) dlgRef[0].dismiss();
+                }
+            } else {
+                if (dlgRef[0] != null) dlgRef[0].dismiss();
+                showPasteExoPairDialog();
+            }
+        });
+        addCard.addView(btnPasteLink, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout subAddRow = new LinearLayout(this);
+        subAddRow.setOrientation(LinearLayout.HORIZONTAL);
+        subAddRow.setBaselineAligned(false);
+        subAddRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams sarLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        sarLp.topMargin = dp(8);
+        subAddRow.setLayoutParams(sarLp);
+
+        final String targetLanUrl = !snap.discoveredLanUrl.isEmpty()
+                ? snap.discoveredLanUrl
+                : exoDiscoveredTargetUrl;
+        addFlexBtn(subAddRow, "输入电脑 6 位码", theme.surface, theme.textPrimary, v -> {
+            if (dlgRef[0] != null) dlgRef[0].dismiss();
+            showEnterDesktopSixDigitCodeDialog(targetLanUrl);
+        });
+        addFlexBtn(subAddRow, "远程地址接入", theme.surface, theme.textPrimary, v -> {
+            if (dlgRef[0] != null) dlgRef[0].dismiss();
+            showRemoteEngineManualDialog();
+        });
+        addCard.addView(subAddRow);
+        box.addView(addCard);
+
+        // ==================== 区块 3：同局域网 / 个人热点快速配对（含预计算 6 位本机码） ====================
+        final boolean lanPairReady = snap.lanCapable;
+        final boolean hotspotOnlyLan = snap.hotspotActive && !snap.wifiConnected;
+
         LinearLayout lanCard = makeCard(
-                lanReady ? theme.bg : theme.surface,
-                lanReady ? theme.borderStrong : theme.border,
+                lanPairReady ? theme.bg : theme.surface,
+                lanPairReady ? theme.borderStrong : theme.border,
                 14);
         lanCard.setPadding(dp(14), dp(12), dp(14), dp(12));
         LinearLayout.LayoutParams lanCardLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lanCardLp.topMargin = dp(12);
         lanCard.setLayoutParams(lanCardLp);
 
-        if (!lanReady) {
-            // 4G 无 Wi-Fi 物理锁灰条：清晰写明解锁条件 + 右侧轻量「去连 Wi-Fi」
+        if (hotspotOnlyLan) {
+            LinearLayout hsBanner = new LinearLayout(this);
+            hsBanner.setOrientation(LinearLayout.HORIZONTAL);
+            hsBanner.setBaselineAligned(false);
+            hsBanner.setGravity(Gravity.CENTER_VERTICAL);
+            hsBanner.setPadding(dp(10), dp(7), dp(10), dp(7));
+            GradientDrawable hbBg = new GradientDrawable();
+            hbBg.setColor(ThemeManager.parseColorSafe(theme.greenSoftHex(), surfaceColor));
+            hbBg.setStroke(Math.max(1, dp(1) / 2), greenColor);
+            hbBg.setCornerRadius(dp(10));
+            hsBanner.setBackground(hbBg);
+
+            TextView tvHs = new TextView(this);
+            tvHs.setText("个人热点局域网已就绪 · 自动发现连上热点的电脑");
+            tvHs.setTextColor(greenText);
+            tvHs.setTextSize(11.8f);
+            tvHs.setTypeface(null, Typeface.BOLD);
+            hsBanner.addView(tvHs);
+
+            LinearLayout.LayoutParams hbp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            hbp.bottomMargin = dp(9);
+            lanCard.addView(hsBanner, hbp);
+        } else if (!lanPairReady) {
             LinearLayout lockBanner = new LinearLayout(this);
             lockBanner.setOrientation(LinearLayout.HORIZONTAL);
             lockBanner.setBaselineAligned(false);
@@ -9654,9 +11616,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             lockBanner.setBackground(lbBg);
 
             TextView tvLockReason = new TextView(this);
-            tvLockReason.setText("当前未连 Wi-Fi · 连上 Wi-Fi 后自动亮起");
+            tvLockReason.setText("当前未连 Wi-Fi 或个人热点 · 连上后自动亮起\n不影响 USB 与远程直连");
             tvLockReason.setTextColor(amberText);
-            tvLockReason.setTextSize(11.8f);
+            tvLockReason.setTextSize(11.5f);
             tvLockReason.setTypeface(null, Typeface.BOLD);
             tvLockReason.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
             lockBanner.addView(tvLockReason);
@@ -9682,34 +11644,65 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
         LinearLayout lanInner = new LinearLayout(this);
         lanInner.setOrientation(LinearLayout.VERTICAL);
-        if (!lanReady) {
-            lanInner.setAlpha(0.50f);
+        if (!lanPairReady) {
+            lanInner.setAlpha(0.56f);
         }
 
-        TextView tvTitle = new TextView(this);
-        tvTitle.setText(snap.desktopOnline ? "在家局域网直连 · 已连上电脑" : "在家局域网直连");
-        tvTitle.setTextColor(textPrimary);
-        tvTitle.setTextSize(14.5f);
-        tvTitle.setTypeface(null, Typeface.BOLD);
-        lanInner.addView(tvTitle);
+        TextView tvLanTitle = new TextView(this);
+        tvLanTitle.setText(hotspotOnlyLan ? "热点局域网快速配对" : "同局域网快速配对");
+        tvLanTitle.setTextColor(textPrimary);
+        tvLanTitle.setTextSize(14.5f);
+        tvLanTitle.setTypeface(null, Typeface.BOLD);
+        lanInner.addView(tvLanTitle);
 
-        TextView tvDesc = new TextView(this);
-        String deskName = !snap.desktopName.isEmpty() ? snap.desktopName : ConfigManager.getDesktopName(this);
-        if (snap.desktopOnline) {
-            String lastOnline = formatLastOnlineLabel(ConfigManager.getHubLastOnlineAt(this), System.currentTimeMillis());
-            tvDesc.setText((deskName.isEmpty() ? "桌面工作台" : deskName)
-                    + (lastOnline.isEmpty() ? " · 记忆与文件已共享" : (" · " + lastOnline)));
-        } else if (!snap.discoveredLanUrl.isEmpty() && lanReady) {
-            tvDesc.setText("已发现同网电脑" + (deskName.isEmpty() ? "" : ("「" + deskName + "」"))
-                    + "，点下方按钮直接连接，或把 6 位连接码填到电脑端。");
-        } else {
-            tvDesc.setText("6 位连接码已提前算好，在电脑端工作台填入即可连上，或点下方请求电脑弹窗确认。");
+        TextView tvLanDesc = new TextView(this);
+        tvLanDesc.setText("手机与电脑连着同一 Wi-Fi 或个人热点时，把下方 6 位码填入电脑，或直接点发现到的电脑配对。");
+        tvLanDesc.setTextColor(textSub);
+        tvLanDesc.setTextSize(12f);
+        tvLanDesc.setLineSpacing(dp(2), 1.0f);
+        tvLanDesc.setPadding(0, dp(4), 0, dp(10));
+        lanInner.addView(tvLanDesc);
+
+        // 若 UDP 8956 发现了同网/热点电脑，直接列出供一键点击连接
+        List<ExoRemoteClient.DiscoveredEngineHost> foundHosts = !cachedUdpDiscoveredHosts.isEmpty()
+                ? cachedUdpDiscoveredHosts : ExoRemoteClient.getLastDiscoveredEngineHosts();
+        if (lanPairReady && !foundHosts.isEmpty()) {
+            for (final ExoRemoteClient.DiscoveredEngineHost found : foundHosts) {
+                LinearLayout foundRow = new LinearLayout(this);
+                foundRow.setOrientation(LinearLayout.HORIZONTAL);
+                foundRow.setBaselineAligned(false);
+                foundRow.setGravity(Gravity.CENTER_VERTICAL);
+                foundRow.setPadding(dp(10), dp(8), dp(10), dp(8));
+                GradientDrawable frBg = new GradientDrawable();
+                frBg.setColor(surfaceColor);
+                frBg.setStroke(Math.max(1, dp(1) / 2), borderColor);
+                frBg.setCornerRadius(dp(10));
+                foundRow.setBackground(frBg);
+                LinearLayout.LayoutParams frlp = new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                frlp.bottomMargin = dp(8);
+                foundRow.setLayoutParams(frlp);
+
+                TextView tvFoundName = new TextView(this);
+                tvFoundName.setText("发现电脑：" + found.hostName);
+                tvFoundName.setTextColor(textPrimary);
+                tvFoundName.setTextSize(12.5f);
+                tvFoundName.setTypeface(null, Typeface.BOLD);
+                tvFoundName.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                foundRow.addView(tvFoundName);
+
+                Button btnPickFound = makeActionBtn("点击配对", theme.primaryBtnBg, theme.primaryBtnFg);
+                btnPickFound.setTextSize(11.2f);
+                applyBtnHeightSpec(btnPickFound, 30, 10, 4);
+                btnPickFound.setOnClickListener(v -> {
+                    if (dlgRef[0] != null) dlgRef[0].dismiss();
+                    startDirectionBApprovalFlow(ExoRemoteClient.normalizeExoBaseUrl(found.primaryLanUrl()));
+                });
+                foundRow.addView(btnPickFound, new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+                lanInner.addView(foundRow);
+            }
         }
-        tvDesc.setTextColor(textSub);
-        tvDesc.setTextSize(12f);
-        tvDesc.setLineSpacing(dp(2), 1.0f);
-        tvDesc.setPadding(0, dp(4), 0, dp(10));
-        lanInner.addView(tvDesc);
 
         String pairCode = snap.precomputedPairCode;
         String formattedCode = pairCode.length() == 6
@@ -9721,363 +11714,40 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         tvCode.setTextSize(24f);
         tvCode.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         tvCode.setGravity(Gravity.CENTER);
-        tvCode.setPadding(dp(12), dp(12), dp(12), dp(12));
+        tvCode.setPadding(dp(12), dp(11), dp(12), dp(11));
         GradientDrawable codeBg = new GradientDrawable();
-        codeBg.setColor(lanReady ? surfaceColor : inputBgColor);
+        codeBg.setColor(lanPairReady ? surfaceColor : inputBgColor);
         codeBg.setStroke(Math.max(1, dp(1) / 2), borderColor);
         codeBg.setCornerRadius(dp(12));
         tvCode.setBackground(codeBg);
         lanInner.addView(tvCode);
 
-        final String targetLanUrl = !snap.discoveredLanUrl.isEmpty()
-                ? snap.discoveredLanUrl
-                : exoDiscoveredTargetUrl;
-        String primaryLanLabel = !snap.discoveredLanUrl.isEmpty()
-                ? ("连上 " + (!deskName.isEmpty() ? deskName : "同网电脑"))
-                : "请求电脑弹窗确认连接（推荐）";
-        Button btnOneTap = makeActionBtn(primaryLanLabel, theme.primaryBtnBg, theme.primaryBtnFg);
-        applyBtnHeightSpec(btnOneTap, 42, 12, 8);
-        LinearLayout.LayoutParams p1 = new LinearLayout.LayoutParams(
+        LinearLayout lanBtnRow = new LinearLayout(this);
+        lanBtnRow.setOrientation(LinearLayout.HORIZONTAL);
+        lanBtnRow.setBaselineAligned(false);
+        lanBtnRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams lbrLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        p1.topMargin = dp(10);
-        btnOneTap.setLayoutParams(p1);
-        btnOneTap.setEnabled(lanReady);
-        btnOneTap.setAlpha(lanReady ? 1.0f : 0.42f);
-        if (lanReady) {
-            btnOneTap.setOnClickListener(v -> {
-                if (dlgRef[0] != null) dlgRef[0].dismiss();
-                startDirectionBApprovalFlow(targetLanUrl);
-            });
-        }
-        lanInner.addView(btnOneTap);
+        lbrLp.topMargin = dp(10);
+        lanBtnRow.setLayoutParams(lbrLp);
 
-        LinearLayout subRow = new LinearLayout(this);
-        subRow.setOrientation(LinearLayout.HORIZONTAL);
-        subRow.setBaselineAligned(false);
-        subRow.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams srlp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        srlp.topMargin = dp(8);
-        subRow.setLayoutParams(srlp);
-
-        Button btnEnterCode = addFlexBtnRet(subRow, "输入电脑 6 位码", theme.surface, theme.textPrimary, v -> {
+        Button btnOneTap = addFlexBtnRet(lanBtnRow, "请求电脑确认", theme.primaryBtnBg, theme.primaryBtnFg, v -> {
             if (dlgRef[0] != null) dlgRef[0].dismiss();
-            showEnterDesktopSixDigitCodeDialog(targetLanUrl);
+            startDirectionBApprovalFlow(targetLanUrl);
         });
-        btnEnterCode.setEnabled(lanReady);
-        btnEnterCode.setAlpha(lanReady ? 1.0f : 0.42f);
+        btnOneTap.setEnabled(lanPairReady);
+        btnOneTap.setAlpha(lanPairReady ? 1.0f : 0.42f);
 
-        Button btnPastePair = addFlexBtnRet(subRow, "粘贴配对信息", theme.surface, theme.textSecondary, v -> {
-            if (dlgRef[0] != null) dlgRef[0].dismiss();
-            openImportPairingDialog();
+        Button btnScanLan = addFlexBtnRet(lanBtnRow, "刷新发现", theme.surface, theme.textPrimary, v -> {
+            toast("正在搜寻同网与热点电脑…");
+            probeDesktopConnectionStatusAsync();
         });
-        btnPastePair.setEnabled(lanReady);
-        btnPastePair.setAlpha(lanReady ? 1.0f : 0.42f);
-        lanInner.addView(subRow);
-
-        LinearLayout subRow2 = new LinearLayout(this);
-        subRow2.setOrientation(LinearLayout.HORIZONTAL);
-        subRow2.setBaselineAligned(false);
-        subRow2.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams srlp2 = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        srlp2.topMargin = dp(6);
-        subRow2.setLayoutParams(srlp2);
-
-        Button btnAskAiConn = addFlexBtnRet(subRow2, "怎么连？问 AI", theme.surface, theme.textSecondary, v -> {
-            if (dlgRef[0] != null) dlgRef[0].dismiss();
-            askAiHowToConnectPc();
-        });
-        btnAskAiConn.setEnabled(lanReady);
-        btnAskAiConn.setAlpha(lanReady ? 1.0f : 0.42f);
-        lanInner.addView(subRow2);
+        btnScanLan.setEnabled(lanPairReady);
+        btnScanLan.setAlpha(lanPairReady ? 1.0f : 0.42f);
+        lanInner.addView(lanBtnRow);
 
         lanCard.addView(lanInner);
-
-        // ==================== 卡片 B：出门远程连接（免服务器） ====================
-        LinearLayout remoteCard = makeCard(
-                preferRemotePrimary ? theme.bg : theme.surface,
-                preferRemotePrimary ? theme.borderStrong : theme.border,
-                14);
-        remoteCard.setPadding(dp(14), dp(12), dp(14), dp(12));
-        LinearLayout.LayoutParams rclp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        remoteCard.setLayoutParams(rclp);
-
-        TextView tvRemoteHead = new TextView(this);
-        tvRemoteHead.setText(preferRemotePrimary
-                ? "出门远程连接（免服务器 · 当前推荐）"
-                : "出门远程连接（免服务器）");
-        tvRemoteHead.setTextColor(textPrimary);
-        tvRemoteHead.setTextSize(14.5f);
-        tvRemoteHead.setTypeface(null, Typeface.BOLD);
-        remoteCard.addView(tvRemoteHead);
-
-        TextView tvRemoteDesc = new TextView(this);
-        tvRemoteDesc.setText("贴入电脑 AI 软件自带的官方远程连接地址，出门切 4G 直接借手机正版浏览器免密直连。");
-        tvRemoteDesc.setTextColor(textSub);
-        tvRemoteDesc.setTextSize(12f);
-        tvRemoteDesc.setLineSpacing(dp(2), 1.0f);
-        tvRemoteDesc.setPadding(0, dp(4), 0, dp(10));
-        remoteCard.addView(tvRemoteDesc);
-
-        final RemoteWebChannelManager.Config curRemote = RemoteWebChannelManager.loadConfig(this);
-        final EditText etRemoteUrl = new EditText(this);
-        etRemoteUrl.setText(curRemote.url);
-        etRemoteUrl.setHint("https://...");
-        etRemoteUrl.setSingleLine(true);
-        etRemoteUrl.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        etRemoteUrl.setTextColor(textPrimary);
-        etRemoteUrl.setHintTextColor(textMuted);
-        etRemoteUrl.setTextSize(12.8f);
-        etRemoteUrl.setPadding(dp(10), dp(9), dp(10), dp(9));
-        GradientDrawable urlInputBg = new GradientDrawable();
-        urlInputBg.setColor(inputBgColor);
-        urlInputBg.setStroke(Math.max(1, dp(1) / 2), borderColor);
-        urlInputBg.setCornerRadius(dp(10));
-        etRemoteUrl.setBackground(urlInputBg);
-        remoteCard.addView(etRemoteUrl, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-
-        final TextView tvUrlValidation = new TextView(this);
-        tvUrlValidation.setTextSize(11.5f);
-        tvUrlValidation.setPadding(dp(2), dp(5), dp(2), 0);
-        tvUrlValidation.setVisibility(View.GONE);
-        remoteCard.addView(tvUrlValidation);
-
-        LinearLayout urlUtilRow = new LinearLayout(this);
-        urlUtilRow.setOrientation(LinearLayout.HORIZONTAL);
-        urlUtilRow.setBaselineAligned(false);
-        urlUtilRow.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams uurlp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        uurlp.topMargin = dp(6);
-        urlUtilRow.setLayoutParams(uurlp);
-
-        addFlexBtn(urlUtilRow, "粘贴并识别网址", theme.inputBg, theme.textPrimary, v -> {
-            String clip = readClipboardPlainText();
-            String extracted = RemoteWebChannelManager.extractUrlFromClipboardText(clip);
-            if (extracted.isEmpty()) {
-                tvUrlValidation.setText("剪贴板里没有找到以 https:// 开头的有效远程网址");
-                tvUrlValidation.setTextColor(ThemeManager.parseColorSafe(theme.redTextHex(), Color.RED));
-                tvUrlValidation.setVisibility(View.VISIBLE);
-            } else {
-                etRemoteUrl.setText(extracted);
-                etRemoteUrl.setSelection(extracted.length());
-                tvUrlValidation.setText("已识别并填入远程网址");
-                tvUrlValidation.setTextColor(greenText);
-                tvUrlValidation.setVisibility(View.VISIBLE);
-            }
-        });
-        remoteCard.addView(urlUtilRow);
-
-        // 打开弹窗静默剪贴板预嗅探
-        String sniffedClipUrl = RemoteWebChannelManager.extractUrlFromClipboardText(readClipboardPlainText());
-        TextView tvPasteTip = new TextView(this);
-        if (!sniffedClipUrl.isEmpty() && etRemoteUrl.getText().toString().trim().isEmpty()) {
-            tvPasteTip.setText("已发现剪贴板里的远程链接，点上方即可一键填入");
-            tvPasteTip.setTextColor(greenText);
-        } else {
-            tvPasteTip.setText("电脑端复制官方远程链接后直接粘贴");
-            tvPasteTip.setTextColor(textMuted);
-        }
-        tvPasteTip.setTextSize(11.2f);
-        tvPasteTip.setPadding(dp(2), dp(4), dp(2), 0);
-        remoteCard.addView(tvPasteTip);
-
-        final EditText etRemoteLabel = new EditText(this);
-        boolean hasCustomLabel = curRemote.hasValidUrl()
-                && curRemote.label != null
-                && !curRemote.label.trim().isEmpty()
-                && !RemoteWebChannelManager.DEFAULT_LABEL.equals(curRemote.label.trim());
-        etRemoteLabel.setText(hasCustomLabel ? curRemote.label.trim() : "");
-        etRemoteLabel.setHint("通道名称（选填，默认：远程通道）");
-        etRemoteLabel.setSingleLine(true);
-        etRemoteLabel.setTextColor(textPrimary);
-        etRemoteLabel.setHintTextColor(textMuted);
-        etRemoteLabel.setTextSize(12.8f);
-        etRemoteLabel.setPadding(dp(10), dp(9), dp(10), dp(9));
-        GradientDrawable lblInputBg = new GradientDrawable();
-        lblInputBg.setColor(inputBgColor);
-        lblInputBg.setStroke(Math.max(1, dp(1) / 2), borderColor);
-        lblInputBg.setCornerRadius(dp(10));
-        etRemoteLabel.setBackground(lblInputBg);
-        LinearLayout.LayoutParams lbllp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lbllp.topMargin = dp(8);
-        remoteCard.addView(etRemoteLabel, lbllp);
-
-        final List<RemoteWebChannelManager.BrowserInfo> detectedBrowsers =
-                RemoteWebChannelManager.queryCustomTabsBrowsers(this);
-        final String[] selectedBrowserPkgHolder = new String[]{curRemote.preferredBrowserPackage};
-
-        TextView tvRemoteDirectTip = new TextView(this);
-        tvRemoteDirectTip.setText("通过本机正版浏览器免密直达官方远程页，沿用浏览器已有登录态，出门 4G/5G 稳定可用。");
-        tvRemoteDirectTip.setTextColor(textMuted);
-        tvRemoteDirectTip.setTextSize(11.3f);
-        tvRemoteDirectTip.setPadding(dp(2), dp(8), dp(2), dp(8));
-        remoteCard.addView(tvRemoteDirectTip);
-
-        // 专用浏览器选择行
-        LinearLayout browserRow = new LinearLayout(this);
-        browserRow.setOrientation(LinearLayout.HORIZONTAL);
-        browserRow.setBaselineAligned(false);
-        browserRow.setGravity(Gravity.CENTER_VERTICAL);
-        browserRow.setPadding(dp(10), dp(8), dp(10), dp(8));
-        GradientDrawable browBg = new GradientDrawable();
-        browBg.setColor(inputBgColor);
-        browBg.setStroke(Math.max(1, dp(1) / 2), borderColor);
-        browBg.setCornerRadius(dp(10));
-        browserRow.setBackground(browBg);
-
-        TextView tvBrowserTitle = new TextView(this);
-        tvBrowserTitle.setText("专用浏览器");
-        tvBrowserTitle.setTextColor(textSub);
-        tvBrowserTitle.setTextSize(12f);
-        tvBrowserTitle.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        browserRow.addView(tvBrowserTitle);
-
-        final TextView tvBrowserValue = new TextView(this);
-        String curBrowserDisplay = "自动推荐";
-        for (RemoteWebChannelManager.BrowserInfo bi : detectedBrowsers) {
-            if (bi.packageName.equals(selectedBrowserPkgHolder[0])) {
-                curBrowserDisplay = bi.label;
-                break;
-            }
-        }
-        tvBrowserValue.setText(curBrowserDisplay);
-        tvBrowserValue.setTextColor(textPrimary);
-        tvBrowserValue.setTextSize(12f);
-        tvBrowserValue.setSingleLine(true);
-        tvBrowserValue.setEllipsize(TextUtils.TruncateAt.END);
-        browserRow.addView(tvBrowserValue);
-
-        browserRow.setOnClickListener(v -> {
-            final List<String> names = new ArrayList<>();
-            final List<String> pkgs = new ArrayList<>();
-            names.add("自动推荐（优先本机正版浏览器）");
-            pkgs.add("");
-            for (RemoteWebChannelManager.BrowserInfo bi : detectedBrowsers) {
-                names.add(bi.label + (bi.supportsCustomTabs ? " · 推荐" : ""));
-                pkgs.add(bi.packageName);
-            }
-            int checkedIdx = 0;
-            for (int i = 0; i < pkgs.size(); i++) {
-                if (pkgs.get(i).equals(selectedBrowserPkgHolder[0])) {
-                    checkedIdx = i;
-                    break;
-                }
-            }
-            String[] nameArr = names.toArray(new String[0]);
-            showThemedDialog(createThemedDialogBuilder()
-                    .setTitle("选择远程通道专用浏览器")
-                    .setSingleChoiceItems(createThemedSingleChoiceAdapter(nameArr), checkedIdx, (d, which) -> {
-                        selectedBrowserPkgHolder[0] = pkgs.get(which);
-                        tvBrowserValue.setText(which == 0 ? "自动推荐" : detectedBrowsers.get(which - 1).label);
-                        d.dismiss();
-                    })
-                    .setNegativeButton("取消", null));
-        });
-        remoteCard.addView(browserRow, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-
-        // 按钮行：保存通道 / 打开远程页（未填合法网址时物理置灰不可点，实时点亮）
-        LinearLayout remoteBtnRow = new LinearLayout(this);
-        remoteBtnRow.setOrientation(LinearLayout.HORIZONTAL);
-        remoteBtnRow.setBaselineAligned(false);
-        remoteBtnRow.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams rblp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        rblp.topMargin = dp(10);
-        remoteBtnRow.setLayoutParams(rblp);
-
-        final Button btnSaveRemote = addFlexBtnRet(remoteBtnRow, "保存通道", theme.bg, theme.textPrimary, v -> {
-            String rawUrl = etRemoteUrl.getText().toString().trim();
-            String validUrl = RemoteWebChannelManager.sanitizeAndValidateUrl(rawUrl);
-            if (validUrl.isEmpty()) return;
-            String label = resolveRemoteChannelLabel(etRemoteLabel.getText().toString());
-            RemoteWebChannelManager.saveConfig(
-                    this, validUrl, label, false, selectedBrowserPkgHolder[0]);
-            updateTopConnectionPill();
-            refreshDrawerData();
-            tvUrlValidation.setText("已保存远程通道");
-            tvUrlValidation.setTextColor(greenText);
-            tvUrlValidation.setVisibility(View.VISIBLE);
-            toast("已保存远程通道");
-        });
-
-        final Button btnOpenRemote = addFlexBtnRet(remoteBtnRow, "打开远程页", theme.primaryBtnBg, theme.primaryBtnFg, v -> {
-            String rawUrl = etRemoteUrl.getText().toString().trim();
-            String validUrl = RemoteWebChannelManager.sanitizeAndValidateUrl(rawUrl);
-            if (validUrl.isEmpty()) return;
-            String label = resolveRemoteChannelLabel(etRemoteLabel.getText().toString());
-            RemoteWebChannelManager.saveConfig(
-                    this, validUrl, label, false, selectedBrowserPkgHolder[0]);
-            updateTopConnectionPill();
-            refreshDrawerData();
-            if (dlgRef[0] != null) dlgRef[0].dismiss();
-            boolean opened = RemoteWebChannelManager.openInCustomTab(
-                    this, validUrl, theme.isDark, selectedBrowserPkgHolder[0]);
-            if (!opened) {
-                toastLong("未能拉起本机浏览器，请检查系统浏览器设置");
-            }
-        });
-        remoteCard.addView(remoteBtnRow);
-
-        final Runnable syncRemoteButtons = () -> {
-            String raw = etRemoteUrl.getText().toString().trim();
-            boolean valid = !RemoteWebChannelManager.sanitizeAndValidateUrl(raw).isEmpty();
-            btnSaveRemote.setEnabled(valid);
-            btnSaveRemote.setAlpha(valid ? 1.0f : 0.42f);
-            btnOpenRemote.setEnabled(valid);
-            btnOpenRemote.setAlpha(valid ? 1.0f : 0.42f);
-        };
-        syncRemoteButtons.run();
-
-        etRemoteUrl.addTextChangedListener(new TextWatcher() {
-            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
-            @Override
-            public void afterTextChanged(Editable s) {
-                tvUrlValidation.setVisibility(View.GONE);
-                syncRemoteButtons.run();
-            }
-        });
-
-        if (curRemote.hasValidUrl()) {
-            TextView tvClearRemote = new TextView(this);
-            tvClearRemote.setText("清空已保存的远程通道");
-            tvClearRemote.setTextColor(textMuted);
-            tvClearRemote.setTextSize(11.5f);
-            tvClearRemote.setGravity(Gravity.CENTER);
-            tvClearRemote.setPadding(dp(8), dp(9), dp(8), dp(2));
-            tvClearRemote.setOnClickListener(v -> {
-                RemoteWebChannelManager.clearConfig(this);
-                etRemoteUrl.setText("");
-                etRemoteLabel.setText("");
-                tvClearRemote.setVisibility(View.GONE);
-                updateTopConnectionPill();
-                refreshDrawerData();
-                tvUrlValidation.setText("已清空远程通道配置");
-                tvUrlValidation.setTextColor(greenText);
-                tvUrlValidation.setVisibility(View.VISIBLE);
-            });
-            remoteCard.addView(tvClearRemote);
-        }
-
-        // 4G 无 Wi-Fi 时自动把「出门远程连接」升至主位，「在家局域网直连」退到下方灰显
-        LinearLayout.LayoutParams secondCardLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        secondCardLp.topMargin = dp(12);
-        if (preferRemotePrimary) {
-            box.addView(remoteCard);
-            lanCard.setLayoutParams(secondCardLp);
-            box.addView(lanCard);
-        } else {
-            box.addView(lanCard);
-            remoteCard.setLayoutParams(secondCardLp);
-            box.addView(remoteCard);
-        }
+        box.addView(lanCard);
 
         dlgRef[0] = showThemedDialog(createThemedDialogBuilder()
                 .setView(scroll)
@@ -10880,15 +12550,8 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             tvDrawerDeckMeta.setText(deckCount > 0 ? ("当前显示 " + deckCount + " 项") : "选择显示");
         }
         if (drawerRemoteShortcutRow != null) {
-            RemoteWebChannelManager.Config rc = RemoteWebChannelManager.loadConfig(this);
-            if (rc.hasValidUrl()) {
-                if (tvDrawerRemoteLabel != null) {
-                    tvDrawerRemoteLabel.setText("打开远程页 · " + rc.effectiveLabel());
-                }
-                drawerRemoteShortcutRow.setVisibility(View.VISIBLE);
-            } else {
-                drawerRemoteShortcutRow.setVisibility(View.GONE);
-            }
+            // v4.2.0 彻底清场普通界面电脑网页入口，外部网页书签仅收容在设置进阶选项
+            drawerRemoteShortcutRow.setVisibility(View.GONE);
         }
 
         // 1. 随手暂存
@@ -11664,7 +13327,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
             int screenW = getResources().getDisplayMetrics().widthPixels;
-            int cardWidthPx = Math.min(dp(282), Math.max(dp(236), screenW - dp(56)));
+            int cardWidthPx = Math.min(dp(304), Math.max(dp(258), screenW - dp(44)));
             for (int i = 0; i < activeList.size(); i++) {
                 DynamicSurfaceAssembler.ActiveModule am = activeList.get(i);
                 boolean shouldAnimate = animateSnapInIds != null && animateSnapInIds.contains(am.id);
@@ -11833,7 +13496,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
     private String resolveModuleStatusDotHex(String modId, ConnectionStateEngine.Snapshot snap) {
         if (DynamicSurfaceAssembler.MODULE_REMOTE.equals(modId)) {
-            return snap.remoteChannelConfigured ? ThemeManager.SEMANTIC_GREEN : ThemeManager.SEMANTIC_AMBER;
+            return snap.remoteEngineOnline ? ThemeManager.SEMANTIC_GREEN : ThemeManager.SEMANTIC_AMBER;
         }
         if (DynamicSurfaceAssembler.MODULE_STEALTH.equals(modId)) {
             if (AutoStealthGuard.isLevel1ManualStealthActive(this)) return ThemeManager.SEMANTIC_GREEN;
@@ -11909,15 +13572,18 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             int primaryFg
     ) {
         if (DynamicSurfaceAssembler.MODULE_REMOTE.equals(modId)) {
-            final RemoteWebChannelManager.Config rc = RemoteWebChannelManager.loadConfig(this);
-            boolean hasUrl = rc != null && rc.hasValidUrl();
+            final ExoHostProfileStore.HostProfile activeHost = ExoHostProfileStore.getActiveHost(this);
+            boolean hasRemote = activeHost != null && activeHost.hasRemoteEngine();
             TextView tvInfo = new TextView(this);
-            tvInfo.setText(hasUrl
-                    ? ("已就绪 · " + rc.effectiveLabel() + "（本机正版浏览器免密直达）")
-                    : "尚未配置远程地址，贴入官网远程页链接后 4G 在外免服务器直连");
+            tvInfo.setText(snap.remoteEngineOnline
+                    ? ("远程加密直连在线 · " + (activeHost != null ? activeHost.hostName : "我的电脑"))
+                    : (hasRemote
+                            ? ("已配置远程加密直连 · " + activeHost.hostName + "，4G 下可直接连接")
+                            : "支持 4G/5G 远程加密直连电脑外骨骼引擎，不依赖 Wi-Fi"));
             tvInfo.setTextColor(textSub);
             tvInfo.setTextSize(12f);
-            tvInfo.setMaxLines(2);
+            tvInfo.setLineSpacing(dp(2), 1.0f);
+            tvInfo.setMaxLines(3);
             tvInfo.setEllipsize(TextUtils.TruncateAt.END);
             body.addView(tvInfo);
 
@@ -11926,30 +13592,27 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             actions.setBaselineAligned(false);
             actions.setGravity(Gravity.CENTER_VERTICAL);
             actions.setPadding(0, dp(8), 0, 0);
-            if (hasUrl) {
-                TextView btnOpen = makeCompactDeckPill(
-                        "打开远程页（本机免密）", true, true,
+            if (hasRemote) {
+                TextView btnConn = makeCompactDeckPill(
+                        "测试连接", true, true,
                         primaryBg, primaryFg, bgColor, borderColor, textPrimary, textMuted,
                         v -> {
-                            boolean ok = RemoteWebChannelManager.openInCustomTab(
-                                    this, rc.url, theme.isDark, rc.preferredBrowserPackage);
-                            if (!ok) {
-                                toastLong("未能拉起本机浏览器，请检查系统浏览器设置");
-                            }
+                            toast("正在连接「" + activeHost.hostName + "」…");
+                            testHostConnectionAsync(activeHost, false);
                         });
                 LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
                 olp.setMarginEnd(dp(8));
-                actions.addView(btnOpen, olp);
+                actions.addView(btnConn, olp);
 
                 TextView btnCfg = makeCompactDeckPill(
-                        "调整配置", false, true,
+                        "连接管理", false, true,
                         primaryBg, primaryFg, bgColor, borderColor, textPrimary, textMuted,
                         v -> showPairConnectDialog());
                 actions.addView(btnCfg);
             } else {
                 TextView btnCfg = makeCompactDeckPill(
-                        "去配置", true, true,
+                        "去接入", true, true,
                         primaryBg, primaryFg, bgColor, borderColor, textPrimary, textMuted,
                         v -> showPairConnectDialog());
                 actions.addView(btnCfg);
@@ -12176,9 +13839,12 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         if (DynamicSurfaceAssembler.MODULE_CONNECT.equals(modId)) {
             if (snap.lanDirectGate.isLocked()) {
                 TextView tvLocked = new TextView(this);
-                tvLocked.setText("当前未连 Wi-Fi · 连上 Wi-Fi 自动亮起");
+                tvLocked.setText("同网发现需连 Wi-Fi 或开热点，不影响 USB 与 4G 远程直连");
                 tvLocked.setTextColor(textMuted);
                 tvLocked.setTextSize(12f);
+                tvLocked.setLineSpacing(dp(2), 1.0f);
+                tvLocked.setMaxLines(2);
+                tvLocked.setEllipsize(TextUtils.TruncateAt.END);
                 body.addView(tvLocked);
 
                 LinearLayout actions = new LinearLayout(this);
@@ -12187,13 +13853,14 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 actions.setGravity(Gravity.CENTER_VERTICAL);
                 actions.setPadding(0, dp(8), 0, 0);
 
-                TextView btnDisabled = makeCompactDeckPill(
-                        "连上 Wi-Fi 自动亮起", false, false,
-                        primaryBg, primaryFg, bgColor, borderColor, textPrimary, textMuted, null);
+                TextView btnConnMgr = makeCompactDeckPill(
+                        "连接管理", true, true,
+                        primaryBg, primaryFg, bgColor, borderColor, textPrimary, textMuted,
+                        v -> showPairConnectDialog());
                 LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
                 dlp.setMarginEnd(dp(8));
-                actions.addView(btnDisabled, dlp);
+                actions.addView(btnConnMgr, dlp);
 
                 TextView btnWifi = makeCompactDeckPill(
                         "去连 Wi-Fi", false, true,
@@ -12206,24 +13873,38 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 String primaryBtnText;
                 if (snap.desktopOnline) {
                     String host = !snap.desktopName.isEmpty() ? snap.desktopName : "同网电脑";
-                    tvStatus.setText("已连上 " + host + (snap.usbTunnelReady ? "（有线 USB）" : "（局域网）"));
+                    String tag = snap.usbTunnelReady
+                            ? "（USB 有线）"
+                            : ((snap.hotspotActive && !snap.wifiConnected) ? "（热点直连）" : "（局域网）");
+                    tvStatus.setText("已连上 " + host + tag);
                     tvStatus.setTextColor(ThemeManager.parseColorSafe(theme.greenTextHex(), textPrimary));
                     tvStatus.setTypeface(null, Typeface.BOLD);
-                    primaryBtnText = "连接详情";
+                    primaryBtnText = "连接管理";
+                } else if (snap.usbTunnelReady) {
+                    tvStatus.setText("已检测到 USB 有线直连，点下方一键连接");
+                    tvStatus.setTextColor(ThemeManager.parseColorSafe(theme.greenTextHex(), textPrimary));
+                    tvStatus.setTypeface(null, Typeface.BOLD);
+                    primaryBtnText = "一键连接";
                 } else if (!snap.discoveredLanUrl.isEmpty()) {
                     String host = !snap.desktopName.isEmpty() ? snap.desktopName : "同网电脑";
-                    tvStatus.setText("发现电脑 · 连上 " + host);
+                    tvStatus.setText("已发现电脑 · " + host);
                     tvStatus.setTextColor(textPrimary);
                     tvStatus.setTypeface(null, Typeface.BOLD);
-                    primaryBtnText = "连上 " + host;
+                    primaryBtnText = "点击连接";
+                } else if (snap.hotspotActive && !snap.wifiConnected) {
+                    tvStatus.setText("个人热点局域网已就绪 · 6 位码：" + snap.precomputedPairCode);
+                    tvStatus.setTextColor(ThemeManager.parseColorSafe(theme.greenTextHex(), textPrimary));
+                    tvStatus.setTypeface(null, Typeface.BOLD);
+                    primaryBtnText = "连接电脑";
                 } else {
                     tvStatus.setText("本机 6 位连接码：" + snap.precomputedPairCode);
                     tvStatus.setTextColor(textPrimary);
                     tvStatus.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-                    primaryBtnText = "打开连接页";
+                    primaryBtnText = "连接电脑";
                 }
-                tvStatus.setTextSize(12.5f);
-                tvStatus.setSingleLine(true);
+                tvStatus.setTextSize(12.2f);
+                tvStatus.setLineSpacing(dp(2), 1.0f);
+                tvStatus.setMaxLines(2);
                 tvStatus.setEllipsize(TextUtils.TruncateAt.END);
                 body.addView(tvStatus);
 

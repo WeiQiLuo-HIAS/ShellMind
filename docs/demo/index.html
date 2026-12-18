@@ -3,9 +3,9 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="description" content="ShellMind v4.1.0 在线交互演示：按需显示功能卡片与功能面板、单一物理真值与可见防误触门控、4G/Wi-Fi 自动主副位升降、预计算 6 位连接码、免服务器远程连接电脑与华为平板双栏预览">
+<meta name="description" content="ShellMind v4.2.0 在线交互演示：原生直连电脑与 4G 加密直连、个人热点自动发现、动态切换电脑 AI 宿主、本地离线中文识字、记忆出处与一键标过时、免联网离线演示与华为平板双栏预览">
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23111214'/%3E%3Cpath d='M8 20l4-6 4 4 4-6 4 8' fill='none' stroke='%23FFFFFF' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
-<title>ShellMind v4.1.0 · 随身外骨骼在线交互演示</title>
+<title>ShellMind v4.2.0 · 随身 AI 助手在线交互演示</title>
 <style>
   :root {
     --stage-bg: #ECEEF2;
@@ -1309,8 +1309,8 @@
 <div class="demo-bar">
   <div class="demo-brand">
     <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M4 15.5 9 9l4 5 3-4 4 5.5"/></svg>
-    <span>ShellMind v4.1.0</span>
-    <span class="sub">随身外骨骼在线交互演示</span>
+    <span>ShellMind v4.2.0</span>
+    <span class="sub">随身 AI 助手在线交互演示</span>
   </div>
   <div class="demo-tabs" role="tablist">
     <button class="demo-tab active" data-scene="empty" onclick="setScene('empty')">首次冷启动</button>
@@ -1700,8 +1700,8 @@
                 <button class="btn-secondary" style="height:26px;padding:0 9px;font-size:11px" onclick="setWifiState(true)">去连 Wi-Fi</button>
               </div>
               <div class="conn-card-body" style="display:flex;flex-direction:column;gap:8px">
-                <div class="remote-head">在家局域网直连</div>
-                <div class="result-card-desc">6 位连接码已提前算好，在电脑端工作台填入或点下方一键连接。</div>
+                <div class="remote-head">在家局域网与热点直连</div>
+                <div class="result-card-desc">6 位连接码已提前算好，同一 Wi-Fi 或手机开个人热点给电脑连时自动发现，连上后可切换这台电脑上的任意 AI 软件。</div>
                 <div class="pair-code">482 916</div>
                 <div class="card-actions">
                   <button class="btn-primary" id="demoBtnLanConnect" style="flex:1" onclick="simulateConnect()">连上书房主力电脑</button>
@@ -1711,8 +1711,8 @@
             </div>
 
             <div class="conn-card secondary" id="demoRemoteCard">
-              <div class="remote-head" id="demoRemoteHead">出门远程连接（免服务器）</div>
-              <div class="result-card-desc">贴入电脑 AI 软件自带的官方远程连接地址，出门切 4G 直接借手机正版浏览器免密直连。</div>
+              <div class="remote-head" id="demoRemoteHead">出门 4G/5G 加密直连</div>
+              <div class="result-card-desc">贴入电脑复制的配对链接或远程地址，出门切移动网络直接在本页原生加密对话，支持电脑审批自动同步消卡。</div>
               <input class="remote-input" id="demoRemoteUrl" type="text" value="https://remote.example.org/session" placeholder="https://..." oninput="syncDemoRemoteButtons()">
               <input class="remote-input" id="demoRemoteLabel" type="text" value="书房电脑" placeholder="通道名称（选填，默认：远程通道）">
               <div class="card-actions">
@@ -1762,6 +1762,10 @@
                 <span>换机与记忆备份</span>
                 <span class="setting-val">导出 / 恢复</span>
               </div>
+              <div class="setting-row" style="cursor:pointer" onclick="showToast('已检查更新：当前为 v4.2.0（支持文件完整性校验原地升级）')">
+                <span>关于与更新</span>
+                <span class="setting-val">v4.2.0 · 自带校验升级</span>
+              </div>
             </div>
             <button class="advanced-trigger" onclick="toggleAdvanced()">
               <span>进阶选项（极客模式）</span>
@@ -1770,9 +1774,9 @@
             <div class="advanced-body" id="advancedBody">
               <div class="setting-group">
                 <div class="setting-row"><span>手机独立模型与密钥</span><span class="setting-val">粘贴自动识厂商</span></div>
-                <div class="setting-row"><span>后台副屏与无线调试</span><span class="setting-val">3 关锁灰 + 分屏向导</span></div>
+                <div class="setting-row"><span>后台副屏与离线识字</span><span class="setting-val">内置离线中文识字</span></div>
                 <div class="setting-row"><span>设备状态体检</span><span class="setting-val" style="color:var(--green-text)">6 项实时体检</span></div>
-                <div class="setting-row"><span>运行诊断日志</span><span class="setting-val">统一 4.1 弹窗</span></div>
+                <div class="setting-row"><span>运行诊断日志</span><span class="setting-val">统一圆角弹窗</span></div>
               </div>
             </div>
           </div>
@@ -1795,7 +1799,7 @@
       <div class="toast" id="toast"></div>
     </div>
   </div>
-  <p class="demo-footnote">纯原生单文件演示：支持上方一键切换首次空态、日常对话流、功能面板、左滑抽屉、华为平板双栏与系统分享直投，支持亮/暗主题与 Wi-Fi/4G 门控实时切换。</p>
+  <p class="demo-footnote">ShellMind v4.2.0 在线交互演示：支持体验免联网离线演示、原生直连电脑与 4G 加密直连、个人热点发现、动态切换 AI 宿主、本地离线中文识字、记忆出处一键标过时、应用内校验升级与华为平板双栏。</p>
 </main>
 
 <script>

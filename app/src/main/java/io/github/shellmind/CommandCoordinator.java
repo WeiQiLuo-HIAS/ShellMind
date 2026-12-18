@@ -41,6 +41,109 @@ public class CommandCoordinator {
     public static final String FAILURE_INTERRUPTED = "interrupted";
     public static final String FAILURE_EMPTY_REPLY = "empty_reply";
 
+    /**
+     * 真死循环/停滞检测守卫 (StepLoopGuard)：
+     * - 放宽硬上限至可配置大步数（默认 64 步），不腰斩 DeepSeek 等多步深度排查模型；
+     * - 对每步工具调用（工具名 + 参数 + 输出前 160 字）生成稳定签名；
+     * - 连续 3 步完全重复触发温和纠偏提醒，连续 5 步仍原地打转则熔断并转优雅收口，防烧钱且不误伤正常推进任务。
+     */
+    public static final class StepLoopGuard {
+        public static final int DEFAULT_MAX_STEPS = ConfigManager.DEFAULT_AGENT_MAX_STEPS;
+        public static final int STAGNATION_WARN_STREAK = 3;
+        public static final int STAGNATION_STOP_STREAK = 5;
+        public static final int OUTPUT_HEAD_LIMIT = 160;
+
+        public static final String STAGNATION_WARN_PROMPT =
+                "已检测到连续 3 步重复相同操作且无新进展，请更换排查方向，或直接向用户说明当前已确认的事实与卡点。";
+        public static final String STAGNATION_STOP_SUMMARY_PROMPT =
+                "连续多次重复相同操作仍无新进展，已暂停继续调用工具。请立即用大白话汇总目前查到的进展、已确认事实与卡点，方便用户决定下一步。";
+        public static final String MAX_STEPS_SUMMARY_PROMPT =
+                "已连续执行多步，请先停止调用工具，用大白话汇总目前查到的进展和结论，由用户决定是否继续。";
+
+        public enum Decision {
+            CONTINUE,
+            WARN_AND_CONTINUE,
+            STOP_STAGNANT,
+            STOP_MAX_STEPS
+        }
+
+        public static final class ToolCallOutcome {
+            public final String toolName;
+            public final String argsJson;
+            public final String outputText;
+
+            public ToolCallOutcome(String toolName, String argsJson, String outputText) {
+                this.toolName = toolName != null ? toolName.trim() : "";
+                this.argsJson = argsJson != null ? argsJson.trim() : "";
+                this.outputText = outputText != null ? outputText.trim() : "";
+            }
+        }
+
+        private final int maxSteps;
+        private int totalSteps = 0;
+        private String lastStepSignature = "";
+        private int consecutiveSameStreak = 0;
+
+        public StepLoopGuard(int maxSteps) {
+            this.maxSteps = Math.max(ConfigManager.MIN_AGENT_MAX_STEPS,
+                    Math.min(ConfigManager.MAX_AGENT_MAX_STEPS, maxSteps > 0 ? maxSteps : DEFAULT_MAX_STEPS));
+        }
+
+        public int getMaxSteps() {
+            return maxSteps;
+        }
+
+        public int getTotalSteps() {
+            return totalSteps;
+        }
+
+        public int getConsecutiveSameStreak() {
+            return consecutiveSameStreak;
+        }
+
+        public static String computeStepSignature(List<ToolCallOutcome> outcomes) {
+            if (outcomes == null || outcomes.isEmpty()) return "";
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < outcomes.size(); i++) {
+                ToolCallOutcome o = outcomes.get(i);
+                if (o == null) continue;
+                if (sb.length() > 0) sb.append("||");
+                String normArgs = o.argsJson.replaceAll("\\s+", " ").trim();
+                String normOut = o.outputText.replaceAll("\\s+", " ").trim();
+                if (normOut.length() > OUTPUT_HEAD_LIMIT) {
+                    normOut = normOut.substring(0, OUTPUT_HEAD_LIMIT);
+                }
+                sb.append(o.toolName).append('#').append(normArgs).append('#').append(normOut);
+            }
+            return sb.toString();
+        }
+
+        public Decision recordStep(List<ToolCallOutcome> outcomes) {
+            return recordStepSignature(computeStepSignature(outcomes));
+        }
+
+        public Decision recordStepSignature(String stepSignature) {
+            totalSteps++;
+            String sig = stepSignature != null ? stepSignature.trim() : "";
+            if (!sig.isEmpty() && sig.equals(lastStepSignature)) {
+                consecutiveSameStreak++;
+            } else {
+                lastStepSignature = sig;
+                consecutiveSameStreak = sig.isEmpty() ? 0 : 1;
+            }
+            if (consecutiveSameStreak >= STAGNATION_STOP_STREAK) {
+                return Decision.STOP_STAGNANT;
+            }
+            if (totalSteps >= maxSteps) {
+                return Decision.STOP_MAX_STEPS;
+            }
+            if (consecutiveSameStreak == STAGNATION_WARN_STREAK) {
+                return Decision.WARN_AND_CONTINUE;
+            }
+            return Decision.CONTINUE;
+        }
+    }
+
     public static class RealtimeApprovalRequest {
         public final String approvalId;
         public final String summary;
@@ -213,6 +316,13 @@ public class CommandCoordinator {
             onSystemNote(shortMsg);
         }
         default void onRemoteChannelHandoff(String message, String url, String channelLabel, String userPrompt) {}
+        default void onEngineProgressState(boolean active, String actorLabel, String summary, String detail) {}
+        default void onEngineQuestionsReceived(List<ExoRemoteClient.EngineQuestion> questions) {}
+        default void onEngineChannelUsed(String channelUsed, boolean encrypted) {}
+        default void onAssistantMessageWithMemoryRefs(
+                String markdown, String modelTag, List<ExoRemoteClient.MemoryRef> memoryRefs) {
+            onAssistantMessage(markdown, modelTag);
+        }
         default void onSurfaceAssembled(List<String> addedIds, List<String> dismissedIds, String reason) {}
         default void onOpenOrganDeckRequested() {}
         default void onWorkspaceLayoutUpdated(WorkspaceLayoutConfig cfg, String highlightModuleId, String actionNote) {}
@@ -545,9 +655,25 @@ public class CommandCoordinator {
     }
 
     private static void emitAssistantMessage(Context app, String sessionId, String markdown, String modelTag) {
+        emitAssistantMessageWithMemoryRefs(app, sessionId, markdown, modelTag, Collections.emptyList());
+    }
+
+    private static void emitAssistantMessageWithMemoryRefs(
+            Context app,
+            String sessionId,
+            String markdown,
+            String modelTag,
+            List<ExoRemoteClient.MemoryRef> memoryRefs
+    ) {
         HarnessSessionStore.appendTimelineEvent(app, sessionId, HarnessSessionStore.TYPE_ASSISTANT, "ShellMind · " + modelTag, markdown, true, null);
         UiSink sink = activeSink;
-        if (sink != null) sink.onAssistantMessage(markdown, modelTag);
+        if (sink != null) {
+            if (memoryRefs != null && !memoryRefs.isEmpty()) {
+                sink.onAssistantMessageWithMemoryRefs(markdown, modelTag, memoryRefs);
+            } else {
+                sink.onAssistantMessage(markdown, modelTag);
+            }
+        }
     }
 
     private static void emitToolAudit(Context app, String sessionId, boolean approved, String title, String detail) {
@@ -1164,11 +1290,14 @@ public class CommandCoordinator {
                 }
             }
 
-            // Stage 1: 根据 exo_route_mode / 无本地 API Key / 主动升维，通过无线路由联动桌面端 DSH 外骨骼工作台
+            // Stage 1: 根据 exo_route_mode / 无本地 API Key / 主动升维，优先走外骨骼引擎原生多宿主对话（USB > LAN > 远程加密直连），兼容旧工作台
             ModelProfileManager.syncPrimaryFromPrefs(app);
             final String apiKey = ModelProfileManager.getApiKeyForSlot(app, "primary");
             final String routeMode = ConfigManager.getExoRouteMode(app);
             final boolean exoEnabled = ConfigManager.isPartEnabled(app, "exo-remote");
+            final ExoHostProfileStore.HostProfile activeEngineHost = !ConfigManager.isCleanShieldStealthActive(app)
+                    ? ExoHostProfileStore.getActiveHost(app) : null;
+            final boolean hasEngineHost = activeEngineHost != null && activeEngineHost.hasAnyEndpoint();
             final boolean hasExoPair = !ConfigManager.getHubToken(app).isEmpty();
             final boolean shouldRouteExo = !bypassExoForThisTurn && (forceEscalateMainBrain
                     || "prefer_exo".equals(routeMode)
@@ -1176,79 +1305,186 @@ public class CommandCoordinator {
             String exoFailDetail = "";
             ExoRemoteClient.DelegateResult failedDr = null;
 
-            if (shouldRouteExo && exoEnabled && hasExoPair) {
+            if (shouldRouteExo && exoEnabled && (hasEngineHost || hasExoPair)) {
                 String exoPrompt = buildExoPromptWithAttachments(app, text, imageJpegB64, audioWavBytes);
                 String sessionTitle = resolveSessionTitleForDesktop(app, sessionId, text);
-                ExoRemoteClient.DelegateResult dr = ExoRemoteClient.delegatePromptToExo(
-                        app, exoPrompt, forceEscalateMainBrain, sessionId, sessionTitle);
-                if (dr.accepted) {
-                    String modelTag = formatExoModelTag(
-                            dr.tierUsed, forceEscalateMainBrain, dr.desktopModel, dr.desktopSessionScope);
-                    String cleanDrReqId = dr.requestId != null ? dr.requestId.trim() : "";
-                    if (dr.pending) {
-                        String reqId = !cleanDrReqId.isEmpty()
-                                ? cleanDrReqId
-                                : ("pending_" + UUID.randomUUID().toString());
-                        if (isDesktopRequestDelivered(reqId)) {
+
+                // Stage 1A: 优先走引擎级原生多宿主接口 POST /api/exoskeleton/mobile/chat（USB/LAN/REMOTE E2EE 全自动）
+                if (hasEngineHost && !forceEscalateMainBrain) {
+                    String targetAgentId = activeEngineHost.selectedAgentHostId;
+                    String targetAgentName = activeEngineHost.selectedAgentHostName;
+                    UiSink sProg = activeSink;
+                    if (sProg != null) {
+                        sProg.onEngineProgressState(true, targetAgentName,
+                                "正在由 " + targetAgentName + " 处理",
+                                "目标主机：" + activeEngineHost.hostName + " · 原生竖屏直连");
+                    }
+                    ExoNotificationSync.showTaskProgress(
+                            app,
+                            "engine_chat",
+                            "正在由 " + targetAgentName + " 处理",
+                            "目标主机：" + activeEngineHost.hostName,
+                            0,
+                            0,
+                            true);
+                    ExoRemoteClient.EngineChatResult ecr = ExoRemoteClient.sendEngineChat(
+                            app, activeEngineHost, targetAgentId, exoPrompt);
+                    if (ecr.ok) {
+                        UiSink sCh = activeSink;
+                        if (sCh != null) {
+                            sCh.onEngineChannelUsed(ecr.channelUsed, ecr.encrypted);
+                        }
+                        String actorTag = !ecr.hostName.isEmpty() ? ecr.hostName : targetAgentName;
+                        if (ecr.encrypted) {
+                            actorTag = actorTag + " · 加密直连";
+                        }
+                        if (!ecr.questions.isEmpty()) {
+                            UiSink sQ = activeSink;
+                            if (sQ != null) sQ.onEngineQuestionsReceived(ecr.questions);
+                        }
+                        if (ecr.queued && ecr.reply.trim().isEmpty()) {
+                            HarnessSessionStore.updateStatus(app, sessionId, HarnessSessionStore.STATUS_RUNNING, null);
+                            UiSink sQProg = activeSink;
+                            if (sQProg != null) {
+                                sQProg.onEngineProgressState(true, actorTag,
+                                        "已交由 " + actorTag + " 排队处理",
+                                        "完成后将自动在当前对话呈送结果");
+                            }
+                            ExoNotificationSync.showTaskProgress(
+                                    app,
+                                    "engine_chat",
+                                    "已交由 " + actorTag + " 处理",
+                                    "任务排队执行中，完成后自动同步结果",
+                                    0,
+                                    0,
+                                    true);
+                            emitSystemNote(app, sessionId, "已交由 " + actorTag + " 处理，完成后会自动回复到本对话。");
                             return;
                         }
-                        PENDING_DESKTOP_TURNS.put(reqId, new PendingDesktopTurn(
-                                reqId, sessionId, exoPrompt, modelTag, fromVoiceWake,
-                                false, "", forceEscalateMainBrain, false));
-                        HarnessSessionStore.updateStatus(app, sessionId, HarnessSessionStore.STATUS_RUNNING, null);
-                        UiSink sBusy = activeSink;
-                        if (sBusy != null) sBusy.onBusyStateChanged(true);
-                        OverlayHudManager.updateStatus(app, "电脑端思考中…", text);
-                        emitSystemNote(app, sessionId, "电脑端 AI 正在思考，完成后会自动把完整回答送回本对话…");
-                        ExoRemoteClient.watchPendingReplyAsync(app, reqId);
+                        UiSink sDone = activeSink;
+                        if (sDone != null) sDone.onEngineProgressState(false, "", "", "");
+                        String replyText = !ecr.reply.trim().isEmpty() ? ecr.reply.trim() : "已收到引擎响应。";
+                        ExoNotificationSync.completeTaskProgress(
+                                app,
+                                "engine_chat",
+                                !MainActivity.isChatForegroundVisible(),
+                                actorTag + " 已完成",
+                                replyText);
+                        appendTextPairToHistory(exoPrompt, replyText);
+                        HarnessSessionStore.saveLlmHistory(app, sessionId, snapshotHistory());
+                        OverlayHudManager.updateStatus(app, actorTag,
+                                replyText.length() > 100 ? replyText.substring(0, 100) + "…" : replyText);
+                        emitAssistantMessageWithMemoryRefs(app, sessionId, replyText, actorTag, ecr.memoryRefs);
+                        HarnessSessionStore.updateStatus(app, sessionId, HarnessSessionStore.STATUS_IDLE, null);
+                        maybeSpeakAndScheduleContinuousTurn(app, replyText, fromVoiceWake, false);
                         return;
                     }
-                    if (!cleanDrReqId.isEmpty() && !tryClaimDesktopRequestDelivery(cleanDrReqId)) {
+                    ExoNotificationSync.cancelTaskProgress(app, "engine_chat");
+                    UiSink sEnd = activeSink;
+                    if (sEnd != null) sEnd.onEngineProgressState(false, "", "", "");
+                    // 防重放守卫：POST 指令已发出但读响应超时，绝不自动切备用通道或旧工作台重发一遍！
+                    if (ecr.outcomeUnknown) {
+                        String unknownNotice = "指令已发往电脑，但等待回复超时；为避免重复执行已停止自动重发，请先查看电脑端当前状态。";
+                        OverlayHudManager.updateStatus(app, "等待回复超时", "未自动重发以防重复执行");
+                        emitSystemNote(app, sessionId, unknownNotice);
+                        HarnessSessionStore.updateStatus(app, sessionId, HarnessSessionStore.STATUS_IDLE, null);
                         return;
                     }
-                    appendTextPairToHistory(exoPrompt, dr.replyMarkdown);
-                    HarnessSessionStore.saveLlmHistory(app, sessionId, snapshotHistory());
-                    OverlayHudManager.updateStatus(app, modelTag,
-                            dr.replyMarkdown.length() > 100 ? dr.replyMarkdown.substring(0, 100) + "…" : dr.replyMarkdown);
-                    emitAssistantMessage(app, sessionId, dr.replyMarkdown, modelTag);
-                    HarnessSessionStore.updateStatus(app, sessionId, HarnessSessionStore.STATUS_IDLE, null);
-                    maybeSpeakAndScheduleContinuousTurn(app, dr.replyMarkdown, fromVoiceWake, false);
-                    return;
-                }
-                failedDr = dr;
-                exoFailDetail = dr.replyMarkdown != null ? dr.replyMarkdown : "";
-                boolean hasStructuredBlocker = !dr.failureKind.isEmpty() || !dr.approvalId.isEmpty();
-                if (hasStructuredBlocker || "prefer_exo".equals(routeMode) || forceEscalateMainBrain) {
-                    if (apiKey.isEmpty() && !hasImage && !hasAudio
-                            && (dr.approvalId == null || dr.approvalId.isEmpty())) {
-                        String offlineGuide = SelfExplainGuide.tryBuildOfflineGuideReply(text);
-                        if (offlineGuide != null && !offlineGuide.isEmpty()) {
-                            appendTextPairToHistory(text, offlineGuide);
-                            HarnessSessionStore.saveLlmHistory(app, sessionId, snapshotHistory());
-                            OverlayHudManager.updateStatus(app, "随身新手引导", "已为你整理好上手步骤");
-                            emitAssistantMessage(app, sessionId, offlineGuide, "随身新手引导");
-                            HarnessSessionStore.updateStatus(app, sessionId, HarnessSessionStore.STATUS_IDLE, null);
-                            return;
-                        }
-                        if ((dr.handoffPackage == null || dr.handoffPackage.isEmpty())
-                                && tryRouteViaRemoteWebChannel(app, sessionId, text, fromVoiceWake)) {
-                            return;
-                        }
+                    // 仅当目标确实返回 404（旧版桌面工作台未升级 /api/exoskeleton/mobile/chat）时才兼容回落 Stage 1B；
+                    // 其他情况（如网络不可达、令牌失效、加密校验失败等）直接给出清晰原因，不再盲撞旧 hub_url 拖慢或弹旧版红卡。
+                    if (ecr.status != 404) {
+                        String detailErr = (ecr.error != null && !ecr.error.trim().isEmpty())
+                                ? "（" + ecr.error.trim() + "）" : "";
+                        exoFailDetail = (ecr.status == 401 || ecr.status == 403)
+                                ? "电脑引擎拒绝了当前令牌，请在连接电脑弹窗里重新粘贴配对链接"
+                                : "暂未连上电脑外骨骼引擎，请检查电脑是否开机或切换网络通道" + detailErr;
+                        OverlayHudManager.updateStatus(app, "暂未连上电脑引擎", exoFailDetail);
+                        emitSystemNote(app, sessionId, exoFailDetail);
+                        HarnessSessionStore.updateStatus(app, sessionId, HarnessSessionStore.STATUS_IDLE, null);
+                        return;
                     }
-                    String humanReason = firstNonEmptyStr(
-                            dr.humanReason,
-                            simplifyFailoverReason(exoFailDetail),
-                            "电脑端本次未能完成");
-                    String kind = normalizeFailureKind(dr.failureKind, dr.approvalId, dr.handoffPackage);
-                    HarnessSessionStore.FailureMeta meta = new HarnessSessionStore.FailureMeta(
-                            kind, dr.stepReached, humanReason, text,
-                            dr.handoffPackage, dr.approvalId, dr.requestId);
-                    emitFailureCard(app, sessionId, meta);
-                    OverlayHudManager.updateStatus(app, "电脑端未走完", humanReason);
-                    return;
                 }
-                if (!apiKey.isEmpty()) {
-                    emitSystemNote(app, sessionId, "电脑端暂未响应，已回退本机模型继续执行。");
+
+                // Stage 1B: 兼容旧版桌面工作台 (/api/workbench-v2)
+                if (hasExoPair) {
+                    UiSink sOldProg = activeSink;
+                    if (sOldProg != null) {
+                        String pcName = ConfigManager.getDesktopName(app);
+                        sOldProg.onEngineProgressState(true,
+                                !pcName.isEmpty() ? pcName : "电脑工作台",
+                                "正在由 " + (!pcName.isEmpty() ? pcName : "电脑") + " 处理",
+                                "连接模式：" + routeMode);
+                    }
+                    ExoRemoteClient.DelegateResult dr = ExoRemoteClient.delegatePromptToExo(
+                            app, exoPrompt, forceEscalateMainBrain, sessionId, sessionTitle);
+                    if (sOldProg != null && (!dr.accepted || !dr.pending)) {
+                        sOldProg.onEngineProgressState(false, "", "", "");
+                    }
+                    if (dr.accepted) {
+                        String modelTag = formatExoModelTag(
+                                dr.tierUsed, forceEscalateMainBrain, dr.desktopModel, dr.desktopSessionScope);
+                        String cleanDrReqId = dr.requestId != null ? dr.requestId.trim() : "";
+                        if (dr.pending) {
+                            String reqId = !cleanDrReqId.isEmpty()
+                                    ? cleanDrReqId
+                                    : ("pending_" + UUID.randomUUID().toString());
+                            if (isDesktopRequestDelivered(reqId)) {
+                                return;
+                            }
+                            PENDING_DESKTOP_TURNS.put(reqId, new PendingDesktopTurn(
+                                    reqId, sessionId, exoPrompt, modelTag, fromVoiceWake,
+                                    false, "", forceEscalateMainBrain, false));
+                            HarnessSessionStore.updateStatus(app, sessionId, HarnessSessionStore.STATUS_RUNNING, null);
+                            UiSink sBusy = activeSink;
+                            if (sBusy != null) sBusy.onBusyStateChanged(true);
+                            OverlayHudManager.updateStatus(app, "电脑端思考中…", text);
+                            emitSystemNote(app, sessionId, "电脑端 AI 正在思考，完成后会自动把完整回答送回本对话…");
+                            ExoRemoteClient.watchPendingReplyAsync(app, reqId);
+                            return;
+                        }
+                        if (!cleanDrReqId.isEmpty() && !tryClaimDesktopRequestDelivery(cleanDrReqId)) {
+                            return;
+                        }
+                        appendTextPairToHistory(exoPrompt, dr.replyMarkdown);
+                        HarnessSessionStore.saveLlmHistory(app, sessionId, snapshotHistory());
+                        OverlayHudManager.updateStatus(app, modelTag,
+                                dr.replyMarkdown.length() > 100 ? dr.replyMarkdown.substring(0, 100) + "…" : dr.replyMarkdown);
+                        emitAssistantMessage(app, sessionId, dr.replyMarkdown, modelTag);
+                        HarnessSessionStore.updateStatus(app, sessionId, HarnessSessionStore.STATUS_IDLE, null);
+                        maybeSpeakAndScheduleContinuousTurn(app, dr.replyMarkdown, fromVoiceWake, false);
+                        return;
+                    }
+                    failedDr = dr;
+                    exoFailDetail = dr.replyMarkdown != null ? dr.replyMarkdown : "";
+                    boolean hasStructuredBlocker = !dr.failureKind.isEmpty() || !dr.approvalId.isEmpty();
+                    if (hasStructuredBlocker || "prefer_exo".equals(routeMode) || forceEscalateMainBrain) {
+                        if (apiKey.isEmpty() && !hasImage && !hasAudio
+                                && (dr.approvalId == null || dr.approvalId.isEmpty())) {
+                            String offlineGuide = SelfExplainGuide.tryBuildOfflineGuideReply(text);
+                            if (offlineGuide != null && !offlineGuide.isEmpty()) {
+                                appendTextPairToHistory(text, offlineGuide);
+                                HarnessSessionStore.saveLlmHistory(app, sessionId, snapshotHistory());
+                                OverlayHudManager.updateStatus(app, "随身新手引导", "已为你整理好上手步骤");
+                                emitAssistantMessage(app, sessionId, offlineGuide, "随身新手引导");
+                                HarnessSessionStore.updateStatus(app, sessionId, HarnessSessionStore.STATUS_IDLE, null);
+                                return;
+                            }
+                        }
+                        String humanReason = firstNonEmptyStr(
+                                dr.humanReason,
+                                simplifyFailoverReason(exoFailDetail),
+                                "电脑端本次未能完成");
+                        String kind = normalizeFailureKind(dr.failureKind, dr.approvalId, dr.handoffPackage);
+                        HarnessSessionStore.FailureMeta meta = new HarnessSessionStore.FailureMeta(
+                                kind, dr.stepReached, humanReason, text,
+                                dr.handoffPackage, dr.approvalId, dr.requestId);
+                        emitFailureCard(app, sessionId, meta);
+                        OverlayHudManager.updateStatus(app, "电脑端未走完", humanReason);
+                        return;
+                    }
+                    if (!apiKey.isEmpty()) {
+                        emitSystemNote(app, sessionId, "电脑端暂未响应，已回退本机模型继续执行。");
+                    }
                 }
             } else if (shouldRouteExo && !apiKey.isEmpty() && "prefer_exo".equals(routeMode)) {
                 emitSystemNote(app, sessionId, !exoEnabled
@@ -1266,10 +1502,6 @@ public class CommandCoordinator {
                         OverlayHudManager.updateStatus(app, "随身新手引导", "已为你整理好上手步骤");
                         emitAssistantMessage(app, sessionId, offlineGuide, "随身新手引导");
                         HarnessSessionStore.updateStatus(app, sessionId, HarnessSessionStore.STATUS_IDLE, null);
-                        return;
-                    }
-                    if ((failedDr == null || failedDr.handoffPackage == null || failedDr.handoffPackage.isEmpty())
-                            && tryRouteViaRemoteWebChannel(app, sessionId, text, fromVoiceWake)) {
                         return;
                     }
                 }
@@ -1350,9 +1582,13 @@ public class CommandCoordinator {
                 }
 
                 int stepGuard = 0;
+                int maxSteps = ConfigManager.getAgentMaxSteps(app);
+                StepLoopGuard loopGuard = new StepLoopGuard(maxSteps);
+                StepLoopGuard.Decision loopStopReason = StepLoopGuard.Decision.CONTINUE;
+                boolean emittedFinalTextAfterLastTool = false;
                 String lastAssistantReply = "";
                 String lastTurnImageB64 = hasImage ? imageJpegB64 : null;
-                while (!emergencyStopRequested && stepGuard++ < 16) {
+                while (!emergencyStopRequested && stepGuard++ < maxSteps) {
                     boolean sensitive = ShellMindAccessibilityService.isLastScreenSensitive();
                     String themeJson = ThemeManager.load(app).toJson().toString();
 
@@ -1470,12 +1706,15 @@ public class CommandCoordinator {
                     }
 
                     if (calls.isEmpty()) {
+                        emittedFinalTextAfterLastTool = !an.isEmpty();
                         FeedbackController.pulseSuccessInteractiveOnly(app);
                         break;
                     }
+                    emittedFinalTextAfterLastTool = false;
 
                     JSONArray replyParts = new JSONArray();
                     List<String> toolVisuals = new ArrayList<>();
+                    List<StepLoopGuard.ToolCallOutcome> stepOutcomes = new ArrayList<>(calls.size());
                     for (int cIdx = 0; cIdx < calls.size(); cIdx++) {
                         if (emergencyStopRequested) break;
                         JSONObject fc = calls.get(cIdx);
@@ -1486,7 +1725,16 @@ public class CommandCoordinator {
 
                         String plainStep = describeToolInPlainChinese(name, args);
                         OverlayHudManager.updateStatus(app, plainStep, "第 " + stepGuard + " 步执行中");
+                        ExoNotificationSync.showTaskProgress(
+                                app,
+                                "local_agent",
+                                "正在执行任务（第 " + stepGuard + " 步）",
+                                plainStep,
+                                maxSteps,
+                                Math.min(stepGuard, maxSteps),
+                                false);
                         String toolOut = executeSingleTool(app, sessionId, name, args, toolVisuals);
+                        stepOutcomes.add(new StepLoopGuard.ToolCallOutcome(name, args.toString(), toolOut));
                         if (detectAndEmitCheckpointIfNeeded(app, sessionId, name, args, toolOut)) {
                             waitingHumanCheckpoint = true;
                         }
@@ -1519,13 +1767,61 @@ public class CommandCoordinator {
                     if (!midPulse.isEmpty()) {
                         replyParts.put(new JSONObject().put("text", midPulse));
                     }
+
+                    StepLoopGuard.Decision loopDecision = loopGuard.recordStep(stepOutcomes);
+                    if (loopDecision == StepLoopGuard.Decision.WARN_AND_CONTINUE) {
+                        replyParts.put(new JSONObject().put("text", StepLoopGuard.STAGNATION_WARN_PROMPT));
+                    }
                     synchronized (CommandCoordinator.class) {
                         SESSION_HISTORY.put(new JSONObject().put("role", "user").put("parts", replyParts));
                     }
+                    if (loopDecision == StepLoopGuard.Decision.STOP_STAGNANT
+                            || loopDecision == StepLoopGuard.Decision.STOP_MAX_STEPS) {
+                        loopStopReason = loopDecision;
+                        break;
+                    }
                 }
-                if (!emergencyStopRequested && !emittedAssistantReply) {
-                    OverlayHudManager.updateStatus(app, "执行未输出正文", "已达步骤上限或模型返回空结果");
-                    emitSystemNote(app, sessionId, "本轮执行已达到步骤上限或模型未返回正文，请查看上方工具记录或直接继续追问。");
+                if (!emergencyStopRequested && (loopStopReason == StepLoopGuard.Decision.STOP_STAGNANT
+                        || loopStopReason == StepLoopGuard.Decision.STOP_MAX_STEPS
+                        || !emittedAssistantReply
+                        || !emittedFinalTextAfterLastTool)) {
+                    boolean needGracefulSummary = (loopStopReason == StepLoopGuard.Decision.STOP_STAGNANT
+                            || loopStopReason == StepLoopGuard.Decision.STOP_MAX_STEPS
+                            || !emittedAssistantReply);
+                    if (needGracefulSummary) {
+                        try {
+                            String summaryPrompt = (loopStopReason == StepLoopGuard.Decision.STOP_STAGNANT)
+                                    ? StepLoopGuard.STAGNATION_STOP_SUMMARY_PROMPT
+                                    : StepLoopGuard.MAX_STEPS_SUMMARY_PROMPT;
+                            synchronized (CommandCoordinator.class) {
+                                SESSION_HISTORY.put(new JSONObject()
+                                        .put("role", "user")
+                                        .put("parts", new JSONArray().put(new JSONObject().put("text", summaryPrompt))));
+                            }
+                            boolean sensitiveNow = ShellMindAccessibilityService.isLastScreenSensitive();
+                            String themeJsonNow = ThemeManager.load(app).toJson().toString();
+                            AiRouterClient.RouteResponse summaryResp = AiRouterClient.generateSummaryWithoutTools(
+                                    app, baseUrl, apiKey, preferredModel, modeDesc,
+                                    themeJsonNow, SESSION_HISTORY, sensitiveNow, text);
+                            String summaryText = summaryResp != null
+                                    ? AiRouterClient.extractPlainTextReply(summaryResp.normalizedGeminiResponse)
+                                    : "";
+                            if (!summaryText.isEmpty()) {
+                                emittedAssistantReply = true;
+                                appendSingleTurnToHistory("model", summaryText);
+                                String modelUsed = summaryResp.actualModelUsed != null && !summaryResp.actualModelUsed.isEmpty()
+                                        ? summaryResp.actualModelUsed : preferredModel;
+                                emitAssistantMessage(app, sessionId, summaryText, modelUsed);
+                                OverlayHudManager.updateStatus(app, modelUsed,
+                                        summaryText.length() > 110 ? summaryText.substring(0, 110) + "…" : summaryText);
+                                maybeSpeakAndScheduleContinuousTurn(app, summaryText, fromVoiceWake, waitingHumanCheckpoint);
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                    if (!emittedAssistantReply) {
+                        OverlayHudManager.updateStatus(app, "已暂停本轮排查", "请继续追问或切换方向");
+                        emitSystemNote(app, sessionId, "已先暂停本轮连续排查，上方已保留刚才查到的全部工具记录，你可以直接追问继续。");
+                    }
                 }
             } catch (Throwable e) {
                 if (!emittedAssistantReply && turnBaseHistoryLen >= 0) {
@@ -1607,6 +1903,7 @@ public class CommandCoordinator {
                 OverlayHudManager.updateStatus(app, "请求受阻", humanMsg);
                 emitSystemNote(app, sessionId, finalNotice);
             } finally {
+                ExoNotificationSync.cancelTaskProgress(app, "local_agent");
                 scrubBinaryInlineDataFromHistory();
                 HarnessSessionStore.saveLlmHistory(app, sessionId, snapshotHistory());
                 if (!waitingHumanCheckpoint && !handedOffPendingToDesktop) {
@@ -1701,6 +1998,13 @@ public class CommandCoordinator {
             return "正在管理后台权限共享...";
         } else if ("exo_remote".equals(name)) {
             return "正在连接电脑工作台执行...";
+        } else if ("shellmind_control".equals(name)) {
+            String act = args != null ? args.optString("action", "") : "";
+            if ("discover_engines".equals(act)) return "正在局域网与热点中扫描电脑引擎...";
+            if ("connect_host".equals(act)) return "正在连接目标电脑主机...";
+            if ("switch_agent_host".equals(act)) return "正在切换电脑执行宿主...";
+            if ("revive_bg_display".equals(act)) return "正在检查并准备后台副屏...";
+            return "正在读取本机实时状态与能力...";
         }
         return "正在处理...";
     }
@@ -1826,6 +2130,14 @@ public class CommandCoordinator {
                 String out = res.toString();
                 emitToolAudit(app, sessionId, res.optBoolean("ok", false),
                         "调整界面功能 [" + res.optString("action", "get") + "]", out);
+                return out;
+            }
+
+            if ("shellmind_control".equals(name)) {
+                JSONObject res = executeShellmindControl(app, args, sink);
+                String out = res.toString();
+                emitToolAudit(app, sessionId, res.optBoolean("ok", false),
+                        "手机端自控 [" + args.optString("action", "") + "]", out);
                 return out;
             }
 
@@ -2347,6 +2659,301 @@ public class CommandCoordinator {
             try {
                 out.put("ok", false);
                 out.put("note", "打开功能卡片失败：" + t.getMessage());
+            } catch (Throwable ignored) {}
+        }
+        return out;
+    }
+
+    /**
+     * 通用声明式手机端自控原语执行器 (shellmind_control)：
+     * 零硬编码宿主名/商业包名/固定端口，全部返回结构化 JSON 供手机驻留 AI 直接消费。
+     */
+    static JSONObject executeShellmindControl(Context app, JSONObject args, UiSink sink) {
+        JSONObject out = new JSONObject();
+        String action = args != null ? args.optString("action", "").trim().toLowerCase(java.util.Locale.ROOT) : "";
+        try {
+            out.put("action", action);
+            if (action.isEmpty() || "inspect_capabilities".equals(action)) {
+                out.put("action", "inspect_capabilities");
+                boolean stealth = app != null && AutoStealthGuard.isLevel1ManualStealthActive(app);
+                ExoHostProfileStore.HostProfile activeHost = app != null ? ExoHostProfileStore.getActiveHost(app) : null;
+                boolean usbDetected = ExoRemoteClient.isUsbDirectDetected();
+                boolean desktopOnline = !stealth && app != null && (usbDetected
+                        || MobileCompanionServer.hasRecentDesktopContact(120_000L));
+                boolean remoteOnline = !stealth && activeHost != null
+                        && ExoHostProfileStore.CHANNEL_REMOTE.equals(activeHost.lastActiveChannel)
+                        && activeHost.lastOnlineAtMs > 0L
+                        && (System.currentTimeMillis() - activeHost.lastOnlineAtMs) <= 180_000L;
+                ConnectionStateEngine.Snapshot snap = ConnectionStateEngine.capture(
+                        app, desktopOnline, remoteOnline,
+                        ExoRemoteClient.getLastDiscoveredHubUrl(),
+                        activeHost != null ? activeHost.hostName : "");
+
+                JSONObject connObj = new JSONObject();
+                connObj.put("routeTier", snap.activeRouteTier.name());
+                connObj.put("channelLabel", snap.engineChannelLabel);
+                connObj.put("topPillText", snap.topPillText);
+                connObj.put("wifiConnected", snap.wifiConnected);
+                connObj.put("hotspotActive", snap.hotspotActive);
+                connObj.put("lanCapable", snap.lanCapable);
+                connObj.put("usbTunnelReady", snap.usbTunnelReady);
+                connObj.put("desktopOnline", snap.desktopOnline);
+                connObj.put("remoteEngineOnline", snap.remoteEngineOnline);
+                connObj.put("stealthActive", stealth);
+
+                JSONArray ifaceArr = new JSONArray();
+                for (ExoRemoteClient.LocalLanInterface li : ExoRemoteClient.listActiveLocalLanInterfaces()) {
+                    JSONObject io = new JSONObject();
+                    io.put("name", li.name);
+                    io.put("ip", li.inet4 != null ? li.inet4.getHostAddress() : "");
+                    io.put("prefixLen", li.prefixLen);
+                    io.put("isHotspot", ExoRemoteClient.isHotspotInterfaceName(li.name));
+                    ifaceArr.put(io);
+                }
+                connObj.put("localLanInterfaces", ifaceArr);
+
+                JSONArray hostsArr = new JSONArray();
+                List<ExoHostProfileStore.HostProfile> savedHosts =
+                        app != null ? ExoHostProfileStore.listHosts(app) : Collections.emptyList();
+                for (ExoHostProfileStore.HostProfile hp : savedHosts) {
+                    JSONObject ho = new JSONObject();
+                    ho.put("hostId", hp.hostId);
+                    ho.put("hostName", hp.hostName);
+                    ho.put("isActive", activeHost != null && hp.hostId.equals(activeHost.hostId));
+                    ho.put("hasUsb", hp.hasUsb());
+                    ho.put("lanCount", hp.lanUrls.size());
+                    ho.put("remoteCount", hp.remoteUrls.size());
+                    ho.put("hasE2ee", hp.hasE2ee());
+                    ho.put("selectedAgentHostId", hp.selectedAgentHostId);
+                    ho.put("selectedAgentHostName", hp.selectedAgentHostName);
+                    ho.put("lastActiveChannel", hp.lastActiveChannel);
+                    hostsArr.put(ho);
+                }
+
+                JSONObject permsObj = new JSONObject();
+                permsObj.put("overlay", snap.overlayPermGranted);
+                permsObj.put("notifications", snap.notifPermGranted);
+                permsObj.put("developerOptions", snap.devOptionsEnabled);
+                permsObj.put("usageStats", snap.usageStatsPermGranted);
+                permsObj.put("notificationListener", app != null && ShellMindNotificationService.isNotificationAccessEnabled(app));
+
+                PrivilegeExecutor.Mode privMode = PrivilegeExecutor.detectBestMode();
+                JSONObject localOcrObj = LocalOcrEngine.buildCapabilityStatusJson(app);
+                JSONObject bgObj = new JSONObject();
+                bgObj.put("ready", snap.bgDisplayReady);
+                bgObj.put("privilegeMode", privMode != null ? privMode.name() : "NONE");
+                bgObj.put("wirelessPairReadySteps", snap.wirelessPairReadyStepsCount());
+                bgObj.put("wirelessPairBlocker", snap.wirelessPairBlocker.name());
+                bgObj.put("reason", snap.bgRelayGate != null ? snap.bgRelayGate.reason : "");
+                bgObj.put("localOcrFallbackReady", localOcrObj.optBoolean("available", false));
+
+                out.put("ok", true);
+                out.put("connection", connObj);
+                out.put("savedHosts", hostsArr);
+                out.put("permissions", permsObj);
+                out.put("bgDisplay", bgObj);
+                out.put("localOcr", localOcrObj);
+                out.put("note", "已读取当前设备实时连接态、已保存主机清单、权限、副屏与本地离线中文识字现状。");
+                return out;
+            }
+
+            if ("discover_engines".equals(action)) {
+                int timeoutMs = args != null ? args.optInt("timeout_ms", 1200) : 1200;
+                List<ExoRemoteClient.DiscoveredEngineHost> discovered =
+                        ExoRemoteClient.discoverEnginesViaUdp8956(app, timeoutMs);
+                JSONArray discArr = new JSONArray();
+                for (ExoRemoteClient.DiscoveredEngineHost d : discovered) {
+                    JSONObject item = new JSONObject();
+                    item.put("hostId", d.hostId);
+                    item.put("hostName", d.hostName);
+                    item.put("primaryLanUrl", d.primaryLanUrl());
+                    item.put("lanUrlCount", d.lanUrls.size());
+                    item.put("remoteUrlCount", d.remoteUrls.size());
+                    item.put("hasUsbUrl", !d.usbUrl.isEmpty());
+                    discArr.put(item);
+                }
+                // 同时检查已有主机 USB 端点
+                ExoHostProfileStore.HostProfile activeHost = app != null ? ExoHostProfileStore.getActiveHost(app) : null;
+                String usbOrigin = ExoRemoteClient.probeUsbDirectEndpoint(app, activeHost);
+                out.put("ok", true);
+                out.put("discoveredCount", discovered.size());
+                out.put("discoveredHosts", discArr);
+                out.put("usbDirectDetected", !usbOrigin.isEmpty());
+                out.put("note", discovered.isEmpty() && usbOrigin.isEmpty()
+                        ? "当前未在局域网或热点中探测到在线桌面引擎，可确认电脑引擎已启动或使用远程加密直连。"
+                        : ("已发现 " + discovered.size() + " 台局域网/热点桌面引擎"
+                                + (!usbOrigin.isEmpty() ? "，并检测到 USB 有线直连" : "") + "。"));
+                return out;
+            }
+
+            if ("connect_host".equals(action)) {
+                String requestedHostId = args != null ? args.optString("host_id", "").trim() : "";
+                ExoHostProfileStore.HostProfile target = null;
+                if (app != null) {
+                    if (!requestedHostId.isEmpty()) {
+                        target = ExoHostProfileStore.setActiveHost(app, requestedHostId);
+                    }
+                    if (target == null) {
+                        target = ExoHostProfileStore.getActiveHost(app);
+                    }
+                }
+                if (target == null) {
+                    out.put("ok", false);
+                    out.put("error", "no_saved_host");
+                    out.put("note", "当前尚未保存电脑主机，请先扫描配对链接或调用 discover_engines 发现局域网电脑。");
+                    return out;
+                }
+                ExoRemoteClient.probeUsbDirectEndpoint(app, target);
+                ExoRemoteClient.EngineStatusResult st = ExoRemoteClient.fetchEngineStatus(app, target);
+                if (st.ok && sink != null) {
+                    sink.onEngineChannelUsed(st.channelUsed, st.encrypted);
+                }
+                JSONArray liveHostsArr = new JSONArray();
+                for (ExoRemoteClient.AgentHostInfo ah : st.hosts) {
+                    JSONObject ho = new JSONObject();
+                    ho.put("hostId", ah.hostId);
+                    ho.put("hostName", ah.hostName);
+                    ho.put("callable", ah.callable);
+                    ho.put("subtitle", ExoRemoteClient.formatHostSubtitle(ah));
+                    liveHostsArr.put(ho);
+                }
+                out.put("ok", st.ok);
+                out.put("hostId", target.hostId);
+                out.put("hostName", !st.hostName.isEmpty() ? st.hostName : target.hostName);
+                out.put("channelUsed", st.channelUsed);
+                out.put("encrypted", st.encrypted);
+                out.put("agentHosts", liveHostsArr);
+                out.put("error", st.error);
+                out.put("note", st.ok
+                        ? ("已通过 " + st.channelUsed + " 连上「" + target.hostName + "」，共发现 " + st.hosts.size() + " 个在线执行宿主。")
+                        : ("暂未连上「" + target.hostName + "」：" + st.error));
+                return out;
+            }
+
+            if ("switch_agent_host".equals(action)) {
+                String requestedHostId = args != null ? args.optString("host_id", "").trim() : "";
+                String agentHostId = args != null ? args.optString("agent_host_id", "").trim() : "";
+                String agentHostName = args != null ? args.optString("agent_host_name", "").trim() : "";
+                if (agentHostId.isEmpty()) {
+                    out.put("ok", false);
+                    out.put("error", "missing_agent_host_id");
+                    out.put("note", "请传入要切换的目标执行宿主 agent_host_id（可传 auto 或引擎实时返回的宿主 ID）。");
+                    return out;
+                }
+                ExoHostProfileStore.HostProfile target = app != null
+                        ? (!requestedHostId.isEmpty()
+                                ? ExoHostProfileStore.getHostById(app, requestedHostId)
+                                : ExoHostProfileStore.getActiveHost(app))
+                        : null;
+                if (target == null) {
+                    out.put("ok", false);
+                    out.put("error", "no_active_host");
+                    out.put("note", "当前没有已绑定的电脑主机，无法切换执行宿主。");
+                    return out;
+                }
+                String resolvedId = agentHostId;
+                String resolvedName = agentHostName;
+                boolean matchedFromLive = false;
+                if (ExoHostProfileStore.DEFAULT_AGENT_HOST_ID.equalsIgnoreCase(agentHostId)) {
+                    resolvedId = ExoHostProfileStore.DEFAULT_AGENT_HOST_ID;
+                    resolvedName = ExoHostProfileStore.DEFAULT_AGENT_HOST_NAME;
+                } else {
+                    // 优先向引擎实时拉取在线宿主列表进行动态解析（零写死任何宿主 ID）
+                    ExoRemoteClient.EngineHostsResult hr = ExoRemoteClient.fetchEngineHosts(app, target);
+                    if (hr.ok) {
+                        if (sink != null) sink.onEngineChannelUsed(hr.channelUsed, hr.encrypted);
+                        for (ExoRemoteClient.AgentHostInfo ah : hr.hosts) {
+                            if (ah.hostId.equalsIgnoreCase(agentHostId)
+                                    || ah.hostName.equalsIgnoreCase(agentHostId)) {
+                                resolvedId = ah.hostId;
+                                resolvedName = ah.hostName;
+                                matchedFromLive = true;
+                                break;
+                            }
+                        }
+                        if (!matchedFromLive && !hr.hosts.isEmpty()) {
+                            JSONArray avail = new JSONArray();
+                            for (ExoRemoteClient.AgentHostInfo ah : hr.hosts) {
+                                avail.put(new JSONObject()
+                                        .put("hostId", ah.hostId)
+                                        .put("hostName", ah.hostName)
+                                        .put("callable", ah.callable));
+                            }
+                            out.put("ok", false);
+                            out.put("error", "agent_host_not_found");
+                            out.put("availableAgentHosts", avail);
+                            out.put("note", "当前电脑引擎未返回名为「" + agentHostId + "」的宿主，请从 availableAgentHosts 中选择。");
+                            return out;
+                        }
+                    }
+                    if (resolvedName.isEmpty()) {
+                        resolvedName = ExoHostProfileStore.resolveDefaultAgentLabel(resolvedId);
+                    }
+                }
+                ExoHostProfileStore.HostProfile updated = ExoHostProfileStore.updateSelectedAgentHost(
+                        app, target.hostId, resolvedId, resolvedName);
+                if (updated != null && sink != null) {
+                    sink.onConfigUpdated();
+                }
+                out.put("ok", updated != null);
+                out.put("hostId", target.hostId);
+                out.put("selectedAgentHostId", updated != null ? updated.selectedAgentHostId : resolvedId);
+                out.put("selectedAgentHostName", updated != null ? updated.selectedAgentHostName : resolvedName);
+                out.put("verifiedLive", matchedFromLive);
+                out.put("note", updated != null
+                        ? ("已将执行宿主切换为「" + updated.selectedAgentHostName + "」。")
+                        : "切换执行宿主失败。");
+                return out;
+            }
+
+            if ("revive_bg_display".equals(action)) {
+                boolean readyNow = app != null && BgBrowserRelayController.isBgDisplayReady(app);
+                PrivilegeExecutor.Mode bestMode = PrivilegeExecutor.detectBestMode();
+                if (readyNow) {
+                    out.put("ok", true);
+                    out.put("ready", true);
+                    out.put("path", bestMode != null ? bestMode.name() : "READY");
+                    out.put("note", "后台副屏已处于就绪状态，可直接执行后台查软件任务。");
+                    return out;
+                }
+                // 尝试使用已有的合法高权限通道验证唤醒
+                if (bestMode == PrivilegeExecutor.Mode.SHIZUKU || bestMode == PrivilegeExecutor.Mode.ROOT) {
+                    String probeOut = PrivilegeExecutor.execute(bestMode, "echo sm_bg_ok");
+                    boolean alive = probeOut != null && probeOut.contains("sm_bg_ok");
+                    if (alive) {
+                        out.put("ok", true);
+                        out.put("ready", true);
+                        out.put("path", bestMode.name());
+                        out.put("note", "已通过本机已授权的高权限通道确认后台副屏可用。");
+                        return out;
+                    }
+                }
+                // 诚实回报缺失的前置权限与大白话引导（绝不写死固定端口或厂商步骤）
+                ConnectionStateEngine.Snapshot snap = ConnectionStateEngine.capture(app, false);
+                JSONArray missing = new JSONArray();
+                if (!snap.wifiConnected) missing.put("wifi_connection");
+                if (!snap.devOptionsEnabled) missing.put("developer_options");
+                if (!snap.notifPermGranted) missing.put("post_notifications");
+                missing.put("wireless_debugging_pair");
+                out.put("ok", false);
+                out.put("ready", false);
+                out.put("privilegeMode", bestMode != null ? bestMode.name() : "NONE");
+                out.put("missingPermissions", missing);
+                out.put("blocker", snap.wirelessPairBlocker.name());
+                out.put("nextStep", snap.wirelessPairLaunchGate != null ? snap.wirelessPairLaunchGate.reason : "");
+                out.put("note", "当前尚未完成后台副屏所需授权，请先满足前置条件后在「设置 -> 进阶选项 -> 后台副屏与无线调试」按步骤配对。");
+                return out;
+            }
+
+            out.put("ok", false);
+            out.put("error", "unsupported_action");
+            out.put("note", "不支持的 action：" + action
+                    + "（支持：inspect_capabilities / discover_engines / connect_host / switch_agent_host / revive_bg_display）。");
+        } catch (Throwable t) {
+            try {
+                out.put("ok", false);
+                out.put("error", t.getClass().getSimpleName());
+                out.put("note", "执行手机端自控失败：" + (t.getMessage() != null ? t.getMessage() : "未知异常"));
             } catch (Throwable ignored) {}
         }
         return out;
@@ -2901,8 +3508,12 @@ public class CommandCoordinator {
                     ? cleanStep
                     : (!cleanApp.isEmpty() ? ("正在后台副屏操作 " + cleanApp) : "不影响当前屏幕");
             OverlayHudManager.updateStatus(app, "电脑正在后台副屏帮你查信息（不影响当前屏幕）", hudDetail);
+            ExoNotificationSync.showTaskProgress(app, "desktop_" + cleanReqId,
+                    "电脑正在后台副屏查信息", hudDetail, 0, 0, true);
         } else {
             OverlayHudManager.updateStatus(app, "电脑端执行中", cleanStep);
+            ExoNotificationSync.showTaskProgress(app, "desktop_" + cleanReqId,
+                    "电脑端任务执行中", cleanStep, 0, 0, true);
         }
 
         if (sink != null && (targetSid.isEmpty() || targetSid.equals(activeSid))) {
@@ -3038,7 +3649,9 @@ public class CommandCoordinator {
             return;
         }
 
-        // 任务正常完成后，清理该 requestId 关联的残留审批告警
+        // 任务正常完成后，清理该 requestId 关联的残留审批告警与进度通知
+        ExoNotificationSync.cancelTaskProgress(app, "desktop_" + cleanReqId);
+        ExoNotificationSync.cancelTaskProgress(app, "engine_chat");
         for (RealtimeApprovalRequest ar : new ArrayList<>(ACTIVE_APPROVAL_REQUESTS.values())) {
             if (ar != null && !cleanReqId.isEmpty() && cleanReqId.equals(ar.requestId)) {
                 dismissApprovalAlert(app, ar.approvalId, true);
