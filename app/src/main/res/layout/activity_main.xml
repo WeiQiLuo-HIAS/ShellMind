@@ -144,6 +144,18 @@
                 android:layout_height="1px"
                 android:background="@color/sm_border" />
 
+            <!-- 按需显示功能卡片区域（无显示项时 GONE，完全 0 像素占位） -->
+            <LinearLayout
+                android:id="@+id/layoutAssembledDeck"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:paddingStart="14dp"
+                android:paddingEnd="14dp"
+                android:paddingTop="8dp"
+                android:paddingBottom="2dp"
+                android:visibility="gone" />
+
             <!-- 系统分享直投承接轻卡片容器 -->
             <LinearLayout
                 android:id="@+id/shareIntakeContainer"

@@ -67,6 +67,41 @@ public class ShellMindNotificationService extends NotificationListenerService {
         return instance != null;
     }
 
+    /**
+     * 真实检测是否已获系统「通知使用权（通知读取权限）」。
+     */
+    public static boolean isNotificationAccessEnabled(android.content.Context ctx) {
+        if (isServiceConnected()) return true;
+        if (ctx == null) return false;
+        try {
+            android.content.Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+            return PrivilegeSeedManager.isNotificationListenerEnabled(app);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * 直达系统「通知读取权限」授权页（用于开启快递取件码自动收集）。
+     */
+    public static boolean openNotificationAccessSettings(android.content.Context ctx) {
+        if (ctx == null) return false;
+        try {
+            Intent intent = new Intent(android.provider.Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(intent);
+            return true;
+        } catch (Throwable ignored) {}
+        try {
+            Intent fallback = new Intent(android.provider.Settings.ACTION_SETTINGS);
+            fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(fallback);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     @Override
     public void onListenerConnected() {
         super.onListenerConnected();

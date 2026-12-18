@@ -213,6 +213,8 @@ public class CommandCoordinator {
             onSystemNote(shortMsg);
         }
         default void onRemoteChannelHandoff(String message, String url, String channelLabel, String userPrompt) {}
+        default void onSurfaceAssembled(List<String> addedIds, List<String> dismissedIds, String reason) {}
+        default void onOpenOrganDeckRequested() {}
         default void onWorkspaceLayoutUpdated(WorkspaceLayoutConfig cfg, String highlightModuleId, String actionNote) {}
         default ScreenLayoutSpec getCurrentScreenLayoutSpec() { return null; }
         default String requestCredentialCard(String slot, String title, String presetProvider, String reason) {
@@ -475,6 +477,31 @@ public class CommandCoordinator {
         } catch (Throwable ignored) {}
     }
 
+    /**
+     * 首次连上 AI 后将顾问开场问候写入当前会话时间轴与上下文历史（保持 user->model 合法交替供下轮模型续聊）。
+     */
+    public static synchronized void appendConsultantGreetingToActiveSession(
+            Context ctx, String greetingText, String modelTag) {
+        if (ctx == null || greetingText == null || greetingText.trim().isEmpty()) return;
+        Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        String cleanGreeting = MonoIcons.stripColorEmoji(greetingText).trim();
+        if (cleanGreeting.isEmpty()) return;
+        String cleanTag = (modelTag != null && !modelTag.trim().isEmpty())
+                ? MonoIcons.stripColorEmoji(modelTag).trim()
+                : "随身助理";
+        HarnessSessionStore.SessionMeta meta = HarnessSessionStore.ensureActiveSession(app);
+        String sessionId = meta != null ? meta.id : "";
+        if (SESSION_HISTORY.length() == 0) {
+            appendTextPairToHistory("我已经连通，请简短问候我并了解我平时最常用什么、最烦哪类琐事。", cleanGreeting);
+        } else {
+            appendSingleTurnToHistory("model", cleanGreeting);
+        }
+        if (!sessionId.isEmpty()) {
+            HarnessSessionStore.saveLlmHistory(app, sessionId, snapshotHistory());
+            emitAssistantMessage(app, sessionId, cleanGreeting, cleanTag);
+        }
+    }
+
     private static void emitUserTurn(Context app, String sessionId, String text) {
         HarnessSessionStore.appendTimelineEvent(app, sessionId, HarnessSessionStore.TYPE_USER, "你", text, true, null);
         UiSink sink = activeSink;
@@ -489,7 +516,14 @@ public class CommandCoordinator {
                 : summary;
         HarnessSessionStore.appendTimelineEvent(app, sessionId, HarnessSessionStore.TYPE_FAST_REFLEX, "本地秒执行", body, true, null);
         UiSink sink = activeSink;
-        if (sink != null) sink.onFastReflexHit(result);
+        if (sink != null) {
+            if (result.openSurfaceDeck) {
+                sink.onOpenOrganDeckRequested();
+            } else if (result.hasSurfaceChange()) {
+                sink.onSurfaceAssembled(result.surfaceAddedIds, result.surfaceDismissedIds, result.surfaceReason);
+            }
+            sink.onFastReflexHit(result);
+        }
     }
 
     private static void emitSystemNote(Context app, String sessionId, String note) {
@@ -751,12 +785,18 @@ public class CommandCoordinator {
         }
 
         if ("/new".equals(cmd)) {
+            List<String> clearedSurface = DynamicSurfaceAssembler.clearEphemeralOnNewSession(app);
             HarnessSessionStore.SessionMeta created = HarnessSessionStore.createNewSession(app, arg.isEmpty() ? null : arg);
             reloadActiveSessionIntoMemory(app);
             String msg = "已新建并切换至独立会话：" + created.title;
             emitSystemNote(app, created.id, msg);
             UiSink sink = activeSink;
-            if (sink != null) sink.onSessionTimelineReplaced();
+            if (sink != null) {
+                if (!clearedSurface.isEmpty()) {
+                    sink.onSurfaceAssembled(Collections.emptyList(), clearedSurface, "新建对话自动收起临时模块");
+                }
+                sink.onSessionTimelineReplaced();
+            }
             OverlayHudManager.updateStatus(app, "新建会话", created.title);
             return true;
         }
@@ -1631,8 +1671,10 @@ public class CommandCoordinator {
             return "正在处理通知快捷消息...";
         } else if ("update_config".equals(name) || "update_theme".equals(name)) {
             return "正在调整设置...";
+        } else if ("assemble_surface".equals(name)) {
+            return "正在为你打开功能卡片...";
         } else if ("configure_workspace".equals(name)) {
-            return "正在现场装配界面功能模块...";
+            return "正在调整界面功能卡片...";
         } else if ("query_ui_tree".equals(name) || "ui_action_batch".equals(name)) {
             return "正在按步骤协助操作屏幕...";
         } else if ("read_share_link".equals(name)) {
@@ -1771,11 +1813,19 @@ public class CommandCoordinator {
                 return "主题已实时生效: " + updated.toJson().toString();
             }
 
+            if ("assemble_surface".equals(name)) {
+                JSONObject res = executeAssembleSurface(app, args, sink);
+                String out = res.toString();
+                emitToolAudit(app, sessionId, res.optBoolean("ok", false),
+                        "显示功能卡片", out);
+                return out;
+            }
+
             if ("configure_workspace".equals(name)) {
                 JSONObject res = executeConfigureWorkspace(app, args, sink);
                 String out = res.toString();
                 emitToolAudit(app, sessionId, res.optBoolean("ok", false),
-                        "界面模块装配 [" + res.optString("action", "get") + "]", out);
+                        "调整界面功能 [" + res.optString("action", "get") + "]", out);
                 return out;
             }
 
@@ -1969,14 +2019,14 @@ public class CommandCoordinator {
                             args.optString("topic", "临时事项"),
                             args.optString("note", ""),
                             args.optInt("ttl_hours", 24));
-                    out = "已记入随手暂存: " + item.toString();
+                    out = "已记入临时备忘: " + item.toString();
                 } else if ("done".equalsIgnoreCase(act)) {
                     boolean ok = DualMemoryVault.markPocketDone(app, args.optString("topic"));
                     out = ok ? "已划掉完成事项" : "未找到匹配的活跃待办事项";
                 } else {
                     out = DualMemoryVault.loadPocketItems(app, true).toString(2);
                 }
-                emitToolAudit(app, sessionId, true, "随手暂存 [" + act + "]", out);
+                emitToolAudit(app, sessionId, true, "临时备忘 [" + act + "]", out);
                 return out;
             }
 
@@ -1985,8 +2035,13 @@ public class CommandCoordinator {
                 String qt = args.optString("query_or_title", "");
                 String out;
                 if ("remember".equalsIgnoreCase(act)) {
+                    String body = args.optString("body", qt);
                     out = DualMemoryVault.appendDreamingMemory(app, "correction", qt,
-                            args.optString("body", qt), args.optBoolean("pin_to_user_md", true));
+                            body, args.optBoolean("pin_to_user_md", true));
+                    if (ConfigManager.isExoPaired(app) && !ConfigManager.isCleanShieldStealthActive(app)) {
+                        String domain = args.optString("domain", "mobile-preferences");
+                        ExoRemoteClient.proposeMemoryCardToDesktopAsync(app, domain, qt, body);
+                    }
                 } else {
                     out = DualMemoryVault.searchMemoryFts(app, qt, 8).toString(2);
                 }
@@ -2223,6 +2278,7 @@ public class CommandCoordinator {
                 out.put("mode", "unknown");
                 out.put("dualPane", false);
             }
+            return out;
         } catch (Throwable t) {
             try {
                 out.put("ok", false);
@@ -2231,6 +2287,90 @@ public class CommandCoordinator {
             } catch (Throwable ignored) {}
         }
         return out;
+    }
+
+    static JSONObject executeAssembleSurface(Context app, JSONObject args, UiSink sink) {
+        JSONObject out = new JSONObject();
+        try {
+            List<String> requestedAdd = extractStringArrayArg(args, "modules");
+            List<String> requestedDismiss = extractStringArrayArg(args, "dismiss");
+            String reason = args != null ? args.optString("reason", "").trim() : "";
+
+            List<String> dismissedIds = new ArrayList<>();
+            List<String> addedIds = new ArrayList<>();
+            if (!requestedDismiss.isEmpty()) {
+                DynamicSurfaceAssembler.SurfaceChange dc =
+                        DynamicSurfaceAssembler.dismiss(app, requestedDismiss);
+                dismissedIds.addAll(dc.dismissedIds);
+            }
+            if (!requestedAdd.isEmpty()) {
+                DynamicSurfaceAssembler.SurfaceChange ac =
+                        DynamicSurfaceAssembler.assemble(app, requestedAdd, reason);
+                addedIds.addAll(ac.addedIds);
+                // 若模型重复装配已存在模块，也把规范化 ID 告知 UI 以便刷新状态与轻高亮
+                if (addedIds.isEmpty()) {
+                    addedIds.addAll(DynamicSurfaceAssembler.normalizeModuleIdList(requestedAdd));
+                }
+            }
+
+            List<DynamicSurfaceAssembler.ActiveModule> activeNow =
+                    DynamicSurfaceAssembler.getActiveModules(app);
+            JSONArray activeArr = new JSONArray();
+            for (DynamicSurfaceAssembler.ActiveModule am : activeNow) {
+                activeArr.put(am.toJson());
+            }
+
+            boolean ok = !requestedAdd.isEmpty() || !requestedDismiss.isEmpty();
+            StringBuilder note = new StringBuilder();
+            if (!addedIds.isEmpty()) {
+                note.append("已打开功能卡片：").append(DynamicSurfaceAssembler.joinModuleTitles(addedIds));
+            }
+            if (!dismissedIds.isEmpty()) {
+                if (note.length() > 0) note.append("；");
+                note.append("已收起：").append(DynamicSurfaceAssembler.joinModuleTitles(dismissedIds));
+            }
+            if (note.length() == 0) {
+                note.append("未指定有效的功能卡片 ID（支持：remote / stealth / pocket / connect / bg_display / memory）。");
+            }
+
+            if (sink != null && (!addedIds.isEmpty() || !dismissedIds.isEmpty())) {
+                sink.onSurfaceAssembled(addedIds, dismissedIds, reason);
+            }
+
+            out.put("ok", ok);
+            out.put("added", new JSONArray(addedIds));
+            out.put("dismissed", new JSONArray(dismissedIds));
+            out.put("reason", reason);
+            out.put("note", note.toString());
+            out.put("activeModules", activeArr);
+        } catch (Throwable t) {
+            try {
+                out.put("ok", false);
+                out.put("note", "打开功能卡片失败：" + t.getMessage());
+            } catch (Throwable ignored) {}
+        }
+        return out;
+    }
+
+    private static List<String> extractStringArrayArg(JSONObject args, String key) {
+        List<String> list = new ArrayList<>();
+        if (args == null || key == null) return list;
+        JSONArray arr = args.optJSONArray(key);
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                String s = arr.optString(i, "").trim();
+                if (!s.isEmpty()) list.add(s);
+            }
+        } else {
+            String single = args.optString(key, "").trim();
+            if (!single.isEmpty()) {
+                for (String part : single.split("[,，、\\s]+")) {
+                    String p = part.trim();
+                    if (!p.isEmpty() && !list.contains(p)) list.add(p);
+                }
+            }
+        }
+        return list;
     }
 
     private static List<String> extractModuleTargets(JSONObject args) {
@@ -2277,6 +2417,7 @@ public class CommandCoordinator {
                 || "manage_pocket_ledger".equals(toolName)
                 || "update_config".equals(toolName)
                 || "update_theme".equals(toolName)
+                || "assemble_surface".equals(toolName)
                 || "configure_workspace".equals(toolName)
                 || "record_asset_route".equals(toolName)
                 || "request_credential_card".equals(toolName)
@@ -2380,7 +2521,7 @@ public class CommandCoordinator {
     }
 
     private static final String DEFAULT_BG_NOT_ACTIVATED_HINT =
-            "后台副屏尚未激活，请从左侧滑开抽屉点底部「设置」→ 展开「进阶选项」→「快捷操作与后台权限」用 6 位码激活";
+            "后台副屏尚未激活，请从左侧滑开抽屉点底部「设置」→ 展开「进阶选项」→「后台副屏与无线调试」用 6 位码激活";
 
     static BgToolAuditSummary summarizeBgToolAudit(String op, JSONObject bgRes) {
         String safeOp = (op != null && !op.trim().isEmpty()) ? op.trim() : "bg_snapshot";

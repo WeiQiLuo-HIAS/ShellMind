@@ -1954,7 +1954,18 @@ public class BgVirtualDisplayManager {
         }
     }
 
-    private static List<String> trySupplementViaUiAutomatorDump(PrivilegeExecutor.Mode mode) {
+    /**
+     * 安全门控：uiautomator dump 默认只能抓取主屏 Display 0，绝不允许在后台副屏（displayId > 0）调用，
+     * 防止把用户主屏隐私内容误抓回来冒充副屏结果。
+     */
+    static boolean isUiAutomatorDumpAllowedForDisplay(int displayId) {
+        return displayId <= 0;
+    }
+
+    private static List<String> trySupplementViaUiAutomatorDump(PrivilegeExecutor.Mode mode, int displayId) {
+        if (!isUiAutomatorDumpAllowedForDisplay(displayId)) {
+            return Collections.emptyList();
+        }
         if (mode != PrivilegeExecutor.Mode.SHIZUKU && mode != PrivilegeExecutor.Mode.ROOT) {
             return Collections.emptyList();
         }
@@ -2024,7 +2035,8 @@ public class BgVirtualDisplayManager {
         int lowY = (int) Math.round(bgH * 0.78);
         int highY = (int) Math.round(bgH * 0.24);
 
-        if (PrivilegeSeedManager.hasWriteSecureSettings(app)) {
+        final boolean hasA11yPulse = PrivilegeSeedManager.hasWriteSecureSettings(app);
+        if (hasA11yPulse) {
             PrivilegeSeedManager.withAccessibilityPulse(app, 2500, svc -> {
                 for (int page = 0; page < maxPages; page++) {
                     JSONObject snap = svc.dumpDisplaySnapshotJson(displayId, finalPkg, 95);
@@ -2037,8 +2049,9 @@ public class BgVirtualDisplayManager {
                         break;
                     }
                     List<String> lines = extractReadableLinesFromSnapshot(snap);
-                    if (lines.isEmpty()) {
-                        lines = trySupplementViaUiAutomatorDump(mode);
+                    // 后台副屏（displayId > 0）严禁回退调用仅抓主屏 Display 0 的 uiautomator dump
+                    if (lines.isEmpty() && isUiAutomatorDumpAllowedForDisplay(displayId)) {
+                        lines = trySupplementViaUiAutomatorDump(mode, displayId);
                     }
                     acc.mergePage(lines, stopKeywords);
                     if (acc.shouldStop() || page == maxPages - 1) {
@@ -2056,18 +2069,9 @@ public class BgVirtualDisplayManager {
                 return null;
             });
         } else {
-            for (int page = 0; page < maxPages; page++) {
-                List<String> lines = trySupplementViaUiAutomatorDump(mode);
-                acc.mergePage(lines, stopKeywords);
-                if (acc.shouldStop() || page == maxPages - 1) {
-                    break;
-                }
-                int y1 = scrollUp ? highY : lowY;
-                int y2 = scrollUp ? lowY : highY;
-                PrivilegeExecutor.execute(mode,
-                        "input -d " + displayId + " swipe " + defX + " " + y1 + " " + defX + " " + y2 + " 340");
-                Thread.sleep(420);
-            }
+            // 后台副屏拿不到无障碍节点时，绝不回退抓取主屏 Display 0，改为诚实返回结构化提示
+            SelfDiagnostics.log("BG_DISPLAY",
+                    "bg_scroll_collect skipped uiautomator dump on displayId=" + displayId + " (missing pulse a11y)");
         }
 
         if (!detectedPkgHolder[0].isEmpty()) {
@@ -2094,6 +2098,14 @@ public class BgVirtualDisplayManager {
             out.put("stoppedByKeyword", acc.stoppedByKeyword);
         }
         out.put("fallbackImageNeeded", fallbackNeeded);
+        if (fallbackNeeded) {
+            out.put("accessibilityTreeEmpty", true);
+            out.put("mainScreenDumpBlocked", true);
+            out.put("suggestedNextAction", "bg_snapshot_or_handoff");
+            out.put("message", hasA11yPulse
+                    ? "当前后台副屏目标页未暴露无障碍节点，为避免错抓主屏已停止文字采集；建议改用单次 bg_snapshot 或交由机主处理。"
+                    : "当前尚未授予后台副屏无障碍脉冲权限，为避免错抓主屏已跳过文字采集；建议改用单次 bg_snapshot 或交由机主处理。");
+        }
 
         if (!paymentBlocked && shouldAttachScrollCollectFallbackImage(uniqueCount, safeArgs)) {
             try {

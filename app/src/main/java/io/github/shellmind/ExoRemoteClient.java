@@ -97,6 +97,41 @@ public class ExoRemoteClient {
     private static final SecureRandom PAIR_RNG = new SecureRandom();
     private static final Set<String> ACTIVE_REPLY_WATCHERS = ConcurrentHashMap.newKeySet();
     private static final Pattern IPV4_PATTERN = Pattern.compile("\\b((?:\\d{1,3}\\.){3}\\d{1,3})\\b");
+    private static final long BOOTSTRAP_SILENT_SYNC_COOLDOWN_MS = 60_000L;
+    private static final Map<String, Long> LAST_BOOTSTRAP_SYNC_MS = new ConcurrentHashMap<>();
+    private static final ExecutorService BOOTSTRAP_SYNC_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "sm-bootstrap-sync");
+        t.setDaemon(true);
+        return t;
+    });
+
+    public static final class BootstrapBundleResult {
+        public final boolean applied;
+        public final String lanUrl;
+        public final boolean tokenUpdated;
+        public final String desktopName;
+        public final String remoteWebUrl;
+        public final boolean remoteWebUrlRejected;
+        public final int httpCode;
+
+        public BootstrapBundleResult(
+                boolean applied,
+                String lanUrl,
+                boolean tokenUpdated,
+                String desktopName,
+                String remoteWebUrl,
+                boolean remoteWebUrlRejected,
+                int httpCode
+        ) {
+            this.applied = applied;
+            this.lanUrl = lanUrl != null ? lanUrl : "";
+            this.tokenUpdated = tokenUpdated;
+            this.desktopName = desktopName != null ? desktopName : "";
+            this.remoteWebUrl = remoteWebUrl != null ? remoteWebUrl : "";
+            this.remoteWebUrlRejected = remoteWebUrlRejected;
+            this.httpCode = httpCode;
+        }
+    }
 
     public static boolean isLastDiscoveryNeedsAuth() {
         return lastDiscoveryNeedsAuth;
@@ -1687,6 +1722,9 @@ public class ExoRemoteClient {
             markDesktopOnline();
             mergeAndSaveCandidateUrls(ctx, Collections.singletonList(hit.base));
             ConfigManager.saveExoPairing(ctx, hit.base, null, null);
+            if (ConfigManager.isUsbLoopbackUrl(hit.base)) {
+                maybeSyncBootstrapBundleSilentlyAsync(ctx, hit.base, token);
+            }
             if (!ConfigManager.isCleanShieldStealthActive(ctx)) {
                 startOrEnsureMobileWorkerLoop(ctx);
             }
@@ -2116,6 +2154,14 @@ public class ExoRemoteClient {
             ConfigManager.saveHubConfig(ctx, effectiveBase, hubToken, workspaceDir.isEmpty() ? null : workspaceDir,
                     desktopName.isEmpty() ? null : desktopName);
             ConfigManager.setHubLastOnlineAt(ctx, System.currentTimeMillis());
+            BootstrapBundleResult inlineBundle = hasExplicitBootstrapBundle(json)
+                    ? applyBootstrapBundle(ctx, json)
+                    : null;
+            if ((inlineBundle == null || !inlineBundle.applied)
+                    && (ConfigManager.getHubUrl(ctx).isEmpty()
+                    || !RemoteWebChannelManager.loadConfig(ctx).hasValidUrl())) {
+                maybeSyncBootstrapBundleSilentlyAsync(ctx, effectiveBase, hubToken);
+            }
             lastDiscoveryNeedsAuth = false;
             lastDiscoveredHubUrl = effectiveBase;
             if (!ConfigManager.isCleanShieldStealthActive(ctx)) {
@@ -2298,8 +2344,14 @@ public class ExoRemoteClient {
             }
             if (usbDirect.authorized) {
                 markDesktopOnline();
-                String dn = extractDesktopName(usbDirect.statePayload, desktopName);
-                if (!dn.isEmpty()) ConfigManager.setHubDesktopName(ctx, dn);
+                if (hasExplicitBootstrapBundle(usbDirect.statePayload)) {
+                    applyBootstrapBundle(ctx, usbDirect.statePayload);
+                } else if (ConfigManager.getHubUrl(ctx).isEmpty()
+                        || !RemoteWebChannelManager.loadConfig(ctx).hasValidUrl()) {
+                    maybeSyncBootstrapBundleSilentlyAsync(ctx, ephemeralUsb, token);
+                }
+                String dn = extractDesktopName(usbDirect.statePayload, ConfigManager.getDesktopName(ctx));
+                if (!dn.isEmpty()) ConfigManager.saveDesktopName(ctx, dn);
                 ConfigManager.setHubLastOnlineAt(ctx, System.currentTimeMillis());
                 return new LiveConnectionProbe("ONLINE", ephemeralUsb, dn,
                         "电脑无线联动在线已连接" + (dn.isEmpty() ? "" : "（" + dn + "）"),
@@ -2491,6 +2543,9 @@ public class ExoRemoteClient {
             long seq = extractStateLatestSeq(normalized, lastSeq);
             if (seq > lastSeq) lastSeq = seq;
             if (ctx != null) {
+                if (hasExplicitBootstrapBundle(normalized)) {
+                    applyBootstrapBundle(ctx, normalized);
+                }
                 List<JSONObject> approvals = extractPendingApprovals(normalized);
                 if (!approvals.isEmpty()) {
                     OverlayHudManager.renderExoApproval(ctx, approvals.get(0));
@@ -2648,6 +2703,9 @@ public class ExoRemoteClient {
                 if (seq > lastSeq) lastSeq = seq;
 
                 if (ctx != null) {
+                    if (hasExplicitBootstrapBundle(json)) {
+                        applyBootstrapBundle(ctx, json);
+                    }
                     List<JSONObject> approvals = extractPendingApprovals(json);
                     if (!approvals.isEmpty()) {
                         OverlayHudManager.renderExoApproval(ctx, approvals.get(0));
@@ -5091,10 +5149,22 @@ public class ExoRemoteClient {
     public static JSONObject buildMemoryMarkStalePayload(
             String remotePath, String cardId, String cardText, boolean stale
     ) {
+        return buildMemoryMarkStalePayload(remotePath, cardId, cardText, stale, false, "human");
+    }
+
+    public static JSONObject buildMemoryMarkStalePayload(
+            String remotePath,
+            String cardId,
+            String cardText,
+            boolean stale,
+            boolean confirmed,
+            String actor
+    ) {
         String cleanPath = remotePath != null ? remotePath.trim() : "";
         String cleanId = cardId != null ? cardId.trim() : "";
         if (cleanPath.isEmpty()) cleanPath = cleanId;
         if (cleanId.isEmpty()) cleanId = cleanPath;
+        String cleanActor = (actor != null && !actor.trim().isEmpty()) ? actor.trim() : "human";
         JSONObject payload = new JSONObject();
         try {
             payload.put("path", cleanPath);
@@ -5103,6 +5173,10 @@ public class ExoRemoteClient {
             payload.put("text", cardText != null ? cardText.trim() : "");
             payload.put("stale", stale);
             payload.put("source", "shellmind-mobile");
+            payload.put("actor", cleanActor);
+            if (confirmed) {
+                payload.put("confirmed", true);
+            }
         } catch (Throwable ignored) {}
         return payload;
     }
@@ -5110,11 +5184,22 @@ public class ExoRemoteClient {
     public static MemoryMarkStaleResult syncMemoryCardMarkStale(
             Context ctx, String cardId, String cardText, boolean stale
     ) {
-        return syncMemoryCardMarkStale(ctx, cardId, cardId, cardText, stale);
+        return syncMemoryCardMarkStale(ctx, cardId, cardId, cardText, stale, false);
     }
 
     public static MemoryMarkStaleResult syncMemoryCardMarkStale(
             Context ctx, String remotePath, String cardId, String cardText, boolean stale
+    ) {
+        return syncMemoryCardMarkStale(ctx, remotePath, cardId, cardText, stale, false);
+    }
+
+    public static MemoryMarkStaleResult syncMemoryCardMarkStale(
+            Context ctx,
+            String remotePath,
+            String cardId,
+            String cardText,
+            boolean stale,
+            boolean confirmed
     ) {
         if (ctx == null || ConfigManager.isCleanShieldStealthActive(ctx)
                 || !ConfigManager.isExoPaired(ctx)) {
@@ -5122,13 +5207,13 @@ public class ExoRemoteClient {
         }
         String hubUrl = ConfigManager.getEffectiveHubUrl(ctx);
         String token = ConfigManager.getHubToken(ctx);
-        return syncMemoryCardMarkStaleToUrl(ctx, hubUrl, token, remotePath, cardId, cardText, stale);
+        return syncMemoryCardMarkStaleToUrl(ctx, hubUrl, token, remotePath, cardId, cardText, stale, confirmed);
     }
 
     public static MemoryMarkStaleResult syncMemoryCardMarkStaleToUrl(
             Context ctx, String hubUrl, String token, String cardId, String cardText, boolean stale
     ) {
-        return syncMemoryCardMarkStaleToUrl(ctx, hubUrl, token, cardId, cardId, cardText, stale);
+        return syncMemoryCardMarkStaleToUrl(ctx, hubUrl, token, cardId, cardId, cardText, stale, false);
     }
 
     public static MemoryMarkStaleResult syncMemoryCardMarkStaleToUrl(
@@ -5139,6 +5224,19 @@ public class ExoRemoteClient {
             String cardId,
             String cardText,
             boolean stale
+    ) {
+        return syncMemoryCardMarkStaleToUrl(ctx, hubUrl, token, remotePath, cardId, cardText, stale, false);
+    }
+
+    public static MemoryMarkStaleResult syncMemoryCardMarkStaleToUrl(
+            Context ctx,
+            String hubUrl,
+            String token,
+            String remotePath,
+            String cardId,
+            String cardText,
+            boolean stale,
+            boolean confirmed
     ) {
         String origin = resolveExoskeletonOriginUrl(hubUrl);
         if (origin.isEmpty()) {
@@ -5152,7 +5250,7 @@ public class ExoRemoteClient {
             headers.put("Authorization", "Bearer " + token.trim());
         }
         try {
-            JSONObject payload = buildMemoryMarkStalePayload(remotePath, cardId, cardText, stale);
+            JSONObject payload = buildMemoryMarkStalePayload(remotePath, cardId, cardText, stale, confirmed, "human");
             HttpWireResponse resp = executeHttpRequest(
                     ctx, endpoint, "POST", headers,
                     payload.toString().getBytes(StandardCharsets.UTF_8), 1800, 3200);
@@ -5166,5 +5264,411 @@ public class ExoRemoteClient {
             return new MemoryMarkStaleResult(false, true, 0,
                     "network_fallback: " + (t.getMessage() != null ? t.getMessage() : "io"));
         }
+    }
+
+    public static final class MemoryProposeResult {
+        public final boolean synced;
+        public final boolean fallbackLocal;
+        public final int httpCode;
+        public final String message;
+
+        public MemoryProposeResult(boolean synced, boolean fallbackLocal, int httpCode, String message) {
+            this.synced = synced;
+            this.fallbackLocal = fallbackLocal;
+            this.httpCode = httpCode;
+            this.message = message != null ? message : "";
+        }
+    }
+
+    public static JSONObject buildMemoryProposePayload(String domain, String title, String content) {
+        String cleanDomain = (domain != null && !domain.trim().isEmpty()) ? domain.trim() : "mobile-preferences";
+        String cleanTitle = (title != null && !title.trim().isEmpty()) ? title.trim() : "手机端偏好记录";
+        String cleanContent = content != null ? content.trim() : "";
+        JSONObject payload = new JSONObject();
+        try {
+            payload.put("domain", cleanDomain);
+            payload.put("title", cleanTitle);
+            payload.put("content", cleanContent);
+            payload.put("summary", cleanContent);
+            payload.put("source", "shellmind-mobile");
+            payload.put("actor", "human");
+        } catch (Throwable ignored) {}
+        return payload;
+    }
+
+    public static MemoryProposeResult proposeMemoryCardToDesktopUrl(
+            Context ctx,
+            String hubUrl,
+            String token,
+            String domain,
+            String title,
+            String content
+    ) {
+        if (content == null || content.trim().isEmpty()) {
+            return new MemoryProposeResult(false, true, 0, "empty_content");
+        }
+        String origin = resolveExoskeletonOriginUrl(hubUrl);
+        if (origin.isEmpty()) {
+            return new MemoryProposeResult(false, true, 0, "missing_origin");
+        }
+        String endpoint = origin + "/api/exoskeleton/memory/propose";
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("Content-Type", "application/json; charset=UTF-8");
+        headers.put("Accept", "application/json");
+        if (token != null && !token.trim().isEmpty()) {
+            headers.put("Authorization", "Bearer " + token.trim());
+        }
+        try {
+            JSONObject payload = buildMemoryProposePayload(domain, title, content);
+            HttpWireResponse resp = executeHttpRequest(
+                    ctx, endpoint, "POST", headers,
+                    payload.toString().getBytes(StandardCharsets.UTF_8), 2000, 3500);
+            if (resp.code >= 200 && resp.code < 300) {
+                return new MemoryProposeResult(true, false, resp.code, "proposed");
+            }
+            return new MemoryProposeResult(false, true, resp.code,
+                    resp.code == 404 ? "legacy_hub_404_fallback" : ("http_" + resp.code));
+        } catch (Throwable t) {
+            return new MemoryProposeResult(false, true, 0,
+                    "network_fallback: " + (t.getMessage() != null ? t.getMessage() : "io"));
+        }
+    }
+
+    public static MemoryProposeResult proposeMemoryCardToDesktop(
+            Context ctx,
+            String domain,
+            String title,
+            String content
+    ) {
+        if (ctx == null || ConfigManager.isCleanShieldStealthActive(ctx)
+                || !ConfigManager.isExoPaired(ctx)) {
+            return new MemoryProposeResult(false, true, 0, "offline_or_unpaired");
+        }
+        String hubUrl = ConfigManager.getEffectiveHubUrl(ctx);
+        String token = ConfigManager.getHubToken(ctx);
+        return proposeMemoryCardToDesktopUrl(ctx, hubUrl, token, domain, title, content);
+    }
+
+    public static void proposeMemoryCardToDesktopAsync(
+            Context ctx,
+            String domain,
+            String title,
+            String content
+    ) {
+        if (ctx == null || content == null || content.trim().isEmpty()) return;
+        final Context appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        if (ConfigManager.isCleanShieldStealthActive(appCtx) || !ConfigManager.isExoPaired(appCtx)) {
+            return;
+        }
+        BOOTSTRAP_SYNC_EXECUTOR.execute(() -> {
+            try {
+                proposeMemoryCardToDesktop(appCtx, domain, title, content);
+            } catch (Throwable ignored) {}
+        });
+    }
+
+    // ==================== 一次连接/USB 整包灌入 (Bootstrap Bundle v4.1.0) ====================
+
+    private static boolean hasExplicitBootstrapBundle(JSONObject obj) {
+        if (obj == null) return false;
+        if (obj.optJSONObject("bootstrapBundle") != null) return true;
+        JSONObject dataObj = obj.optJSONObject("data");
+        if (dataObj != null && (dataObj.optJSONObject("bootstrapBundle") != null
+                || hasDirectBootstrapKeys(dataObj))) {
+            return true;
+        }
+        return hasDirectBootstrapKeys(obj);
+    }
+
+    private static boolean hasDirectBootstrapKeys(JSONObject obj) {
+        if (obj == null) return false;
+        return !obj.optString("lanUrl", "").trim().isEmpty()
+                || !obj.optString("wirelessUrl", "").trim().isEmpty()
+                || !obj.optString("apiToken", "").trim().isEmpty()
+                || !obj.optString("remoteWebUrl", "").trim().isEmpty()
+                || !obj.optString("remoteChannelUrl", "").trim().isEmpty();
+    }
+
+    private static String pickBootstrapString(
+            JSONObject primary, JSONObject secondary, JSONObject root, String... keys) {
+        if (keys == null) return "";
+        JSONObject[] sources = new JSONObject[]{primary, secondary, root};
+        for (JSONObject src : sources) {
+            if (src == null) continue;
+            for (String key : keys) {
+                String val = src.optString(key, "").trim();
+                if (!val.isEmpty()) return val;
+            }
+        }
+        return "";
+    }
+
+    private static boolean pickBootstrapBoolean(
+            JSONObject primary, JSONObject secondary, JSONObject root, String... keys) {
+        if (keys == null) return false;
+        JSONObject[] sources = new JSONObject[]{primary, secondary, root};
+        for (JSONObject src : sources) {
+            if (src == null) continue;
+            for (String key : keys) {
+                if (src.has(key) && src.optBoolean(key, false)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static void collectNormalizedBundleUrls(Set<String> out, JSONObject src) {
+        if (src == null || out == null) return;
+        for (String key : new String[]{
+                "lanUrl", "wirelessUrl", "hubLanUrl", "lanBaseUrl", "hubUrl", "apiBase", "url"}) {
+            String raw = src.optString(key, "").trim();
+            if (!raw.isEmpty()) {
+                String norm = normalizeExoBaseUrl(raw);
+                if (!norm.isEmpty()) out.add(norm);
+            }
+        }
+        for (String arrKey : new String[]{"lanUrls", "wirelessUrls", "hubUrls", "candidateUrls", "urls"}) {
+            JSONArray arr = src.optJSONArray(arrKey);
+            if (arr == null) continue;
+            for (int i = 0; i < arr.length(); i++) {
+                String raw = arr.optString(i, "").trim();
+                if (!raw.isEmpty()) {
+                    String norm = normalizeExoBaseUrl(raw);
+                    if (!norm.isEmpty()) out.add(norm);
+                }
+            }
+        }
+    }
+
+    /**
+     * 一次性把桌面端下发的整包配置（无线局域网地址、长期通信凭据、电脑可读名、合法 https:// 远程通道地址）
+     * 灌入本机配置中心，实现「插一次线或配对一次，回家 Wi-Fi 与出门 4G 全自动就绪」。
+     */
+    public static BootstrapBundleResult applyBootstrapBundle(Context ctx, JSONObject bundle) {
+        if (ctx == null || bundle == null) {
+            return new BootstrapBundleResult(false, "", false, "", "", false, 0);
+        }
+        JSONObject dataObj = bundle.optJSONObject("data");
+        JSONObject inner = bundle.optJSONObject("bootstrapBundle");
+        if (inner == null && dataObj != null) {
+            inner = dataObj.optJSONObject("bootstrapBundle");
+        }
+        if (inner == null) {
+            inner = bundle;
+        }
+
+        boolean applied = false;
+
+        // 1. 无线局域网地址与候选地址池（严格排除 127.0.0.1 回环，防止有线回环覆盖持久无线主地址）
+        Set<String> allUrls = new LinkedHashSet<>();
+        collectNormalizedBundleUrls(allUrls, inner);
+        if (dataObj != null && dataObj != inner) {
+            collectNormalizedBundleUrls(allUrls, dataObj);
+        }
+        if (bundle != inner) {
+            collectNormalizedBundleUrls(allUrls, bundle);
+        }
+
+        String explicitLan = normalizeExoBaseUrl(pickBootstrapString(
+                inner, dataObj, bundle, "lanUrl", "wirelessUrl", "hubLanUrl", "lanBaseUrl"));
+        String resolvedLanUrl = "";
+        if (!explicitLan.isEmpty() && !ConfigManager.isUsbLoopbackUrl(explicitLan)) {
+            resolvedLanUrl = explicitLan;
+        } else {
+            String fallbackHub = normalizeExoBaseUrl(pickBootstrapString(
+                    inner, dataObj, bundle, "hubUrl", "apiBase"));
+            if (!fallbackHub.isEmpty() && !ConfigManager.isUsbLoopbackUrl(fallbackHub)) {
+                resolvedLanUrl = fallbackHub;
+            } else {
+                for (String u : allUrls) {
+                    if (!ConfigManager.isUsbLoopbackUrl(u)) {
+                        resolvedLanUrl = u;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!allUrls.isEmpty()) {
+            mergeAndSaveCandidateUrls(ctx, new ArrayList<>(allUrls));
+        }
+        if (!resolvedLanUrl.isEmpty()) {
+            ConfigManager.setHubUrl(ctx, resolvedLanUrl);
+            applied = true;
+        }
+
+        // 2. 长期通信凭据（严禁把 6 位临时配对码当成长期 Token 写入）
+        String apiToken = pickBootstrapString(
+                inner, dataObj, bundle, "apiToken", "hubToken", "token", "bearerToken");
+        boolean tokenUpdated = false;
+        if (!apiToken.isEmpty() && !apiToken.matches("^\\d{6}$")) {
+            ConfigManager.saveHubConfig(ctx, null, apiToken, null, null);
+            tokenUpdated = true;
+            applied = true;
+        }
+
+        // 3. 电脑可读名称与工作区
+        String resolvedHostName = pickBootstrapString(
+                inner, dataObj, bundle, "hostName", "desktopName", "machineName", "computerName");
+        if (!resolvedHostName.isEmpty()) {
+            ConfigManager.saveDesktopName(ctx, resolvedHostName);
+            applied = true;
+        }
+        String workspaceDir = pickBootstrapString(inner, dataObj, bundle, "workspaceDir", "workspace");
+        if (!workspaceDir.isEmpty()) {
+            ConfigManager.saveHubConfig(ctx, null, null, workspaceDir, null);
+        }
+
+        // 4. 合法 https:// 远程通道地址（严格拦截 javascript:/file:/http: 等非法地址；
+        //    默认不覆盖用户已有自定义远程地址，除非当前为空或显式要求更新）
+        String rawRemoteWebUrl = pickBootstrapString(
+                inner, dataObj, bundle, "remoteWebUrl", "remoteChannelUrl", "remoteUrl", "webChannelUrl");
+        String rawRemoteLabel = pickBootstrapString(
+                inner, dataObj, bundle, "remoteWebLabel", "remoteChannelLabel", "remoteLabel");
+        boolean forceRemoteUpdate = pickBootstrapBoolean(
+                inner, dataObj, bundle, "forceRemoteWebUrlUpdate", "overrideRemoteWebUrl", "replaceRemoteWebUrl");
+
+        String appliedRemoteUrl = "";
+        boolean remoteRejected = false;
+        if (!rawRemoteWebUrl.isEmpty()) {
+            String sanitized = RemoteWebChannelManager.sanitizeAndValidateUrl(rawRemoteWebUrl);
+            boolean isHttps = !sanitized.isEmpty()
+                    && sanitized.toLowerCase(java.util.Locale.ROOT).startsWith("https://");
+            if (!isHttps) {
+                remoteRejected = true;
+            } else {
+                RemoteWebChannelManager.Config existing = RemoteWebChannelManager.loadConfig(ctx);
+                boolean hasExisting = existing != null && existing.hasValidUrl();
+                if (!hasExisting || forceRemoteUpdate) {
+                    String effectiveLabel = !rawRemoteLabel.isEmpty()
+                            ? rawRemoteLabel
+                            : (hasExisting && !RemoteWebChannelManager.DEFAULT_LABEL.equals(existing.effectiveLabel())
+                                    ? existing.effectiveLabel()
+                                    : (!resolvedHostName.isEmpty()
+                                            ? resolvedHostName
+                                            : RemoteWebChannelManager.DEFAULT_LABEL));
+                    boolean keepRelay = existing != null && existing.relayEnabled;
+                    String keepBrowser = existing != null ? existing.preferredBrowserPackage : "";
+                    RemoteWebChannelManager.saveConfig(ctx, sanitized, effectiveLabel, keepRelay, keepBrowser);
+                    appliedRemoteUrl = sanitized;
+                    applied = true;
+                }
+            }
+        }
+
+        if (applied) {
+            try {
+                CommandCoordinator.notifyConfigUpdated();
+            } catch (Throwable ignored) {}
+        }
+
+        return new BootstrapBundleResult(
+                applied,
+                resolvedLanUrl,
+                tokenUpdated,
+                resolvedHostName,
+                appliedRemoteUrl,
+                remoteRejected,
+                200
+        );
+    }
+
+    /**
+     * 同步拉取 GET /api/workbench-v2/mobile/bootstrap-bundle 并自动灌入本机。
+     */
+    public static BootstrapBundleResult fetchAndApplyBootstrapBundle(
+            Context ctx, String hubBaseUrl, String token) {
+        if (ctx == null) {
+            return new BootstrapBundleResult(false, "", false, "", "", false, 0);
+        }
+        String base = normalizeExoBaseUrl(hubBaseUrl);
+        if (base.isEmpty()) {
+            return new BootstrapBundleResult(false, "", false, "", "", false, 0);
+        }
+        String endpoint = base + "/mobile/bootstrap-bundle";
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("Accept", "application/json");
+        headers.put("x-workbench-remote", "1");
+        if (token != null && !token.trim().isEmpty()) {
+            headers.put("Authorization", "Bearer " + token.trim());
+        }
+        try {
+            HttpWireResponse resp = executeHttpRequest(ctx, endpoint, "GET", headers, null, 1500, 2500);
+            if (resp.code >= 200 && resp.code < 300) {
+                JSONObject json = parseJsonSafe(resp.body);
+                if (json != null) {
+                    BootstrapBundleResult appliedRes = applyBootstrapBundle(ctx, json);
+                    return new BootstrapBundleResult(
+                            appliedRes.applied,
+                            appliedRes.lanUrl,
+                            appliedRes.tokenUpdated,
+                            appliedRes.desktopName,
+                            appliedRes.remoteWebUrl,
+                            appliedRes.remoteWebUrlRejected,
+                            resp.code
+                    );
+                }
+            }
+            return new BootstrapBundleResult(false, "", false, "", "", false, resp.code);
+        } catch (Throwable ignored) {
+            return new BootstrapBundleResult(false, "", false, "", "", false, -1);
+        }
+    }
+
+    /**
+     * 有线/局域网连通后静默异步拉取并灌入桌面端整包配置。
+     */
+    public static void fetchAndApplyBootstrapBundleAsync(
+            Context ctx, String hubBaseUrl, String token) {
+        fetchAndApplyBootstrapBundleAsync(ctx, hubBaseUrl, token, null);
+    }
+
+    public static void fetchAndApplyBootstrapBundleAsync(
+            Context ctx,
+            String hubBaseUrl,
+            String token,
+            java.util.function.Consumer<BootstrapBundleResult> callback
+    ) {
+        if (ctx == null) {
+            if (callback != null) {
+                try {
+                    callback.accept(new BootstrapBundleResult(false, "", false, "", "", false, 0));
+                } catch (Throwable ignored) {}
+            }
+            return;
+        }
+        final Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        final String base = normalizeExoBaseUrl(hubBaseUrl);
+        if (base.isEmpty()) {
+            if (callback != null) {
+                try {
+                    callback.accept(new BootstrapBundleResult(false, "", false, "", "", false, 0));
+                } catch (Throwable ignored) {}
+            }
+            return;
+        }
+        final String safeToken = token != null ? token.trim() : "";
+        BOOTSTRAP_SYNC_EXECUTOR.execute(() -> {
+            BootstrapBundleResult res = fetchAndApplyBootstrapBundle(app, base, safeToken);
+            if (callback != null) {
+                try {
+                    callback.accept(res);
+                } catch (Throwable ignored) {}
+            }
+        });
+    }
+
+    private static void maybeSyncBootstrapBundleSilentlyAsync(
+            Context ctx, String hubBaseUrl, String token) {
+        if (ctx == null || ConfigManager.isCleanShieldStealthActive(ctx)) return;
+        String base = normalizeExoBaseUrl(hubBaseUrl);
+        if (base.isEmpty()) return;
+        long now = System.currentTimeMillis();
+        Long last = LAST_BOOTSTRAP_SYNC_MS.get(base);
+        if (last != null && (now - last) < BOOTSTRAP_SILENT_SYNC_COOLDOWN_MS) {
+            return;
+        }
+        LAST_BOOTSTRAP_SYNC_MS.put(base, now);
+        fetchAndApplyBootstrapBundleAsync(ctx, base, token);
     }
 }

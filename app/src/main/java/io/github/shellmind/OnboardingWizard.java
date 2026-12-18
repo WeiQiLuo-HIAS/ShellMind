@@ -249,11 +249,20 @@ public class OnboardingWizard {
                 ConfigManager.getApiProtocol(activity))};
         final String[] selectedLabel = {"当前配置"};
         String initBaseUrl = sp.getString("base_url", "https://generativelanguage.googleapis.com/v1beta");
+        final String[] activeProviderId = {"custom"};
+        for (String[] tpl : ModelProfileManager.PROVIDER_TEMPLATES) {
+            if (!tpl[2].isEmpty() && initBaseUrl != null && initBaseUrl.contains(tpl[2])) {
+                activeProviderId[0] = tpl[0];
+                selectedLabel[0] = tpl[1];
+                selectedProto[0] = tpl[3];
+                break;
+            }
+        }
         String initModel = sp.getString("preferred_model", "gemini-2.5-flash");
         if (initModel.isEmpty() || "gemini-3.8-flash".equals(initModel) || "gemini-4-hydrogen".equals(initModel)) {
             initModel = "gemini-2.5-flash";
         }
-        final String[] activeKeyLink = resolveProviderKeyLink("", initBaseUrl);
+        final String[] activeKeyLink = resolveProviderKeyLink(activeProviderId[0], initBaseUrl);
 
         EditText etBase = makeStyledEdit(activity, theme, initBaseUrl,
                 "模型服务地址（选上方模板会自动填好）", false, density);
@@ -289,6 +298,7 @@ public class OnboardingWizard {
             tlp.setMarginEnd(Math.round(6 * density));
             tb.setLayoutParams(tlp);
             tb.setOnClickListener(v -> {
+                activeProviderId[0] = tpl[0];
                 selectedLabel[0] = tpl[1];
                 selectedProto[0] = tpl[3];
                 if (!tpl[2].isEmpty()) etBase.setText(tpl[2]);
@@ -325,6 +335,13 @@ public class OnboardingWizard {
         EditText etKey = makeStyledEdit(activity, theme, sp.getString("api_key", ""),
                 "粘贴你的模型密钥（仅加密保存在本机）…", true, density);
         root.addView(etKey);
+
+        TextView tvAutoMatch = new TextView(activity);
+        tvAutoMatch.setTextColor(ThemeManager.parseColorSafe(theme.greenTextHex(), Color.DKGRAY));
+        tvAutoMatch.setTextSize(11.5f);
+        tvAutoMatch.setPadding(Math.round(2 * density), Math.round(4 * density), Math.round(2 * density), 0);
+        tvAutoMatch.setVisibility(View.GONE);
+        root.addView(tvAutoMatch);
 
         Button btnFetchModels = makeBtn(activity, "查看可用的模型列表", theme.surface, theme.textPrimary, theme.borderStrong, density);
         btnFetchModels.setOnClickListener(v -> {
@@ -395,23 +412,21 @@ public class OnboardingWizard {
         Button btnShizukuAction = makeBtn(activity, "检测权限状态...", theme.surface, theme.textPrimary, theme.borderStrong, density);
         root.addView(btnShizukuAction);
 
-        Button btnPurePhonePair = makeBtn(activity, "纯手机 6 位码配对无线调试（免电脑首次激活）",
+        Button btnPurePhonePair = makeBtn(activity, "开启后台副屏（3 关前置 + 6 位码向导）",
                 theme.primaryBtnBg, theme.primaryBtnFg, null, density);
         btnPurePhonePair.setOnClickListener(v -> {
             if (activity instanceof MainActivity) {
                 dismissActiveDialogQuietly();
-                ((MainActivity) activity).startWirelessAdbPairingWithPermissionCheck();
+                ((MainActivity) activity).showWirelessPairingStepWizard();
                 return;
             }
-            if (Build.VERSION.SDK_INT >= 33
-                    && activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
-                    != PackageManager.PERMISSION_GRANTED) {
-                toastApp(activity, "请先允许通知权限，以便在通知栏直接输入 6 位配对码", Toast.LENGTH_LONG);
-                activity.requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 2003);
+            ConnectionStateEngine.Snapshot pairSnap = ConnectionStateEngine.capture(activity, false);
+            if (!pairSnap.wirelessPairLaunchGate.isReady()) {
+                toastApp(activity, pairSnap.wirelessPairLaunchGate.reason, Toast.LENGTH_LONG);
                 return;
             }
             dismissActiveDialogQuietly();
-            WirelessAdbPairer.startPairingFlowChecked(activity, false);
+            WirelessAdbPairer.launchSplitScreenPairing(activity, false);
         });
         root.addView(btnPurePhonePair);
 
@@ -430,6 +445,7 @@ public class OnboardingWizard {
         root.addView(btnRefresh);
 
         Runnable refreshStatus = () -> {
+            ConnectionStateEngine.Snapshot snap = ConnectionStateEngine.capture(activity, false);
             boolean hasKey = !etKey.getText().toString().trim().isEmpty();
             boolean hasSeed = PrivilegeSeedManager.hasWriteSecureSettings(activity);
             boolean hasRoot = PrivilegeExecutor.hasSuBinary();
@@ -437,8 +453,19 @@ public class OnboardingWizard {
             boolean shiRunning = PrivilegeExecutor.isShizukuRunning();
             boolean shiGranted = PrivilegeExecutor.isShizukuGranted();
 
+            btnDevOpts.setEnabled(snap.devOptionsEnabled);
+            btnDevOpts.setAlpha(snap.devOptionsEnabled ? 1.0f : 0.45f);
+            btnDevOpts.setText(snap.devOptionsEnabled
+                    ? "打开手机「开发者选项 / 无线调试」↗"
+                    : "开发者选项（先在关于手机连点 7 次版本号开启）");
+
             StringBuilder sb = new StringBuilder("【当前设备实时体检】\n");
             sb.append(hasKey ? "• 手机模型密钥：已填写\n" : "• 手机模型密钥：未填写（连电脑一起用可跳过）\n");
+            sb.append("• 无线调试 3 关前置：").append(snap.wirelessPairReadyStepsCount()).append(" / 3 就绪");
+            if (!snap.wirelessPairLaunchGate.isReady()) {
+                sb.append("（").append(snap.wirelessPairLaunchGate.reason).append("）");
+            }
+            sb.append("\n");
             sb.append(hasSeed ? "• 永久免连电脑权限：已激活\n"
                     : "• 永久免连电脑权限：待一次授权\n");
             if (shiGranted) {
@@ -479,7 +506,33 @@ public class OnboardingWizard {
         etKey.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
-            @Override public void afterTextChanged(Editable s) { refreshStatus.run(); }
+            @Override
+            public void afterTextChanged(Editable s) {
+                String raw = s != null ? s.toString().trim() : "";
+                String detected = MainActivity.detectProviderIdFromApiKey(raw, activeProviderId[0]);
+                if (!detected.isEmpty() && !detected.equals(activeProviderId[0])) {
+                    for (String[] tpl : ModelProfileManager.PROVIDER_TEMPLATES) {
+                        if (tpl[0].equals(detected)) {
+                            activeProviderId[0] = tpl[0];
+                            selectedLabel[0] = tpl[1];
+                            selectedProto[0] = tpl[3];
+                            if (!tpl[2].isEmpty()) etBase.setText(tpl[2]);
+                            if (!tpl[4].isEmpty()) {
+                                etModel.setText(ModelProfileManager.normalizeRealModelOrDefault(tpl[4]));
+                            }
+                            String[] link = resolveProviderKeyLink(tpl[0], tpl[2]);
+                            activeKeyLink[0] = link[0];
+                            activeKeyLink[1] = link[1];
+                            btnGetKey.setText(link[0]);
+                            String shortName = MainActivity.resolveCompactProviderChipLabel(tpl[0], tpl[1]);
+                            tvAutoMatch.setText("已按密钥格式自动匹配 " + shortName + " 地址，如需更改可点上方切换");
+                            tvAutoMatch.setVisibility(View.VISIBLE);
+                            break;
+                        }
+                    }
+                }
+                refreshStatus.run();
+            }
         });
 
         Shizuku.OnRequestPermissionResultListener permListener = (requestCode, grantResult) -> {

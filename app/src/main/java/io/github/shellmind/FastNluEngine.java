@@ -35,12 +35,41 @@ public class FastNluEngine {
         public final String badge;
         public final String summary;
         public final long elapsedMicros;
+        public final List<String> surfaceAddedIds;
+        public final List<String> surfaceDismissedIds;
+        public final String surfaceReason;
+        public final boolean openSurfaceDeck;
 
         public FastResult(boolean matched, String badge, String summary, long elapsedMicros) {
+            this(matched, badge, summary, elapsedMicros, null, null, "", false);
+        }
+
+        public FastResult(
+                boolean matched,
+                String badge,
+                String summary,
+                long elapsedMicros,
+                List<String> surfaceAddedIds,
+                List<String> surfaceDismissedIds,
+                String surfaceReason,
+                boolean openSurfaceDeck
+        ) {
             this.matched = matched;
             this.badge = badge;
             this.summary = summary;
             this.elapsedMicros = elapsedMicros;
+            this.surfaceAddedIds = surfaceAddedIds != null
+                    ? java.util.Collections.unmodifiableList(new ArrayList<>(surfaceAddedIds))
+                    : java.util.Collections.emptyList();
+            this.surfaceDismissedIds = surfaceDismissedIds != null
+                    ? java.util.Collections.unmodifiableList(new ArrayList<>(surfaceDismissedIds))
+                    : java.util.Collections.emptyList();
+            this.surfaceReason = surfaceReason != null ? surfaceReason.trim() : "";
+            this.openSurfaceDeck = openSurfaceDeck;
+        }
+
+        public boolean hasSurfaceChange() {
+            return !surfaceAddedIds.isEmpty() || !surfaceDismissedIds.isEmpty();
         }
 
         public static FastResult miss() {
@@ -84,7 +113,17 @@ public class FastNluEngine {
     };
 
     private static final Pattern QUICK_POCKET_NOTE_PATTERN = Pattern.compile(
-            "^(?:请)?(?:帮我)?(?:记个取件码|记住取件码|记一下取件码|记取件码|记个待办|记一下待办|记待办|记个备忘|记一下备忘|记入跑腿账本|记进随手暂存|记入随手暂存|记一下|记个|备忘录|备忘)[：:，,\\s]*(.+)$"
+            "^(?:请)?(?:帮我)?(?:记个取件码|记住取件码|记一下取件码|记取件码|记个待办|记一下待办|记待办|记个备忘|记一下备忘|记入跑腿账本|记进临时备忘|记入临时备忘|记进随手暂存|记入随手暂存|记一下|记个|备忘录|备忘)[：:，,\\s]*(.+)$"
+    );
+
+    enum PocketQueryKind {
+        NONE,
+        PICKUP_CODE,
+        ALL_POCKET
+    }
+
+    private static final Pattern PICKUP_CODE_ITEM_PATTERN = Pattern.compile(
+            "(?:取件码|取件|驿站|快递柜|快递|货架|格口|包裹|\\b\\d{1,3}[-—]\\d{1,3}[-—]\\d{2,6}\\b|(?:^|\\D)\\d{4,8}(?:\\D|$))"
     );
 
     private static final Pattern OFFLINE_ORGANIZE_PAYLOAD_PATTERN = Pattern.compile(
@@ -191,6 +230,127 @@ public class FastNluEngine {
             return null;
         }
         return body;
+    }
+
+    /**
+     * 离线查询「随手暂存」与「取件码」意图识别（零网络、零密钥、先于 BYPASS_CUES 和问号拦截）。
+     */
+    static PocketQueryKind matchOfflinePocketQuery(String rawText) {
+        if (rawText == null) return PocketQueryKind.NONE;
+        String text = rawText.trim();
+        if (text.isEmpty() || text.length() > 36) return PocketQueryKind.NONE;
+        String clean = text.replaceAll("[。！!？?，,、\\s]+$", "");
+        if (clean.isEmpty()) return PocketQueryKind.NONE;
+        // 排除写入与使用教程类提问
+        if (extractQuickPocketNoteBody(text) != null) return PocketQueryKind.NONE;
+        if (clean.contains("怎么") || clean.contains("如何") || clean.contains("为什么")
+                || clean.contains("教程") || clean.contains("原理")) {
+            return PocketQueryKind.NONE;
+        }
+        if (clean.startsWith("帮我记") || clean.startsWith("记个") || clean.startsWith("记住")
+                || clean.startsWith("记一下") || clean.startsWith("记取件码")) {
+            return PocketQueryKind.NONE;
+        }
+
+        // 1. 取件码查询
+        if (clean.equals("取件码") || clean.equals("快递码") || clean.equals("驿站取件码")
+                || clean.equals("快递取件码") || clean.equals("我的取件码")
+                || clean.matches("^(?:请)?(?:帮我)?(?:查一下|查查|查询|查|看看|看下|看一下|找一下|找找|列出|翻一下|给我看)?(?:我的|刚才的|最近的|今天)?(?:快递|驿站)?(?:取件码|快递码)(?:是多少|是什么|有几个|有哪些|在哪|呢|呀|啊)?$")
+                || clean.matches("^(?:我的|刚才的|今天|最近)?(?:快递|驿站)?(?:取件码|快递码)(?:是多少|是什么|有几个|有哪些|在哪|来着|呢|呀|啊)?$")) {
+            return PocketQueryKind.PICKUP_CODE;
+        }
+
+        // 2. 临时备忘 / 随手暂存 / 刚才记了什么 / 待办与备忘查询
+        if (clean.equals("临时备忘") || clean.equals("随手暂存") || clean.equals("跑腿账本") || clean.equals("待办")
+                || clean.equals("待办清单") || clean.equals("备忘清单")
+                || clean.matches("^(?:请)?(?:帮我)?(?:查一下|查查|查询|查|看看|看下|看一下|查看|列出|打开)?(?:我的)?(?:临时备忘|随手暂存|跑腿账本|临时暂存|临时待办|待办事项|待办清单|待办|备忘录|备忘)(?:里有什么|有什么|有哪些|列表|清单)?$")
+                || clean.matches("^(?:我)?(?:刚才|刚刚|前面|之前|今天|最近)?(?:记了|记下|存了|写下)(?:什么|啥|哪些|哪些事|哪些待办|哪些东西|哪些备忘|啥事|什么事|什么待办|什么备忘|了什么)?$")
+                || clean.matches("^(?:临时备忘|随手暂存|跑腿账本|待办|备忘)(?:里)?(?:有什么|有哪些|记了什么|存了什么)$")
+                || clean.matches("^(?:我)?(?:现在|目前)?(?:有哪些|有什么)(?:待办|备忘|暂存|记下的事)$")) {
+            return PocketQueryKind.ALL_POCKET;
+        }
+        return PocketQueryKind.NONE;
+    }
+
+    static boolean isPickupCodeItem(JSONObject item) {
+        if (item == null) return false;
+        String combined = (item.optString("topic", "") + " " + item.optString("note", "")).trim();
+        return !combined.isEmpty() && PICKUP_CODE_ITEM_PATTERN.matcher(combined).find();
+    }
+
+    static String formatOfflinePocketQueryReply(JSONArray allItems, PocketQueryKind kind) {
+        List<JSONObject> active = new ArrayList<>();
+        if (allItems != null) {
+            for (int i = 0; i < allItems.length(); i++) {
+                JSONObject it = allItems.optJSONObject(i);
+                if (it == null) continue;
+                if (!"active".equals(it.optString("status", "active"))) continue;
+                String topic = it.optString("topic", "").trim();
+                String note = it.optString("note", "").trim();
+                if (topic.isEmpty() && note.isEmpty()) continue;
+                active.add(it);
+            }
+        }
+        if (active.isEmpty()) {
+            return "临时备忘里目前是空的，直接对我说「帮我记个取件码…」就能随时记下。";
+        }
+        active.sort((a, b) -> Long.compare(b.optLong("createdAt", 0L), a.optLong("createdAt", 0L)));
+
+        List<JSONObject> ordered = new ArrayList<>();
+        List<JSONObject> pickupHits = new ArrayList<>();
+        List<JSONObject> others = new ArrayList<>();
+        if (kind == PocketQueryKind.PICKUP_CODE) {
+            for (JSONObject it : active) {
+                if (isPickupCodeItem(it)) {
+                    pickupHits.add(it);
+                } else {
+                    others.add(it);
+                }
+            }
+            ordered.addAll(pickupHits);
+            ordered.addAll(others);
+        } else {
+            ordered.addAll(active);
+        }
+
+        StringBuilder sb = new StringBuilder();
+        if (kind == PocketQueryKind.PICKUP_CODE) {
+            if (!pickupHits.isEmpty()) {
+                sb.append("为你找到 ").append(pickupHits.size()).append(" 条取件码相关记录（按时间倒序）：\n");
+                appendPocketItemsLines(sb, pickupHits);
+                if (!others.isEmpty()) {
+                    sb.append("\n其他临时备忘：\n");
+                    appendPocketItemsLines(sb, others);
+                }
+            } else {
+                sb.append("临时备忘里目前没有标明取件码的条目，但还有 ").append(ordered.size()).append(" 条未完成备忘：\n");
+                appendPocketItemsLines(sb, ordered);
+            }
+        } else {
+            sb.append("当前临时备忘里有 ").append(ordered.size()).append(" 条未完成记录（按时间倒序）：\n");
+            appendPocketItemsLines(sb, ordered);
+        }
+        sb.append("\n（纯本机离线查询，在左侧抽屉点一下条目即可划掉完成。）");
+        return sb.toString().trim();
+    }
+
+    private static void appendPocketItemsLines(StringBuilder sb, List<JSONObject> items) {
+        for (int i = 0; i < items.size(); i++) {
+            JSONObject it = items.get(i);
+            String topic = it.optString("topic", "").trim();
+            String note = it.optString("note", "").trim();
+            sb.append(i + 1).append(". ");
+            if (!topic.isEmpty() && !note.isEmpty() && !note.equals(topic)) {
+                if (note.startsWith(topic)) {
+                    sb.append(note);
+                } else {
+                    sb.append(topic).append("：").append(note);
+                }
+            } else {
+                sb.append(!note.isEmpty() ? note : topic);
+            }
+            sb.append('\n');
+        }
     }
 
     /**
@@ -542,7 +702,24 @@ public class FastNluEngine {
         String text = rawInput.trim();
         long t0 = System.nanoTime();
 
-        // 0. 明确本地速记 / 取件码请求（优先于任何远程模型和 BYPASS_CUES，零网络、零密钥直通「随手暂存」）
+        // 0. 离线取件码 / 临时备忘查询（先于 BYPASS_CUES 与问号拦截，零网络、零密钥秒答）
+        PocketQueryKind pocketQueryKind = matchOfflinePocketQuery(text);
+        if (pocketQueryKind != PocketQueryKind.NONE) {
+            try {
+                JSONArray items = DualMemoryVault.loadPocketItems(ctx, false);
+                String reply = formatOfflinePocketQueryReply(items, pocketQueryKind);
+                try {
+                    FeedbackController.pulseSuccess(ctx);
+                } catch (Throwable ignored) {}
+                return done(
+                        t0,
+                        pocketQueryKind == PocketQueryKind.PICKUP_CODE ? "离线取件码查询" : "临时备忘查询",
+                        reply
+                );
+            } catch (Throwable ignored) {}
+        }
+
+        // 0.1 明确本地速记 / 取件码请求（优先于任何远程模型和 BYPASS_CUES，零网络、零密钥直通「临时备忘」）
         String quickPocketBody = extractQuickPocketNoteBody(text);
         if (quickPocketBody != null) {
             try {
@@ -554,8 +731,58 @@ public class FastNluEngine {
                 } catch (Throwable ignored) {}
                 return done(
                         t0,
-                        "已记进「随手暂存」",
-                        "已记进「随手暂存」：" + quickPocketBody + "。从左侧滑开抽屉就能随时查看，过期会自动淡出。"
+                        "已记进「临时备忘」",
+                        "已记进「临时备忘」：" + quickPocketBody + "。从左侧滑开抽屉就能随时查看，过期会自动淡出。"
+                );
+            } catch (Throwable ignored) {}
+        }
+
+        // 0.15 离线自然语言按需显示功能卡片与「功能面板」直达（零网络、零密钥即刻触发）
+        DynamicSurfaceAssembler.LocalSurfaceIntent surfaceIntent =
+                DynamicSurfaceAssembler.inferLocalSurfaceRequest(text);
+        if (surfaceIntent.matched) {
+            try {
+                if (surfaceIntent.openDeckDialog) {
+                    try {
+                        FeedbackController.pulseSuccess(ctx);
+                    } catch (Throwable ignored) {}
+                    return new FastResult(
+                            true,
+                            "打开功能面板",
+                            surfaceIntent.replySummary,
+                            (System.nanoTime() - t0) / 1000L,
+                            null,
+                            null,
+                            surfaceIntent.reason,
+                            true
+                    );
+                }
+                List<String> dismissedOut = new ArrayList<>();
+                List<String> addedOut = new ArrayList<>();
+                if (!surfaceIntent.dismissIds.isEmpty()) {
+                    DynamicSurfaceAssembler.SurfaceChange dc =
+                            DynamicSurfaceAssembler.dismiss(ctx, surfaceIntent.dismissIds);
+                    dismissedOut.addAll(dc.dismissedIds);
+                }
+                if (!surfaceIntent.assembleIds.isEmpty()) {
+                    DynamicSurfaceAssembler.SurfaceChange ac =
+                            DynamicSurfaceAssembler.assemble(ctx, surfaceIntent.assembleIds, surfaceIntent.reason);
+                    // 即使某卡片已在主幕，也把本次请求的目标传给 UI 以便轻触高亮定位
+                    addedOut.addAll(ac.addedIds.isEmpty() ? surfaceIntent.assembleIds : ac.addedIds);
+                }
+                try {
+                    FeedbackController.pulseSuccess(ctx);
+                } catch (Throwable ignored) {}
+                String badge = !surfaceIntent.assembleIds.isEmpty() ? "已打开功能卡片" : "已收起功能卡片";
+                return new FastResult(
+                        true,
+                        badge,
+                        surfaceIntent.replySummary,
+                        (System.nanoTime() - t0) / 1000L,
+                        addedOut,
+                        dismissedOut,
+                        surfaceIntent.reason,
+                        false
                 );
             } catch (Throwable ignored) {}
         }
@@ -674,7 +901,7 @@ public class FastNluEngine {
                 boolean changed = (hasWrite && putOk) || (nextVal != cur && after == nextVal) || (putOk && after == nextVal);
                 if (!hasWrite && !changed) {
                     return done(t0, "需开启修改系统设置权限",
-                            "尚未授予「修改系统设置」权限，屏幕亮度未改变。请从左侧滑开抽屉，点底部「设置」→ 展开「进阶选项」→「设备体检与 12 项零件开关」开启权限。");
+                            "尚未授予「修改系统设置」权限，屏幕亮度未改变。请从左侧滑开抽屉，点底部「设置」→ 展开「进阶选项」→「设备状态体检」开启权限。");
                 }
                 StateSnapshotManager.snapshotBrightnessWithValues(beforeMode, cur);
                 int shownPct = Math.round(nextVal * 100f / 255f);
@@ -1100,14 +1327,14 @@ public class FastNluEngine {
         if (!port.hasWriteSecureSettings()) {
             return new DndToggleOutcome(false, false, false,
                     "需开启勿扰控制权限",
-                    "尚未授予「勿扰访问权限」，勿扰状态未改变。请前往系统「勿扰访问权限」，或从左侧抽屉「设置」→「进阶选项」开启后再试。");
+                    "尚未授予「勿扰访问权限」，勿扰状态未改变。请前往系统「勿扰访问权限」，或从左侧抽屉「设置」→ 展开「进阶选项」→「设备状态体检」开启后再试。");
         }
 
         boolean zenPutOk = port.putGlobalZenMode(targetZen);
         if (!zenPutOk) {
             return new DndToggleOutcome(false, false, false,
                     "需开启勿扰控制权限",
-                    "尚未授予「勿扰访问权限」，勿扰状态未改变。请前往系统「勿扰访问权限」，或从左侧抽屉「设置」→「进阶选项」开启后再试。");
+                    "尚未授予「勿扰访问权限」，勿扰状态未改变。请前往系统「勿扰访问权限」，或从左侧抽屉「设置」→ 展开「进阶选项」→「设备状态体检」开启后再试。");
         }
 
         if (verifyDelayMs > 0L) {

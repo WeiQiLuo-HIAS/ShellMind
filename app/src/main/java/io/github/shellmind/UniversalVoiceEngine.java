@@ -119,6 +119,20 @@ public class UniversalVoiceEngine {
         return "输入法语音面板 (" + shortImeName(defaultIme) + ")";
     }
 
+    static final String NO_LOCAL_SPEECH_HINT =
+            "当前手机未启用系统语音识别，请点输入框直接用输入法语音键说话";
+
+    static boolean shouldAttemptOpenAiWhisper(
+            String baseUrl,
+            String model,
+            String wireProtocol,
+            String audioCapability,
+            String asrModel
+    ) {
+        return ModelProfileManager.supportsWhisperTranscriptionEndpoint(
+                baseUrl, model, wireProtocol, audioCapability, asrModel);
+    }
+
     public static void startDirectListening(Context ctx, VoiceCallback cb) {
         if (ctx == null || cb == null) return;
         final Context app = ctx.getApplicationContext();
@@ -138,7 +152,9 @@ public class UniversalVoiceEngine {
         String helperKey = ModelProfileManager.getApiKeyForSlot(app, "helper");
         boolean hasApiKey = !primaryKey.isEmpty() || !helperKey.isEmpty();
         boolean exoReady = ConfigManager.isExoPaired(app) || ConfigManager.hasUsableHubConfig(app);
-        boolean canUseVad = hasApiKey || exoReady;
+        String effectiveAudioMode = hasApiKey ? ModelProfileManager.getEffectiveAudioMode(app) : "unsupported";
+        boolean textOnlyModelWithoutCloudAsr = hasApiKey && "unsupported".equals(effectiveAudioMode) && !exoReady;
+        boolean canUseVad = exoReady || (hasApiKey && !"unsupported".equals(effectiveAudioMode));
 
         KeyguardManager km = (KeyguardManager) app.getSystemService(Context.KEYGUARD_SERVICE);
         PowerManager pm = (PowerManager) app.getSystemService(Context.POWER_SERVICE);
@@ -147,37 +163,48 @@ public class UniversalVoiceEngine {
         boolean headsetEyesFree = findHeadsetInputDevice(app) != null;
 
         SelfDiagnostics.log("VOICE", "startDirectListening mode=" + mode
-                + " ime=" + defaultIme + " ifly=" + iflyAvailable + " hasKey=" + hasApiKey + " exo=" + exoReady
+                + " ime=" + defaultIme + " ifly=" + iflyAvailable + " hasKey=" + hasApiKey
+                + " audioMode=" + effectiveAudioMode + " exo=" + exoReady
                 + " locked=" + keyguardLocked + " screenOff=" + screenOff + " headset=" + headsetEyesFree
                 + " extRec=" + (extRec != null ? extRec.flattenToShortString() : "none"));
+
+        final Runnable noSpeechFallback = textOnlyModelWithoutCloudAsr
+                ? () -> MAIN.post(() -> cb.onVoiceError(NO_LOCAL_SPEECH_HINT))
+                : () -> triggerImeAutoVoicePanel(app, cb, null);
 
         if (MODE_IME_PANEL.equals(mode)) {
             triggerImeAutoVoicePanel(app, cb, null);
             return;
         }
         if (MODE_CLOUD_VAD.equals(mode)) {
+            if (!canUseVad) {
+                MAIN.post(() -> cb.onVoiceError(NO_LOCAL_SPEECH_HINT));
+                return;
+            }
             startCloudMicVad(app, cb);
             return;
         }
         if (MODE_IFLYTEK.equals(mode) && iflyAvailable) {
-            startIflytekDirectBinder(app, cb, canUseVad ? () -> startCloudMicVad(app, cb) : () -> triggerImeAutoVoicePanel(app, cb, null));
+            startIflytekDirectBinder(app, cb, canUseVad ? () -> startCloudMicVad(app, cb) : noSpeechFallback);
             return;
         }
         if (MODE_SYSTEM.equals(mode) && extRec != null) {
-            startExternalSystemRecognizer(app, extRec, cb, canUseVad ? () -> startCloudMicVad(app, cb) : () -> triggerImeAutoVoicePanel(app, cb, null));
+            startExternalSystemRecognizer(app, extRec, cb, canUseVad ? () -> startCloudMicVad(app, cb) : noSpeechFallback);
             return;
         }
 
         // AUTO 直听策略：
-        // 1. 优先不弹键盘的系统级 RecognitionService（如部分厂商自带系统语音服务）
-        // 2. 前台且优先电脑端协同或无本地模型 Key 时，在无感直连失败后优先唤醒输入法语音转文字面板，找不到语音键再自动回落原生 VAD
+        // 1. 优先不弹键盘的系统级 RecognitionService（先把语音转文字，兼容 DeepSeek 等纯文本模型）
+        // 2. 其次本机讯飞直连 ASR；若均不可用，纯文本模型绝不乱撞云端 /audio/transcriptions 404，直接诚实提示用输入法语音键
         boolean foregroundForIme = !keyguardLocked && !screenOff && !headsetEyesFree;
         boolean preferImeOverVad = foregroundForIme
                 && ("prefer_exo".equals(ConfigManager.getExoRouteMode(app))
                         || (primaryKey.isEmpty() && helperKey.isEmpty()));
-        final Runnable afterDirectAsrFallback = preferImeOverVad
-                ? () -> triggerImeAutoVoicePanel(app, cb, () -> { if (canUseVad) startCloudMicVad(app, cb); })
-                : (canUseVad ? () -> startCloudMicVad(app, cb) : () -> triggerImeAutoVoicePanel(app, cb, null));
+        final Runnable afterDirectAsrFallback = textOnlyModelWithoutCloudAsr
+                ? noSpeechFallback
+                : (preferImeOverVad
+                    ? () -> triggerImeAutoVoicePanel(app, cb, () -> { if (canUseVad) startCloudMicVad(app, cb); })
+                    : (canUseVad ? () -> startCloudMicVad(app, cb) : noSpeechFallback));
 
         if (extRec != null) {
             Runnable extFallback = iflyAvailable
@@ -191,12 +218,17 @@ public class UniversalVoiceEngine {
             startIflytekDirectBinder(app, cb, afterDirectAsrFallback);
             return;
         }
-        // 3. 前台无 Key 或 prefer_exo 时优先输入法语音面板直转中文，找不到语音键再自动回落 VAD
+        // 3. 纯文本模型且无本机系统语音识别时，直接诚实告知，不瞎录音再撞 404
+        if (textOnlyModelWithoutCloudAsr) {
+            noSpeechFallback.run();
+            return;
+        }
+        // 4. 前台无 Key 或 prefer_exo 时优先输入法语音面板直转中文，找不到语音键再自动回落 VAD
         if (preferImeOverVad) {
             triggerImeAutoVoicePanel(app, cb, () -> { if (canUseVad) startCloudMicVad(app, cb); });
             return;
         }
-        // 4. 有本地 API Key 或已配对电脑联动时，0ms 启动本进程原生麦克风 / 蓝牙 VAD 直听
+        // 5. 有支持语音的本地模型 Key 或已配对电脑联动时，0ms 启动本进程原生麦克风 / 蓝牙 VAD 直听
         if (canUseVad) {
             startCloudMicVad(app, cb);
             return;
@@ -729,6 +761,10 @@ public class UniversalVoiceEngine {
 
                 recorder.stop();
                 listening = false;
+                if (userCancelled) {
+                    SelfDiagnostics.log("VOICE", "AudioRecord cancelled by user");
+                    return;
+                }
                 SelfDiagnostics.log("VOICE", "AudioRecord done frames=" + totalFrames
                         + " peakRms=" + Math.round(peakRms) + " speechDetected=" + speechDetected);
 
@@ -740,7 +776,7 @@ public class UniversalVoiceEngine {
                 }
 
                 if (!speechDetected || pcmOut.size() < 3200) {
-                    MAIN.post(() -> cb.onVoiceError("未检测到说话声音，点击声波可重说"));
+                    MAIN.post(() -> cb.onVoiceError("未检测到说话声音，按住按钮可重说"));
                     return;
                 }
 
@@ -758,18 +794,22 @@ public class UniversalVoiceEngine {
                 }
                 if ("unsupported".equals(audioMode)) {
                     SelfDiagnostics.log("VOICE", "Audio unsupported on current profile");
-                    MAIN.post(() -> cb.onVoiceError("当前模型仅支持纯文本，亮屏请用输入法语音键，或在设置里配一个支持语音的模型"));
+                    MAIN.post(() -> cb.onVoiceError(NO_LOCAL_SPEECH_HINT));
                     return;
                 }
 
-                MAIN.post(() -> cb.onPartialTranscript("正在极速识别…"));
+                MAIN.post(() -> cb.onPartialTranscript("正在识别语音…"));
                 String transcript = transcribeWavBytesBestEffort(app, wavBytes);
                 if (transcript != null && !transcript.trim().isEmpty()) {
                     final String clean = transcript.trim();
                     SelfDiagnostics.log("VOICE", "VAD transcribed OK: " + clean);
                     MAIN.post(() -> cb.onFinalTranscript(clean, badge));
                 } else {
-                    MAIN.post(() -> cb.onVoiceError("网络拥塞导致转写为空，点击声波重说或点右上 [⌨键盘]"));
+                    String afterMode = ModelProfileManager.getEffectiveAudioMode(app);
+                    String errMsg = "unsupported".equals(afterMode)
+                            ? NO_LOCAL_SPEECH_HINT
+                            : "未能识别到清晰语音，请按住重试，或点输入框直接用输入法语音键说话";
+                    MAIN.post(() -> cb.onVoiceError(errMsg));
                 }
             } catch (Throwable e) {
                 listening = false;
@@ -854,8 +894,15 @@ public class UniversalVoiceEngine {
         Proxy proxy = ModelProfileManager.resolveProxy(app, baseUrl, route);
 
         if (ModelProfileManager.PROTO_OPENAI.equals(proto)) {
-            String boundary = "----ShellMindWav" + System.currentTimeMillis();
+            String modelName = primary.optString("model", "").trim();
+            String audioCap = primary.optString("audioCapability", "unknown").trim();
             String asrModel = primary.optString("asrModel", "").trim();
+            if (!shouldAttemptOpenAiWhisper(baseUrl, modelName, proto, audioCap, asrModel)) {
+                SelfDiagnostics.log("VOICE", "Skip /audio/transcriptions for text-only endpoint: " + baseUrl + " model=" + modelName);
+                ModelProfileManager.markCapabilityUnsupportedOn400(app, "primary", "audio");
+                return "";
+            }
+            String boundary = "----ShellMindWav" + System.currentTimeMillis();
             if (asrModel.isEmpty()) {
                 asrModel = baseUrl.contains("siliconflow") ? "FunAudioLLM/SenseVoiceSmall" : "whisper-1";
             }
@@ -877,9 +924,14 @@ public class UniversalVoiceEngine {
                     os.write(wavBytes);
                     os.write(("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
                 }
-                if (c.getResponseCode() >= 200 && c.getResponseCode() < 300) {
+                int code = c.getResponseCode();
+                if (code >= 200 && code < 300) {
                     JSONObject j = new JSONObject(readStream(c.getInputStream()));
                     return j.optString("text", "").trim();
+                }
+                SelfDiagnostics.log("VOICE", "OpenAI Whisper HTTP " + code + " on " + baseUrl);
+                if (code == 404 || code == 405 || code == 501) {
+                    ModelProfileManager.markCapabilityUnsupportedOn400(app, "primary", "audio");
                 }
             } finally {
                 c.disconnect();

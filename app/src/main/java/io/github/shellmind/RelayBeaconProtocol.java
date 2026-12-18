@@ -274,7 +274,7 @@ public final class RelayBeaconProtocol {
                         sb.append(" — ").append(note);
                     }
                 }
-                String summary = "当前共有 " + items.length() + " 条随手暂存";
+                String summary = "当前共有 " + items.length() + " 条临时备忘";
                 return formatResultBeacon(callId, true, false, summary, sb.toString());
             }
 
@@ -296,7 +296,7 @@ public final class RelayBeaconProtocol {
                 }
                 JSONObject saved = DualMemoryVault.addPocketItem(app, "remote", topic, note, 72);
                 String savedTopic = saved != null ? saved.optString("topic", topic) : topic;
-                return formatResultBeacon(callId, true, false, "已写入随手暂存", savedTopic + (note.isEmpty() ? "" : ("：" + note)));
+                return formatResultBeacon(callId, true, false, "已写入临时备忘", savedTopic + (note.isEmpty() ? "" : ("：" + note)));
             }
 
             if ("memory_list".equals(call.op)) {

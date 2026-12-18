@@ -40,7 +40,11 @@ public final class MonoIcons {
         CLOSE,
         SHARE,
         SHIELD,
-        REFRESH
+        REFRESH,
+        DECK,
+        GLOBE,
+        LINK,
+        PIN
     }
 
     private MonoIcons() {}
@@ -344,6 +348,35 @@ public final class MonoIcons {
                     p.lineTo(19.2f * s, 7.2f * s);
                     p.lineTo(15.6f * s, 9.2f * s);
                     canvas.drawPath(p, paint);
+                    break;
+                case DECK:
+                    canvas.drawRoundRect(new RectF(4 * s, 4 * s, 10.5f * s, 10.5f * s), 1.6f * s, 1.6f * s, paint);
+                    canvas.drawRoundRect(new RectF(13.5f * s, 4 * s, 20 * s, 10.5f * s), 1.6f * s, 1.6f * s, paint);
+                    canvas.drawRoundRect(new RectF(4 * s, 13.5f * s, 10.5f * s, 20 * s), 1.6f * s, 1.6f * s, paint);
+                    canvas.drawRoundRect(new RectF(13.5f * s, 13.5f * s, 20 * s, 20 * s), 1.6f * s, 1.6f * s, paint);
+                    break;
+                case GLOBE:
+                    canvas.drawCircle(12 * s, 12 * s, 8.2f * s, paint);
+                    canvas.drawLine(3.8f * s, 12 * s, 20.2f * s, 12 * s, paint);
+                    canvas.drawOval(new RectF(8.2f * s, 3.8f * s, 15.8f * s, 20.2f * s), paint);
+                    break;
+                case LINK:
+                    p.moveTo(10 * s, 14 * s);
+                    p.lineTo(14 * s, 10 * s);
+                    canvas.drawPath(p, paint);
+                    canvas.drawRoundRect(new RectF(4 * s, 11.5f * s, 12.5f * s, 20 * s), 4.2f * s, 4.2f * s, paint);
+                    canvas.drawRoundRect(new RectF(11.5f * s, 4 * s, 20 * s, 12.5f * s), 4.2f * s, 4.2f * s, paint);
+                    break;
+                case PIN:
+                    p.moveTo(9 * s, 4 * s);
+                    p.lineTo(15 * s, 4 * s);
+                    p.lineTo(14 * s, 10 * s);
+                    p.lineTo(17 * s, 13 * s);
+                    p.lineTo(7 * s, 13 * s);
+                    p.lineTo(10 * s, 10 * s);
+                    p.close();
+                    canvas.drawPath(p, paint);
+                    canvas.drawLine(12 * s, 13 * s, 12 * s, 20.5f * s, paint);
                     break;
             }
             canvas.restore();

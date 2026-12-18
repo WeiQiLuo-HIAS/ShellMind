@@ -349,7 +349,7 @@ public class PrivilegeSeedManager {
 
         boolean verified = hasSeed && !adbOn && !wifiAdbOn && !a11yOn && (!forceDisableUsbAndDevOpts || !devOn);
         if (!verified) {
-            return "未能开启防检测隐身：当前缺少「修改系统安全设置」高级授权，USB 调试或无障碍仍处于开启状态，请勿直接启动风控敏感应用。请从左侧抽屉「设置」→「进阶选项」→「设备体检与 12 项零件开关」开启权限，或手动在系统开发者选项关闭调试开关。";
+            return "未能开启防检测隐身：当前缺少「修改系统安全设置」高级授权，USB 调试或无障碍仍处于开启状态，请勿直接启动风控敏感应用。请从左侧抽屉「设置」→ 展开「进阶选项」→「设备状态体检」开启权限，或手动在系统开发者选项关闭调试开关。";
         }
 
         FeedbackController.pulseSuccess(ctx);
@@ -407,7 +407,7 @@ public class PrivilegeSeedManager {
             }
             return "已恢复隐藏的「开发者选项」；当前系统限制应用直接打开 USB 调试开关，已自动为你打开「开发者选项」页面，请顺手拨开「USB 调试」。";
         }
-        return "未能自动恢复调试开关：当前缺少「修改系统安全设置」高级授权，请从左侧抽屉「设置」→「进阶选项」→「设备体检与 12 项零件开关」开启权限，或前往「设置 → 关于本机」连续点击 7 次版本号开启开发者选项。";
+        return "未能自动恢复调试开关：当前缺少「修改系统安全设置」高级授权，请从左侧抽屉「设置」→ 展开「进阶选项」→「设备状态体检」开启权限，或前往「设置 → 关于本机」连续点击 7 次版本号开启开发者选项。";
     }
 
     private static boolean isLocalHostAddress(InetAddress host) {

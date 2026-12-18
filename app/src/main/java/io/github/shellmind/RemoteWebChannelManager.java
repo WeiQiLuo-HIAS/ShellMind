@@ -254,6 +254,13 @@ public final class RemoteWebChannelManager {
     }
 
     /**
+     * 从剪贴板文本中静默嗅探并提取第一条合法的远程通道地址（与 extractFirstValidUrlFromText 等价）。
+     */
+    public static String extractUrlFromClipboardText(String rawText) {
+        return extractFirstValidUrlFromText(rawText);
+    }
+
+    /**
      * 从剪贴板或整段分享文本中提取第一条合法的远程通道地址。
      */
     public static String extractFirstValidUrlFromText(String rawText) {

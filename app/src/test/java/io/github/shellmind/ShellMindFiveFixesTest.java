@@ -421,9 +421,9 @@ public class ShellMindFiveFixesTest {
             String reply = SelfExplainGuide.tryBuildOfflineGuideReply(q);
             assertNotNull("Expected offline reply for: " + q, reply);
             assertTrue("Reply must guide activation entry: " + reply,
-                    reply.contains("进阶选项") && reply.contains("快捷操作与后台权限"));
+                    reply.contains("进阶选项") && reply.contains("后台副屏与无线调试"));
             assertTrue("Reply must include 6-digit pairing step: " + reply,
-                    reply.contains("纯手机 6 位码配对无线调试"));
+                    reply.contains("前往无线调试并点出 6 位码"));
             assertFalse("Reply must not contain exclamation marks", reply.contains("!") || reply.contains("！"));
         }
 
@@ -433,7 +433,7 @@ public class ShellMindFiveFixesTest {
                 "网络连接超时或无法连上模型服务器，请检查手机网络或代理设置后重试。", "", guide);
         assertTrue(notice.contains("网络连接超时"));
         assertTrue(notice.contains("本机离线操作指引"));
-        assertTrue(notice.contains("纯手机 6 位码配对无线调试"));
+        assertTrue(notice.contains("前往无线调试并点出 6 位码"));
 
         // Non-guide prompt must not get an offline guide appended
         assertNull(SelfExplainGuide.tryBuildOfflineGuideReply("今天天气怎么样"));

@@ -1,6 +1,7 @@
 package io.github.shellmind;
 
 import android.Manifest;
+import android.app.Activity;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -9,6 +10,7 @@ import android.app.RemoteInput;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
@@ -44,6 +46,7 @@ import java.security.SecureRandom;
 import java.security.interfaces.RSAPublicKey;
 import java.util.Arrays;
 import java.util.Enumeration;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -181,12 +184,45 @@ public class WirelessAdbPairer {
     }
 
     public enum PairingLaunchStatus {
+        LAUNCHED_SPLIT_ADJACENT,
         LAUNCHED_OVERLAY_AND_NOTIF,
         LAUNCHED_NOTIF_ONLY,
         BLOCKED_ANDROID_VERSION,
         BLOCKED_NO_WIFI,
         BLOCKED_NO_DEV_OPTIONS,
         BLOCKED_NO_NOTIF_PERMISSION
+    }
+
+    public interface EndpointListener {
+        void onEndpointChanged(DiscoveredEndpoint endpoint);
+    }
+
+    public static final class SplitPairLaunchResult {
+        public final PairingLaunchStatus status;
+        public final boolean launched;
+        public final boolean launchedAdjacentSplit;
+        public final boolean inMultiWindowOrLargeScreen;
+        public final boolean overlayHudShown;
+        public final boolean notificationPosted;
+        public final String guidanceText;
+
+        public SplitPairLaunchResult(
+                PairingLaunchStatus status,
+                boolean launched,
+                boolean launchedAdjacentSplit,
+                boolean inMultiWindowOrLargeScreen,
+                boolean overlayHudShown,
+                boolean notificationPosted,
+                String guidanceText
+        ) {
+            this.status = status != null ? status : PairingLaunchStatus.BLOCKED_ANDROID_VERSION;
+            this.launched = launched;
+            this.launchedAdjacentSplit = launchedAdjacentSplit;
+            this.inMultiWindowOrLargeScreen = inMultiWindowOrLargeScreen;
+            this.overlayHudShown = overlayHudShown;
+            this.notificationPosted = notificationPosted;
+            this.guidanceText = guidanceText != null ? guidanceText : "";
+        }
     }
 
     public interface PairCallback {
@@ -216,6 +252,8 @@ public class WirelessAdbPairer {
         return t;
     });
     private static final Object NSD_LOCK = new Object();
+    private static final CopyOnWriteArrayList<EndpointListener> ENDPOINT_LISTENERS =
+            new CopyOnWriteArrayList<>();
     private static NsdManager activeNsdManager;
     private static NsdManager.DiscoveryListener activeDiscoveryListener;
     private static ExecutorService nsdResolveExecutor;
@@ -853,12 +891,224 @@ public class WirelessAdbPairer {
         }
     }
 
-    // ---- Android 11+ Overlay HUD + Notification RemoteInput + NSD Discovery Flow ----
+    // ---- Android 11+ Split-Screen / Overlay HUD + Notification RemoteInput + NSD Discovery Flow ----
 
-    static boolean hasNotificationPermission(Context ctx) {
+    public static boolean hasNotificationPermission(Context ctx) {
         if (ctx == null) return false;
         if (Build.VERSION.SDK_INT < 33) return true;
         return ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    /**
+     * 判断当前 Activity 是否处于多窗口/分屏模式或平板大屏宽度（>= 600dp）。
+     */
+    public static boolean isInMultiWindowOrLargeScreen(Activity activity) {
+        if (activity == null) return false;
+        boolean inMultiWindow = false;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                inMultiWindow = activity.isInMultiWindowMode();
+            }
+        } catch (Throwable ignored) {}
+        int swDp = 0;
+        int wDp = 0;
+        try {
+            if (activity.getResources() != null && activity.getResources().getConfiguration() != null) {
+                Configuration cfg = activity.getResources().getConfiguration();
+                swDp = cfg.smallestScreenWidthDp;
+                wDp = cfg.screenWidthDp;
+            }
+        } catch (Throwable ignored) {}
+        return isLargeScreenConfig(inMultiWindow, swDp, wDp);
+    }
+
+    static boolean isLargeScreenConfig(boolean inMultiWindowMode, int smallestScreenWidthDp, int screenWidthDp) {
+        return inMultiWindowMode || smallestScreenWidthDp >= 600 || screenWidthDp >= 600;
+    }
+
+    public static String buildSplitPairingGuidanceText(boolean inMultiWindowOrLargeScreen) {
+        if (inMultiWindowOrLargeScreen) {
+            return "当前已开启分屏/大屏，可直接并排看着 6 位码填在这里";
+        }
+        return "看到 6 位码后直接点顶部弹出的通知横幅填进去";
+    }
+
+    static PairingLaunchStatus evaluateSplitPreFlight(
+            int sdkInt,
+            boolean wifiConnected,
+            boolean devOptionsEnabled,
+            boolean notifPermGranted
+    ) {
+        if (sdkInt < Build.VERSION_CODES.R) {
+            return PairingLaunchStatus.BLOCKED_ANDROID_VERSION;
+        }
+        if (!wifiConnected) {
+            return PairingLaunchStatus.BLOCKED_NO_WIFI;
+        }
+        if (!devOptionsEnabled) {
+            return PairingLaunchStatus.BLOCKED_NO_DEV_OPTIONS;
+        }
+        if (!notifPermGranted) {
+            return PairingLaunchStatus.BLOCKED_NO_NOTIF_PERMISSION;
+        }
+        return null;
+    }
+
+    static int computeWirelessDebugIntentFlags(int sdkInt, boolean launchAdjacent) {
+        int flags = Intent.FLAG_ACTIVITY_NEW_TASK;
+        if (launchAdjacent && sdkInt >= Build.VERSION_CODES.N) {
+            flags |= Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT;
+        }
+        return flags;
+    }
+
+    static Intent buildWirelessDebugSettingsIntent(boolean launchAdjacent) {
+        Intent intent = new Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS);
+        intent.addFlags(computeWirelessDebugIntentFlags(Build.VERSION.SDK_INT, launchAdjacent));
+        return intent;
+    }
+
+    /**
+     * 纯手机无线调试「分屏优先物理防丢码」启动入口：
+     * 1. 严密检查 3 关物理前置（Wi-Fi、开发者选项、通知权限），缺一即拦截并明确返回受阻原因，绝不盲跳；
+     * 2. 启动 NSD _adb-tls-pairing._tcp. 监听并建立 sm_wireless_pair_v2 高优横幅通道兜底；
+     * 3. API >= 24 时优先附加 FLAG_ACTIVITY_LAUNCH_ADJACENT | FLAG_ACTIVITY_NEW_TASK 并排拉起开发者选项，
+     *    在分屏/平板大屏下与本应用输码区同屏并排；在普通单屏竖屏手机上自动平滑回落 NEW_TASK + SystemUI 高优横幅。
+     */
+    public static SplitPairLaunchResult launchSplitScreenPairing(
+            Activity activity, boolean preferOverlayHud) {
+        if (activity == null) {
+            return new SplitPairLaunchResult(
+                    PairingLaunchStatus.BLOCKED_ANDROID_VERSION,
+                    false, false, false, false, false,
+                    "当前页面上下文不可用，请重试");
+        }
+        final Context app = activity.getApplicationContext() != null
+                ? activity.getApplicationContext() : activity;
+        final boolean multiOrLarge = isInMultiWindowOrLargeScreen(activity);
+
+        PairingLaunchStatus blocked = evaluateSplitPreFlight(
+                Build.VERSION.SDK_INT,
+                isWifiConnected(app),
+                isDeveloperOptionsEnabled(app),
+                hasNotificationPermission(app)
+        );
+        if (blocked != null) {
+            String blockHint;
+            if (blocked == PairingLaunchStatus.BLOCKED_ANDROID_VERSION) {
+                blockHint = "无线调试配对需要 Android 11 及以上系统，请改用电脑数据线授权一次";
+            } else if (blocked == PairingLaunchStatus.BLOCKED_NO_WIFI) {
+                blockHint = "先连任意 Wi-Fi 后自动亮起";
+            } else if (blocked == PairingLaunchStatus.BLOCKED_NO_DEV_OPTIONS) {
+                blockHint = "先在关于手机连点 7 次版本号开启开发者选项";
+            } else {
+                blockHint = "先允许通知权限后自动亮起";
+            }
+            return new SplitPairLaunchResult(
+                    blocked, false, false, multiOrLarge, false, false, blockHint);
+        }
+
+        // 前置全部就绪：先启 NSD 监听 + 高优通知通道兜底（NSD 首次发现端口将强弹 Heads-Up 横幅）
+        startPairingDiscovery(app);
+        ensurePairingChannel(app);
+        postPairingInputNotification(app, null, false);
+
+        boolean overlayShown = false;
+        if (preferOverlayHud && !multiOrLarge && canDrawOverlays(app)) {
+            try {
+                WirelessPairOverlayHud.show(app);
+                overlayShown = true;
+            } catch (Throwable ignored) {}
+        }
+
+        boolean wantAdjacent = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N;
+        boolean startedWithAdjacent = false;
+        boolean started = false;
+        if (wantAdjacent) {
+            Intent adjIntent = buildWirelessDebugSettingsIntent(true);
+            try {
+                activity.startActivity(adjIntent);
+                started = true;
+                startedWithAdjacent = true;
+            } catch (Throwable ignored) {
+                try {
+                    app.startActivity(adjIntent);
+                    started = true;
+                    startedWithAdjacent = true;
+                } catch (Throwable ignored2) {}
+            }
+        }
+        if (!started) {
+            Intent normalIntent = buildWirelessDebugSettingsIntent(false);
+            try {
+                activity.startActivity(normalIntent);
+                started = true;
+            } catch (Throwable ignored) {
+                started = tryStartSettingsIntent(app, normalIntent);
+            }
+        }
+        if (!started) {
+            started = tryStartSettingsIntent(app, new Intent(Settings.ACTION_SETTINGS));
+        }
+
+        boolean launchedAdjacentSplit = startedWithAdjacent && multiOrLarge;
+        PairingLaunchStatus launchStatus = launchedAdjacentSplit
+                ? PairingLaunchStatus.LAUNCHED_SPLIT_ADJACENT
+                : (overlayShown
+                        ? PairingLaunchStatus.LAUNCHED_OVERLAY_AND_NOTIF
+                        : PairingLaunchStatus.LAUNCHED_NOTIF_ONLY);
+
+        return new SplitPairLaunchResult(
+                launchStatus,
+                started,
+                launchedAdjacentSplit,
+                multiOrLarge,
+                overlayShown,
+                true,
+                buildSplitPairingGuidanceText(multiOrLarge)
+        );
+    }
+
+    public static void addEndpointListener(EndpointListener listener) {
+        if (listener == null) return;
+        ENDPOINT_LISTENERS.addIfAbsent(listener);
+        DiscoveredEndpoint current = discoveredEndpoint;
+        if (current != null) {
+            dispatchEndpointCallback(listener, current);
+        }
+    }
+
+    public static void removeEndpointListener(EndpointListener listener) {
+        if (listener == null) return;
+        ENDPOINT_LISTENERS.remove(listener);
+    }
+
+    static void notifyEndpointListeners(DiscoveredEndpoint ep) {
+        for (EndpointListener listener : ENDPOINT_LISTENERS) {
+            dispatchEndpointCallback(listener, ep);
+        }
+    }
+
+    private static void dispatchEndpointCallback(EndpointListener listener, DiscoveredEndpoint ep) {
+        if (listener == null) return;
+        Runnable task = () -> {
+            try {
+                listener.onEndpointChanged(ep);
+            } catch (Throwable ignored) {}
+        };
+        if (Looper.getMainLooper() != null) {
+            MAIN_HANDLER.post(task);
+        } else {
+            task.run();
+        }
+    }
+
+    static void setDiscoveredEndpointForTest(DiscoveredEndpoint ep) {
+        synchronized (NSD_LOCK) {
+            discoveredEndpoint = ep;
+            NSD_LOCK.notifyAll();
+        }
+        notifyEndpointListeners(ep);
     }
 
     public static void startNotificationPairingFlow(Context ctx) {
@@ -1069,6 +1319,11 @@ public class WirelessAdbPairer {
                 t.setDaemon(true);
                 return t;
             });
+        }
+        notifyEndpointListeners(null);
+
+        synchronized (NSD_LOCK) {
+            if (!discoveryActive || activeNsdManager != nsd) return;
 
             NsdManager.DiscoveryListener listener = new NsdManager.DiscoveryListener() {
                 @Override
@@ -1144,6 +1399,7 @@ public class WirelessAdbPairer {
                                         + " headsUp=" + shouldForceHeadsUp);
                                 postPairingInputNotification(app, null, shouldForceHeadsUp);
                                 WirelessPairOverlayHud.onEndpointDiscovered(ep);
+                                notifyEndpointListeners(ep);
                             }
                         }
                     } finally {

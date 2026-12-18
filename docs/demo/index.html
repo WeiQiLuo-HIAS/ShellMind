@@ -3,9 +3,9 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="description" content="ShellMind v4.0.1 在线交互演示：极简亮暗双态单主幕、左滑抽屉、华为平板双栏预览、免服务器远程网页通道、记忆脚印一键标过时、无图结构化批量滚屏与自动场景隐身">
+<meta name="description" content="ShellMind v4.1.0 在线交互演示：按需显示功能卡片与功能面板、单一物理真值与可见防误触门控、4G/Wi-Fi 自动主副位升降、预计算 6 位连接码、免服务器远程连接电脑与华为平板双栏预览">
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23111214'/%3E%3Cpath d='M8 20l4-6 4 4 4-6 4 8' fill='none' stroke='%23FFFFFF' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
-<title>ShellMind v4.0.1 · 随身外骨骼在线交互演示</title>
+<title>ShellMind v4.1.0 · 随身外骨骼在线交互演示</title>
 <style>
   :root {
     --stage-bg: #ECEEF2;
@@ -801,6 +801,54 @@
     color: var(--text-sub);
   }
   .plus-tile:hover { background: var(--input-bg); color: var(--text); }
+  .plus-tile:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+    transform: none;
+  }
+  .plus-tile:disabled:hover { background: var(--surface); color: var(--text-sub); }
+  .plus-lock-sub {
+    font-size: 9.5px;
+    line-height: 1.25;
+    color: var(--text-muted);
+    text-align: center;
+    white-space: normal;
+  }
+  .btn-primary:disabled, .btn-secondary:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+    transform: none;
+  }
+  .conn-card {
+    background: var(--bg);
+    border: 1px solid var(--border-strong);
+    border-radius: 14px;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .conn-card.secondary {
+    background: var(--surface);
+    border: 0.5px solid var(--border);
+  }
+  .conn-card.locked .conn-card-body {
+    opacity: 0.48;
+  }
+  .lock-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: var(--amber-soft);
+    border: 0.5px solid var(--amber);
+    color: var(--amber-text);
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+  .toggle-pill.locked { opacity: 0.45; cursor: not-allowed; }
 
   .composer-bar { display: flex; align-items: center; gap: 8px; }
   .btn-plus {
@@ -1014,6 +1062,221 @@
   }
   .drawer-remote-btn.show { display: flex; }
 
+  /* 4.1 按需显示功能卡片区域（无卡片时 0 像素占位） */
+  .drawer-deck-row {
+    width: 100%;
+    height: 42px;
+    padding: 0 16px;
+    border-top: 0.5px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+    background: var(--surface);
+    flex-shrink: 0;
+  }
+  .drawer-deck-row:hover { background: var(--hover-bg); }
+  .drawer-deck-left { display: inline-flex; align-items: center; gap: 8px; }
+  .drawer-deck-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11.5px;
+    font-weight: 400;
+    color: var(--text-muted);
+  }
+
+  .assembled-deck {
+    display: none;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 14px 4px;
+    background: var(--bg);
+    flex-shrink: 0;
+  }
+  .assembled-deck.open { display: flex; }
+  .deck-head-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11px;
+    color: var(--text-muted);
+    padding: 0 2px;
+  }
+  .deck-head-link {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-sub);
+    padding: 1px 4px;
+  }
+  .deck-head-link:hover { color: var(--text); }
+  .deck-strip {
+    display: flex;
+    gap: 8px;
+    overflow-x: auto;
+    padding-bottom: 2px;
+    scrollbar-width: none;
+  }
+  .deck-strip::-webkit-scrollbar { display: none; }
+  .deck-strip.single .mag-card { flex: 1; min-width: 0; width: 100%; }
+
+  .mag-card {
+    position: relative;
+    overflow: hidden;
+    flex: 0 0 264px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    transition: opacity 0.2s ease, transform 0.2s ease, border-color 0.16s ease;
+  }
+  .mag-card.snap-entering {
+    border-style: dashed;
+    border-color: var(--border-strong);
+    animation: magSnapIn 300ms cubic-bezier(0.18, 0.89, 0.32, 1) forwards;
+  }
+  .mag-card.snap-sheen::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background: linear-gradient(108deg, transparent 22%, rgba(255, 255, 255, 0.58) 50%, transparent 78%);
+    transform: translateX(-110%);
+    animation: magSheenSweep 220ms ease-out forwards;
+  }
+  html[data-theme="dark"] .mag-card.snap-sheen::after {
+    background: linear-gradient(108deg, transparent 22%, rgba(242, 243, 245, 0.15) 50%, transparent 78%);
+  }
+  .mag-card.dismissing {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.96);
+  }
+  @keyframes magSnapIn {
+    0% { opacity: 0; transform: translateY(-8px) scale(0.97); }
+    100% { opacity: 1; transform: translateY(0) scale(1); }
+  }
+  @keyframes magSheenSweep {
+    0% { transform: translateX(-110%); opacity: 0.9; }
+    100% { transform: translateX(115%); opacity: 0; }
+  }
+
+  .mag-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .mag-card-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.8px;
+    font-weight: 600;
+    color: var(--text);
+    min-width: 0;
+  }
+  .mag-card-ops {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .mag-mini-btn {
+    height: 22px;
+    padding: 0 7px;
+    border-radius: 7px;
+    font-size: 11px;
+    color: var(--text-sub);
+  }
+  .mag-mini-btn:hover { background: var(--hover-bg); color: var(--text); }
+  .mag-mini-btn.pinned {
+    background: var(--bg);
+    border: 0.5px solid var(--border-strong);
+    color: var(--text);
+    font-weight: 600;
+  }
+  .mag-desc {
+    font-size: 11.8px;
+    color: var(--text-sub);
+    line-height: 1.45;
+  }
+  .mag-desc.muted { color: var(--text-muted); }
+  .mag-desc.ok { color: var(--green-text); font-weight: 600; }
+  .mag-code {
+    font-family: var(--font-mono);
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    color: var(--text);
+  }
+  .mag-pocket-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 8px;
+    border-radius: 9px;
+    background: var(--bg);
+    border: 0.5px solid var(--border);
+    font-size: 11.8px;
+    cursor: pointer;
+  }
+  .mag-pocket-row:hover { border-color: var(--border-strong); }
+  .mag-pocket-circle {
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    border: 1.5px solid var(--border-strong);
+    flex-shrink: 0;
+  }
+  .mag-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-top: 1px;
+  }
+  .mag-actions .btn-primary,
+  .mag-actions .btn-secondary {
+    height: 27px;
+    padding: 0 10px;
+    border-radius: 8px;
+    font-size: 11.5px;
+  }
+
+  .deck-slot-card {
+    border-radius: 14px;
+    padding: 11px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .deck-slot-card.installed {
+    background: var(--surface);
+    border: 1px solid var(--border);
+  }
+  .deck-slot-card.standby {
+    background: var(--bg);
+    border: 1px dashed var(--border-strong);
+  }
+  .deck-slot-card.locked {
+    background: var(--bg);
+    border: 1px dashed var(--border);
+    opacity: 0.72;
+  }
+  .deck-sec-label {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-sub);
+    padding: 2px 2px 0;
+  }
+
   .toast {
     position: absolute;
     left: 50%;
@@ -1046,17 +1309,21 @@
 <div class="demo-bar">
   <div class="demo-brand">
     <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M4 15.5 9 9l4 5 3-4 4 5.5"/></svg>
-    <span>ShellMind v4.0.1</span>
+    <span>ShellMind v4.1.0</span>
     <span class="sub">随身外骨骼在线交互演示</span>
   </div>
   <div class="demo-tabs" role="tablist">
     <button class="demo-tab active" data-scene="empty" onclick="setScene('empty')">首次冷启动</button>
     <button class="demo-tab" data-scene="chat" onclick="setScene('chat')">日常对话流</button>
+    <button class="demo-tab" data-scene="deck" onclick="setScene('deck')">功能面板</button>
     <button class="demo-tab" data-scene="drawer" onclick="setScene('drawer')">左滑抽屉</button>
     <button class="demo-tab" data-scene="tablet" onclick="setScene('tablet')">华为平板双栏</button>
     <button class="demo-tab" data-scene="share" onclick="setScene('share')">系统分享直投</button>
   </div>
   <div class="demo-actions">
+    <button class="demo-btn" id="netToggleBtn" onclick="toggleNetworkMode()">
+      <span id="netModeLabel">网络：Wi-Fi（点此切 4G）</span>
+    </button>
     <button class="demo-btn" onclick="toggleTheme()">
       <svg class="ic ic-sm" id="themeIcon" viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
       <span id="themeLabel">切暗色</span>
@@ -1102,7 +1369,7 @@
         <div class="drawer-scroll" id="drawerScroll">
           <section>
             <div class="d-section-head">
-              <span class="d-section-label">随手暂存</span>
+              <span class="d-section-label">临时备忘</span>
               <span class="d-section-meta" id="tempCount">2 项</span>
             </div>
             <div class="temp-list">
@@ -1161,6 +1428,17 @@
           </section>
         </div>
 
+        <button class="drawer-deck-row" onclick="toggleDrawer(false);openOrganDeck()">
+          <span class="drawer-deck-left">
+            <svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="4" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.5"/></svg>
+            <span>功能面板</span>
+          </span>
+          <span class="drawer-deck-meta">
+            <span id="drawerDeckMeta">选择显示</span>
+            <svg class="ic ic-xs" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
+          </span>
+        </button>
+
         <div class="drawer-footer">
           <button class="drawer-settings-btn" onclick="openSettings()">
             <svg class="ic ic-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
@@ -1191,6 +1469,9 @@
           </div>
         </header>
 
+        <!-- 按需显示功能卡片区域（无卡片时 0 像素占位） -->
+        <div class="assembled-deck" id="assembledDeck"></div>
+
         <!-- 系统分享直投轻承接卡 -->
         <div class="share-intake" id="shareIntake">
           <div class="result-card-top">
@@ -1204,10 +1485,11 @@
           </div>
           <div class="result-card-desc">周末西湖周边住宿清单（含免费取消与近地铁标注）· 刚从系统分享传入</div>
           <div class="card-actions">
-            <button class="btn-secondary" onclick="handleShareAction('存进记忆')">存进记忆</button>
-            <button class="btn-secondary" onclick="handleShareAction('发到电脑')">发到电脑</button>
-            <button class="btn-primary" onclick="handleShareAction('帮我处理')">帮我处理</button>
+            <button class="btn-secondary" onclick="handleShareAction('存进临时备忘')">存进临时备忘</button>
+            <button class="btn-secondary" onclick="handleShareAction('离线整理要点')">离线整理要点</button>
+            <button class="btn-primary" id="shareAiBtn" onclick="handleShareAction('让 AI 处理')">让 AI 处理</button>
           </div>
+          <div class="result-card-meta" id="shareUnlockTip" style="display:none">连电脑、配远程页或填手机模型后解锁</div>
         </div>
 
         <!-- 首次冷启动空态 -->
@@ -1278,35 +1560,17 @@
               <span class="result-card-meta">电脑完成 · 刚刚</span>
             </div>
             <div class="result-card-desc">
-              按周六档期重算两套含税方案，总价下调 ¥380；原稿已留好备份，不满意可一键退回。
+              按周六档期重算两套含税方案，总价下调 ¥380，可直接复制全文或在右侧展开核对。
             </div>
             <div class="card-actions" id="resultActions">
-              <button class="btn-primary" onclick="approveResult()">满意定稿</button>
+              <button class="btn-primary" onclick="copyResultDemo()">复制全文</button>
               <button class="btn-secondary" onclick="openResultPreview()">看详情</button>
-              <button class="btn-ghost-danger" onclick="revertResult()">撤销改动</button>
             </div>
           </div>
 
           <div class="msg-ai-block">
             <div class="msg-ai-text">
               前两家刚查完：西湖国宾馆和杭州君悦周六大床房都还有余量，且支持 18:00 前免费取消，已按你的习惯优先排在报价单前面。
-            </div>
-            <div class="msg-ai-foot">
-              <button class="memory-footprint" onclick="toggleMemDrawer()">
-                <svg class="ic ic-xs" viewBox="0 0 24 24"><path d="M6 4h12v16l-6-4-6 4V4z"/></svg>
-                <span id="memFootLabel">参考了 2 条记忆</span>
-                <svg class="ic ic-xs" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
-              </button>
-            </div>
-            <div class="memory-drawer-inline open" id="memInlineBox">
-              <div class="mem-inline-row" id="inlineMem1">
-                <span class="mem-inline-txt">订酒店优先靠近地铁、支持免费取消的房型</span>
-                <button class="btn-void" onclick="voidMemory(1)">这条作废</button>
-              </div>
-              <div class="mem-inline-row" id="inlineMem2">
-                <span class="mem-inline-txt">报价单默认保留含税总价与原版本备份</span>
-                <button class="btn-void" onclick="voidMemory(2)">这条作废</button>
-              </div>
             </div>
           </div>
 
@@ -1319,8 +1583,8 @@
               <span class="result-card-meta">只需两步</span>
             </div>
             <div class="guide-steps">
-              <div class="guide-step"><span class="step-num">1</span><span>在系统弹窗里点一下“允许后台查看页面”</span></div>
-              <div class="guide-step"><span class="step-num">2</span><span>切回这里，刚才查到一半的任务会自动接着跑完</span></div>
+              <div class="guide-step"><span class="step-num">1</span><span>完成 Wi-Fi、开发者选项与通知权限 3 关前置，自动点亮启动按钮</span></div>
+              <div class="guide-step"><span class="step-num">2</span><span>在分屏或顶部通知横幅里输入 6 位配对码，自动激活后台副屏</span></div>
             </div>
             <div class="card-actions" id="guideActions">
               <button class="btn-primary" onclick="completeGuide()">去打开</button>
@@ -1333,21 +1597,24 @@
 
         <footer class="composer-wrap">
           <div class="plus-sheet" id="plusSheet">
-            <button class="plus-tile" onclick="quickAttach('拍图传电脑')">
+            <button class="plus-tile" id="plusTileCamera" onclick="quickAttach('拍图传电脑')">
               <svg class="ic" viewBox="0 0 24 24"><path d="M4 7h4l2-2h4l2 2h4v12H4z"/><circle cx="12" cy="13" r="3"/></svg>
-              <span>拍图传电脑</span>
+              <span id="plusTileCameraLabel">拍图传电脑</span>
+              <span class="plus-lock-sub" id="plusTileCameraLock">连电脑或填模型密钥解锁</span>
             </button>
-            <button class="plus-tile" onclick="quickAttach('选相册')">
+            <button class="plus-tile" id="plusTileGallery" onclick="quickAttach('选相册')">
               <svg class="ic" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.5"/><path d="m21 16-5-5L5 19"/></svg>
               <span>选相册</span>
+              <span class="plus-lock-sub" id="plusTileGalleryLock">连电脑或填模型密钥解锁</span>
             </button>
-            <button class="plus-tile" onclick="quickAttach('传文件')">
+            <button class="plus-tile" id="plusTileFile" onclick="quickAttach('传文件')">
               <svg class="ic" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/><path d="M14 3v5h5"/></svg>
               <span>传文件</span>
+              <span class="plus-lock-sub" id="plusTileFileLock">连电脑后解锁</span>
             </button>
-            <button class="plus-tile" onclick="quickAttach('随手暂存')">
+            <button class="plus-tile" id="plusTileMemo" onclick="quickAttach('临时备忘')">
               <svg class="ic" viewBox="0 0 24 24"><path d="M6 4h12v16l-6-4-6 4V4z"/></svg>
-              <span>随手暂存</span>
+              <span>临时备忘</span>
             </button>
           </div>
           <div class="composer-bar">
@@ -1410,52 +1677,54 @@
               </div>
             </div>
           </div>
-          <div class="doc-sheet">
-            <div class="doc-sheet-title">改动留档说明</div>
-            <div class="result-card-desc">已在电脑保留上一版报价单快照。点击下方「撤销改动」即可无损恢复原稿。</div>
-          </div>
         </div>
         <div class="preview-footer">
-          <button class="btn-primary" onclick="approveResult()">满意定稿</button>
-          <button class="btn-secondary" onclick="revertResult()">撤销改动</button>
+          <button class="btn-primary" onclick="copyResultDemo()">复制全文</button>
+          <button class="btn-secondary" onclick="toggleTabletPreview(false)">关闭预览</button>
         </div>
       </aside>
 
-      <!-- 连接电脑浮层 -->
+      <!-- 连接电脑与出门远程浮层（按 Wi-Fi / 4G 自动升降主副位 + 灰显防误触） -->
       <div class="modal-sheet" id="pairModal" onclick="if(event.target===this)closeModals()">
         <div class="sheet-card">
           <div class="sheet-head">
-            <span>连上电脑一起用</span>
+            <span>连接电脑与出门远程</span>
             <button class="icon-btn sub" onclick="closeModals()">
               <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
             </button>
           </div>
-          <div class="sheet-body">
-            <div class="result-card-desc">在电脑端打开桌面工作台，输入下面 6 位配对码或点击确认，手机和电脑立刻共享记忆与文件。</div>
-            <div class="pair-code">482 916</div>
-            <div class="card-actions">
-              <button class="btn-primary" style="flex:1" onclick="simulateConnect()">一键模拟连上电脑</button>
-              <button class="btn-secondary" onclick="closeModals()">先单独用</button>
-            </div>
-            <div class="remote-section">
-              <div class="remote-head">出门远程连接（免服务器）</div>
-              <div class="result-card-desc">贴入电脑 AI 软件自带的官方远程连接地址，出门切 4G 直接借手机正版浏览器免密直连。</div>
-              <input class="remote-input" id="demoRemoteUrl" type="text" value="https://remote.example.org/session" placeholder="https://...">
-              <input class="remote-input" id="demoRemoteLabel" type="text" value="远程通道" placeholder="通道名称">
-              <div class="setting-row" style="padding:6px 2px;cursor:pointer" onclick="toggleRemoteRelayDemo()">
-                <span style="font-size:12px">后台小屏接管对话</span>
-                <span class="toggle-pill" id="demoRemoteRelayPill"></span>
+          <div class="sheet-body" id="pairSheetBody">
+            <div class="conn-card" id="demoLanCard">
+              <div class="lock-banner" id="demoLanLockBanner" style="display:none">
+                <span>当前未连 Wi-Fi · 连上 Wi-Fi 后自动亮起</span>
+                <button class="btn-secondary" style="height:26px;padding:0 9px;font-size:11px" onclick="setWifiState(true)">去连 Wi-Fi</button>
               </div>
+              <div class="conn-card-body" style="display:flex;flex-direction:column;gap:8px">
+                <div class="remote-head">在家局域网直连</div>
+                <div class="result-card-desc">6 位连接码已提前算好，在电脑端工作台填入或点下方一键连接。</div>
+                <div class="pair-code">482 916</div>
+                <div class="card-actions">
+                  <button class="btn-primary" id="demoBtnLanConnect" style="flex:1" onclick="simulateConnect()">连上书房主力电脑</button>
+                  <button class="btn-secondary" id="demoBtnLanCode" onclick="showToast('输入满第 6 位纯数字后自动校验连接')">输电脑 6 位码</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="conn-card secondary" id="demoRemoteCard">
+              <div class="remote-head" id="demoRemoteHead">出门远程连接（免服务器）</div>
+              <div class="result-card-desc">贴入电脑 AI 软件自带的官方远程连接地址，出门切 4G 直接借手机正版浏览器免密直连。</div>
+              <input class="remote-input" id="demoRemoteUrl" type="text" value="https://remote.example.org/session" placeholder="https://..." oninput="syncDemoRemoteButtons()">
+              <input class="remote-input" id="demoRemoteLabel" type="text" value="书房电脑" placeholder="通道名称（选填，默认：远程通道）">
               <div class="card-actions">
-                <button class="btn-secondary" style="flex:1" onclick="saveRemoteDemo()">保存通道</button>
-                <button class="btn-primary" style="flex:1" onclick="openRemoteDemoPage()">模拟 4G 打开远程页</button>
+                <button class="btn-secondary" id="demoBtnRemoteSave" style="flex:1" onclick="saveRemoteDemo()">保存通道</button>
+                <button class="btn-primary" id="demoBtnRemoteOpen" style="flex:1" onclick="openRemoteDemoPage()">打开远程页</button>
               </div>
             </div>
           </div>
         </div>
       </div>
 
-      <!-- 分层设置浮层 -->
+      <!-- 分层设置浮层（统一 4.1 弹窗入口） -->
       <div class="modal-sheet" id="settingsModal" onclick="if(event.target===this)closeModals()">
         <div class="sheet-card">
           <div class="sheet-head">
@@ -1468,7 +1737,7 @@
             <div class="setting-group">
               <div class="setting-row" style="cursor:pointer" onclick="closeModals();openPairSheet()">
                 <span>连接电脑</span>
-                <span class="setting-val" id="settingConnVal">未连接 · 点此配对</span>
+                <span class="setting-val" id="settingConnVal">离线可用 · 点此连电脑</span>
               </div>
               <div class="setting-row" style="cursor:pointer" onclick="toggleTheme()">
                 <span>外观主题</span>
@@ -1478,9 +1747,20 @@
                 <span>屏幕边缘轻滑唤起</span>
                 <span class="toggle-pill on"></span>
               </div>
-              <div class="setting-row" style="cursor:pointer" onclick="toggleSwitch(this.querySelector('.toggle-pill'))">
-                <span>银行与游戏自动隐身</span>
-                <span class="toggle-pill on"></span>
+              <div class="setting-row" style="cursor:pointer" onclick="toggleAutoStealthDemo()">
+                <div>
+                  <div>银行与游戏自动隐身</div>
+                  <div style="font-size:11px;color:var(--text-muted)" id="demoStealthSub">授权「使用情况访问」后自动隐身（未授权时可点下方手动一键隐身）</div>
+                </div>
+                <span class="toggle-pill locked" id="demoAutoStealthPill"></span>
+              </div>
+              <div class="setting-row" style="cursor:pointer" onclick="toggleManualStealthDemo()">
+                <span id="demoManualStealthTitle">立即一键隐身</span>
+                <span class="setting-val" id="demoManualStealthVal">手动真隐身</span>
+              </div>
+              <div class="setting-row" style="cursor:pointer" onclick="showToast('已打开换机与记忆备份（剪贴板预嗅探）')">
+                <span>换机与记忆备份</span>
+                <span class="setting-val">导出 / 恢复</span>
               </div>
             </div>
             <button class="advanced-trigger" onclick="toggleAdvanced()">
@@ -1489,33 +1769,417 @@
             </button>
             <div class="advanced-body" id="advancedBody">
               <div class="setting-group">
-                <div class="setting-row"><span>模型与端点配置</span><span class="setting-val">自动平衡</span></div>
-                <div class="setting-row"><span>端侧批量滚屏采数</span><span class="setting-val" style="color:var(--green-text)">无图优先</span></div>
-                <div class="setting-row"><span>设备体检与 12 项零件</span><span class="setting-val">正常</span></div>
+                <div class="setting-row"><span>手机独立模型与密钥</span><span class="setting-val">粘贴自动识厂商</span></div>
+                <div class="setting-row"><span>后台副屏与无线调试</span><span class="setting-val">3 关锁灰 + 分屏向导</span></div>
+                <div class="setting-row"><span>设备状态体检</span><span class="setting-val" style="color:var(--green-text)">6 项实时体检</span></div>
+                <div class="setting-row"><span>运行诊断日志</span><span class="setting-val">统一 4.1 弹窗</span></div>
               </div>
             </div>
           </div>
         </div>
       </div>
 
+      <!-- 功能面板全景浮层（实线当前显示 + 虚线更多功能/锁灰） -->
+      <div class="modal-sheet" id="organDeckModal" onclick="if(event.target===this)closeModals()">
+        <div class="sheet-card">
+          <div class="sheet-head">
+            <span>功能面板</span>
+            <button class="icon-btn sub" onclick="closeModals()">
+              <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+            </button>
+          </div>
+          <div class="sheet-body" id="organDeckBody"></div>
+        </div>
+      </div>
+
       <div class="toast" id="toast"></div>
     </div>
   </div>
-  <p class="demo-footnote">纯原生单文件演示：支持上方一键切换首次空态、日常对话流、左滑抽屉、华为平板双栏与系统分享直投，支持亮/暗主题实时切换与卡片互动。</p>
+  <p class="demo-footnote">纯原生单文件演示：支持上方一键切换首次空态、日常对话流、功能面板、左滑抽屉、华为平板双栏与系统分享直投，支持亮/暗主题与 Wi-Fi/4G 门控实时切换。</p>
 </main>
 
 <script>
   const state = {
     scene: 'empty',
     theme: 'light',
+    wifi: true,
     connected: false,
+    bgReady: false,
+    usageStatsGranted: false,
+    autoStealthOn: false,
+    manualStealth: false,
     remoteUrl: '',
-    remoteLabel: '远程通道',
+    remoteLabel: '书房电脑',
     remoteRelay: false,
     taskPaused: false,
     memVoided: { 1: false, 2: false },
-    listening: false
+    listening: false,
+    activeDeck: [],
+    pinnedDeck: new Set(),
+    deckReason: ''
   };
+
+  const DECK_CATALOG = [
+    { id: 'remote', title: '远程连接电脑', icon: '<circle cx="12" cy="12" r="8"/><path d="M4 12h16"/><ellipse cx="12" cy="12" rx="3.8" ry="8"/>' },
+    { id: 'stealth', title: '银行与游戏隐身', icon: '<path d="M12 3 19 6v6.2c0 5.4-7 8.8-7 8.8s-7-3.4-7-8.8V6Z"/>' },
+    { id: 'pocket', title: '临时备忘', icon: '<path d="M6 4h12v16l-6-4-6 4V4z"/>' },
+    { id: 'connect', title: '电脑直连', icon: '<path d="M10 14 14 10"/><rect x="4" y="11.5" width="8.5" height="8.5" rx="4"/><rect x="11.5" y="4" width="8.5" height="8.5" rx="4"/>' },
+    { id: 'bg_display', title: '后台副屏', icon: '<rect x="6.5" y="3" width="11" height="18" rx="2.5"/><path d="M10.5 17.5h3"/>' },
+    { id: 'memory', title: '我的记忆', icon: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/><path d="M14 3v5h5M9 13h6M9 17h4"/>' }
+  ];
+
+  function assembleDeckModules(ids, reason) {
+    const newlyAdded = [];
+    ids.forEach(id => {
+      if (!DECK_CATALOG.some(m => m.id === id)) return;
+      if (!state.activeDeck.includes(id)) {
+        state.activeDeck.push(id);
+        newlyAdded.push(id);
+      }
+    });
+    if (reason) state.deckReason = reason;
+    renderAssembledDeck(newlyAdded);
+    renderOrganDeckModal();
+  }
+
+  function dismissDeckModule(id, cardEl) {
+    const finish = () => {
+      state.activeDeck = state.activeDeck.filter(x => x !== id);
+      state.pinnedDeck.delete(id);
+      renderAssembledDeck([]);
+      renderOrganDeckModal();
+    };
+    if (cardEl) {
+      cardEl.classList.add('dismissing');
+      setTimeout(finish, 200);
+    } else {
+      finish();
+    }
+  }
+
+  function togglePinDeckModule(id) {
+    if (state.pinnedDeck.has(id)) {
+      state.pinnedDeck.delete(id);
+      showToast('已取消固定，新建对话时自动收起');
+    } else {
+      state.pinnedDeck.add(id);
+      if (!state.activeDeck.includes(id)) state.activeDeck.push(id);
+      showToast('已固定到主幕，新建对话也会保留');
+    }
+    renderAssembledDeck([]);
+    renderOrganDeckModal();
+  }
+
+  function getActivePocketNodes() {
+    return Array.from(document.querySelectorAll('.temp-item:not(.done)'));
+  }
+
+  function renderAssembledDeck(animateIds) {
+    const host = document.getElementById('assembledDeck');
+    const meta = document.getElementById('drawerDeckMeta');
+    if (meta) {
+      meta.textContent = state.activeDeck.length > 0 ? ('当前显示 ' + state.activeDeck.length + ' 项') : '选择显示';
+    }
+    if (!host) return;
+    if (state.activeDeck.length === 0) {
+      host.classList.remove('open');
+      host.innerHTML = '';
+      return;
+    }
+    host.classList.add('open');
+    const animSet = new Set(animateIds || []);
+    const activeNames = state.activeDeck.map(id => {
+      const def = DECK_CATALOG.find(m => m.id === id);
+      return def ? def.title : id;
+    }).join('、');
+    const reasonText = '当前显示：' + activeNames;
+    let cardsHtml = '';
+    state.activeDeck.forEach(id => {
+      const def = DECK_CATALOG.find(m => m.id === id);
+      if (!def) return;
+      const pinned = state.pinnedDeck.has(id);
+      const isAnim = animSet.has(id);
+      cardsHtml += `<div class="mag-card${isAnim ? ' snap-entering' : ''}" data-deck-id="${id}">
+        <div class="mag-card-head">
+          <span class="mag-card-title">
+            <svg class="ic ic-sm" viewBox="0 0 24 24">${def.icon}</svg>
+            <span>${def.title}</span>
+          </span>
+          <span class="mag-card-ops">
+            <button class="mag-mini-btn${pinned ? ' pinned' : ''}" onclick="togglePinDeckModule('${id}')">${pinned ? '已固定' : '固定'}</button>
+            <button class="mag-mini-btn" onclick="dismissDeckModule('${id}', this.closest('.mag-card'))">收起</button>
+          </span>
+        </div>
+        ${buildDeckCardBodyHtml(id)}
+      </div>`;
+    });
+    host.innerHTML = `<div class="deck-head-bar">
+      <span>${escapeHtml(reasonText)}</span>
+      <button class="deck-head-link" onclick="openOrganDeck()">功能面板</button>
+    </div>
+    <div class="deck-strip${state.activeDeck.length === 1 ? ' single' : ''}">${cardsHtml}</div>`;
+
+    if (animSet.size > 0) {
+      setTimeout(() => {
+        host.querySelectorAll('.mag-card.snap-entering').forEach(el => {
+          el.classList.remove('snap-entering');
+          el.classList.add('snap-sheen');
+          setTimeout(() => el.classList.remove('snap-sheen'), 240);
+        });
+      }, 300);
+    }
+  }
+
+  function buildDeckCardBodyHtml(id) {
+    if (id === 'remote') {
+      if (state.remoteUrl) {
+        return `<div class="mag-desc">通道：${escapeHtml(state.remoteLabel || '远程通道')} · 本机浏览器免密直达</div>
+          <div class="mag-actions">
+            <button class="btn-primary" onclick="openRemoteDemoPage()">打开远程页（本机免密）</button>
+            <button class="btn-secondary" onclick="openPairSheet()">配置</button>
+          </div>`;
+      }
+      return `<div class="mag-desc">尚未配置远程地址，贴入官网链接后 4G 在外免服务器直连</div>
+        <div class="mag-actions">
+          <button class="btn-primary" onclick="openPairSheet()">去配置</button>
+        </div>`;
+    }
+    if (id === 'stealth') {
+      const l1Text = state.manualStealth ? '1 级真隐身已开启' : '1 级零权限手动真隐身待命';
+      const l2Text = state.usageStatsGranted
+        ? ('2 级银行与游戏自动隐身：' + (state.autoStealthOn ? '已开启守护' : '未开启'))
+        : '2 级自动隐身未授「使用情况访问」';
+      return `<div class="mag-desc ${state.manualStealth ? 'ok' : ''}">${l1Text}</div>
+        <div class="mag-desc muted">${l2Text}</div>
+        <div class="mag-actions">
+          <button class="${state.manualStealth ? 'btn-secondary' : 'btn-primary'}" onclick="toggleManualStealthDemo();renderAssembledDeck([]);renderOrganDeckModal()">${state.manualStealth ? '退出隐身' : '立即真隐身'}</button>
+          ${state.usageStatsGranted
+            ? `<button class="btn-secondary" onclick="state.autoStealthOn=!state.autoStealthOn;renderAssembledDeck([]);renderOrganDeckModal();showToast(state.autoStealthOn?'已开启自动隐身':'已关闭自动隐身')">${state.autoStealthOn ? '关闭自动' : '开启自动'}</button>`
+            : `<button class="btn-secondary" onclick="state.usageStatsGranted=true;state.autoStealthOn=true;toggleAutoStealthDemo();renderAssembledDeck([]);renderOrganDeckModal()">去开启</button>`}
+        </div>`;
+    }
+    if (id === 'pocket') {
+      const activeNodes = getActivePocketNodes();
+      let rows = '';
+      activeNodes.slice(0, 2).forEach((el, idx) => {
+        const title = el.querySelector('.temp-main') ? el.querySelector('.temp-main').textContent : '';
+        rows += `<div class="mag-pocket-row" onclick="markPocketIndexDone(${idx})"><span class="mag-pocket-circle"></span><span>${escapeHtml(title)}</span></div>`;
+      });
+      if (!rows) rows = '<div class="mag-desc muted">暂无未完成取件码或暂存</div>';
+      return `${rows}<div class="mag-actions"><button class="btn-primary" onclick="quickAddDemoPocket()">新记一条</button></div>`;
+    }
+    if (id === 'connect') {
+      if (!state.wifi) {
+        return `<div class="mag-desc muted">当前未连 Wi-Fi · 连上 Wi-Fi 自动亮起</div>
+          <div class="mag-actions">
+            <button class="btn-secondary" disabled>连上 Wi-Fi 自动亮起</button>
+            <button class="btn-secondary" onclick="setWifiState(true)">去连 Wi-Fi</button>
+          </div>`;
+      }
+      if (state.connected) {
+        return `<div class="mag-desc ok">已连上 书房主力电脑（局域网）</div>
+          <div class="mag-actions"><button class="btn-secondary" onclick="openPairSheet()">连接详情</button></div>`;
+      }
+      return `<div class="mag-code">连接码 482 916</div>
+        <div class="mag-actions"><button class="btn-primary" onclick="simulateConnect()">连上书房主力电脑</button></div>`;
+    }
+    if (id === 'bg_display') {
+      if (state.bgReady) {
+        return `<div class="mag-desc ok">后台副屏已就绪，查软件不抢主屏</div>
+          <div class="mag-actions"><button class="btn-secondary" onclick="showToast('后台副屏正常运行中')">查看状态</button></div>`;
+      }
+      return `<div class="mag-desc">后台副屏未就绪，激活 3 关向导后可后台静默查软件</div>
+        <div class="mag-actions"><button class="btn-primary" onclick="state.bgReady=true;renderAssembledDeck([]);renderOrganDeckModal();showToast('已完成 3 关向导，后台副屏已激活')">去激活</button></div>`;
+    }
+    const validMems = [1, 2].filter(k => !state.memVoided[k]);
+    const latest = validMems.length > 0
+      ? (validMems[0] === 1 ? '订酒店优先靠近地铁、支持免费取消的房型' : '报价单默认保留含税总价与原版本备份')
+      : '暂无有效记忆条目';
+    return `<div class="mag-desc">与电脑同步 · 共 ${validMems.length} 条有效记忆</div>
+      <div class="mag-desc muted">最近一条：${escapeHtml(latest)}</div>
+      <div class="mag-actions"><button class="btn-secondary" onclick="toggleDrawer(true)">打开抽屉查看</button></div>`;
+  }
+
+  function markPocketIndexDone(idx) {
+    const activeNodes = getActivePocketNodes();
+    if (activeNodes[idx]) {
+      toggleTempDone(activeNodes[idx]);
+      renderAssembledDeck([]);
+      renderOrganDeckModal();
+      showToast('已标为完成');
+    }
+  }
+
+  function quickAddDemoPocket() {
+    const list = document.querySelector('.temp-list');
+    if (list) {
+      const div = document.createElement('div');
+      div.className = 'temp-item';
+      div.dataset.search = '菜鸟驿站 7-3-2099 新记';
+      div.setAttribute('onclick', 'toggleTempDone(this);renderAssembledDeck([])');
+      div.innerHTML = `<span class="check-circle"><svg class="ic ic-xs" viewBox="0 0 24 24"><path d="m5 12 4.5 4.5L19 7"/></svg></span>
+        <div class="temp-info"><div class="temp-main">菜鸟驿站 7-3-2099</div><div class="temp-sub">刚刚新增 · 点一下标完成</div></div>`;
+      list.prepend(div);
+      document.getElementById('tempCount').textContent = `${getActivePocketNodes().length} 项`;
+      renderAssembledDeck([]);
+      renderOrganDeckModal();
+      showToast('已新记一条临时备忘');
+    }
+  }
+
+  function openOrganDeck() {
+    renderOrganDeckModal();
+    document.getElementById('organDeckModal').classList.add('open');
+  }
+
+  function renderOrganDeckModal() {
+    const body = document.getElementById('organDeckBody');
+    if (!body) return;
+    const installed = DECK_CATALOG.filter(m => state.activeDeck.includes(m.id));
+    const standby = DECK_CATALOG.filter(m => !state.activeDeck.includes(m.id));
+
+    let html = `<div class="result-card-desc">平时聊天时会自动打开需要的功能卡片，你也可以随时在这里手动显示、固定或收起。</div>`;
+    html += `<div class="deck-sec-label">当前显示（${installed.length}）</div>`;
+    if (installed.length === 0) {
+      html += `<div class="deck-slot-card standby"><div class="mag-desc muted">当前主界面没有显示功能卡片，需要时会自动打开，也可以从下面点「显示」。</div></div>`;
+    } else {
+      installed.forEach(m => {
+        const pinned = state.pinnedDeck.has(m.id);
+        html += `<div class="deck-slot-card installed">
+          <div class="mag-card-head">
+            <span class="mag-card-title"><svg class="ic ic-sm" viewBox="0 0 24 24">${m.icon}</svg><span>${m.title}${pinned ? ' · 已固定' : ''}</span></span>
+            <span class="mag-card-ops">
+              <button class="mag-mini-btn${pinned ? ' pinned' : ''}" onclick="togglePinDeckModule('${m.id}')">${pinned ? '取消固定' : '固定'}</button>
+              <button class="mag-mini-btn" onclick="dismissDeckModule('${m.id}')">收起</button>
+            </span>
+          </div>
+          <div class="mag-desc">${escapeHtml(describeDeckSlotStatus(m.id))}</div>
+        </div>`;
+      });
+    }
+
+    html += `<div class="deck-sec-label">更多功能（${standby.length}）</div>`;
+    standby.forEach(m => {
+      const locked = (m.id === 'connect' && !state.wifi) || (m.id === 'bg_display' && !state.bgReady);
+      const unlockLabel = m.id === 'connect' ? '去连 Wi-Fi' : '去激活';
+      const unlockHandler = m.id === 'connect'
+        ? "setWifiState(true)"
+        : "state.bgReady=true;renderOrganDeckModal();showToast('后台副屏已就绪，现在可以显示')";
+      html += `<div class="deck-slot-card ${locked ? 'locked' : 'standby'}">
+        <div class="mag-card-head">
+          <span class="mag-card-title"><svg class="ic ic-sm" viewBox="0 0 24 24">${m.icon}</svg><span>${m.title}</span></span>
+          <span class="mag-card-ops">
+            ${locked
+              ? `<button class="btn-secondary" style="height:26px;padding:0 9px;font-size:11px" disabled>待解锁</button><button class="btn-secondary" style="height:26px;padding:0 9px;font-size:11px" onclick="${unlockHandler}">${unlockLabel}</button>`
+              : `<button class="btn-primary" style="height:26px;padding:0 10px;font-size:11px" onclick="assembleDeckModules(['${m.id}'],'手动显示');showToast('已显示「${m.title}」')">显示</button>`}
+          </span>
+        </div>
+        <div class="mag-desc ${locked ? 'muted' : ''}">${escapeHtml(describeDeckSlotStatus(m.id))}</div>
+      </div>`;
+    });
+    body.innerHTML = html;
+  }
+
+  function describeDeckSlotStatus(id) {
+    if (id === 'remote') return state.remoteUrl ? ('已配远程页 · ' + state.remoteLabel) : '尚未配置远程地址，贴入官网链接后 4G 免密直连';
+    if (id === 'stealth') return state.usageStatsGranted
+      ? '1 级随时手动隐身；2 级使用情况权限已授权'
+      : '1 级随时手动隐身；2 级自动隐身未授「使用情况访问」';
+    if (id === 'pocket') return '当前有 ' + getActivePocketNodes().length + ' 条未完成取件码或临时备忘';
+    if (id === 'connect') return state.wifi ? (state.connected ? '已连上书房主力电脑' : 'Wi-Fi 已就绪 · 6 位连接码 482 916') : '当前未连 Wi-Fi，连上 Wi-Fi 后自动亮起';
+    if (id === 'bg_display') return state.bgReady ? '后台副屏已就绪，查软件不抢主屏' : '激活后台副屏 3 关向导后解锁';
+    return '已同步有效记忆卡片，随时可查阅';
+  }
+
+  function toggleNetworkMode() {
+    setWifiState(!state.wifi);
+  }
+
+  function setWifiState(wifiOn) {
+    state.wifi = wifiOn;
+    if (!wifiOn) {
+      state.connected = false;
+    }
+    const lbl = document.getElementById('netModeLabel');
+    if (lbl) {
+      lbl.textContent = wifiOn ? '网络：Wi-Fi（点此切 4G）' : '网络：4G 无 Wi-Fi（点此切 Wi-Fi）';
+    }
+    updateConnUI();
+    showToast(wifiOn ? '已切回 Wi-Fi：局域网直连自动亮起' : '已切到 4G：连接弹窗自动将远程通道升至主位并锁灰局域网');
+  }
+
+  function syncDemoRemoteButtons() {
+    const urlInput = document.getElementById('demoRemoteUrl');
+    const valid = !!(urlInput && /^https:\/\/\S+/i.test(urlInput.value.trim()));
+    const btnSave = document.getElementById('demoBtnRemoteSave');
+    const btnOpen = document.getElementById('demoBtnRemoteOpen');
+    if (btnSave) btnSave.disabled = !valid;
+    if (btnOpen) btnOpen.disabled = !valid;
+  }
+
+  function syncPlusAndShareGates() {
+    const hasAi = state.connected;
+    const camBtn = document.getElementById('plusTileCamera');
+    const camLock = document.getElementById('plusTileCameraLock');
+    const galBtn = document.getElementById('plusTileGallery');
+    const galLock = document.getElementById('plusTileGalleryLock');
+    const fileBtn = document.getElementById('plusTileFile');
+    const fileLock = document.getElementById('plusTileFileLock');
+    if (camBtn) camBtn.disabled = !hasAi;
+    if (camLock) camLock.style.display = hasAi ? 'none' : 'block';
+    if (galBtn) galBtn.disabled = !hasAi;
+    if (galLock) galLock.style.display = hasAi ? 'none' : 'block';
+    if (fileBtn) fileBtn.disabled = !state.connected;
+    if (fileLock) fileLock.style.display = state.connected ? 'none' : 'block';
+
+    const shareBtn = document.getElementById('shareAiBtn');
+    const shareTip = document.getElementById('shareUnlockTip');
+    if (shareBtn && shareTip) {
+      if (hasAi) {
+        shareBtn.disabled = false;
+        shareBtn.textContent = '让 AI 处理';
+        shareTip.style.display = 'none';
+      } else if (state.remoteUrl) {
+        shareBtn.disabled = false;
+        shareBtn.textContent = '复制并打开远程页';
+        shareTip.style.display = 'none';
+      } else {
+        shareBtn.disabled = true;
+        shareBtn.textContent = '让 AI 处理';
+        shareTip.style.display = 'block';
+      }
+    }
+  }
+
+  function syncPairModalLayout() {
+    const body = document.getElementById('pairSheetBody');
+    const lanCard = document.getElementById('demoLanCard');
+    const remoteCard = document.getElementById('demoRemoteCard');
+    const lanBanner = document.getElementById('demoLanLockBanner');
+    const btnLan1 = document.getElementById('demoBtnLanConnect');
+    const btnLan2 = document.getElementById('demoBtnLanCode');
+    const remoteHead = document.getElementById('demoRemoteHead');
+    if (!body || !lanCard || !remoteCard) return;
+
+    const preferRemote = !state.wifi;
+    if (preferRemote) {
+      body.appendChild(remoteCard);
+      body.appendChild(lanCard);
+      remoteCard.classList.remove('secondary');
+      lanCard.classList.add('secondary', 'locked');
+      if (remoteHead) remoteHead.textContent = '出门远程连接（免服务器 · 当前推荐）';
+    } else {
+      body.appendChild(lanCard);
+      body.appendChild(remoteCard);
+      lanCard.classList.remove('secondary', 'locked');
+      remoteCard.classList.add('secondary');
+      if (remoteHead) remoteHead.textContent = '出门远程连接（免服务器）';
+    }
+    if (lanBanner) lanBanner.style.display = preferRemote ? 'flex' : 'none';
+    if (btnLan1) btnLan1.disabled = preferRemote;
+    if (btnLan2) btnLan2.disabled = preferRemote;
+    syncDemoRemoteButtons();
+  }
 
   function setTheme(theme) {
     state.theme = theme;
@@ -1539,12 +2203,14 @@
       drBtn.classList.toggle('show', !!state.remoteUrl);
       drTxt.textContent = '打开远程页 · ' + (state.remoteLabel || '远程通道');
     }
-    if (state.connected) {
+    const chatInput = document.getElementById('chatInput');
+    if (state.connected && state.wifi) {
       pill.classList.remove('plain');
       dot.style.display = 'inline-block';
       dot.classList.remove('amber');
-      txt.textContent = '已连上电脑';
-      sVal.textContent = '已连上 · 局域网';
+      txt.textContent = '已连电脑 · 书房主力电脑';
+      sVal.textContent = '已连电脑 · 书房主力电脑';
+      if (chatInput) chatInput.placeholder = '说点什么，或发张图…';
     } else if (state.remoteUrl) {
       pill.classList.remove('plain');
       dot.style.display = 'inline-block';
@@ -1552,12 +2218,18 @@
       const prefix = state.remoteRelay ? '远程中继 · ' : '远程通道 · ';
       txt.textContent = prefix + (state.remoteLabel || '远程通道');
       sVal.textContent = prefix + (state.remoteLabel || '远程通道');
+      if (chatInput) chatInput.placeholder = '说点什么，或发张图…';
     } else {
-      pill.classList.add('plain');
+      pill.classList.remove('plain');
       dot.style.display = 'none';
-      txt.textContent = '随身助理';
-      sVal.textContent = '未连接 · 点此配对';
+      txt.textContent = '离线可用 · 点此连电脑';
+      sVal.textContent = '离线可用 · 点此连电脑';
+      if (chatInput) chatInput.placeholder = '记取件码、整理文字或开开关（点顶部连电脑可问答）';
     }
+    syncPlusAndShareGates();
+    syncPairModalLayout();
+    renderAssembledDeck([]);
+    renderOrganDeckModal();
   }
 
   function setScene(scene) {
@@ -1581,13 +2253,18 @@
       chatView.classList.remove('active');
       previewToggle.style.display = 'none';
       toggleDrawer(false);
-    } else if (scene === 'chat' || scene === 'share') {
+    } else if (scene === 'chat' || scene === 'share' || scene === 'deck') {
       frame.classList.remove('is-tablet');
       state.connected = true;
       emptyView.classList.remove('active');
       chatView.classList.add('active');
       previewToggle.style.display = 'none';
       toggleDrawer(false);
+      if (scene === 'deck') {
+        state.remoteUrl = state.remoteUrl || 'https://remote.example.org/session';
+        state.activeDeck = [];
+        assembleDeckModules(['remote', 'stealth', 'pocket'], '出门远程与隐身护盾');
+      }
     } else if (scene === 'drawer') {
       frame.classList.remove('is-tablet');
       state.connected = true;
@@ -1617,12 +2294,16 @@
     p.classList.toggle('open', typeof force === 'boolean' ? force : !p.classList.contains('open'));
   }
   function startNewChat() {
+    state.activeDeck = state.activeDeck.filter(id => state.pinnedDeck.has(id));
+    renderAssembledDeck([]);
+    renderOrganDeckModal();
     if (state.scene === 'tablet') {
       document.getElementById('emptyView').classList.add('active');
       document.getElementById('chatView').classList.remove('active');
-      showToast('已开始新对话');
+      showToast('已开始新对话（未固定模块已自动收起）');
     } else {
       setScene('empty');
+      showToast('已开始新对话（未固定模块已自动收起）');
     }
   }
   function openChatFromDrawer() {
@@ -1642,8 +2323,10 @@
   function handleShareAction(act) {
     dismissShareIntake();
     showToast('已完成：' + act);
-    if (act === '帮我处理') {
+    if (act === '让 AI 处理') {
       appendMessage('帮我整理刚才分享的住宿清单', '已按近地铁与免费取消偏好排好序，随时可以核对。');
+    } else if (act === '离线整理要点') {
+      appendMessage('离线整理分享要点', '要点清单：1. 周末西湖周边住宿；2. 支持免费取消；3. 优先近地铁。');
     }
   }
   function appendMessage(userText, aiText) {
@@ -1678,39 +2361,40 @@
       showToast('已继续后台采集');
     }
   }
-  function approveResult() {
-    document.getElementById('resultActions').innerHTML = `
-      <span class="state-pill-ok"><svg class="ic ic-xs" viewBox="0 0 24 24"><path d="m5 12 4.5 4.5L19 7"/></svg><span>已满意定稿</span></span>
-      <button class="btn-ghost-danger" onclick="revertResult()">撤销改动</button>`;
-    showToast('已定稿并同步到电脑');
+  function copyResultDemo() {
+    showToast('已复制全文');
   }
-  function revertResult() {
-    document.getElementById('resultActions').innerHTML = `
-      <span class="state-pill-reverted">已撤回并恢复原稿</span>
-      <button class="btn-secondary" onclick="restoreResult()">重新应用</button>`;
-    showToast('已恢复改前备份版本');
+  function toggleAutoStealthDemo() {
+    const pill = document.getElementById('demoAutoStealthPill');
+    const sub = document.getElementById('demoStealthSub');
+    if (pill && pill.classList.contains('locked')) {
+      pill.classList.remove('locked');
+      pill.classList.add('on');
+      if (sub) sub.textContent = '已授权使用情况访问，打开银行或游戏时自动真隐身';
+      showToast('已模拟授权使用情况访问，2 级自动隐身已亮起');
+      return;
+    }
+    if (pill) pill.classList.toggle('on');
+    showToast(pill && pill.classList.contains('on') ? '已开启后台自动隐身守卫' : '已关闭自动隐身守卫');
   }
-  function restoreResult() {
-    document.getElementById('resultActions').innerHTML = `
-      <button class="btn-primary" onclick="approveResult()">满意定稿</button>
-      <button class="btn-secondary" onclick="openResultPreview()">看详情</button>
-      <button class="btn-ghost-danger" onclick="revertResult()">撤销改动</button>`;
+  function toggleManualStealthDemo() {
+    state.manualStealth = !state.manualStealth;
+    const t = document.getElementById('demoManualStealthTitle');
+    const v = document.getElementById('demoManualStealthVal');
+    if (t) t.textContent = state.manualStealth ? '退出隐身恢复状态' : '立即一键隐身';
+    if (v) v.textContent = state.manualStealth ? '已隐身 · 点此恢复' : '手动真隐身';
+    showToast(state.manualStealth ? '已进入真隐身模式：已关闭无障碍、副屏与调试开关' : '已退出隐身模式，之前状态已恢复');
   }
   function openResultPreview() {
     if (state.scene === 'tablet') toggleTabletPreview(true);
     else showToast('已打开报价对比详情');
   }
-  function toggleMemDrawer() { document.getElementById('memInlineBox').classList.toggle('open'); }
   function voidMemory(id) {
     state.memVoided[id] = !state.memVoided[id];
     const v = state.memVoided[id];
-    const row = document.getElementById('inlineMem' + id);
-    if (row) { row.classList.toggle('voided', v); row.querySelector('.btn-void').textContent = v ? '恢复生效' : '这条作废'; }
     const card = document.getElementById('drawerMem' + id);
     if (card) { card.classList.toggle('obsolete', v); card.querySelector('.text-link-btn').textContent = v ? '恢复' : '标过时'; }
-    const activeCount = [1, 2].filter(k => !state.memVoided[k]).length;
-    document.getElementById('memFootLabel').textContent = `参考了 ${activeCount} 条记忆`;
-    showToast(v ? '已标为过时并同步电脑' : '已恢复该条记忆');
+    showToast(v ? '已标为过时，后续对话不再沿用并同步电脑' : '已恢复该条记忆');
   }
   function completeGuide() {
     document.getElementById('guideActions').innerHTML = `<span class="state-pill-ok">已就绪 · 自动续跑中</span>`;
@@ -1751,7 +2435,28 @@
     if (txt) {
       if (state.scene === 'empty') setScene('chat');
       input.value = ''; onInputChanged('');
-      appendMessage(txt, '收到，正在按你的偏好顺手处理，完成后发给你确认。');
+      if (txt.includes('功能面板') || txt.includes('装配台')) {
+        openOrganDeck();
+        appendMessage(txt, '已为你打开功能面板，可以随时手动显示、固定或收起功能卡片。');
+      } else if (txt.includes('摆出来') || txt.includes('装出来') || txt.includes('出门用远程') || txt.includes('银行')) {
+        const picked = [];
+        if (txt.includes('远程')) picked.push('remote');
+        if (txt.includes('隐身') || txt.includes('银行')) picked.push('stealth');
+        if (txt.includes('暂存') || txt.includes('备忘') || txt.includes('取件码')) picked.push('pocket');
+        if (txt.includes('电脑') || txt.includes('直连')) picked.push('connect');
+        if (txt.includes('副屏')) picked.push('bg_display');
+        if (txt.includes('记忆')) picked.push('memory');
+        if (picked.length > 0) {
+          assembleDeckModules(picked, '按你的话显示');
+          appendMessage(txt, '已为你打开对应功能卡片，就在消息上方可直接操作；用完点右上角即可收起。');
+        } else {
+          appendMessage(txt, '收到，正在按你的偏好顺手处理，完成后发给你确认。');
+        }
+      } else if (txt.includes('取件码') && (txt.includes('多少') || txt.includes('查'))) {
+        appendMessage(txt, '为你找到 1 条取件码相关记录（纯本机离线查询）：\n1. 菜鸟驿站 4-2-1088（东门 2 号柜）');
+      } else {
+        appendMessage(txt, '收到，正在按你的偏好顺手处理，完成后发给你确认。');
+      }
       return;
     }
     const btn = document.getElementById('voiceSendBtn');
@@ -1766,16 +2471,25 @@
       appendMessage('把刚才那份报价单顺手存一份到桌面', '已经帮你同步存到电脑桌面，并记住了这份最新报价。');
     }
   }
-  function openPairSheet() { document.getElementById('pairModal').classList.add('open'); }
+  function openPairSheet() {
+    syncPairModalLayout();
+    document.getElementById('pairModal').classList.add('open');
+  }
   function openSettings() { document.getElementById('settingsModal').classList.add('open'); }
   function closeModals() {
     document.getElementById('pairModal').classList.remove('open');
     document.getElementById('settingsModal').classList.remove('open');
+    document.getElementById('organDeckModal').classList.remove('open');
   }
   function simulateConnect() {
-    state.connected = true; updateConnUI(); closeModals(); showToast('已连上你的电脑');
+    if (!state.wifi) return;
+    state.connected = true; updateConnUI(); closeModals(); showToast('已连上书房主力电脑');
   }
   function toggleRemoteRelayDemo() {
+    if (!state.bgReady) {
+      showToast('后台副屏未激活，完成 3 关前置向导后自动解锁');
+      return;
+    }
     state.remoteRelay = !state.remoteRelay;
     const p = document.getElementById('demoRemoteRelayPill');
     if (p) p.classList.toggle('on', state.remoteRelay);
@@ -1793,7 +2507,7 @@
     state.connected = false;
     updateConnUI();
     closeModals();
-    showToast('已保存出门远程通道，切 4G 可免密直连');
+    showToast('已保存远程连接电脑地址，切 4G 可免密直连');
   }
   function openRemoteDemoPage() {
     const urlInput = document.getElementById('demoRemoteUrl');

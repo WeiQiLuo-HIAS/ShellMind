@@ -31,6 +31,7 @@ public class ConfigManager {
     private static final int MAX_WIRELESS_CANDIDATES = 16;
     private static final SecureRandom PAIR_RNG = new SecureRandom();
     private static volatile String ephemeralUsbHubUrl = "";
+    private static volatile String memoryFallbackPairCode = "";
 
     public static final class PairCodeVerifyResult {
         public final boolean ok;
@@ -321,12 +322,30 @@ public class ConfigManager {
 
     public static String getHubDesktopName(Context ctx) {
         if (ctx == null) return "";
-        return prefs(ctx).getString("hub_desktop_name", "").trim();
+        SharedPreferences sp = prefs(ctx);
+        return sp != null ? sp.getString("hub_desktop_name", "").trim() : "";
     }
 
     public static void setHubDesktopName(Context ctx, String desktopName) {
         if (ctx == null) return;
-        prefs(ctx).edit().putString("hub_desktop_name", desktopName != null ? desktopName.trim() : "").apply();
+        SharedPreferences sp = prefs(ctx);
+        if (sp == null) return;
+        String clean = desktopName != null ? MonoIcons.stripColorEmoji(desktopName).trim() : "";
+        sp.edit().putString("hub_desktop_name", clean).apply();
+    }
+
+    /**
+     * 轻量持久化已连接电脑的可读名称（与 hub_desktop_name 共享单一真值）。
+     */
+    public static void saveDesktopName(Context ctx, String desktopName) {
+        setHubDesktopName(ctx, desktopName);
+    }
+
+    /**
+     * 读取已持久化的电脑可读名称。
+     */
+    public static String getDesktopName(Context ctx) {
+        return getHubDesktopName(ctx);
     }
 
     public static long getHubLastOnlineAt(Context ctx) {
@@ -579,6 +598,28 @@ public class ConfigManager {
         mergeHubCandidatesSeparated(ctx, parseCsvUrls(clean));
     }
 
+    /**
+     * 随时直接返回当前有效的 6 位数字连接码：
+     * 若尚未生成、失败次数超限或已过期，立即静默预计算并持久化新的 6 位数字码，无需用户手动点击按钮生成。
+     */
+    public static synchronized String ensurePrecomputedPairCode(Context ctx) {
+        return ensurePrecomputedPairCode(ctx, System.currentTimeMillis());
+    }
+
+    static synchronized String ensurePrecomputedPairCode(Context ctx, long nowMs) {
+        if (ctx == null || prefs(ctx) == null) {
+            if (!memoryFallbackPairCode.matches("^[1-9]\\d{5}$")) {
+                memoryFallbackPairCode = String.valueOf(100000 + PAIR_RNG.nextInt(900000));
+            }
+            return memoryFallbackPairCode;
+        }
+        String code = getOrCreateHubPairCode(ctx, nowMs);
+        if (!code.matches("^[1-9]\\d{5}$")) {
+            code = regenerateHubPairCode(ctx, nowMs);
+        }
+        return code;
+    }
+
     public static synchronized String getOrCreateCompanionPairCode(Context ctx) {
         return getOrCreateHubPairCode(ctx);
     }
@@ -590,6 +631,12 @@ public class ConfigManager {
     static synchronized String getOrCreateHubPairCode(Context ctx, long nowMs) {
         if (ctx == null) return "000000";
         SharedPreferences sp = prefs(ctx);
+        if (sp == null) {
+            if (!memoryFallbackPairCode.matches("^[1-9]\\d{5}$")) {
+                memoryFallbackPairCode = String.valueOf(100000 + PAIR_RNG.nextInt(900000));
+            }
+            return memoryFallbackPairCode;
+        }
         String cur = sp.getString("hub_pair_code", "").trim();
         long createdAt = sp.getLong("hub_pair_code_created_at", 0L);
         int failures = sp.getInt("hub_pair_code_failures", 0);

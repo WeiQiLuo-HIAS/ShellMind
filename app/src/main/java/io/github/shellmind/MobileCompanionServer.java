@@ -77,6 +77,8 @@ public class MobileCompanionServer {
         public final String remoteIp;
         public final long createdAtMs;
         public final long expiresAtMs;
+        public final JSONObject bootstrapPayload;
+        public final String remoteWebUrl;
         volatile String status; // "pending", "approved", "rejected", "expired"
         volatile boolean approvedPayloadConsumed;
 
@@ -93,6 +95,24 @@ public class MobileCompanionServer {
                 long createdAtMs,
                 long expiresAtMs
         ) {
+            this(requestId, pcDeviceId, desktopName, verifyCode, hubUrl, hubUrls,
+                    lanPort, hubToken, remoteIp, createdAtMs, expiresAtMs, null);
+        }
+
+        public IncomingPairRequest(
+                String requestId,
+                String pcDeviceId,
+                String desktopName,
+                String verifyCode,
+                String hubUrl,
+                JSONArray hubUrls,
+                int lanPort,
+                String hubToken,
+                String remoteIp,
+                long createdAtMs,
+                long expiresAtMs,
+                JSONObject bootstrapPayload
+        ) {
             this.requestId = requestId;
             this.pcDeviceId = pcDeviceId != null ? pcDeviceId : "";
             this.desktopName = desktopName != null ? desktopName : "";
@@ -104,6 +124,8 @@ public class MobileCompanionServer {
             this.remoteIp = remoteIp != null ? remoteIp : "";
             this.createdAtMs = createdAtMs;
             this.expiresAtMs = expiresAtMs;
+            this.bootstrapPayload = bootstrapPayload;
+            this.remoteWebUrl = extractRemoteWebUrlFromPayload(bootstrapPayload);
             this.status = "pending";
             this.approvedPayloadConsumed = false;
         }
@@ -151,6 +173,8 @@ public class MobileCompanionServer {
             }
             savePairing(primary != null ? primary : "", hubToken, desktopName);
         }
+
+        default void applyBootstrapPayload(JSONObject payload) {}
 
         default void onDesktopProgress(
                 String requestId,
@@ -372,6 +396,11 @@ public class MobileCompanionServer {
                     : (!savedToken.isEmpty() ? savedToken : generateHexToken32());
             bridge.savePairingWithCandidates(
                     req.hubUrl, req.hubUrls, req.lanPort, effectiveToken, req.desktopName);
+            if (req.bootstrapPayload != null) {
+                try {
+                    bridge.applyBootstrapPayload(req.bootstrapPayload);
+                } catch (Throwable ignored) {}
+            }
             req.status = "approved";
         }
         try {
@@ -828,6 +857,7 @@ public class MobileCompanionServer {
                 hubUrls = new JSONArray().put(hubUrl);
             }
             String hubToken = safeTrim(req.optString("hubToken", req.optString("token", "")));
+            JSONObject bootstrapPayload = extractBootstrapPayloadFromPairRequest(req);
 
             IncomingPairRequest pairReq = new IncomingPairRequest(
                     requestId,
@@ -840,7 +870,8 @@ public class MobileCompanionServer {
                     hubToken,
                     remoteIp,
                     now,
-                    now + PAIR_REQUEST_TTL_MS);
+                    now + PAIR_REQUEST_TTL_MS,
+                    bootstrapPayload);
             incomingPairRequests.put(requestId, pairReq);
             SelfDiagnostics.log("COMPANION", "pair/request pending: requestId=" + requestId
                     + " desktop=" + desktopName + " code=" + verifyCode);
@@ -965,9 +996,16 @@ public class MobileCompanionServer {
                     ? reqToken
                     : (!savedToken.isEmpty() ? savedToken : generateHexToken32());
             bridge.savePairingWithCandidates(hubUrl, hubUrls, lanPort, effectiveToken, desktopName);
+            JSONObject bootstrapPayload = extractBootstrapPayloadFromPairRequest(req);
+            if (bootstrapPayload != null) {
+                try {
+                    bridge.applyBootstrapPayload(bootstrapPayload);
+                } catch (Throwable ignored) {}
+            }
             SelfDiagnostics.log("COMPANION", "pair ok: desktop="
                     + (desktopName.isEmpty() ? "-" : desktopName)
-                    + " url=" + (hubUrl.isEmpty() ? "-" : hubUrl));
+                    + " url=" + (hubUrl.isEmpty() ? "-" : hubUrl)
+                    + " hasBootstrap=" + (bootstrapPayload != null));
             CommandCoordinator.notifyConfigUpdated();
 
             JSONObject resp = new JSONObject();
@@ -975,6 +1013,7 @@ public class MobileCompanionServer {
                 resp.put("ok", true);
                 resp.put("token", effectiveToken);
                 resp.put("hubToken", effectiveToken);
+                resp.put("bootstrapApplied", bootstrapPayload != null);
                 resp.put("port", getPort());
                 resp.put("mcpPath", "/mcp");
                 resp.put("skillPath", "/companion/skill.md");
@@ -1808,6 +1847,56 @@ public class MobileCompanionServer {
         return out.toByteArray();
     }
 
+    /**
+     * 从反向配对请求（/companion/pair 或 /companion/pair/request）中提取桌面端下发的
+     * bootstrapBundle / remoteWebUrl / remoteChannelUrl / lanUrl / apiToken，确保反向配对不丢远程通道与无线凭据。
+     */
+    static JSONObject extractBootstrapPayloadFromPairRequest(JSONObject req) {
+        if (req == null) return null;
+        JSONObject inner = req.optJSONObject("bootstrapBundle");
+        JSONObject dataObj = req.optJSONObject("data");
+        if (inner == null && dataObj != null) {
+            inner = dataObj.optJSONObject("bootstrapBundle");
+        }
+        String remoteUrl = extractRemoteWebUrlFromPayload(req);
+        boolean hasDirectKeys = !safeTrim(req.optString("lanUrl", "")).isEmpty()
+                || !safeTrim(req.optString("wirelessUrl", "")).isEmpty()
+                || !safeTrim(req.optString("apiToken", "")).isEmpty()
+                || !remoteUrl.isEmpty();
+        if (inner == null && !hasDirectKeys) {
+            return null;
+        }
+        try {
+            JSONObject out = new JSONObject(req.toString());
+            if (inner != null && out.optJSONObject("bootstrapBundle") == null) {
+                out.put("bootstrapBundle", new JSONObject(inner.toString()));
+            }
+            if (!remoteUrl.isEmpty() && safeTrim(out.optString("remoteWebUrl", "")).isEmpty()) {
+                out.put("remoteWebUrl", remoteUrl);
+            }
+            return out;
+        } catch (Throwable ignored) {
+            return req;
+        }
+    }
+
+    static String extractRemoteWebUrlFromPayload(JSONObject payload) {
+        if (payload == null) return "";
+        JSONObject bundle = payload.optJSONObject("bootstrapBundle");
+        JSONObject dataObj = payload.optJSONObject("data");
+        JSONObject dataBundle = dataObj != null ? dataObj.optJSONObject("bootstrapBundle") : null;
+        JSONObject[] sources = new JSONObject[]{bundle, dataBundle, dataObj, payload};
+        for (JSONObject src : sources) {
+            if (src == null) continue;
+            String v = firstNonEmptyStr(
+                    src.optString("remoteWebUrl", ""),
+                    src.optString("remoteChannelUrl", ""),
+                    src.optString("remoteUrl", ""));
+            if (!v.isEmpty()) return v;
+        }
+        return "";
+    }
+
     private static final class AndroidConfigBridge implements ConfigBridge {
         private final Context appCtx;
 
@@ -1884,6 +1973,13 @@ public class MobileCompanionServer {
             ConfigManager.setHubLastOnlineAt(appCtx, System.currentTimeMillis());
             if (hubToken != null && !hubToken.isEmpty() && !ConfigManager.isCleanShieldStealthActive(appCtx)) {
                 ExoRemoteClient.startOrEnsureMobileWorkerLoop(appCtx);
+            }
+        }
+
+        @Override
+        public void applyBootstrapPayload(JSONObject payload) {
+            if (appCtx != null && payload != null) {
+                ExoRemoteClient.applyBootstrapBundle(appCtx, payload);
             }
         }
 

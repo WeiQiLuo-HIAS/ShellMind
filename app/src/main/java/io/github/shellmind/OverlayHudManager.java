@@ -754,21 +754,12 @@ public class OverlayHudManager {
         btnShield.setOnClickListener(v -> {
             UniversalVoiceEngine.stopListening(app);
             switchKeyboardMode(app, false);
-            if (PrivilegeSeedManager.isDeveloperOptionsHidden(app)) {
-                String msg = PrivilegeSeedManager.exitCleanShieldMode(app, true);
-                if (msg != null && (msg.startsWith("❌ ") || msg.contains("未能"))) {
-                    updateStatus(app, "需要先开启权限", msg);
-                } else {
-                    updateStatus(app, "退出防检测隐身模式", msg);
-                }
+            if (AutoStealthGuard.isLevel1ManualStealthActive(app)) {
+                String msg = AutoStealthGuard.exitTrueStealth(app);
+                updateStatus(app, "退出防检测隐身模式", msg);
             } else {
-                String msg = PrivilegeSeedManager.enterCleanShieldMode(app, false);
-                if (msg != null && (msg.startsWith("❌ ") || msg.contains("未能"))) {
-                    updateStatus(app, "需要先开启权限", msg);
-                } else {
-                    ShizukuCompatHub.stopHubQuietly();
-                    updateStatus(app, "防检测隐身模式", msg);
-                }
+                String msg = AutoStealthGuard.enterTrueStealth(app);
+                updateStatus(app, "防检测隐身模式", msg);
             }
         });
 

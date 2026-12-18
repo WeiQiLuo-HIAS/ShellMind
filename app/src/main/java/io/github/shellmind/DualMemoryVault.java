@@ -42,6 +42,7 @@ public class DualMemoryVault {
     private static final String USER_MD_FILE = "USER.md";
     private static final String JOURNAL_FILE = "journal.jsonl";
     private static final String STALE_CARDS_FILE = "memory_stale.json";
+    private static final String REMOTE_CACHE_FILE = "remote_memory_cards_cache.json";
     private static final String FTS_DB_NAME = "shellmind_memory_fts.db";
 
     public static final class MemoryCard {
@@ -308,6 +309,47 @@ public class DualMemoryVault {
         return false;
     }
 
+    public static synchronized String buildActivePocketPromptSummary(Context ctx, int maxItems) {
+        if (ctx == null) return "";
+        return buildActivePocketPromptSummary(loadPocketItems(ctx, true), maxItems);
+    }
+
+    static String buildActivePocketPromptSummary(JSONArray activeItems, int maxItems) {
+        if (activeItems == null || activeItems.length() == 0) return "";
+        int limit = Math.max(1, Math.min(20, maxItems));
+        List<JSONObject> list = new ArrayList<>();
+        for (int i = 0; i < activeItems.length(); i++) {
+            JSONObject item = activeItems.optJSONObject(i);
+            if (item == null) continue;
+            if (!"active".equals(item.optString("status", "active"))) continue;
+            String topic = item.optString("topic", "").trim();
+            String note = item.optString("note", "").trim();
+            if (topic.isEmpty() && note.isEmpty()) continue;
+            list.add(item);
+        }
+        if (list.isEmpty()) return "";
+        list.sort((a, b) -> Long.compare(b.optLong("createdAt", 0L), a.optLong("createdAt", 0L)));
+        StringBuilder sb = new StringBuilder();
+        int count = Math.min(limit, list.size());
+        for (int i = 0; i < count; i++) {
+            JSONObject item = list.get(i);
+            String topic = item.optString("topic", "").trim();
+            String note = item.optString("note", "").trim();
+            sb.append("- ");
+            if (!topic.isEmpty() && !note.isEmpty() && !note.equals(topic)) {
+                if (note.startsWith(topic)) {
+                    sb.append(note);
+                } else {
+                    sb.append(topic).append("：").append(note);
+                }
+            } else {
+                sb.append(!note.isEmpty() ? note : topic);
+            }
+            if (i + 1 < count) sb.append('\n');
+        }
+        return sb.toString();
+    }
+
     private static void savePocketArrayQuietly(Context ctx, JSONArray arr) {
         try (FileOutputStream fos = new FileOutputStream(new File(ctx.getFilesDir(), POCKET_FILE))) {
             fos.write(arr.toString(2).getBytes(StandardCharsets.UTF_8));
@@ -363,11 +405,71 @@ public class DualMemoryVault {
         } else {
             indexIntoFts(ctx, "user_md", "preference", "机主长期偏好 USER.md", bounded);
         }
+        resetFrozenSessionCache();
+    }
+
+    /**
+     * 过滤掉已在 memory_stale.json 中标记为过时的 USER.md 条目，确保注入给模型的长期偏好均为当前生效规则。
+     */
+    static String filterActiveUserMarkdown(String userMd, Set<String> staleKeys) {
+        if (userMd == null || userMd.trim().isEmpty()) return "";
+        if (staleKeys == null || staleKeys.isEmpty()) return userMd;
+
+        String[] lines = userMd.split("\\r?\\n", -1);
+        List<String> kept = new ArrayList<>();
+        int idx = 1;
+        int keptBullets = 0;
+        boolean hadAnyBullet = false;
+
+        for (String line : lines) {
+            String t = line != null ? line.trim() : "";
+            if (t.startsWith("- ") || t.startsWith("* ")) {
+                String content = t.substring(2).trim();
+                if (!content.isEmpty()) {
+                    String pureContent = content;
+                    if (pureContent.startsWith("[")) {
+                        int close = pureContent.indexOf(']');
+                        if (close > 1 && close < 14) {
+                            pureContent = pureContent.substring(close + 1).trim();
+                        }
+                    }
+                    if (!pureContent.isEmpty()) {
+                        hadAnyBullet = true;
+                        String id = "local_pref_" + idx++;
+                        String key = computeMemoryCardKey(id, pureContent);
+                        boolean stale = staleKeys.contains(key) || staleKeys.contains("id:" + id);
+                        if (stale) {
+                            continue;
+                        }
+                        keptBullets++;
+                    }
+                }
+            }
+            kept.add(line != null ? line : "");
+        }
+
+        if (hadAnyBullet && keptBullets == 0) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < kept.size(); i++) {
+            if (i > 0) sb.append('\n');
+            sb.append(kept.get(i));
+        }
+        return sb.toString().trim();
+    }
+
+    static synchronized String getFilteredUserMarkdownFromDir(File memDir, String rawUserMd) {
+        if (rawUserMd == null || rawUserMd.trim().isEmpty()) return "";
+        Set<String> staleKeys = loadStaleKeys(memDir);
+        return filterActiveUserMarkdown(rawUserMd, staleKeys);
     }
 
     public static synchronized String getFrozenUserMarkdown(Context ctx) {
         if (frozenUserMarkdown == null) {
-            frozenUserMarkdown = readUserMarkdown(ctx);
+            if (ctx == null) return "";
+            String raw = readUserMarkdown(ctx);
+            frozenUserMarkdown = getFilteredUserMarkdownFromDir(ensureMemDir(ctx), raw);
         }
         return frozenUserMarkdown;
     }
@@ -957,6 +1059,66 @@ public class DualMemoryVault {
             }
         }
         return new ArrayList<>(merged.values());
+    }
+
+    public static synchronized void saveCachedRemoteMemoryCards(Context ctx, List<MemoryCard> cards) {
+        if (ctx == null) return;
+        saveCachedRemoteMemoryCardsToDir(ensureMemDir(ctx), cards);
+    }
+
+    static synchronized void saveCachedRemoteMemoryCardsToDir(File memDir, List<MemoryCard> cards) {
+        if (memDir == null) return;
+        if (!memDir.exists()) memDir.mkdirs();
+        JSONArray arr = new JSONArray();
+        if (cards != null) {
+            int limit = Math.min(cards.size(), 80);
+            for (int i = 0; i < limit; i++) {
+                MemoryCard c = cards.get(i);
+                if (c == null || c.text.isEmpty()) continue;
+                arr.put(c.toJson());
+            }
+        }
+        try (FileOutputStream fos = new FileOutputStream(new File(memDir, REMOTE_CACHE_FILE))) {
+            fos.write(arr.toString(2).getBytes(StandardCharsets.UTF_8));
+        } catch (Throwable ignored) {}
+    }
+
+    public static synchronized List<MemoryCard> loadCachedRemoteMemoryCards(Context ctx) {
+        if (ctx == null) return new ArrayList<>();
+        return loadCachedRemoteMemoryCardsFromDir(ensureMemDir(ctx));
+    }
+
+    static synchronized List<MemoryCard> loadCachedRemoteMemoryCardsFromDir(File memDir) {
+        List<MemoryCard> out = new ArrayList<>();
+        if (memDir == null) return out;
+        File f = new File(memDir, REMOTE_CACHE_FILE);
+        if (!f.exists() || f.length() <= 2) return out;
+        Set<String> staleKeys = loadStaleKeys(memDir);
+        try (FileInputStream fis = new FileInputStream(f)) {
+            byte[] buf = new byte[(int) Math.min(f.length(), 262144)];
+            int n = fis.read(buf);
+            if (n > 0) {
+                JSONArray arr = new JSONArray(new String(buf, 0, n, StandardCharsets.UTF_8));
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject o = arr.optJSONObject(i);
+                    if (o == null) continue;
+                    String id = o.optString("id", "").trim();
+                    String path = o.optString("path", "").trim();
+                    String text = o.optString("text", "").trim();
+                    if (text.isEmpty()) continue;
+                    String category = o.optString("category", "电脑记忆").trim();
+                    String source = o.optString("source", "desktop").trim();
+                    long updatedAt = o.optLong("updatedAt", System.currentTimeMillis());
+                    String key = computeMemoryCardKey(id, text);
+                    boolean stale = o.optBoolean("stale", false)
+                            || staleKeys.contains(key)
+                            || (!id.isEmpty() && staleKeys.contains("id:" + id))
+                            || (!path.isEmpty() && staleKeys.contains("id:" + path));
+                    out.add(new MemoryCard(id, text, category, source, stale, updatedAt, path));
+                }
+            }
+        } catch (Throwable ignored) {}
+        return out;
     }
 
     /**

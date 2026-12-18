@@ -493,7 +493,8 @@ public class AiRouterClient {
                 .append("3. 付款红线与人工交接：遇到登录滑块、人脸、密码或最终付款确认按钮时，若页面阻塞或需本人付款，调用 `bg_app_session(op=\"handoff\")` 交由机主确认；价格与商品详情照常读取。\n")
                 .append("4. 原厂能力与第三方协同：翻译、识屏、原厂能力调 `invoke_oem_capability`；实时语音通话或协同调 `launch_companion_ai`；并行小窗调 `launch_app_freeform`。\n")
                 .append("5. 记录经验、长期偏好与临时待办：跑通的新路径调 `record_asset_route` 记录；取件码和临时待办记入 `manage_pocket_ledger`，长期偏好和纠偏写入 `manage_memory_vault`。\n")
-                .append("6. 诚实平实、零黑话：只陈述工具核验过的真实结果，用温和、平实、简洁的自然中文回复，不用夸张大词、满屏加粗或感叹号，对新手一律用大白话分步引导，不抛出代码术语。\n\n");
+                .append("6. 按需显示功能卡片：当机主当前需求涉及远程连接电脑、银行与游戏隐身、查看/勾选临时备忘、局域网电脑直连、激活后台副屏或查阅我的记忆时，主动调用 `assemble_surface` 在主界面顶部打开 1–3 张最相关功能卡片，用完可传 `dismiss` 收起，不打扰日常纯聊天。\n")
+                .append("7. 诚实平实、零黑话：只陈述工具核验过的真实结果，用温和、平实、简洁的自然中文回复，不用夸张大词、满屏加粗或感叹号，对新手一律用大白话分步引导，不抛出代码术语。\n\n");
 
         // 随身外骨骼完全自解释活说明书（放于冻结前缀，兼顾新手自助引导与 KV Cache 命中率）
         sb.append(SelfExplainGuide.buildSystemPromptGuideBlock()).append("\n");
@@ -511,6 +512,14 @@ public class AiRouterClient {
         // 动态尾段（放在冻结前缀之后）
         sb.append("### 当前动态运行态\n")
                 .append("- **本地高权限通道**：").append(modeDesc).append("\n");
+        sb.append(buildDeviceCapabilitiesBrief(ctx)).append("\n");
+        if (ConfigManager.isPartEnabled(ctx, "dual-memory")) {
+            String pocketSummary = DualMemoryVault.buildActivePocketPromptSummary(ctx, 8);
+            if (pocketSummary != null && !pocketSummary.trim().isEmpty()) {
+                sb.append("### 当前临时备忘（未完成备忘与取件码）\n")
+                        .append(pocketSummary).append("\n");
+            }
+        }
         String recipeSummaryLine = formatSavedRecipesLine(ctx);
         if (!recipeSummaryLine.isEmpty()) {
             sb.append("- **已保存应用配方**：").append(recipeSummaryLine).append("\n");
@@ -522,6 +531,115 @@ public class AiRouterClient {
             sb.append("- **当前前台检测到支付/密码敏感元素**：所有最终付款确认点击已被动作层强制拦截，请勿尝试点击付款按钮，如需付款请引导机主本人完成。\n");
         }
         return sb.toString();
+    }
+
+    /**
+     * 实时生成约 6 行纯大白话本机能力与权限简报，并注入私人顾问交互原则：
+     * 让刚接通的模型如实掌握这台手机能做什么、每项是已就绪还是待开启，主动先问用户痛点再按需摆卡。
+     */
+    public static String buildDeviceCapabilitiesBrief(Context ctx) {
+        boolean desktopOnline = false;
+        boolean notifAccessEnabled = false;
+        boolean level1StealthActive = false;
+        boolean level2AutoSwitchEnabled = false;
+        if (ctx != null) {
+            try {
+                boolean stealthNow = AutoStealthGuard.isLevel1ManualStealthActive(ctx);
+                level1StealthActive = stealthNow;
+                level2AutoSwitchEnabled = AutoStealthGuard.isAutoStealthEnabled(ctx);
+                notifAccessEnabled = ShellMindNotificationService.isNotificationAccessEnabled(ctx);
+                desktopOnline = !stealthNow && ConfigManager.isExoPaired(ctx)
+                        && (MobileCompanionServer.hasRecentDesktopContact(120_000L)
+                        || ConfigManager.getHubLastOnlineAt(ctx) > 0L);
+            } catch (Throwable ignored) {}
+        }
+        ConnectionStateEngine.Snapshot snap = ConnectionStateEngine.capture(ctx, desktopOnline);
+        return buildDeviceCapabilitiesBrief(snap, notifAccessEnabled, level1StealthActive, level2AutoSwitchEnabled);
+    }
+
+    static String buildDeviceCapabilitiesBrief(
+            ConnectionStateEngine.Snapshot snapshot,
+            boolean notifAccessEnabled,
+            boolean level1StealthActive,
+            boolean level2AutoSwitchEnabled
+    ) {
+        ConnectionStateEngine.Snapshot snap = snapshot != null
+                ? snapshot
+                : ConnectionStateEngine.evaluate(ConnectionStateEngine.RawInputs.builder().build());
+
+        String pocketState = notifAccessEnabled
+                ? "已就绪（快递通知自动收取件码已开启）"
+                : "临时备忘已就绪，快递通知自动收取件码待开启通知读取权限";
+
+        String level1State = level1StealthActive ? "手动隐身已开启" : "手动一键隐身已就绪";
+        String level2State;
+        if (snap.autoStealthGate.isReady()) {
+            level2State = level2AutoSwitchEnabled ? "自动隐身已开启" : "自动隐身已就绪";
+        } else {
+            level2State = "自动隐身待开启使用情况访问权限";
+        }
+
+        String connectState;
+        if (snap.desktopOnline) {
+            connectState = !snap.desktopName.isEmpty()
+                    ? ("已就绪（已连上 " + snap.desktopName + "）")
+                    : "已就绪（已连上电脑）";
+        } else if (snap.lanDirectGate.isReady()) {
+            connectState = "同网已就绪，待连接电脑";
+        } else {
+            connectState = "待开启（需先连上 Wi-Fi）";
+        }
+
+        String remoteState = snap.remoteChannelConfigured
+                ? ("已就绪（" + snap.remoteChannelLabel + "）")
+                : "待开启（填入远程地址即可用）";
+
+        String bgState = snap.bgDisplayReady
+                ? "已就绪"
+                : ("待开启（无线调试前置 " + snap.wirelessPairReadyStepsCount() + "/3 关）");
+
+        String memoryState = snap.desktopOnline
+                ? "已就绪（本地与电脑记忆已共享）"
+                : "已就绪（本地习惯记忆可用，连电脑后自动同步）";
+
+        return "### 本机实时能力简报（请如实参考）\n"
+                + "1. 临时备忘与快递通知自动收取件码（pocket）：" + pocketState + "。\n"
+                + "2. 银行与游戏隐身（stealth）：" + level1State + "；" + level2State + "。\n"
+                + "3. 连接电脑共享记忆与传图传文件（connect）：" + connectState + "。\n"
+                + "4. 出门免服务器远程连接电脑（remote）：" + remoteState + "。\n"
+                + "5. 后台副屏替你查软件（bg_display）：" + bgState + "。\n"
+                + "6. 我的记忆（memory）：" + memoryState + "。\n"
+                + "私人顾问工作方式：首次连通或用户表达日常需求时，不要背功能菜单，先简短问清用户平时最常用什么、最烦哪类琐事；听懂后针对性推荐，并调用 `assemble_surface` 把最顺手的 1~2 张功能卡直接摆到用户眼前。";
+    }
+
+    /**
+     * 从规范化响应中提取纯文本回复（忽略思考块与工具调用），用于首连开场白等轻量纯文本请求。
+     */
+    public static String extractPlainTextReply(JSONObject normalizedGeminiResponse) {
+        if (normalizedGeminiResponse == null) return "";
+        try {
+            JSONArray cands = normalizedGeminiResponse.optJSONArray("candidates");
+            if (cands == null || cands.length() == 0) return "";
+            JSONObject first = cands.optJSONObject(0);
+            JSONObject content = first != null ? first.optJSONObject("content") : null;
+            JSONArray parts = content != null ? content.optJSONArray("parts") : null;
+            if (parts == null) return "";
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < parts.length(); i++) {
+                JSONObject p = parts.optJSONObject(i);
+                if (p == null) continue;
+                if (p.has("text") && !p.optBoolean("thought", false)) {
+                    String t = p.optString("text", "").trim();
+                    if (!t.isEmpty()) {
+                        if (sb.length() > 0) sb.append("\n");
+                        sb.append(t);
+                    }
+                }
+            }
+            return MonoIcons.stripColorEmoji(sb.toString()).trim();
+        } catch (Throwable ignored) {
+            return "";
+        }
     }
 
     static String formatSavedRecipesLine(Context ctx) {
@@ -851,6 +969,30 @@ public class AiRouterClient {
                                 .put("cornerRadiusDp", prop("INTEGER", "圆角 4~24"))
                                 .put("fontScale", prop("NUMBER", "字号倍率 0.85~1.30")))
                         .put("required", new JSONArray().put("purpose"))));
+
+        JSONArray surfaceModuleEnum = new JSONArray()
+                .put(DynamicSurfaceAssembler.MODULE_REMOTE)
+                .put(DynamicSurfaceAssembler.MODULE_STEALTH)
+                .put(DynamicSurfaceAssembler.MODULE_POCKET)
+                .put(DynamicSurfaceAssembler.MODULE_CONNECT)
+                .put(DynamicSurfaceAssembler.MODULE_BG_DISPLAY)
+                .put(DynamicSurfaceAssembler.MODULE_MEMORY);
+        decls.put(new JSONObject()
+                .put("name", "assemble_surface")
+                .put("description", "当用户当前需求需要直观操作手机上的远程连接电脑、银行与游戏隐身、临时备忘、电脑直连、后台副屏或我的记忆时，主动调用此工具在主界面顶部显示 1–3 张最相关功能卡片，用完可传 dismiss 收起")
+                .put("parameters", new JSONObject().put("type", "OBJECT")
+                        .put("properties", new JSONObject()
+                                .put("modules", new JSONObject().put("type", "ARRAY")
+                                        .put("description", "要在主界面显示的 1–3 张功能卡片 ID：remote | stealth | pocket | connect | bg_display | memory")
+                                        .put("items", new JSONObject().put("type", "STRING")
+                                                .put("description", "功能卡片 ID：remote | stealth | pocket | connect | bg_display | memory")
+                                                .put("enum", surfaceModuleEnum)))
+                                .put("dismiss", new JSONObject().put("type", "ARRAY")
+                                        .put("description", "可选：要从主界面收起的功能卡片 ID 列表")
+                                        .put("items", new JSONObject().put("type", "STRING")
+                                                .put("description", "要收起的功能卡片 ID")
+                                                .put("enum", surfaceModuleEnum)))
+                                .put("reason", prop("STRING", "简短中文说明为什么显示或收起这些功能卡片")))));
 
         decls.put(new JSONObject()
                 .put("name", "configure_workspace")

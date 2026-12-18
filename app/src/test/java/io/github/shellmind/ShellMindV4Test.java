@@ -562,7 +562,7 @@ public class ShellMindV4Test {
             assertTrue("Pickup code chip must be intercepted locally", r1.matched);
             assertFalse("Reply badge must contain zero color emoji", MonoIcons.containsColorEmoji(r1.badge));
             assertFalse("Reply summary must contain zero color emoji", MonoIcons.containsColorEmoji(r1.summary));
-            assertTrue(r1.summary.contains("随手暂存"));
+            assertTrue(r1.summary.contains("临时备忘"));
             assertTrue(r1.summary.contains("菜鸟驿站 4-2-1088"));
 
             // 2. 含 BYPASS_CUES 词汇（如“看”“找”）的明确速记依然稳定命中

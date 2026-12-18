@@ -522,19 +522,76 @@ public class ModelProfileManager {
                 && !"unsupported".equals(helper.optString("imageCapability"));
     }
 
+    public static boolean isKnownTextOnlyOrNoWhisperEndpoint(
+            String baseUrl,
+            String model,
+            String audioCapability,
+            String asrModel
+    ) {
+        if ("unsupported".equalsIgnoreCase(audioCapability)) {
+            return true;
+        }
+        if ("native_inline".equalsIgnoreCase(audioCapability)
+                || "native_input_audio".equalsIgnoreCase(audioCapability)
+                || "asr_endpoint".equalsIgnoreCase(audioCapability)) {
+            return false;
+        }
+        if (asrModel != null && !asrModel.trim().isEmpty()) {
+            return false;
+        }
+        String lowUrl = baseUrl != null ? baseUrl.trim().toLowerCase(Locale.ROOT) : "";
+        String lowModel = model != null ? model.trim().toLowerCase(Locale.ROOT) : "";
+        if (lowUrl.contains("deepseek.com")
+                || lowModel.startsWith("deepseek-")
+                || lowUrl.contains("openrouter.ai")
+                || lowUrl.contains("volces.com")
+                || lowUrl.contains("dashscope.aliyuncs.com")) {
+            return true;
+        }
+        return false;
+    }
+
+    public static boolean supportsWhisperTranscriptionEndpoint(
+            String baseUrl,
+            String model,
+            String wireProtocol,
+            String audioCapability,
+            String asrModel
+    ) {
+        if (!PROTO_OPENAI.equals(wireProtocol)) {
+            return false;
+        }
+        if ("unsupported".equalsIgnoreCase(audioCapability)) {
+            return false;
+        }
+        if ("asr_endpoint".equalsIgnoreCase(audioCapability)) {
+            return true;
+        }
+        return !isKnownTextOnlyOrNoWhisperEndpoint(baseUrl, model, audioCapability, asrModel);
+    }
+
     public static String getEffectiveAudioMode(Context ctx) {
         JSONObject primary = getSlot(ctx, "primary");
         String cap = primary.optString("audioCapability", "unknown");
         String proto = primary.optString("wireProtocol", PROTO_GEMINI);
+        String baseUrl = primary.optString("baseUrl", "");
+        String model = primary.optString("model", "");
+        String asrModel = primary.optString("asrModel", "");
         if ("native_inline".equals(cap) || "native_input_audio".equals(cap) || "asr_endpoint".equals(cap)) {
             return cap;
         }
         if ("unknown".equals(cap)) {
-            return PROTO_GEMINI.equals(proto) ? "native_inline" : "asr_or_unknown";
+            if (PROTO_GEMINI.equals(proto)) {
+                return "native_inline";
+            }
+            if (!isKnownTextOnlyOrNoWhisperEndpoint(baseUrl, model, cap, asrModel)) {
+                return "asr_or_unknown";
+            }
         }
         JSONObject helper = getSlot(ctx, "helper");
         if (helper.optBoolean("enabled", false)
                 && !helper.optString("baseUrl").isEmpty()
+                && !getApiKeyForSlot(ctx, "helper").isEmpty()
                 && !"unsupported".equals(helper.optString("audioCapability"))) {
             return "helper_audio";
         }
@@ -986,8 +1043,11 @@ public class ModelProfileManager {
             conn.disconnect();
             conn = null;
 
-            // 若不支持原生直听，再探测 /audio/transcriptions 转写端点是否存在
+            // 若不支持原生直听，仅对非已知纯文本端点探测 /audio/transcriptions，避免对 DeepSeek 等接口盲打 404
             if (code >= 400 && code < 500) {
+                if (isKnownTextOnlyOrNoWhisperEndpoint(cleanBase, model, "unknown", "")) {
+                    return new ProbeOutcome("unsupported", "chat HTTP " + code + ", text-only endpoint");
+                }
                 URL asrUrl = new URL(cleanBase + "/audio/transcriptions");
                 conn = (HttpURLConnection) (proxy == Proxy.NO_PROXY ? asrUrl.openConnection() : asrUrl.openConnection(proxy));
                 conn.setRequestMethod("POST");
