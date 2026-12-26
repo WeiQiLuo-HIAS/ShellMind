@@ -441,7 +441,6 @@ public final class ExoStreamHub {
         private volatile TransportMode transportMode = TransportMode.OFFLINE;
         private volatile MirrorSnapshot latestMirror;
         private volatile String lastDisconnectReason = "";
-        private volatile String activeRequestIdForBroadcast = "";
 
         public Engine(
                 FallbackPollerController fallbackPoller,
@@ -474,6 +473,8 @@ public final class ExoStreamHub {
                 }
                 oldClient = activeClient;
                 activeClient = null;
+                // The old listener is ignored after selection changes. Release its waiters now.
+                if (oldClient != null) failAllPendingTurns("stream_endpoint_changed");
                 if (activeSelection == null || !selection.hostId.equals(activeSelection.hostId)) latestMirror = null;
                 activeSelection = selection;
                 if (transportMode != TransportMode.FULL_DUPLEX_WS) {
@@ -531,11 +532,11 @@ public final class ExoStreamHub {
                 activeClient = null;
                 activeSelection = null;
                 latestMirror = null;
+                failAllPendingTurns("stream_stopped");
             }
             if (oldClient != null) {
                 try { oldClient.close(); } catch (Throwable ignored) {}
             }
-            failAllPendingTurns("stream_stopped");
             if (keepHttpFallback) {
                 fallbackPoller.setSuppressedByStream(false);
                 fallbackPoller.ensurePollerSynced();
@@ -590,6 +591,8 @@ public final class ExoStreamHub {
 
         private StreamSendResult sendToComputer(String computerId, String hostId, String sessionId, String workspaceDir,
                 String text, String inputMode, JSONArray attachments, String actorLabel, long timeoutMs) {
+            String reqId = "sreq_" + UUID.randomUUID().toString();
+            PendingSendTurn turn = new PendingSendTurn(reqId, cleanHuman(actorLabel), hostId, sessionId);
             ExoE2eeStreamClient c;
             synchronized (lock) {
                 c = activeClient;
@@ -597,17 +600,13 @@ public final class ExoStreamHub {
                         && (activeSelection == null || !computerId.equals(activeSelection.hostId)))) {
                     return StreamSendResult.notSent("stream_not_connected_to_target");
                 }
+                pendingSends.put(reqId, turn);
             }
-            String reqId = "sreq_" + UUID.randomUUID().toString();
-            PendingSendTurn turn = new PendingSendTurn(reqId, cleanHuman(actorLabel), hostId, sessionId);
-            pendingSends.put(reqId, turn);
-            activeRequestIdForBroadcast = reqId;
 
             boolean written = c.sendSessionMessage(
                     reqId, hostId, clean(sessionId), clean(workspaceDir), text, inputMode, attachments);
             if (!written) {
                 pendingSends.remove(reqId);
-                if (reqId.equals(activeRequestIdForBroadcast)) activeRequestIdForBroadcast = "";
                 // A failed write may already have crossed the wire. Do not retry it on HTTP.
                 return new StreamSendResult(true, false, true, reqId, hostId, sessionId, "", "stream_write_unknown", false);
             }
@@ -620,7 +619,6 @@ public final class ExoStreamHub {
                 Thread.currentThread().interrupt();
             } finally {
                 pendingSends.remove(reqId);
-                if (reqId.equals(activeRequestIdForBroadcast)) activeRequestIdForBroadcast = "";
             }
 
             String accumulatedText;
@@ -664,11 +662,14 @@ public final class ExoStreamHub {
                 String seenArtifactVersion,
                 long timeoutMs
         ) {
-            ExoE2eeStreamClient c = activeClient;
-            if (c == null || !c.isConnected()) return null;
             String reqId = "dec_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
             PendingDecisionTurn turn = new PendingDecisionTurn(reqId);
-            pendingDecisions.put(reqId, turn);
+            ExoE2eeStreamClient c;
+            synchronized (lock) {
+                c = activeClient;
+                if (c == null || !c.isConnected()) return null;
+                pendingDecisions.put(reqId, turn);
+            }
 
             String ws = clean(workspaceDir); // Global approvals have no workspace. Never substitute the active tab.
             boolean written = c.sendDecisionResolve(reqId, questionId, choice, note, ws, false, seenArtifactVersion);
@@ -692,13 +693,14 @@ public final class ExoStreamHub {
         }
 
         public ControlActionResult sendControlActionSync(String action, JSONObject payload, long timeoutMs) {
-            ExoE2eeStreamClient c = activeClient;
-            if (c == null || !c.isConnected()) {
-                return ControlActionResult.notSent(action, "stream_not_connected");
-            }
             String reqId = "ctl_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
             PendingControlTurn turn = new PendingControlTurn(reqId, clean(action));
-            pendingControls.put(reqId, turn);
+            ExoE2eeStreamClient c;
+            synchronized (lock) {
+                c = activeClient;
+                if (c == null || !c.isConnected()) return ControlActionResult.notSent(action, "stream_not_connected");
+                pendingControls.put(reqId, turn);
+            }
             boolean written = c.sendControlAction(reqId, action, payload != null ? payload : new JSONObject());
             if (!written) {
                 pendingControls.remove(reqId);
@@ -751,7 +753,10 @@ public final class ExoStreamHub {
                     // 关键容错降级纪律：WS 断开立刻解除抑制，无缝唤醒 HTTP 长轮询托底！
                     fallbackPoller.setSuppressedByStream(false);
                     fallbackPoller.ensurePollerSynced();
-                    failAllPendingTurns("stream_disconnected:" + lastDisconnectReason);
+                    synchronized (lock) {
+                        if (activeSelection != sel) return;
+                        failAllPendingTurns("stream_disconnected:" + lastDisconnectReason);
+                    }
                     TransportMode nextMode = fallbackPoller.isPollerRunning()
                             ? TransportMode.HTTP_POLLING_FALLBACK
                             : TransportMode.OFFLINE;
@@ -796,8 +801,17 @@ public final class ExoStreamHub {
                 public void onSessionDelta(String sessionId, JSONObject frame) {
                     if (activeSelection != sel || frame == null) return;
                     String reqId = clean(frame.optString("requestId", ""));
-                    if (reqId.isEmpty()) reqId = activeRequestIdForBroadcast;
-                    PendingSendTurn turn = !reqId.isEmpty() ? pendingSends.get(reqId) : null;
+                    // A broadcast cannot identify a turn, even if only one sender is waiting.
+                    if (reqId.isEmpty()) return;
+                    PendingSendTurn turn = pendingSends.get(reqId);
+                    if (turn != null) {
+                        String host = clean(frame.optString("hostId", ""));
+                        String sid = clean(sessionId);
+                        if (!turn.expectedHost.isEmpty() && !"auto".equals(turn.expectedHost)
+                                && !host.isEmpty() && !turn.expectedHost.equals(host)) return;
+                        if (!turn.expectedSession.isEmpty() && !sid.isEmpty()
+                                && !turn.expectedSession.equals(sid)) return;
+                    }
 
                     String deltaText = extractDeltaText(frame);
                     String stageNote = extractDeltaStageNote(frame);

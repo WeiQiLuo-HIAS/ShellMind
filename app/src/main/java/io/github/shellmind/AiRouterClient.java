@@ -406,6 +406,7 @@ public class AiRouterClient {
         Exception lastErr = null;
         int consecutiveTransportFailures = 0;
         for (int i = 0; i < models.size(); i++) {
+            ExecutionGuard.assertCloudCallPermitted(ExecutionGuard.getCurrentOrActiveTurn(), preferredModel);
             String candidateModel = models.get(i);
             boolean isPrimaryCandidate = candidateModel.equals(primaryModel);
             boolean first = (i == 0);
@@ -428,6 +429,7 @@ public class AiRouterClient {
                 lastErr = e;
                 String msg = e.getMessage() != null ? e.getMessage() : "";
                 if (msg.contains("HTTP 400") && msg.toLowerCase(Locale.ROOT).contains("thinking")) {
+                    ExecutionGuard.assertCloudCallPermitted(ExecutionGuard.getCurrentOrActiveTurn(), candidateModel);
                     try {
                         JSONObject resp = requestGeminiNative(
                                 ctx, baseUrl, apiKey, candidateModel, slotRoute, effectiveThink, sysPrompt, toolDecls,
@@ -1202,6 +1204,7 @@ public class AiRouterClient {
                     history, withThinking, connectTimeoutMs, readTimeoutMs, proxy);
         } catch (IOException transportErr) {
             if (proxy != Proxy.NO_PROXY) {
+                ExecutionGuard.assertCloudCallPermitted(ExecutionGuard.getCurrentOrActiveTurn(), model);
                 ModelProfileManager.invalidateHostRoute(cleanBase);
                 return executeGeminiNativeOnce(url, apiKey, thinkingLevel, sysPrompt, toolDecls,
                         history, withThinking, connectTimeoutMs, readTimeoutMs, Proxy.NO_PROXY);
@@ -1525,6 +1528,7 @@ public class AiRouterClient {
             return executeOpenAiCompatibleOnce(url, apiKey, model, sysPrompt, geminiDecls, geminiHistory, proxy);
         } catch (IOException transportErr) {
             if (proxy != Proxy.NO_PROXY) {
+                ExecutionGuard.assertCloudCallPermitted(ExecutionGuard.getCurrentOrActiveTurn(), model);
                 ModelProfileManager.invalidateHostRoute(cleanBase);
                 return executeOpenAiCompatibleOnce(url, apiKey, model, sysPrompt, geminiDecls, geminiHistory, Proxy.NO_PROXY);
             }
