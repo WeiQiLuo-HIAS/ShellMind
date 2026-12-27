@@ -348,6 +348,175 @@ public class CommandCoordinator {
             return UiLayoutInspector.getForegroundActivity();
         }
         default void onVaultDataUpdated(String scope) {}
+        default HarnessV2Contracts.ApprovalDecision requestInlinePolicyApproval(
+                HarnessV2Contracts.InlineApprovalRequest request,
+                String purpose,
+                String expectedChange
+        ) {
+            if (request == null) return HarnessV2Contracts.ApprovalDecision.DENY;
+            boolean ok = requestHighRiskApproval(
+                    purpose != null && !purpose.isEmpty() ? purpose : request.title,
+                    request.commandPreview,
+                    expectedChange != null && !expectedChange.isEmpty() ? expectedChange : request.summary);
+            return ok ? HarnessV2Contracts.ApprovalDecision.ALLOW_ONCE
+                    : HarnessV2Contracts.ApprovalDecision.DENY;
+        }
+        default void onNaturalIntentCandidates(NaturalIntentBridge.IntentAnalysis analysis, String originalText) {}
+    }
+
+    /** 统一会话快照与本地实用工具缓存（供 F3 NaturalIntentBridge 与离线三句速览共用）。 */
+    private static volatile List<HarnessV2Contracts.UnifiedSessionItem> unifiedSessionsSnapshot =
+            Collections.emptyList();
+    private static volatile HarnessV2Contracts.LocalViewState activeViewStateSnapshot = null;
+    private static final LocalUtilityToolPack.UtilityState SHARED_UTILITY_STATE =
+            new LocalUtilityToolPack.UtilityState();
+
+    public static void updateUnifiedSessionsSnapshot(
+            List<HarnessV2Contracts.UnifiedSessionItem> sessions,
+            HarnessV2Contracts.LocalViewState activeViewState
+    ) {
+        unifiedSessionsSnapshot = sessions == null || sessions.isEmpty()
+                ? Collections.emptyList()
+                : Collections.unmodifiableList(new ArrayList<>(sessions));
+        activeViewStateSnapshot = activeViewState;
+    }
+
+    public static List<HarnessV2Contracts.UnifiedSessionItem> getUnifiedSessionsSnapshot() {
+        return unifiedSessionsSnapshot;
+    }
+
+    public static HarnessV2Contracts.LocalViewState getActiveViewStateSnapshot() {
+        return activeViewStateSnapshot;
+    }
+
+    public static LocalUtilityToolPack.UtilityState getSharedUtilityState() {
+        return SHARED_UTILITY_STATE;
+    }
+
+    /** F2 本地动作权限决策结果（封装标准档行内单次审批消费与完全访问直通）。 */
+    static final class LocalActionPolicyGate {
+        final boolean allowed;
+        final AccessPolicyManager.PolicyVerdict verdict;
+        final String approvalId;
+        final String message;
+        final boolean mainScreenOn;
+        final boolean consumedApproval;
+
+        LocalActionPolicyGate(
+                boolean allowed,
+                AccessPolicyManager.PolicyVerdict verdict,
+                String approvalId,
+                String message,
+                boolean mainScreenOn,
+                boolean consumedApproval
+        ) {
+            this.allowed = allowed;
+            this.verdict = verdict == null ? AccessPolicyManager.PolicyVerdict.NEEDS_INLINE_APPROVAL : verdict;
+            this.approvalId = approvalId == null ? "" : approvalId;
+            this.message = message == null ? "" : message;
+            this.mainScreenOn = mainScreenOn;
+            this.consumedApproval = consumedApproval;
+        }
+    }
+
+    /**
+     * F2 正式接线入口：在本地高风险动作 / run_shell 执行前统一经由 {@link AccessPolicyManager} 评估。
+     * - 完全访问模式开启且未触发纯本地隐私阻断时，直接放行不再弹窗；
+     * - 标准模式高危操作生成行内审批单，待用户点选「允许本次 / 拒绝」后记录决策并按原工具/目标/限制一次性消费。
+     */
+    static LocalActionPolicyGate evaluateAndAuthorizeLocalAction(
+            Context app,
+            UiSink sink,
+            String toolName,
+            String commandOrTarget,
+            boolean explicitLocalOnly,
+            String purpose,
+            String expectedChange
+    ) {
+        AccessPolicyManager.DecisionResult decision =
+                AccessPolicyManager.evaluateLocalAction(app, toolName, commandOrTarget, explicitLocalOnly);
+        if (decision.isBlockedPrivacy()) {
+            return new LocalActionPolicyGate(false, decision.verdict, "", decision.reason,
+                    decision.mainScreenOn, false);
+        }
+        if (decision.isAllowed()) {
+            return new LocalActionPolicyGate(true, decision.verdict, "", decision.reason,
+                    decision.mainScreenOn, false);
+        }
+        HarnessV2Contracts.InlineApprovalRequest req = decision.request;
+        if (req == null || req.approvalId.isEmpty()) {
+            return new LocalActionPolicyGate(false, AccessPolicyManager.PolicyVerdict.NEEDS_INLINE_APPROVAL,
+                    "", "未能生成有效审批请求，已停止执行。", decision.mainScreenOn, false);
+        }
+        if (sink == null) {
+            AccessPolicyManager.recordInlineDecision(req.approvalId, HarnessV2Contracts.ApprovalDecision.DENY);
+            return new LocalActionPolicyGate(false, AccessPolicyManager.PolicyVerdict.NEEDS_INLINE_APPROVAL,
+                    req.approvalId,
+                    "高危命令已被拦截（需机主在界面当面确认；当前无前台确认界面）。",
+                    decision.mainScreenOn, false);
+        }
+        HarnessV2Contracts.ApprovalDecision userChoice =
+                sink.requestInlinePolicyApproval(req, purpose, expectedChange);
+        if (userChoice == null) {
+            userChoice = HarnessV2Contracts.ApprovalDecision.DENY;
+        }
+        if (AccessPolicyManager.getRecordedDecision(req.approvalId) == null) {
+            AccessPolicyManager.recordInlineDecision(req.approvalId, userChoice);
+        }
+        if (userChoice != HarnessV2Contracts.ApprovalDecision.ALLOW_ONCE) {
+            return new LocalActionPolicyGate(false, AccessPolicyManager.PolicyVerdict.NEEDS_INLINE_APPROVAL,
+                    req.approvalId, "高危命令已被拦截（机主已拒绝本次执行）。", decision.mainScreenOn, false);
+        }
+        boolean consumed = AccessPolicyManager.consumeApprovedOnce(
+                req.approvalId, toolName, commandOrTarget, explicitLocalOnly);
+        if (!consumed) {
+            return new LocalActionPolicyGate(false, AccessPolicyManager.PolicyVerdict.NEEDS_INLINE_APPROVAL,
+                    req.approvalId, "本次单次审批已失效、过期或参数不一致，已拦截执行。",
+                    decision.mainScreenOn, false);
+        }
+        return new LocalActionPolicyGate(true, AccessPolicyManager.PolicyVerdict.NEEDS_INLINE_APPROVAL,
+                req.approvalId, "已通过本次单次审批核验。", decision.mainScreenOn, true);
+    }
+
+    /** F3 自然语言意图分析正式入口（零斜杠、零强制 @ 语法）。 */
+    static NaturalIntentBridge.IntentAnalysis analyzeNaturalIntentForTurn(
+            Context app,
+            String utterance,
+            boolean desktopOnline,
+            List<HarnessV2Contracts.UnifiedSessionItem> sessions,
+            HarnessV2Contracts.LocalViewState previousViewState
+    ) {
+        return NaturalIntentBridge.analyzeUserUtterance(
+                utterance,
+                desktopOnline,
+                sessions,
+                AccessPolicyManager.getAccessMode(app),
+                previousViewState
+        );
+    }
+
+    static boolean hasAmbiguousIntentCandidates(NaturalIntentBridge.IntentAnalysis analysis) {
+        if (analysis == null) return false;
+        if (analysis.requiresRoomSelection && !analysis.candidateRooms.isEmpty()) {
+            return true;
+        }
+        return analysis.requiresTargetSelection && !analysis.candidateSummaries.isEmpty();
+    }
+
+    static String formatCatchupBriefMarkdown(HarnessV2Contracts.CatchupBrief brief) {
+        if (brief == null || brief.bullets.isEmpty()) {
+            return "当前群聊没有新的未读进展可整理。";
+        }
+        StringBuilder sb = new StringBuilder();
+        boolean offline = brief.source.startsWith("offline");
+        sb.append(offline ? "按本机已缓存记录整理的群聊三句速览：\n\n" : "群聊三句速览：\n\n");
+        for (int i = 0; i < brief.bullets.size(); i++) {
+            HarnessV2Contracts.CatchupBullet b = brief.bullets.get(i);
+            if (b == null || b.text.isEmpty()) continue;
+            String kind = DualSpeedGroupTimelineView.category(b.kind);
+            sb.append(i + 1).append(". 【").append(kind).append("】").append(b.text).append('\n');
+        }
+        return sb.toString().trim();
     }
 
     private static final android.os.Handler MAIN = new android.os.Handler(android.os.Looper.getMainLooper());
@@ -1233,7 +1402,8 @@ public class CommandCoordinator {
         cancelPendingContinuousVoiceTurn();
         Context app = ctx.getApplicationContext();
         String sid = ensureSessionLoaded(app);
-        PrivilegeSeedManager.forceDisableOwnAccessibility(app);
+        // 仅收回本轮由 ShellMind 脉冲临时开启的无障碍，绝不因普通急停/暂停误杀用户手动开启的无障碍服务
+        PrivilegeSeedManager.disableOwnAccessibilityIfPulsedOnly(app);
         FeedbackController.pulseWarn(app);
         String msg = "已紧急制动：" + (reason != null ? reason : "人工中止");
         OverlayHudManager.updateStatus(app, "已急停", msg);
@@ -1778,7 +1948,8 @@ public class CommandCoordinator {
                 ? ExecutionGuard.consumeResumePromptPrefix()
                 : "";
         final String effectiveText = resumePrefix.isEmpty() ? text : (resumePrefix + text);
-        final boolean localOnlyConstraint = ExecutionGuard.detectExplicitLocalOnlyConstraint(text);
+        final boolean localOnlyConstraint = ExecutionGuard.shouldEnforceLocalOnly(
+                ExecutionGuard.isExplicitOfflineModeEnabled(), text);
 
         List<HarnessSessionStore.Attachment> turnAttachments = new ArrayList<>();
         if (hasPreSaved) {
@@ -1829,6 +2000,41 @@ public class CommandCoordinator {
                     }
                     HarnessSessionStore.updateStatus(app, sessionId, HarnessSessionStore.STATUS_IDLE, null);
                     maybeSpeakAndScheduleContinuousTurn(app, fast.summary, fromVoiceWake, false);
+                    return;
+                }
+            }
+
+            // Stage 0.25: F3 NaturalIntentBridge 自然语言意图桥（零 / 命令、零 @ 语法，存在候选歧义时绝不盲猜乱发）
+            if (pinned == null && !hasImage && !hasAudio && !forceEscalateMainBrain) {
+                UiSink intentSink = activeSink;
+                boolean desktopOnlineForIntent = !ConfigManager.isCleanShieldStealthActive(app) && (
+                        ExoStreamHub.isStreamConnected()
+                                || ExoRemoteClient.isUsbDirectDetected()
+                                || (intentSink != null && intentSink.isDesktopOnlineCachedForRouting()));
+                NaturalIntentBridge.IntentAnalysis intent = analyzeNaturalIntentForTurn(
+                        app, text, desktopOnlineForIntent, unifiedSessionsSnapshot, activeViewStateSnapshot);
+                if (hasAmbiguousIntentCandidates(intent)) {
+                    String note = !intent.humanFallbackNote.isEmpty()
+                            ? intent.humanFallbackNote
+                            : "检测到多个可能目标，请先点选确认后再继续。";
+                    emitSystemNote(app, sessionId, note);
+                    if (intentSink != null) {
+                        intentSink.onNaturalIntentCandidates(intent, text);
+                        intentSink.onBusyStateChanged(false);
+                    }
+                    HarnessSessionStore.updateStatus(app, sessionId, HarnessSessionStore.STATUS_IDLE, null);
+                    return;
+                }
+                if (LocalUtilityToolPack.TOOL_FETCH_RETURN_CATCHUP.equals(intent.suggestedToolName)
+                        && !intent.requiresRoomSelection
+                        && !intent.suggestedRoomId.isEmpty()
+                        && (intent.useCachedMessagesOnly || localOnlyConstraint)) {
+                    HarnessV2Contracts.CatchupBrief brief =
+                            LocalUtilityToolPack.fetchSuggestedCatchup(intent, null, SHARED_UTILITY_STATE);
+                    String briefMd = formatCatchupBriefMarkdown(brief);
+                    emitAssistantMessage(app, sessionId, briefMd, "群聊三句速览（本机缓存）");
+                    HarnessSessionStore.updateStatus(app, sessionId, HarnessSessionStore.STATUS_IDLE, null);
+                    if (intentSink != null) intentSink.onBusyStateChanged(false);
                     return;
                 }
             }
@@ -2657,6 +2863,7 @@ public class CommandCoordinator {
                 }
             }
             } finally {
+                AccessPolicyManager.clearTransientApprovals();
                 ExecutionGuard.unbindThreadTurn();
                 ExecutionGuard.clearTurnIfMatches(turnCtx);
             }
@@ -2749,6 +2956,14 @@ public class CommandCoordinator {
             if ("switch_agent_host".equals(act)) return "正在切换电脑执行宿主...";
             if ("revive_bg_display".equals(act)) return "正在检查并准备后台副屏...";
             return "正在读取本机实时状态与能力...";
+        } else if (LocalUtilityToolPack.TOOL_WEB_SEARCH_AND_DIGEST.equals(name)) {
+            return "正在联网直查公开网页...";
+        } else if (LocalUtilityToolPack.TOOL_READ_LOCAL_DOCUMENT.equals(name)) {
+            return "正在手机本地读取文档内容...";
+        } else if (LocalUtilityToolPack.TOOL_FETCH_RETURN_CATCHUP.equals(name) || "request_room_catchup".equals(name)) {
+            return "正在整理群聊三句速览...";
+        } else if (LocalUtilityToolPack.TOOL_DELEGATE_TO_DESKTOP_SESSION.equals(name)) {
+            return "正在转交电脑原会话并核对回执...";
         }
         return "正在处理...";
     }
@@ -2843,14 +3058,18 @@ public class CommandCoordinator {
                     return sigCheck;
                 }
                 String cmd = "pm install -r " + PrivilegeExecutor.shQuote(canonical);
-                boolean approved = sink != null && sink.requestHighRiskApproval(
-                        "同签名覆盖更新 ShellMind（保留全部配置、记忆与系统授权）",
+                LocalActionPolicyGate gate = evaluateAndAuthorizeLocalAction(
+                        app,
+                        sink,
+                        "run_shell",
                         cmd,
+                        false,
+                        "同签名覆盖更新 ShellMind（保留全部配置、记忆与系统授权）",
                         "覆盖安装 " + apkFile.getName());
-                String out = approved
+                String out = gate.allowed
                         ? PrivilegeExecutor.execute(PrivilegeExecutor.detectBestMode(), cmd)
-                        : "已取消覆盖更新。";
-                emitToolAudit(app, sessionId, approved, "APK 覆盖更新", out);
+                        : (!gate.message.isEmpty() ? gate.message : "已取消覆盖更新。");
+                emitToolAudit(app, sessionId, gate.allowed, "APK 覆盖更新", out);
                 return out;
             }
 
@@ -3184,22 +3403,30 @@ public class CommandCoordinator {
                 return out;
             }
 
+            if (LocalUtilityToolPack.TOOL_WEB_SEARCH_AND_DIGEST.equals(name)
+                    || LocalUtilityToolPack.TOOL_READ_LOCAL_DOCUMENT.equals(name)
+                    || LocalUtilityToolPack.TOOL_FETCH_RETURN_CATCHUP.equals(name)
+                    || "request_room_catchup".equals(name)
+                    || LocalUtilityToolPack.TOOL_DELEGATE_TO_DESKTOP_SESSION.equals(name)) {
+                return executeLocalUtilityTool(app, sessionId, name, args, null, null);
+            }
+
             if ("run_shell".equals(name)) {
                 String purpose = args.optString("purpose", "执行命令");
                 String cmd = args.optString("command", "");
                 String change = args.optString("expected_change", "无写入改动");
                 boolean mainScreenOn = UnifiedScreenEngine.isMainScreenInteractive(app);
-                if (mainScreenOn && cmd.matches("(?is).*\\binput\\s+(?:-d\\s+\\d+\\s+)?keyevent\\s+(?:--longpress\\s+)?(?:26|224|KEYCODE_POWER|KEYCODE_SLEEP|KEYCODE_WAKEUP)\\b.*")) {
-                    String blocked = "{\"ok\":false,\"mainScreenOn\":true,\"error\":\"主屏当前本就处于亮屏使用状态，已拦截误按电源或唤醒键。请勿将后台副屏节点稀疏或非主屏显示槽位误判为手机息屏。\"}";
-                    emitToolAudit(app, sessionId, false, "拦截误触电源/唤醒键", blocked);
+                if (isRedundantWakeupKeyeventWhenScreenOn(mainScreenOn, cmd)) {
+                    String blocked = "{\"ok\":false,\"mainScreenOn\":true,\"error\":\"主屏当前本就处于亮屏使用状态，已跳过重复发送唤醒键 (KEYCODE_WAKEUP)。\"}";
+                    emitToolAudit(app, sessionId, false, "跳过亮屏重复唤醒", blocked);
                     return blocked;
                 }
-                boolean risky = PrivilegeExecutor.isHighRisk(cmd);
-                boolean approved = !risky || (sink != null && sink.requestHighRiskApproval(purpose, cmd, change));
-                String out = approved
+                LocalActionPolicyGate gate = evaluateAndAuthorizeLocalAction(
+                        app, sink, "run_shell", cmd, false, purpose, change);
+                String out = gate.allowed
                         ? PrivilegeExecutor.execute(PrivilegeExecutor.detectBestMode(), cmd)
-                        : "高危命令已被拦截（需机主在界面当面确认）。";
-                emitToolAudit(app, sessionId, approved, cmd, out);
+                        : gate.message;
+                emitToolAudit(app, sessionId, gate.allowed, cmd, out);
                 return out;
             }
 
@@ -3209,6 +3436,167 @@ public class CommandCoordinator {
         } catch (Throwable t) {
             return "工具执行错误 (" + name + "): " + t.getMessage();
         }
+    }
+
+    /**
+     * F3 4 类实用工具正式执行分发（兼容纯 JVM 测试注入 HttpPort / DesktopTransportPort）：
+     * 1. web_search_and_digest（联网直查）
+     * 2. read_local_document（本机文档/PDF/扫描件读取，保留原文并如实透传 ocrWarning / ocrReview）
+     * 3. fetch_return_catchup / request_room_catchup（群聊三句速览）
+     * 4. delegate_to_desktop_session（跨端会话委派与回执查收）
+     */
+    static String executeLocalUtilityTool(
+            Context app,
+            String sessionId,
+            String name,
+            JSONObject args,
+            LocalUtilityToolPack.HttpPort httpOverride,
+            LocalUtilityToolPack.DesktopTransportPort desktopOverride
+    ) throws Exception {
+        JSONObject safeArgs = args != null ? args : new JSONObject();
+
+        if (LocalUtilityToolPack.TOOL_WEB_SEARCH_AND_DIGEST.equals(name)) {
+            String query = safeArgs.optString("query", "").trim();
+            int maxResults = safeArgs.optInt("max_results", LocalUtilityToolPack.DEFAULT_MAX_WEB_RESULTS);
+            AccessPolicyManager.DecisionResult policy = AccessPolicyManager.evaluateLocalAction(
+                    app, LocalUtilityToolPack.TOOL_WEB_SEARCH_AND_DIGEST, query, false);
+            if (policy.isBlockedPrivacy()) {
+                JSONObject blocked = new JSONObject()
+                        .put("ok", false)
+                        .put("blockedPrivacy", true)
+                        .put("failureReason", policy.reason);
+                emitToolAudit(app, sessionId, false, "联网直查（隐私拦截）", blocked.toString());
+                return blocked.toString();
+            }
+            LocalUtilityToolPack.WebDigestResult res = httpOverride != null
+                    ? LocalUtilityToolPack.webSearchAndDigest(query, maxResults, httpOverride)
+                    : LocalUtilityToolPack.webSearchAndDigest(query, maxResults);
+            String out = res.toJson().toString();
+            emitToolAudit(app, sessionId, res.ok, "联网直查", out);
+            return out;
+        }
+
+        if (LocalUtilityToolPack.TOOL_READ_LOCAL_DOCUMENT.equals(name)) {
+            String filePath = safeArgs.optString("file_path", safeArgs.optString("path", "")).trim();
+            int maxChars = safeArgs.optInt("max_chars", LocalUtilityToolPack.DEFAULT_DOC_MAX_CHARS);
+            java.io.File targetFile = filePath.isEmpty() ? null : new java.io.File(filePath);
+            LocalUtilityToolPack.DocumentReadResult res =
+                    LocalUtilityToolPack.readLocalDocument(app, targetFile, maxChars);
+            String out = res.toJson().toString();
+            if (res.reviewRequired && !res.ocrWarning.isEmpty() && app != null && sessionId != null) {
+                emitSystemNote(app, sessionId, "扫描件识别核对提示：" + res.ocrWarning);
+            }
+            emitToolAudit(app, sessionId, res.ok, "读取本机文档", out);
+            return out;
+        }
+
+        if (LocalUtilityToolPack.TOOL_FETCH_RETURN_CATCHUP.equals(name) || "request_room_catchup".equals(name)) {
+            String roomId = safeArgs.optString("room_id", safeArgs.optString("roomId", "")).trim();
+            String sinceId = safeArgs.optString("since_message_id", safeArgs.optString("sinceMessageId", "")).trim();
+            AccessPolicyManager.DecisionResult policy = AccessPolicyManager.evaluateLocalAction(
+                    app, LocalUtilityToolPack.TOOL_FETCH_RETURN_CATCHUP, roomId, false);
+            LocalUtilityToolPack.DesktopTransportPort transport = null;
+            if (!policy.isBlockedPrivacy()) {
+                transport = desktopOverride != null
+                        ? desktopOverride
+                        : tryBuildPairedDesktopPort(app, Collections.emptyList());
+            }
+            LocalUtilityToolPack.UtilityState state =
+                    (transport != null && desktopOverride != null) ? transport.state() : SHARED_UTILITY_STATE;
+            HarnessV2Contracts.CatchupBrief brief =
+                    LocalUtilityToolPack.fetchReturnCatchup(roomId, sinceId, transport, state);
+            JSONArray bulletsJson = new JSONArray();
+            for (HarnessV2Contracts.CatchupBullet b : brief.bullets) {
+                bulletsJson.put(new JSONObject()
+                        .put("kind", b.kind)
+                        .put("text", b.text)
+                        .put("targetMessageId", b.targetMessageId)
+                        .put("targetVersionId", b.targetVersionId)
+                        .put("threadId", b.threadId));
+            }
+            JSONObject resObj = new JSONObject()
+                    .put("ok", !brief.bullets.isEmpty() || !"offline".equals(brief.source))
+                    .put("roomId", brief.roomId)
+                    .put("sinceMessageId", brief.sinceMessageId)
+                    .put("source", brief.source)
+                    .put("bullets", bulletsJson)
+                    .put("summaryMarkdown", formatCatchupBriefMarkdown(brief));
+            String out = resObj.toString();
+            emitToolAudit(app, sessionId, true, "群聊三句速览", out);
+            return out;
+        }
+
+        if (LocalUtilityToolPack.TOOL_DELEGATE_TO_DESKTOP_SESSION.equals(name)) {
+            String hostId = safeArgs.optString("target_host_id", safeArgs.optString("hostId", "")).trim();
+            String targetSid = safeArgs.optString("target_session_id", safeArgs.optString("sessionId", "")).trim();
+            String wsDir = safeArgs.optString("workspace_dir", safeArgs.optString("workspaceDir", "")).trim();
+            String instruction = safeArgs.optString("instruction", safeArgs.optString("text", "")).trim();
+            String refMsgId = safeArgs.optString("ref_message_id", safeArgs.optString("refMessageId", "")).trim();
+            String refVerId = safeArgs.optString("ref_version_id", safeArgs.optString("refVersionId", "")).trim();
+            String idempKey = safeArgs.optString("idempotency_key", safeArgs.optString("requestId", "")).trim();
+            boolean waitForReply = safeArgs.optBoolean("wait_for_reply", false);
+            boolean lookupOnly = "receipt".equalsIgnoreCase(safeArgs.optString("action", "").trim());
+            List<String> attUris = extractStringArrayArg(safeArgs, "attachment_uris");
+
+            AccessPolicyManager.DecisionResult policy = AccessPolicyManager.evaluateLocalAction(
+                    app, LocalUtilityToolPack.TOOL_DELEGATE_TO_DESKTOP_SESSION, instruction, false);
+            if (policy.isBlockedPrivacy()) {
+                JSONObject blocked = new JSONObject()
+                        .put("ok", false)
+                        .put("blockedPrivacy", true)
+                        .put("failureReason", policy.reason);
+                emitToolAudit(app, sessionId, false, "跨端委派（隐私拦截）", blocked.toString());
+                return blocked.toString();
+            }
+
+            LocalUtilityToolPack.DelegateRequest req = new LocalUtilityToolPack.DelegateRequest(
+                    hostId, targetSid, wsDir, instruction, refMsgId, refVerId, idempKey,
+                    attUris, waitForReply, LocalUtilityToolPack.DEFAULT_DELEGATE_TIMEOUT_MS);
+            LocalUtilityToolPack.DesktopTransportPort transport = desktopOverride != null
+                    ? desktopOverride
+                    : tryBuildPairedDesktopPort(app, attUris);
+            LocalUtilityToolPack.DelegateResult res = lookupOnly
+                    ? LocalUtilityToolPack.lookupDelegateReceipt(req, transport)
+                    : LocalUtilityToolPack.delegateToDesktopSession(req, transport);
+            String out = res.toJson().toString();
+            emitToolAudit(app, sessionId, res.ok, "跨端会话委派", out);
+            return out;
+        }
+
+        return buildUnknownToolJson(name);
+    }
+
+    private static LocalUtilityToolPack.DesktopTransportPort tryBuildPairedDesktopPort(
+            Context app, List<String> selectedUris) {
+        if (app == null) return null;
+        try {
+            if (ConfigManager.isCleanShieldStealthActive(app)) return null;
+            ExoHostProfileStore.HostProfile host = ExoHostProfileStore.getActiveHost(app);
+            if (!PairedUpdate.hasEncryptedUpdateChannel(host)) return null;
+            return LocalUtilityToolPack.pairedDesktop(app, host, selectedUris);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * 亮屏时仅拦截无意义的重复唤醒键 (KEYCODE_WAKEUP / 224)；
+     * 绝不拦截 KEYCODE_POWER / KEYCODE_SLEEP / 26，确保亮屏时机主让 AI 锁屏/息屏能够正常执行。
+     */
+    static boolean isRedundantWakeupKeyeventWhenScreenOn(boolean mainScreenOn, String cmd) {
+        if (!mainScreenOn || cmd == null || cmd.trim().isEmpty()) {
+            return false;
+        }
+        return cmd.matches("(?is).*\\binput\\s+(?:-d\\s+\\d+\\s+)?keyevent\\s+(?:--longpress\\s+)?(?:224|KEYCODE_WAKEUP)\\b.*");
+    }
+
+    /**
+     * 判断 run_shell 在无前台 UI（sink == null）时是否可直接放行：
+     * 所有非毁机命令（如 am force-stop、settings put、input keyevent 26、常规查询）直接放行，不再被 sink == null 死锁；
+     * 仅真正毁机/清数据高危红线命令需要前台界面当面确认。
+     */
+    static boolean canExecuteShellWithoutUiSink(String cmd) {
+        return !PrivilegeExecutor.isHighRisk(cmd);
     }
 
     static boolean isExoRemoteAuditSuccess(String action, Boolean explicitOk, String output) {
@@ -3737,6 +4125,9 @@ public class CommandCoordinator {
             }
 
             if ("revive_bg_display".equals(action)) {
+                String targetPkg = args != null ? args.optString("target_package", "").trim() : "";
+                String probePkg = !targetPkg.isEmpty() ? targetPkg
+                        : (app != null ? app.getPackageName() : "");
                 boolean readyNow = app != null && BgBrowserRelayController.isBgDisplayReady(app);
                 PrivilegeExecutor.Mode bestMode = PrivilegeExecutor.detectBestMode();
                 if (readyNow) {
@@ -3751,11 +4142,25 @@ public class CommandCoordinator {
                         out.put("note", "后台副屏已就绪（displayId=" + did + "），可直接执行后台查软件任务。");
                         return out;
                     }
+                    BgDisplayRecoveryEngine.RecoveryOutcome recovery =
+                            BgDisplayRecoveryEngine.recoverOnDevice(app, probePkg);
+                    if (recovery != null && recovery.isReady() && recovery.displayId > 0) {
+                        out.put("ok", true);
+                        out.put("ready", true);
+                        out.put("displayId", recovery.displayId);
+                        out.put("recoveryStatus", recovery.status.name());
+                        out.put("bgDiag", bgDiag);
+                        out.put("note", "后台副屏已通过五阶段自愈恢复（displayId=" + recovery.displayId + "）。");
+                        return out;
+                    }
+                    String localDiag = BgDisplayRecoveryEngine.buildLocalFailureDiagnostic(recovery);
                     out.put("ok", false);
                     out.put("ready", false);
                     out.put("shizukuAlive", true);
                     out.put("bgDiag", bgDiag);
-                    out.put("note", "高权限中枢已在线，但后台虚拟副屏创建失败：" + bgDiag);
+                    out.put("recoveryStatus", recovery != null ? recovery.status.name() : "");
+                    out.put("localDiagnostic", localDiag);
+                    out.put("note", "高权限中枢已在线，但后台虚拟副屏创建失败。\n\n" + localDiag);
                     return out;
                 }
                 // 真正调用 SelfAdbReviver 尝试无线调试 / 本机 ADB 唤醒 sm_shz_hub（绝不在 Root 下仅靠 echo 谎报副屏就绪）
@@ -3775,15 +4180,32 @@ public class CommandCoordinator {
                         out.put("note", "已成功唤醒后台副屏（displayId=" + did + "），可直接执行后台查软件任务。");
                         return out;
                     }
+                    BgDisplayRecoveryEngine.RecoveryOutcome recovery =
+                            BgDisplayRecoveryEngine.recoverOnDevice(app, probePkg);
+                    String localDiag = BgDisplayRecoveryEngine.buildLocalFailureDiagnostic(recovery);
                     out.put("ok", false);
                     out.put("ready", false);
                     out.put("shizukuAlive", true);
                     out.put("port", rev.port);
                     out.put("detail", rev.detail);
                     out.put("bgDiag", bgDiag);
-                    out.put("note", "高权限服务已唤醒，但创建后台虚拟副屏失败：" + bgDiag);
+                    out.put("recoveryStatus", recovery != null ? recovery.status.name() : "");
+                    out.put("localDiagnostic", localDiag);
+                    out.put("note", "高权限服务已唤醒，但创建后台虚拟副屏失败。\n\n" + localDiag);
                     return out;
                 }
+                // 离机异常路径：接入 F2 BgDisplayRecoveryEngine 5 阶段探测与自愈，并透传脱敏本地诊断
+                BgDisplayRecoveryEngine.RecoveryOutcome recovery =
+                        BgDisplayRecoveryEngine.recoverOnDevice(app, probePkg);
+                if (recovery != null && recovery.isReady() && recovery.displayId > 0) {
+                    out.put("ok", true);
+                    out.put("ready", true);
+                    out.put("displayId", recovery.displayId);
+                    out.put("recoveryStatus", recovery.status.name());
+                    out.put("note", "已通过离机五阶段探测与自愈恢复后台副屏（displayId=" + recovery.displayId + "）。");
+                    return out;
+                }
+                String localDiag = BgDisplayRecoveryEngine.buildLocalFailureDiagnostic(recovery);
                 // 诚实回报真实唤醒诊断与缺失前置
                 ConnectionStateEngine.Snapshot snap = ConnectionStateEngine.capture(app, false);
                 JSONArray missing = new JSONArray();
@@ -3801,13 +4223,20 @@ public class CommandCoordinator {
                 out.put("port", rev != null ? rev.port : -1);
                 out.put("detail", revDetail);
                 out.put("bgDiag", bgDiag);
+                out.put("recoveryStatus", recovery != null ? recovery.status.name() : "");
+                out.put("failedStage", recovery != null && recovery.failedStage != null ? recovery.failedStage.name() : "");
+                out.put("mainDisplayTouched", recovery != null && recovery.mainDisplayTouched);
+                out.put("localDiagnostic", localDiag);
                 out.put("privilegeMode", bestMode != null ? bestMode.name() : "NONE");
                 out.put("missingPermissions", missing);
                 out.put("blocker", snap.wirelessPairBlocker.name());
                 out.put("nextStep", snap.wirelessPairLaunchGate != null ? snap.wirelessPairLaunchGate.reason : "");
-                out.put("note", !revDetail.isEmpty()
+                String baseNote = !revDetail.isEmpty()
                         ? ("未能唤醒后台副屏：" + revDetail)
-                        : "当前尚未完成后台副屏唤醒，请在「后台副屏」卡片或向导中开启无线调试后重试一键连接唤醒或首次 6 位码配对。");
+                        : (recovery != null && !recovery.userActionHint.isEmpty()
+                                ? recovery.userActionHint
+                                : "当前尚未完成后台副屏唤醒，请在「后台副屏」卡片或向导中开启无线调试后重试一键连接唤醒或首次 6 位码配对。");
+                out.put("note", baseNote + "\n\n" + localDiag);
                 return out;
             }
 

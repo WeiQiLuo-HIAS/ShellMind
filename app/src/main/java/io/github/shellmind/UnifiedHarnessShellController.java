@@ -1,0 +1,1556 @@
+package io.github.shellmind;
+
+import android.animation.ObjectAnimator;
+import android.animation.ValueAnimator;
+import android.content.Context;
+import android.content.res.ColorStateList;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Typeface;
+import android.graphics.drawable.RippleDrawable;
+import android.text.Editable;
+import android.text.TextWatcher;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
+import android.content.SharedPreferences;
+import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.TextUtils;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+import static io.github.shellmind.UnifiedHarnessShellController.Ui.*;
+import static io.github.shellmind.HarnessV2Contracts.*;
+
+/**
+ * Harness v2 手机端唯一主画布控制器（框架 F4）：
+ * - 单一主画布 + 极简 48dp 单行顶栏（仅保留菜单、会话标题、极简状态点与新对话）；
+ * - 副屏活态按需细进度条（仅真实运行时出现，离线/空闲零占位）；
+ * - 跨会话 2 秒轻提示条（支持一键跳转并自动消隐）；
+ * - 纯本端视图状态记忆（每个 spaceId 独立持久化滚动位、草稿、引用版本、展开讨论串与上次停留会话，
+ *   彻底解决按返回或重开丢会话的问题，绝不参与跨端视图同步）。
+ */
+public final class UnifiedHarnessShellController {
+
+    public static final int TOP_BAR_HEIGHT_DP = 48;
+    public static final long CROSS_SESSION_TOAST_DURATION_MS = 2000L;
+    public static final int DEFAULT_RECENT_HISTORY_LIMIT = 24;
+    public static final String DEFAULT_PREFS_NAME = "shellmind_harness_v2_local_view_state";
+
+    /** 极简顶栏状态点语义色（对应 ThemeManager 暖纸白 / 墨绿深色双态色板）。 */
+    public enum StatusDotTone {
+        WORKING("运行中"),
+        WAITING("待确认"),
+        REPLIED("已回复"),
+        OFFLINE("离线");
+
+        public final String defaultLabel;
+
+        StatusDotTone(String defaultLabel) {
+            this.defaultLabel = defaultLabel;
+        }
+
+        public static StatusDotTone fromSession(HarnessV2Contracts.UnifiedSessionItem item) {
+            if (item == null) return OFFLINE;
+            if (item.needsHuman || item.liveState == HarnessV2Contracts.LiveState.WAITING) {
+                return WAITING;
+            }
+            if (item.liveState == HarnessV2Contracts.LiveState.WORKING) {
+                return WORKING;
+            }
+            if (item.liveState == HarnessV2Contracts.LiveState.OFFLINE) {
+                return OFFLINE;
+            }
+            return REPLIED;
+        }
+
+        public String resolveColorHex(ThemeManager theme) {
+            ThemeManager t = theme != null ? theme : ThemeManager.lightPalette();
+            switch (this) {
+                case WORKING:
+                    return t.accent;
+                case WAITING:
+                    return ThemeManager.SEMANTIC_AMBER;
+                case REPLIED:
+                    return ThemeManager.SEMANTIC_GREEN;
+                case OFFLINE:
+                default:
+                    return t.textMuted;
+            }
+        }
+    }
+
+    /** 返回键分阶段处理结果，保证绝不把当前活跃会话清空或踢回空白首页。 */
+    public enum BackResolution {
+        CLOSED_DRAWER,
+        CLOSED_DETAILS,
+        COLLAPSED_EXPANDED_THREADS,
+        KEEP_ACTIVE_SESSION_PASS_TO_SYSTEM
+    }
+
+    /** 唯一主画布不可变 UI 状态快照。 */
+    public static final class ShellUiModel {
+        public final HarnessV2Contracts.UnifiedSessionItem activeSession;
+        public final StatusDotTone statusDotTone;
+        public final String statusLabel;
+        public final boolean bgActivityRunning;
+        public final String bgActivityStatusText;
+        public final boolean transientToastVisible;
+        public final String transientToastSpaceId;
+        public final String transientToastLabel;
+        public final boolean drawerOpen;
+        public final int expandedThreadCount;
+
+        public ShellUiModel(
+                HarnessV2Contracts.UnifiedSessionItem activeSession,
+                StatusDotTone statusDotTone,
+                String statusLabel,
+                boolean bgActivityRunning,
+                String bgActivityStatusText,
+                boolean transientToastVisible,
+                String transientToastSpaceId,
+                String transientToastLabel,
+                boolean drawerOpen,
+                int expandedThreadCount
+        ) {
+            this.activeSession = activeSession;
+            this.statusDotTone = statusDotTone == null ? StatusDotTone.OFFLINE : statusDotTone;
+            this.statusLabel = safe(statusLabel).isEmpty()
+                    ? this.statusDotTone.defaultLabel
+                    : safe(statusLabel);
+            this.bgActivityRunning = bgActivityRunning;
+            this.bgActivityStatusText = bgActivityRunning ? safe(bgActivityStatusText) : "";
+            this.transientToastVisible = transientToastVisible && !safe(transientToastLabel).isEmpty();
+            this.transientToastSpaceId = this.transientToastVisible ? safe(transientToastSpaceId) : "";
+            this.transientToastLabel = this.transientToastVisible ? safe(transientToastLabel) : "";
+            this.drawerOpen = drawerOpen;
+            this.expandedThreadCount = Math.max(0, expandedThreadCount);
+        }
+
+        public String activeTitle() {
+            if (activeSession == null || activeSession.title.isEmpty()) {
+                return "ShellMind";
+            }
+            return activeSession.title;
+        }
+    }
+
+    /**
+     * 纯本端视图状态存储（仅写本地 SharedPreferences 或 JVM 内存后端，绝不跨端同步）：
+     * 保存每个 spaceId 的滚动位置、未发草稿、版本锁死引用、已展开 threadId 集合及 lastActiveSpaceId。
+     */
+    public static final class LocalViewStateStore {
+        private static final String KEY_LAST_ACTIVE_SPACE = "last_active_space_id";
+        private static final String KEY_RECENT_SPACES = "recent_space_ids_json";
+        private static final String KEY_STATE_PREFIX = "space_view_state_";
+
+        private final SharedPreferences prefs;
+        private final Map<String, String> memoryFallback;
+        private final String statePrefix;
+
+        public LocalViewStateStore(Context ctx) {
+            this(ctx == null ? null : ctx.getSharedPreferences(DEFAULT_PREFS_NAME, Context.MODE_PRIVATE));
+        }
+
+        public LocalViewStateStore(SharedPreferences prefs) {
+            this(prefs, new HashMap<>(), KEY_STATE_PREFIX);
+        }
+
+        private LocalViewStateStore(SharedPreferences prefs, Map<String, String> memory, String prefix) {
+            this.prefs = prefs;
+            this.memoryFallback = memory;
+            this.statePrefix = prefix;
+        }
+
+        // Keep public space ids stable for navigation. Private room data belongs to one pairing.
+        private LocalViewStateStore paired(String pair) {
+            return new LocalViewStateStore(prefs, memoryFallback, "paired_room_v1_" + pair + "_");
+        }
+
+        public static LocalViewStateStore inMemory() {
+            return new LocalViewStateStore((SharedPreferences) null);
+        }
+
+        public void saveViewState(LocalViewState state) {
+            if (state == null) return;
+            JSONObject prev = extra(state.spaceId);
+            save(state, state.replyRefMessageId.equals(prev.optString("replyRefMessageId"))
+                    && state.replyRefVersionId.equals(prev.optString("replyRefVersionId"))
+                    ? prev.optString("replyThreadId") : "", prev.optBoolean("showAll"),
+                    prev.optString("anchorId"), prev.optInt("anchorDelta"), prev.optJSONObject("room"));
+        }
+
+        private JSONObject extra(String spaceId) {
+            try { return new JSONObject(getString(statePrefix + spaceId, "{}")); }
+            catch (Exception ignored) { return new JSONObject(); }
+        }
+
+        private void save(LocalViewState state, String replyThreadId, boolean showAll,
+                          String anchorId, int anchorDelta, JSONObject room) {
+            if (state == null || state.spaceId.isEmpty()) return;
+            try {
+                JSONObject obj = new JSONObject();
+                obj.put("spaceId", state.spaceId);
+                if (room != null) obj.put("room", room);
+                obj.put("replyThreadId", replyThreadId);
+                obj.put("showAll", showAll);
+                obj.put("anchorId", anchorId);
+                obj.put("anchorDelta", anchorDelta);
+                obj.put("scrollOffsetPx", Math.max(0, state.scrollOffsetPx));
+                obj.put("draftText", state.draftText);
+                obj.put("replyRefMessageId", state.replyRefMessageId);
+                obj.put("replyRefVersionId", state.replyRefVersionId);
+                JSONArray threads = new JSONArray();
+                for (String tid : state.expandedThreadIds) {
+                    String clean = safe(tid);
+                    if (!clean.isEmpty()) threads.put(clean);
+                }
+                obj.put("expandedThreadIds", threads);
+                putString(statePrefix + state.spaceId, obj.toString());
+            } catch (Exception ignored) {
+            }
+        }
+
+        public HarnessV2Contracts.LocalViewState loadViewState(String spaceId) {
+            String cleanId = safe(spaceId);
+            if (cleanId.isEmpty()) {
+                return emptyViewState("");
+            }
+            String raw = getString(statePrefix + cleanId, "");
+            if (raw.isEmpty()) {
+                return emptyViewState(cleanId);
+            }
+            try {
+                JSONObject obj = new JSONObject(raw);
+                List<String> expanded = new ArrayList<>();
+                JSONArray arr = obj.optJSONArray("expandedThreadIds");
+                if (arr != null) {
+                    for (int i = 0; i < arr.length(); i++) {
+                        String tid = safe(arr.optString(i, ""));
+                        if (!tid.isEmpty() && !expanded.contains(tid)) {
+                            expanded.add(tid);
+                        }
+                    }
+                }
+                return new HarnessV2Contracts.LocalViewState(
+                        cleanId,
+                        obj.optInt("scrollOffsetPx", 0),
+                        obj.optString("draftText", ""),
+                        obj.optString("replyRefMessageId", ""),
+                        obj.optString("replyRefVersionId", ""),
+                        expanded
+                );
+            } catch (Exception ignored) {
+                return emptyViewState(cleanId);
+            }
+        }
+
+        public void clearDraftAndReplyRef(String spaceId) {
+            HarnessV2Contracts.LocalViewState prev = loadViewState(spaceId);
+            if (prev.spaceId.isEmpty()) return;
+            saveViewState(new HarnessV2Contracts.LocalViewState(
+                    prev.spaceId,
+                    prev.scrollOffsetPx,
+                    "",
+                    "",
+                    "",
+                    prev.expandedThreadIds
+            ));
+        }
+
+        public void saveLastActiveSpaceId(String spaceId) {
+            String cleanId = safe(spaceId);
+            if (cleanId.isEmpty()) return;
+            putString(KEY_LAST_ACTIVE_SPACE, cleanId);
+        }
+
+        public String loadLastActiveSpaceId() {
+            return safe(getString(KEY_LAST_ACTIVE_SPACE, ""));
+        }
+
+        public void recordRecentSpaceId(String spaceId, int maxEntries) {
+            String cleanId = safe(spaceId);
+            if (cleanId.isEmpty()) return;
+            int limit = Math.max(1, maxEntries);
+            List<String> list = new ArrayList<>(loadRecentSpaceIds());
+            list.remove(cleanId);
+            list.add(0, cleanId);
+            if (list.size() > limit) {
+                list = new ArrayList<>(list.subList(0, limit));
+            }
+            JSONArray arr = new JSONArray();
+            for (String id : list) {
+                arr.put(id);
+            }
+            putString(KEY_RECENT_SPACES, arr.toString());
+        }
+
+        public List<String> loadRecentSpaceIds() {
+            String raw = getString(KEY_RECENT_SPACES, "");
+            if (raw.isEmpty()) return Collections.emptyList();
+            List<String> out = new ArrayList<>();
+            try {
+                JSONArray arr = new JSONArray(raw);
+                for (int i = 0; i < arr.length(); i++) {
+                    String id = safe(arr.optString(i, ""));
+                    if (!id.isEmpty() && !out.contains(id)) {
+                        out.add(id);
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+            return Collections.unmodifiableList(out);
+        }
+
+        private String getString(String key, String fallback) {
+            if (prefs != null) {
+                try {
+                    String v = prefs.getString(key, null);
+                    if (v != null) return v;
+                } catch (Throwable ignored) {
+                }
+            }
+            String mem = memoryFallback.get(key);
+            return mem != null ? mem : fallback;
+        }
+
+        private void putString(String key, String value) {
+            memoryFallback.put(key, value == null ? "" : value);
+            if (prefs != null) {
+                try {
+                    prefs.edit().putString(key, value == null ? "" : value).apply();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+
+        private static HarnessV2Contracts.LocalViewState emptyViewState(String spaceId) {
+            return new HarnessV2Contracts.LocalViewState(
+                    spaceId, 0, "", "", "", Collections.emptyList()
+            );
+        }
+    }
+
+    /** 宿主界面（MainActivity）接入统一主画布的回调契约。 */
+    public interface ShellHostCallbacks {
+        void onSelectSpace(
+                HarnessV2Contracts.UnifiedSessionItem item,
+                HarnessV2Contracts.LocalViewState restoredState
+        );
+
+        void onOpenDrawerRequested();
+
+        void onCloseDrawerRequested();
+
+        void onSendMessageWithVersionLock(
+                String spaceId,
+                String text,
+                String refMessageId,
+                String refVersionId,
+                String threadId
+        );
+
+        void onRequestOfflineCatchup(String spaceId, String sinceMessageId);
+
+        void onRespondInlineApproval(
+                String spaceId,
+                String approvalId,
+                HarnessV2Contracts.ApprovalDecision decision
+        );
+
+        void onJumpToCrossSessionToast(String targetSpaceId);
+
+        default void onExpandedThreadsChanged(String spaceId, Set<String> expandedThreadIds) {}
+
+        default void onUiModelChanged(ShellUiModel model) {}
+
+        default void onNewLocalChatRequested() {}
+        default void onUtilityActionSelected(UnifiedSessionDrawerController.UtilityAction action) {}
+        default void onBackgroundStopRequested() {}
+        default void onContextualAction(String spaceId, ContextualActionCard card, boolean primary) {}
+        default void onOpenAttachment(String spaceId, DualSpeedMessage message, RemoteCodexChat.Attachment file) {}
+        default void onOriginalRequested(String spaceId, CatchupBullet target) {}
+        default void onOpenMemberSession(String spaceId, String actor, String sessionId) {}
+    }
+
+    private final LocalViewStateStore baseStore;
+    private LocalViewStateStore viewStateStore;
+    private JSONObject roomState;
+    private final ShellHostCallbacks callbacks;
+
+    private HarnessV2Contracts.UnifiedSessionItem activeSession;
+    private boolean drawerOpen;
+    private boolean bgActivityRunning;
+    private String bgActivityStatusText = "";
+    private boolean transientToastVisible;
+    private String transientToastSpaceId = "";
+    private String transientToastLabel = "";
+
+    private int currentScrollOffsetPx;
+    private String currentDraftText = "";
+    private String currentRefMessageId = "";
+    private String currentRefVersionId = "";
+    private String replyThreadId = "";
+    private boolean showAll;
+    private String anchorId = "";
+    private int anchorDelta;
+    private ShellCanvas canvas;
+    private final Map<String, DualSpeedGroupTimelineView.ApprovalLedger> approvals = new HashMap<>();
+    private final Set<String> expandedThreadIds = new LinkedHashSet<>();
+
+    private Handler mainHandler;
+    private final Runnable dismissToastRunnable = this::dismissTransientCrossSessionToast;
+
+    public UnifiedHarnessShellController(LocalViewStateStore viewStateStore, ShellHostCallbacks callbacks) {
+        this.baseStore = viewStateStore != null ? viewStateStore : LocalViewStateStore.inMemory();
+        this.viewStateStore = baseStore;
+        this.callbacks = callbacks;
+    }
+
+    public LocalViewStateStore getViewStateStore() {
+        return viewStateStore;
+    }
+
+    public HarnessV2Contracts.UnifiedSessionItem getActiveSession() {
+        return activeSession;
+    }
+
+    public boolean isDrawerOpen() {
+        return drawerOpen;
+    }
+
+    public Set<String> getExpandedThreadIds() {
+        return Collections.unmodifiableSet(new LinkedHashSet<>(expandedThreadIds));
+    }
+
+    public ShellUiModel getCurrentUiModel() {
+        StatusDotTone tone = StatusDotTone.fromSession(activeSession);
+        return new ShellUiModel(
+                activeSession,
+                tone,
+                tone.defaultLabel,
+                bgActivityRunning,
+                bgActivityStatusText,
+                transientToastVisible,
+                transientToastSpaceId,
+                transientToastLabel,
+                drawerOpen,
+                expandedThreadIds.size()
+        );
+    }
+
+    /**
+     * 切换当前活跃会话：
+     * 1) 自动持久化旧会话本地视图状态；
+     * 2) 更新活跃会话、lastActiveSpaceId 与最近访问历史；
+     * 3) 恢复目标会话本地滚动位、草稿、引用锁定与展开讨论串集合；
+     * 4) 自动收起侧栏并通知宿主刷新画布。
+     */
+    public HarnessV2Contracts.LocalViewState selectSpace(HarnessV2Contracts.UnifiedSessionItem item) {
+        return selectSpace(item, baseStore);
+    }
+
+    LocalViewState selectPairedRoom(UnifiedSessionItem item, ExoHostProfileStore.HostProfile host) {
+        String key = host == null ? "unbound" : RemoteTurnStore.pairKey(host);
+        return selectSpace(item, baseStore.paired(key));
+    }
+
+    private LocalViewState selectSpace(UnifiedSessionItem item, LocalViewStateStore nextStore) {
+        if (item == null || item.id.isEmpty()) {
+            return activeSession != null
+                    ? viewStateStore.loadViewState(activeSession.id)
+                    : new HarnessV2Contracts.LocalViewState("", 0, "", "", "", Collections.emptyList());
+        }
+        persistCurrentViewState();
+
+        this.viewStateStore = nextStore;
+        this.activeSession = item;
+        viewStateStore.saveLastActiveSpaceId(item.id);
+        viewStateStore.recordRecentSpaceId(item.id, DEFAULT_RECENT_HISTORY_LIMIT);
+
+        HarnessV2Contracts.LocalViewState restored = viewStateStore.loadViewState(item.id);
+        this.currentScrollOffsetPx = restored.scrollOffsetPx;
+        this.currentDraftText = restored.draftText;
+        this.currentRefMessageId = restored.replyRefMessageId;
+        this.currentRefVersionId = restored.replyRefVersionId;
+        JSONObject extra = viewStateStore.extra(item.id);
+        roomState = extra.optJSONObject("room");
+        replyThreadId = extra.optString("replyThreadId");
+        showAll = extra.optBoolean("showAll");
+        anchorId = extra.optString("anchorId");
+        anchorDelta = extra.optInt("anchorDelta");
+        this.expandedThreadIds.clear();
+        this.expandedThreadIds.addAll(restored.expandedThreadIds);
+
+        if (this.drawerOpen) {
+            this.drawerOpen = false;
+            if (callbacks != null) {
+                callbacks.onCloseDrawerRequested();
+            }
+        }
+        if (transientToastVisible && item.id.equals(transientToastSpaceId)) {
+            clearToastStateInternal();
+        }
+        if (canvas != null) canvas.bindSession();
+        if (callbacks != null) {
+            callbacks.onSelectSpace(item, restored);
+        }
+        emitUiModelChanged();
+        return restored;
+    }
+
+    /** 冷启动/恢复页面时优先还原上次停留的会话，找不到再回落至列表首条，避免空白首页。 */
+    public HarnessV2Contracts.UnifiedSessionItem restoreLastSession(
+            List<HarnessV2Contracts.UnifiedSessionItem> availableSessions
+    ) {
+        if (availableSessions == null || availableSessions.isEmpty()) {
+            return activeSession;
+        }
+        String lastId = viewStateStore.loadLastActiveSpaceId();
+        HarnessV2Contracts.UnifiedSessionItem matched = null;
+        if (!lastId.isEmpty()) {
+            for (HarnessV2Contracts.UnifiedSessionItem candidate : availableSessions) {
+                if (candidate != null && lastId.equals(candidate.id)) {
+                    matched = candidate;
+                    break;
+                }
+            }
+        }
+        if (matched == null) {
+            for (HarnessV2Contracts.UnifiedSessionItem candidate : availableSessions) {
+                if (candidate != null && !candidate.id.isEmpty()) {
+                    matched = candidate;
+                    break;
+                }
+            }
+        }
+        if (matched != null) {
+            selectSpace(matched);
+        }
+        return activeSession;
+    }
+
+    public void setDrawerOpen(boolean open) {
+        if (this.drawerOpen == open) return;
+        this.drawerOpen = open;
+        if (callbacks != null) {
+            if (open) {
+                callbacks.onOpenDrawerRequested();
+            } else {
+                callbacks.onCloseDrawerRequested();
+            }
+        }
+        emitUiModelChanged();
+    }
+
+    JSONObject roomSnapshot(UnifiedSessionItem owner) {
+        return owner == activeSession ? viewStateStore.extra(owner.id) : new JSONObject();
+    }
+
+    // A stale close callback must not update a newer room (even if its display id is identical).
+    void rememberRoom(UnifiedSessionItem owner, int y, String anchor, int delta,
+                      String body, String ref, String version, String thread, JSONObject room) {
+        if (owner != activeSession) return;
+        currentScrollOffsetPx = Math.max(0, y);
+        anchorId = anchor;
+        anchorDelta = delta;
+        currentDraftText = body;
+        currentRefMessageId = ref;
+        currentRefVersionId = version;
+        replyThreadId = thread;
+        roomState = room;
+        persistCurrentViewState();
+    }
+
+    public void updateCurrentLocalDraftAndScroll(
+            int scrollOffsetPx,
+            String draftText,
+            String refMessageId,
+            String refVersionId
+    ) {
+        if (scrollOffsetPx != currentScrollOffsetPx) anchorId = "";
+        if (!currentRefMessageId.equals(safe(refMessageId)) || !currentRefVersionId.equals(safe(refVersionId))) {
+            replyThreadId = "";
+        }
+        this.currentScrollOffsetPx = Math.max(0, scrollOffsetPx);
+        this.currentDraftText = draftText == null ? "" : draftText;
+        this.currentRefMessageId = safe(refMessageId);
+        this.currentRefVersionId = safe(refVersionId);
+        persistCurrentViewState();
+        if (canvas != null) {
+            canvas.setDraft(currentDraftText);
+            canvas.refreshReply();
+        }
+    }
+
+    public void setThreadExpanded(String threadId, boolean expanded) {
+        String cleanId = safe(threadId);
+        if (cleanId.isEmpty()) return;
+        boolean changed = expanded ? expandedThreadIds.add(cleanId) : expandedThreadIds.remove(cleanId);
+        if (!changed) return;
+        persistCurrentViewState();
+        if (callbacks != null && activeSession != null) {
+            callbacks.onExpandedThreadsChanged(activeSession.id, getExpandedThreadIds());
+        }
+        emitUiModelChanged();
+    }
+
+    public void startReply(String threadId, String messageId, String versionId) {
+        if (activeSession == null || (safe(messageId).isEmpty() && safe(versionId).isEmpty())) return;
+        replyThreadId = safe(threadId);
+        currentRefMessageId = safe(messageId);
+        currentRefVersionId = safe(versionId);
+        persistCurrentViewState();
+        if (canvas != null) canvas.refreshReply();
+    }
+
+    public void cancelReply() {
+        replyThreadId = currentRefMessageId = currentRefVersionId = "";
+        persistCurrentViewState();
+        if (canvas != null) canvas.refreshReply();
+    }
+
+    public String getReplyThreadId() { return replyThreadId; }
+    public boolean isShowingAll() { return showAll; }
+
+    public void showAllMessages(boolean value) {
+        showAll = value;
+        persistCurrentViewState();
+        emitUiModelChanged();
+    }
+
+    public void dispatchSendMessage(String text, String threadId) {
+        if (callbacks == null || activeSession == null || activeSession.id.isEmpty()) return;
+        String cleanText = text == null ? "" : text.trim();
+        if (cleanText.isEmpty()) return;
+        String destination = activeSession.id;
+        String refMsg = currentRefMessageId, refVer = currentRefVersionId, before = currentDraftText;
+        String thread = replyThreadId.isEmpty() ? safe(threadId) : replyThreadId;
+        callbacks.onSendMessageWithVersionLock(destination, cleanText, refMsg, refVer, thread);
+        // The host may navigate or deliver a new edit synchronously. Never erase a different draft.
+        if (!destination.equals(activeSession.id)) {
+            LocalViewState prev = viewStateStore.loadViewState(destination);
+            if (before.equals(prev.draftText) && refMsg.equals(prev.replyRefMessageId)
+                    && refVer.equals(prev.replyRefVersionId)) viewStateStore.clearDraftAndReplyRef(destination);
+        } else if (before.equals(currentDraftText) && refMsg.equals(currentRefMessageId)
+                && refVer.equals(currentRefVersionId)) {
+            currentDraftText = "";
+            cancelReply();
+            if (canvas != null) canvas.setDraft("");
+        }
+    }
+
+    public void dispatchRequestCatchup(String sinceMessageId) {
+        if (activeSession == null || activeSession.id.isEmpty()) return;
+        if (callbacks != null) {
+            callbacks.onRequestOfflineCatchup(activeSession.id, safe(sinceMessageId));
+        }
+    }
+
+    public void dispatchInlineApproval(String approvalId, HarnessV2Contracts.ApprovalDecision decision) {
+        if (activeSession == null || activeSession.id.isEmpty()) return;
+        if (safe(approvalId).isEmpty() || decision == null) return;
+        if (callbacks != null) {
+            callbacks.onRespondInlineApproval(activeSession.id, safe(approvalId), decision);
+        }
+    }
+
+    /**
+     * 处理返回手势 / 返回键：
+     * 1) 若统一侧栏已展开 -> 收起侧栏（消费返回键）；
+     * 2) 若当前主画布存在已展开的讨论串 -> 原地折叠全部讨论串（消费返回键）；
+     * 3) 以上皆无 -> 不关闭也不清空当前活跃会话（绝不踢回空白首页），返回 false 交由系统处理。
+     */
+    public boolean handleBackPress() {
+        return resolveBackPress() != BackResolution.KEEP_ACTIVE_SESSION_PASS_TO_SYSTEM;
+    }
+
+    public BackResolution resolveBackPress() {
+        if (drawerOpen) {
+            drawerOpen = false;
+            if (callbacks != null) {
+                callbacks.onCloseDrawerRequested();
+            }
+            emitUiModelChanged();
+            return BackResolution.CLOSED_DRAWER;
+        }
+        if (canvas != null && canvas.closeDetails()) return BackResolution.CLOSED_DETAILS;
+        if (showAll || !expandedThreadIds.isEmpty()) {
+            showAll = false;
+            expandedThreadIds.clear();
+            persistCurrentViewState();
+            if (callbacks != null && activeSession != null) {
+                callbacks.onExpandedThreadsChanged(activeSession.id, Collections.emptySet());
+            }
+            emitUiModelChanged();
+            return BackResolution.COLLAPSED_EXPANDED_THREADS;
+        }
+        // 不变量：此处严禁清空 activeSession，也严禁抹掉 lastActiveSpaceId
+        persistCurrentViewState();
+        return BackResolution.KEEP_ACTIVE_SESSION_PASS_TO_SYSTEM;
+    }
+
+    /**
+     * 弹出跨会话 2 秒轻提示条（其他会话完成或需要确认时出现，点一下直接切过去）。
+     */
+    public void showTransientCrossSessionToast(String spaceId, String label) {
+        showTransientCrossSessionToast(spaceId, label, CROSS_SESSION_TOAST_DURATION_MS);
+    }
+
+    public void showTransientCrossSessionToast(String spaceId, String label, long durationMs) {
+        String cleanSpace = safe(spaceId);
+        String cleanLabel = safe(label);
+        if (activeSession != null && activeSession.id.equals(cleanSpace)) return;
+        if (transientToastVisible && cleanSpace.equals(transientToastSpaceId) && cleanLabel.equals(transientToastLabel)) return;
+        if (cleanSpace.isEmpty() || cleanLabel.isEmpty()) {
+            dismissTransientCrossSessionToast();
+            return;
+        }
+        this.transientToastVisible = true;
+        this.transientToastSpaceId = cleanSpace;
+        this.transientToastLabel = cleanLabel;
+        emitUiModelChanged();
+
+        scheduleAutoDismissToast(Math.max(400L, durationMs));
+    }
+
+    public void dismissTransientCrossSessionToast() {
+        if (!transientToastVisible) return;
+        clearToastStateInternal();
+        emitUiModelChanged();
+    }
+
+    public void clickTransientCrossSessionToast() {
+        if (!transientToastVisible || transientToastSpaceId.isEmpty()) return;
+        String target = transientToastSpaceId;
+        clearToastStateInternal();
+        emitUiModelChanged();
+        if (callbacks != null) {
+            callbacks.onJumpToCrossSessionToast(target);
+        }
+    }
+
+    /**
+     * 更新副屏活态按需细进度条：仅在副屏真实执行任务时显示，空闲或离线时完全收起零占位。
+     */
+    public void updateBgActivityPill(boolean active, String statusText) {
+        String cleanStatus = active ? safe(statusText) : "";
+        boolean changed = (this.bgActivityRunning != active)
+                || !cleanStatus.equals(this.bgActivityStatusText);
+        this.bgActivityRunning = active;
+        this.bgActivityStatusText = cleanStatus;
+        if (changed) {
+            emitUiModelChanged();
+        }
+    }
+
+    /** Embeddable components retained for callers that provide their own layout. */
+    public LinearLayout buildMinimalTopBarSkeleton(Context ctx, ThemeManager theme) {
+        ThemeManager t = theme != null ? theme : ThemeManager.load(ctx);
+        ShellUiModel model = getCurrentUiModel();
+        Paint rule = new Paint();
+        rule.setColor(ink(t.border));
+        LinearLayout bar = new LinearLayout(ctx) {
+            @Override protected void dispatchDraw(Canvas canvas) {
+                super.dispatchDraw(canvas);
+                canvas.drawRect(0, getHeight() - 1, getWidth(), getHeight(), rule);
+            }
+        };
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setLayoutParams(new LinearLayout.LayoutParams(MATCH, dp(ctx, TOP_BAR_HEIGHT_DP)));
+        bar.setBackgroundColor(ink(t.bg));
+        bar.addView(iconButton(ctx, MonoIcons.Icon.MENU, "打开会话侧栏", t.textPrimary, v -> setDrawerOpen(!drawerOpen)));
+        TextView title = single(label(ctx, model.activeTitle(), 17, t.textPrimary, t));
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setContentDescription(model.activeTitle() + "，" + model.statusLabel + "，查看会话详情");
+        clickable(title, v -> {
+            if (canvas != null) canvas.toggleDetails(false);
+            else setDrawerOpen(true);
+        });
+        bar.addView(title, weight());
+        bar.addView(statusDot(ctx, model.statusDotTone, t));
+        bar.addView(iconButton(ctx, MonoIcons.Icon.NEW_CHAT, "新建本地对话", t.accentTextHex(), v -> {
+            if (callbacks != null) callbacks.onNewLocalChatRequested();
+        }));
+        return bar;
+    }
+
+    public LinearLayout buildBgActivityStripSkeleton(Context ctx, ThemeManager theme) {
+        ThemeManager t = theme != null ? theme : ThemeManager.load(ctx);
+        LinearLayout strip = column(ctx);
+        strip.setVisibility(bgActivityRunning ? View.VISIBLE : View.GONE);
+        strip.setBackgroundColor(ink(t.accentSoftHex()));
+        LinearLayout line = row(ctx);
+        TextView status = single(label(ctx, bgActivityStatusText.isEmpty() ? "副屏运行中" : bgActivityStatusText,
+                13, t.accentTextHex(), t));
+        status.setPaddingRelative(dp(ctx, 14), 0, dp(ctx, 4), 0);
+        status.setCompoundDrawablesRelative(MonoIcons.createBounds(ctx, MonoIcons.Icon.MONITOR, 17, ink(t.accentTextHex())), null, null, null);
+        status.setCompoundDrawablePadding(dp(ctx, 8));
+        clickable(status, v -> { if (canvas != null && bgActivityRunning) canvas.toggleDetails(true); });
+        line.addView(status, weight());
+        TextView stop = label(ctx, "急停", 14, t.redTextHex(), t);
+        stop.setContentDescription("立即停止副屏任务");
+        stop.setPaddingRelative(dp(ctx, 14), 0, dp(ctx, 14), 0);
+        clickable(stop, v -> {
+            if (bgActivityRunning && callbacks != null && v.isEnabled()) {
+                v.setEnabled(false);
+                stop.setText("停止中");
+                callbacks.onBackgroundStopRequested();
+            }
+        });
+        line.addView(stop, WRAP, WRAP);
+        strip.addView(line);
+        ProgressBar indicator = new ProgressBar(ctx, null, android.R.attr.progressBarStyleHorizontal);
+        indicator.setIndeterminate(true);
+        indicator.setIndeterminateTintList(ColorStateList.valueOf(ink(t.accent)));
+        indicator.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        strip.addView(indicator, MATCH, dp(ctx, 3));
+        return strip;
+    }
+
+    public LinearLayout buildTransientToastSkeleton(Context ctx, ThemeManager theme) {
+        ThemeManager t = theme != null ? theme : ThemeManager.load(ctx);
+        LinearLayout pill = row(ctx);
+        pill.setElevation(dp(ctx, 5));
+        pill.setBackground(rounded(ctx, t.surface, 22));
+        pill.setPaddingRelative(dp(ctx, 14), 0, dp(ctx, 12), 0);
+        pill.setVisibility(transientToastVisible ? View.VISIBLE : View.GONE);
+        pill.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        pill.addView(icon(ctx, MonoIcons.Icon.BELL, 18, t.accentTextHex()));
+        TextView body = single(label(ctx, transientToastLabel, 14, t.textPrimary, t));
+        body.setPaddingRelative(dp(ctx, 9), 0, dp(ctx, 6), 0);
+        pill.addView(body, weight());
+        pill.addView(icon(ctx, MonoIcons.Icon.CHEVRON_RIGHT, 16, t.textSecondary));
+        String target = transientToastSpaceId;
+        clickable(pill, v -> { if (target.equals(transientToastSpaceId)) clickTransientCrossSessionToast(); });
+        return pill;
+    }
+
+    /** Supply a host container with system/IME insets already applied. Call on the main thread. */
+    public ShellCanvas buildCanvas(Context ctx, ThemeManager theme) {
+        if (canvas != null) canvas.dispose();
+        canvas = new ShellCanvas(ctx, theme == null ? ThemeManager.load(ctx) : theme);
+        canvas.bindSession();
+        return canvas;
+    }
+
+    public void release() {
+        persistCurrentViewState();
+        clearToastStateInternal();
+        if (canvas != null) canvas.dispose();
+        canvas = null;
+    }
+
+    public final class ShellCanvas extends FrameLayout implements DualSpeedGroupTimelineView.TimelineCallbacks,
+            UnifiedSessionDrawerController.DrawerCallbacks {
+        private final UnifiedSessionDrawerController drawerController = new UnifiedSessionDrawerController();
+        private final LinearLayout screen, header, details, drawer, reference, compose, cards;
+        private final ScrollView scroll;
+        private final DualSpeedGroupTimelineView timeline;
+        private final View scrim;
+        private final EditText draft;
+        private final ImageView send;
+        private final TextView latest;
+        private final Runnable savePosition = UnifiedHarnessShellController.this::persistCurrentViewState;
+
+        private ThemeManager palette;
+        private UnifiedSessionDrawerController.FilterTab filter = UnifiedSessionDrawerController.FilterTab.ALL;
+        private List<UnifiedSessionItem> spaces = Collections.emptyList();
+        private List<DualSpeedMessage> messages = Collections.emptyList();
+        private Map<String, ContextualActionCard> actions = Collections.emptyMap();
+        private List<InlineApprovalRequest> requests = Collections.emptyList();
+        private Map<String, DualSpeedGroupTimelineView.MessageReceipts> receiptLines = Collections.emptyMap();
+        private CatchupBrief brief;
+        private ShellUiModel rendered;
+        private Set<String> expanded = Collections.emptySet();
+        private View floating;
+        private boolean all, editing, touching, firstFrame = true, showBackground;
+        private int layoutRevision;
+        private final Context ctx;
+
+        private ShellCanvas(Context c, ThemeManager t) {
+            super(c);
+            ctx = c;
+            palette = t;
+            setLayoutParams(new ViewGroup.LayoutParams(MATCH, MATCH));
+            screen = column(c);
+            addView(screen, MATCH, MATCH);
+            header = column(c);
+            details = column(c);
+            screen.addView(header);
+            screen.addView(details);
+            FrameLayout conversation = new FrameLayout(c);
+            screen.addView(conversation, new LinearLayout.LayoutParams(MATCH, 0, 1f));
+            scroll = new ScrollView(c) {
+                @Override public boolean dispatchTouchEvent(android.view.MotionEvent event) {
+                    int action = event.getActionMasked();
+                    if (action == android.view.MotionEvent.ACTION_DOWN) touching = true;
+                    if (action == android.view.MotionEvent.ACTION_UP || action == android.view.MotionEvent.ACTION_CANCEL) touching = false;
+                    return super.dispatchTouchEvent(event);
+                }
+            };
+            scroll.setDescendantFocusability(FOCUS_AFTER_DESCENDANTS);
+            scroll.setVerticalScrollBarEnabled(false);
+            LinearLayout history = column(c);
+            scroll.addView(history, MATCH, WRAP);
+            timeline = new DualSpeedGroupTimelineView(c);
+            history.addView(timeline);
+            scroll.setOnScrollChangeListener((v, x, y, oldX, oldY) -> {
+                timeline.clearLocationIfOutside(y, v.getHeight());
+                rememberPosition(y);
+            });
+            cards = column(c);
+            history.addView(cards);
+            conversation.addView(scroll, MATCH, MATCH);
+            latest = label(c, "查看新消息", 13, t.accentTextHex(), t);
+            latest.setGravity(Gravity.CENTER);
+            latest.setElevation(dp(c, 3));
+            latest.setVisibility(GONE);
+            latest.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
+            latest.setPadding(dp(c, 16), 0, dp(c, 16), 0);
+            clickable(latest, v -> { scroll.scrollTo(0, history.getHeight()); latest.setVisibility(GONE); });
+            FrameLayout.LayoutParams jump = new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+            jump.bottomMargin = dp(c, 8);
+            conversation.addView(latest, jump);
+
+            reference = column(c);
+            reference.setPaddingRelative(dp(c, 12), 0, dp(c, 12), dp(c, 4));
+            screen.addView(reference);
+            compose = row(c);
+            compose.setPaddingRelative(dp(c, 12), dp(c, 5), dp(c, 10), dp(c, 8));
+            draft = new EditText(c);
+            draft.setMinLines(1);
+            draft.setMaxLines(4);
+            draft.setSingleLine(false);
+            draft.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+            draft.setHint("说点什么");
+            draft.setMinimumHeight(dp(c, 48));
+            draft.setPadding(dp(c, 14), dp(c, 10), dp(c, 14), dp(c, 10));
+            draft.setSaveEnabled(false);
+            draft.addTextChangedListener(new TextWatcher() {
+                public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+                public void onTextChanged(CharSequence s, int start, int before, int count) {}
+                public void afterTextChanged(Editable text) {
+                    if (editing || activeSession == null) return;
+                    currentDraftText = text.toString();
+                    persistCurrentViewState();
+                    updateSend();
+                }
+            });
+            compose.addView(draft, weight());
+            compose.addView(new View(c), dp(c, 8), 1);
+            send = iconButton(c, MonoIcons.Icon.SEND_UP, "发送", t.primaryBtnFg,
+                    v -> dispatchSendMessage(draft.getText().toString(), replyThreadId));
+            compose.addView(send);
+            screen.addView(compose);
+
+            scrim = new View(c);
+            scrim.setBackgroundColor(0x61000000);
+            scrim.setContentDescription("关闭侧栏");
+            scrim.setOnClickListener(v -> setDrawerOpen(false));
+            addView(scrim, MATCH, MATCH);
+            drawer = column(c);
+            drawer.setElevation(dp(c, 8));
+            drawer.setClickable(true);
+            addView(drawer, new FrameLayout.LayoutParams(dp(c, 340), MATCH, Gravity.START));
+            setThemeColors();
+        }
+
+        private void updateSend() {
+            send.setEnabled(callbacks != null && activeSession != null && !currentDraftText.trim().isEmpty());
+            send.setAlpha(send.isEnabled() ? 1f : .45f);
+        }
+
+        private void setDraft(String value) {
+            editing = true;
+            if (!draft.getText().toString().equals(value)) {
+                draft.setText(value);
+                draft.setSelection(value.length());
+            }
+            editing = false;
+            draft.setEnabled(activeSession != null);
+            updateSend();
+        }
+
+        private void setThemeColors() {
+            setBackgroundColor(ink(palette.bg));
+            draft.setTextColor(ink(palette.textPrimary));
+            draft.setHintTextColor(ink(palette.textSecondary));
+            draft.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16 * palette.fontScale);
+            draft.setBackground(rounded(ctx, palette.inputBg, 20));
+            send.setImageDrawable(MonoIcons.create(ctx, MonoIcons.Icon.SEND_UP, 22, ink(palette.primaryBtnFg)));
+            send.setBackground(rounded(ctx, palette.primaryBtnBg, 24));
+            latest.setBackground(rounded(ctx, palette.accentSoftHex(), 24));
+            latest.setTextColor(ink(palette.accentTextHex()));
+            details.setBackgroundColor(ink(palette.surface));
+        }
+
+        @Override protected void onSizeChanged(int width, int height, int oldW, int oldH) {
+            super.onSizeChanged(width, height, oldW, oldH);
+            float density = getResources().getDisplayMetrics().density;
+            float fontScale = getResources().getConfiguration().fontScale;
+            ScreenLayoutSpec layout = ScreenLayoutSpec.computeFromMetrics(width, height, density, fontScale,
+                    draft.getPaint().measureText("汉") * 14f / 16f, ScreenLayoutSpec.PREF_SINGLE);
+            int inset = layout.chatMaxWidthDp == 0 ? 0 : Math.max(0, (width - dp(ctx, layout.chatMaxWidthDp)) / 2);
+            screen.setPadding(inset, 0, inset, 0);
+            ViewGroup.LayoutParams params = drawer.getLayoutParams();
+            params.width = Math.max(1, Math.min(dp(ctx, 360), width - dp(ctx, 36)));
+            drawer.setLayoutParams(params);
+            draft.setMaxLines(height < dp(ctx, 350) ? 2 : 4);
+        }
+
+        public void applyTheme(ThemeManager t) {
+            palette = t == null ? ThemeManager.load(ctx) : t;
+            setThemeColors();
+            rendered = null;
+            reference.setTag(null);
+            closeDetails();
+            refresh();
+            refreshReply();
+            refreshCards();
+            renderMessages(false);
+        }
+
+        /** Refresh presence without treating the update as a new selection. */
+        public void setSessions(List<UnifiedSessionItem> items) {
+            spaces = items == null ? Collections.emptyList() : new ArrayList<>(items);
+            if (activeSession == null) {
+                restoreLastSession(spaces);
+            } else {
+                for (UnifiedSessionItem item : spaces) {
+                    if (item != null && item.id.equals(activeSession.id)) { activeSession = item; break; }
+                }
+            }
+            refresh();
+            if (drawerOpen) renderDrawer();
+        }
+
+        private void bindSession() {
+            layoutRevision++;
+            removeCallbacks(savePosition);
+            firstFrame = true;
+            messages = Collections.emptyList();
+            actions = Collections.emptyMap();
+            requests = Collections.emptyList();
+            receiptLines = Collections.emptyMap();
+            brief = null;
+            latest.setVisibility(GONE);
+            closeDetails();
+            cards.removeAllViews();
+            timeline.renderTimeline(messages, getExpandedThreadIds(), showAll, palette, this);
+            setDraft(currentDraftText);
+            refreshReply();
+            rendered = null;
+            refresh();
+        }
+
+        private boolean current(String id) {
+            return canvas == this && activeSession != null && activeSession.id.equals(id);
+        }
+
+        private void dispose() {
+            layoutRevision++;
+            removeCallbacks(savePosition);
+            if (floating != null) floating.animate().cancel();
+        }
+
+        @Override protected void onDetachedFromWindow() {
+            if (canvas == this) { persistCurrentViewState(); dispose(); }
+            super.onDetachedFromWindow();
+        }
+
+        private void refresh() {
+            ShellUiModel next = getCurrentUiModel();
+            if (rendered == null || !next.activeTitle().equals(rendered.activeTitle())
+                    || next.statusDotTone != rendered.statusDotTone || next.bgActivityRunning != rendered.bgActivityRunning
+                    || !next.bgActivityStatusText.equals(rendered.bgActivityStatusText)) {
+                header.removeAllViews();
+                header.addView(buildMinimalTopBarSkeleton(ctx, palette));
+                header.addView(buildBgActivityStripSkeleton(ctx, palette));
+                if (showBackground) { closeDetails(); if (bgActivityRunning) toggleDetails(true); }
+            }
+            if (rendered == null || next.drawerOpen != rendered.drawerOpen) {
+                drawer.setVisibility(drawerOpen ? VISIBLE : GONE);
+                scrim.setVisibility(drawerOpen ? VISIBLE : GONE);
+                screen.setImportantForAccessibility(drawerOpen ? IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                        : IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+                if (drawerOpen) renderDrawer();
+            }
+            if (rendered == null || !next.transientToastSpaceId.equals(rendered.transientToastSpaceId)
+                    || !next.transientToastLabel.equals(rendered.transientToastLabel)) refreshToast();
+            boolean change = all != showAll || !expanded.equals(expandedThreadIds);
+            all = showAll;
+            expanded = getExpandedThreadIds();
+            rendered = next;
+            if (change) renderMessages(false);
+        }
+
+        private void refreshToast() {
+            if (floating != null) {
+                View old = floating;
+                old.setEnabled(false);
+                old.animate().cancel();
+                old.animate().alpha(0f).translationY(-dp(ctx, 10)).setDuration(180)
+                        .withEndAction(() -> removeView(old)).start();
+                floating = null;
+            }
+            if (!transientToastVisible) return;
+            floating = buildTransientToastSkeleton(ctx, palette);
+            FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(MATCH, WRAP, Gravity.TOP);
+            params.setMargins(dp(ctx, 18), dp(ctx, TOP_BAR_HEIGHT_DP + 6), dp(ctx, 18), 0);
+            addView(floating, params);
+            floating.setTranslationY(-dp(ctx, 10));
+            floating.setAlpha(0f);
+            floating.animate().alpha(1f).translationY(0f).setDuration(180).start();
+        }
+
+        private boolean closeDetails() {
+            boolean open = details.getChildCount() > 0;
+            details.removeAllViews();
+            showBackground = false;
+            return open;
+        }
+
+        private void toggleDetails(boolean background) {
+            boolean same = showBackground == background;
+            if (closeDetails() && same) return;
+            showBackground = background;
+            LinearLayout line = row(ctx);
+            String text = background ? bgActivityStatusText.isEmpty() ? "副屏运行中" : bgActivityStatusText
+                    : activeSession == null ? "请选择会话" : new UnifiedSessionDrawerController.SessionRow(activeSession, "").source
+                    + " · " + getCurrentUiModel().statusLabel + (activeSession.subtitle.isEmpty() ? "" : "\n" + activeSession.subtitle);
+            TextView info = label(ctx, text, 14, palette.textPrimary, palette);
+            info.setPaddingRelative(dp(ctx, 14), dp(ctx, 4), 0, dp(ctx, 4));
+            info.setMaxLines(4);
+            info.setEllipsize(TextUtils.TruncateAt.END);
+            line.addView(info, weight());
+            line.addView(iconButton(ctx, MonoIcons.Icon.CLOSE, "收起详情", palette.textSecondary, v -> closeDetails()));
+            details.addView(line);
+            if (!background && activeSession != null) {
+                LinearLayout choices = row(ctx);
+                choices.addView(button(ctx, showAll ? "收起讨论" : "按时间看全部", palette.accentTextHex(),
+                        palette.accentSoftHex(), palette, v -> { closeDetails(); showAllMessages(!showAll); }), weight());
+                choices.addView(button(ctx, "离屏速览", palette.textPrimary, palette.inputBg, palette, v -> {
+                    closeDetails();
+                    dispatchRequestCatchup(anchorId);
+                }), weight());
+                details.addView(choices);
+            }
+        }
+
+        private void renderDrawer() {
+            drawerController.renderDrawerInto(drawer, spaces, filter, viewStateStore.loadRecentSpaceIds(),
+                    activeSession == null ? "" : activeSession.id, palette, this);
+        }
+
+        @Override public void onFilterSelected(UnifiedSessionDrawerController.FilterTab tab) { filter = tab; }
+        @Override public void onSessionSelected(UnifiedSessionItem item) {
+            if (current(item.id)) setDrawerOpen(false); else selectSpace(item);
+        }
+        @Override public void onNewLocalChatRequested() {
+            setDrawerOpen(false);
+            if (callbacks != null) callbacks.onNewLocalChatRequested();
+        }
+        @Override public void onUtilityActionSelected(UnifiedSessionDrawerController.UtilityAction action) {
+            setDrawerOpen(false);
+            if (callbacks != null) callbacks.onUtilityActionSelected(action);
+        }
+
+        /** Apply a full snapshot only to its intended session. Actions are keyed by source message ID. */
+        public boolean setTimeline(String spaceId, List<DualSpeedMessage> items, CatchupBrief catchup,
+                                   Map<String, ContextualActionCard> byMessage, List<InlineApprovalRequest> pending) {
+            return setTimeline(spaceId, items, catchup, byMessage, pending, null);
+        }
+
+        /**
+         * Bind an authorized, single-room history response in the same update as the feed.
+         * Pass its original messages[] (before DualSpeedMessage.fromJson drops targets).
+         * Missing arrays clear prior receipts. No lookups, acknowledgements or sends are triggered.
+         */
+        public boolean setTimeline(String spaceId, List<DualSpeedMessage> items, CatchupBrief catchup,
+                                   Map<String, ContextualActionCard> byMessage, List<InlineApprovalRequest> pending,
+                                   JSONArray authorizedRoomMessages) {
+            if (!current(spaceId)) return false;
+            boolean room = activeSession.spaceKind == SpaceKind.PROJECT_ROOM || activeSession.spaceKind == SpaceKind.GLOBAL_ROOM;
+            ArrayList<DualSpeedMessage> accepted = new ArrayList<>();
+            if (items != null) for (DualSpeedMessage m : items) {
+                if (m == null) continue;
+                if (room && (m.spaceKind != activeSession.spaceKind
+                        || (!m.roomId.isEmpty() && !m.roomId.equals(spaceId)))) return false;
+                accepted.add(m);
+            }
+            if (catchup != null && !catchup.roomId.isEmpty() && !spaceId.equals(catchup.roomId)) return false;
+            boolean incoming = !accepted.isEmpty() && (messages.isEmpty()
+                    || !DualSpeedGroupTimelineView.sameMessage(accepted.get(accepted.size() - 1), messages.get(messages.size() - 1)));
+            receiptLines = DualSpeedGroupTimelineView.receiptIndex(spaceId, activeSession.spaceKind,
+                    accepted, authorizedRoomMessages);
+            messages = accepted;
+            brief = catchup;
+            actions = byMessage == null ? Collections.emptyMap() : new HashMap<>(byMessage);
+            List<InlineApprovalRequest> next = pending == null ? Collections.emptyList() : new ArrayList<>(pending);
+            if (!next.equals(requests)) {
+                incoming |= !next.isEmpty();
+                requests = next;
+                refreshCards();
+            }
+            renderMessages(incoming);
+            refreshReply();
+            return true;
+        }
+
+        private void rememberPosition(int y) {
+            if (firstFrame || canvas != this || activeSession == null) return;
+            currentScrollOffsetPx = Math.max(0, y);
+            View anchor = timeline.rowAt(y);
+            anchorId = anchor == null ? "" : (String) anchor.getTag();
+            anchorDelta = anchor == null ? 0 : y - anchor.getTop();
+            removeCallbacks(savePosition);
+            postDelayed(savePosition, 180L);
+            if (!scroll.canScrollVertically(1)) latest.setVisibility(GONE);
+        }
+
+        private void renderMessages(boolean incoming) {
+            boolean initial = firstFrame;
+            int oldY = currentScrollOffsetPx, delta = anchorDelta;
+            String saved = anchorId;
+            boolean composeActive = draft.hasFocus() || !currentDraftText.isEmpty() || !currentRefMessageId.isEmpty();
+            boolean follow = DualSpeedGroupTimelineView.shouldFollow(initial,
+                    !saved.isEmpty() || oldY > 0 || brief != null, !scroll.canScrollVertically(1),
+                    incoming, composeActive, touching);
+            timeline.renderTimeline(messages, getExpandedThreadIds(), showAll, palette, this, brief, actions, receiptLines);
+            if (messages.isEmpty() && requests.isEmpty() && brief == null) return;
+            if (!follow && incoming && !initial) latest.setVisibility(VISIBLE);
+            int revision = ++layoutRevision;
+            // Wait for child heights. A newer room, a new gesture or a newly focused editor wins.
+            afterLayout(() -> {
+                if (revision != layoutRevision || canvas != this) return;
+                firstFrame = false;
+                if (touching || (!initial && scroll.getScrollY() != oldY)) return;
+                View anchor = timeline.findMessage(saved);
+                int y = anchor == null ? oldY : anchor.getTop() + delta;
+                if (follow && !draft.hasFocus()) y = scroll.getChildAt(0).getHeight();
+                scroll.scrollTo(0, Math.max(0, y));
+                rememberPosition(scroll.getScrollY());
+            });
+        }
+
+        private void afterLayout(Runnable work) {
+            getViewTreeObserver().addOnPreDrawListener(new android.view.ViewTreeObserver.OnPreDrawListener() {
+                @Override public boolean onPreDraw() {
+                    getViewTreeObserver().removeOnPreDrawListener(this);
+                    work.run();
+                    return true;
+                }
+            });
+            invalidate();
+        }
+
+        private void refreshReply() {
+            DualSpeedMessage source = DualSpeedGroupTimelineView.resolveAnchor(messages,
+                    new CatchupBullet("update", "", currentRefMessageId, currentRefVersionId, replyThreadId));
+            DualSpeedGroupTimelineView.VersionLockedReplyBanner banner =
+                    new DualSpeedGroupTimelineView.VersionLockedReplyBanner(currentRefMessageId, currentRefVersionId,
+                            source == null ? "" : source.text);
+            String key = currentRefMessageId + "\n" + currentRefVersionId + "\n" + banner.previewSnippet;
+            if (key.equals(reference.getTag()) && reference.getVisibility() == (banner.isActive() ? VISIBLE : GONE)) return;
+            reference.setTag(key);
+            String sendLabel = banner.isActive() ? "发送，" + banner.bannerText : "发送";
+            send.setContentDescription(sendLabel);
+            send.setTooltipText(sendLabel);
+            reference.removeAllViews();
+            reference.setVisibility(banner.isActive() ? VISIBLE : GONE);
+            if (banner.isActive()) reference.addView(DualSpeedGroupTimelineView.renderVersionLockedReplyBanner(ctx, banner, palette, this));
+        }
+
+        @Override public void onToggleThread(String id, boolean expand) { setThreadExpanded(id, expand); }
+
+        @Override public void onInterjectThread(String threadId, String id, String versionId) {
+            if (activeSession == null || DualSpeedGroupTimelineView.resolveAnchor(messages,
+                    new CatchupBullet("update", "", id, versionId, threadId)) == null) return;
+            startReply(threadId, id, versionId);
+            draft.requestFocus();
+            InputMethodManager ime = ctx.getSystemService(InputMethodManager.class);
+            if (ime != null) ime.showSoftInput(draft, InputMethodManager.SHOW_IMPLICIT);
+        }
+
+        @Override public void onCancelVersionLockedReply() { cancelReply(); }
+
+        @Override public void onCatchupBulletSelected(CatchupBullet bullet) {
+            if (activeSession == null) return;
+            timeline.clearLocation();
+            if (bullet == null) return;
+            if (DualSpeedGroupTimelineView.duplicateId(messages, bullet.targetMessageId)) {
+                if (!timeline.announceBriefIssue(bullet))
+                    android.widget.Toast.makeText(ctx, "有多条同编号消息，暂时无法确定原话", android.widget.Toast.LENGTH_SHORT).show();
+                return;
+            }
+            DualSpeedMessage target = DualSpeedGroupTimelineView.resolveAnchor(messages, bullet);
+            if (target == null) {
+                if (!timeline.announceBriefIssue(bullet))
+                    android.widget.Toast.makeText(ctx, "当前记录中找不到这条原文或版本", android.widget.Toast.LENGTH_SHORT).show();
+                if (callbacks != null) callbacks.onOriginalRequested(activeSession.id, bullet);
+                return;
+            }
+            if (!showAll && target.visibility == MessageVisibility.THREAD) setThreadExpanded(target.threadId, true);
+            String room = activeSession.id;
+            afterLayout(() -> {
+                if (!current(room)) return;
+                DualSpeedMessage currentTarget = DualSpeedGroupTimelineView.resolveAnchor(messages, bullet);
+                if (!DualSpeedGroupTimelineView.sameMessage(target, currentTarget)
+                        || !timeline.jumpTo(scroll, target.id)) {
+                    timeline.clearLocation();
+                    android.widget.Toast.makeText(ctx, "原文已变化，请重新核对", android.widget.Toast.LENGTH_SHORT).show();
+                }
+            });
+        }
+
+        @Override public void onMemberSelected(DualSpeedMessage m) {
+            closeDetails();
+            LinearLayout member = row(ctx);
+            TextView name = single(label(ctx, m.actor + " · " + m.sessionId, 14, palette.textPrimary, palette));
+            name.setPaddingRelative(dp(ctx, 12), 0, 0, 0);
+            member.addView(name, weight());
+            member.addView(button(ctx, "进入原会话", palette.accentTextHex(), palette.accentSoftHex(), palette, v -> {
+                closeDetails();
+                if (callbacks != null && activeSession != null) callbacks.onOpenMemberSession(activeSession.id, m.actor, m.sessionId);
+            }), WRAP, WRAP);
+            member.addView(iconButton(ctx, MonoIcons.Icon.CLOSE, "关闭成员资料", palette.textSecondary, v -> closeDetails()));
+            details.addView(member);
+        }
+
+        private void refreshCards() {
+            cards.removeAllViews();
+            if (activeSession == null || requests.isEmpty()) return;
+            DualSpeedGroupTimelineView.ApprovalLedger ledger = approvals.computeIfAbsent(
+                    activeSession.id, k -> new DualSpeedGroupTimelineView.ApprovalLedger());
+            Set<String> seen = new LinkedHashSet<>();
+            for (InlineApprovalRequest request : requests) {
+                if (request == null || !seen.add(request.approvalId)) continue;
+                cards.addView(DualSpeedGroupTimelineView.renderInlineApprovalCard(ctx, request, palette,
+                        callbacks == null ? null : this, ledger));
+            }
+        }
+
+        /** Pass null only for an explicit rejection of the submission. Timeouts remain pending. */
+        public void setApprovalReceipt(String spaceId, String approvalId, ApprovalDecision decision) {
+            DualSpeedGroupTimelineView.ApprovalLedger ledger = approvals.computeIfAbsent(
+                    spaceId, k -> new DualSpeedGroupTimelineView.ApprovalLedger());
+            if (decision == null) ledger.retry(approvalId);
+            else ledger.confirm(approvalId, decision);
+            if (current(spaceId)) refreshCards();
+        }
+
+        @Override public void onInlineApprovalDecided(InlineApprovalRequest request, ApprovalDecision decision) {
+            if (requests.contains(request)) dispatchInlineApproval(request.approvalId, decision);
+        }
+        @Override public void onContextualActionPrimary(ContextualActionCard card) { perform(card, true); }
+        @Override public void onContextualActionSecondary(ContextualActionCard card) { perform(card, false); }
+        private void perform(ContextualActionCard card, boolean primary) {
+            if (activeSession != null && callbacks != null && actions.containsValue(card)) {
+                callbacks.onContextualAction(activeSession.id, card, primary);
+            }
+        }
+
+        @Override public void onAttachmentPreviewRequested(DualSpeedMessage m, RemoteCodexChat.Attachment file) {
+            if (activeSession == null) return;
+            // Reparsed snapshots can reuse an identical row with a different message instance.
+            boolean available = false;
+            for (DualSpeedMessage latest : messages) {
+                if (DualSpeedGroupTimelineView.sameMessage(m, latest)) { available = true; break; }
+            }
+            if (!available) return;
+            String space = activeSession.id;
+            if (file.isImage() && ctx instanceof android.app.Activity) {
+                AppExecutors.runIo(() -> {
+                    java.io.File image = DualSpeedGroupTimelineView.localMedia(ctx.getFilesDir(), file.localPath);
+                    if (image == null && !file.mediaToken.isEmpty()) {
+                        image = new RemoteAttachmentStore(ctx).getCachedMediaFile(file.mediaToken);
+                    }
+                    java.io.File original = image;
+                    AppExecutors.postMain(() -> {
+                        if (!current(space)) return;
+                        if (original != null) ChatAttachmentMedia.showFullImageViewer((android.app.Activity)ctx, original, file.name);
+                        else if (callbacks != null) callbacks.onOpenAttachment(space, m, file);
+                    });
+                });
+            } else if (callbacks != null) callbacks.onOpenAttachment(space, m, file);
+        }
+    }
+
+    private void persistCurrentViewState() {
+        if (activeSession == null || activeSession.id.isEmpty()) return;
+        viewStateStore.save(new HarnessV2Contracts.LocalViewState(
+                activeSession.id,
+                currentScrollOffsetPx,
+                currentDraftText,
+                currentRefMessageId,
+                currentRefVersionId,
+                new ArrayList<>(expandedThreadIds)
+        ), replyThreadId, showAll, anchorId, anchorDelta, roomState);
+    }
+
+    private void clearToastStateInternal() {
+        cancelScheduledToastDismiss();
+        this.transientToastVisible = false;
+        this.transientToastSpaceId = "";
+        this.transientToastLabel = "";
+    }
+
+    private void scheduleAutoDismissToast(long delayMs) {
+        cancelScheduledToastDismiss();
+        try {
+            Looper looper = Looper.getMainLooper();
+            if (looper != null) {
+                if (mainHandler == null) {
+                    mainHandler = new Handler(looper);
+                }
+                mainHandler.postDelayed(dismissToastRunnable, delayMs);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void cancelScheduledToastDismiss() {
+        if (mainHandler != null) {
+            try {
+                mainHandler.removeCallbacks(dismissToastRunnable);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void emitUiModelChanged() {
+        if (canvas != null) canvas.refresh();
+        if (callbacks != null) {
+            callbacks.onUiModelChanged(getCurrentUiModel());
+        }
+    }
+
+    /** Common native building blocks. Text follows system sp and the user's theme font scale. */
+    static final class Ui {
+        static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT, WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
+
+        static int dp(Context c, int v) { return Math.round(c.getResources().getDisplayMetrics().density * v); }
+        static int ink(String color) { return ThemeManager.parseColorSafe(color, Color.DKGRAY); }
+        static LinearLayout.LayoutParams weight() { return new LinearLayout.LayoutParams(0, WRAP, 1f); }
+        static LinearLayout column(Context c) {
+            LinearLayout box = new LinearLayout(c);
+            box.setOrientation(LinearLayout.VERTICAL);
+            return box;
+        }
+
+        static LinearLayout row(Context c) {
+            LinearLayout box = new LinearLayout(c);
+            box.setOrientation(LinearLayout.HORIZONTAL);
+            box.setGravity(Gravity.CENTER_VERTICAL);
+            return box;
+        }
+
+        static TextView label(Context c, String text, float sp, String fg, ThemeManager t) {
+            TextView tv = new TextView(c);
+            tv.setText(text);
+            tv.setTextColor(ink(fg));
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp * t.fontScale);
+            tv.setGravity(Gravity.CENTER_VERTICAL);
+            return tv;
+        }
+
+        static TextView single(TextView tv) {
+            tv.setSingleLine(true);
+            tv.setEllipsize(TextUtils.TruncateAt.END);
+            return tv;
+        }
+
+        static GradientDrawable rounded(Context c, String fill, int radius) {
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(ink(fill));
+            bg.setCornerRadius(dp(c, radius));
+            return bg;
+        }
+
+        static void clickable(View v, View.OnClickListener handler) {
+            v.setMinimumHeight(dp(v.getContext(), 48));
+            v.setFocusable(true);
+            v.setOnClickListener(handler);
+            v.setForeground(new RippleDrawable(ColorStateList.valueOf(0x263BA387), null,
+                    rounded(v.getContext(), "#FFFFFF", 12)));
+        }
+
+        static TextView button(Context c, String text, String fg, String bg, ThemeManager t,
+                               View.OnClickListener handler) {
+            TextView v = label(c, text, 14, fg, t);
+            v.setGravity(Gravity.CENTER);
+            v.setPadding(dp(c, 10), dp(c, 4), dp(c, 10), dp(c, 4));
+            v.setBackground(rounded(c, bg, 12));
+            clickable(v, handler);
+            return v;
+        }
+
+        static ImageView icon(Context c, MonoIcons.Icon glyph, int size, String fg) {
+            ImageView view = new ImageView(c);
+            view.setImageDrawable(MonoIcons.create(c, glyph, size, ink(fg)));
+            view.setScaleType(ImageView.ScaleType.CENTER);
+            view.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            return view;
+        }
+
+        static ImageView iconButton(Context c, MonoIcons.Icon glyph, String description, String fg,
+                                    View.OnClickListener handler) {
+            ImageView v = icon(c, glyph, 22, fg);
+            v.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+            v.setContentDescription(description);
+            v.setTooltipText(description);
+            v.setLayoutParams(new LinearLayout.LayoutParams(dp(c, 48), dp(c, 48)));
+            clickable(v, handler);
+            return v;
+        }
+
+        static View statusDot(Context c, StatusDotTone tone, ThemeManager t) {
+            View v = new View(c);
+            v.setContentDescription(tone.defaultLabel);
+            v.setBackground(rounded(c, tone.resolveColorHex(t), 8));
+            int size = dp(c, 9);
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(size, size);
+            params.setMargins(dp(c, 6), dp(c, 5), dp(c, 6), dp(c, 5));
+            v.setLayoutParams(params);
+            if (tone == StatusDotTone.WORKING) {
+                ObjectAnimator pulse = ObjectAnimator.ofFloat(v, View.ALPHA, 1f, 0.45f, 1f);
+                pulse.setDuration(1650);
+                pulse.setRepeatCount(ValueAnimator.INFINITE);
+                v.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+                    public void onViewAttachedToWindow(View view) {
+                        if (ValueAnimator.areAnimatorsEnabled()) pulse.start();
+                    }
+                    public void onViewDetachedFromWindow(View view) { pulse.cancel(); }
+                });
+            }
+            return v;
+        }
+    }
+
+    private static String safe(String s) {
+        return s == null ? "" : s.trim();
+    }
+}

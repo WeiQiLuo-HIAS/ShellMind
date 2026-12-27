@@ -560,6 +560,16 @@ public class ShellMindFrpBidirectionalTest {
         assertTrue(RemoteRelayCommandPoller.evaluateSafetyGuard(
                 false, false, "", "", blacklist, "mobile_action", riskyShell).blocked);
 
+        // 5d-2. 非毁机日常运维命令（am force-stop / settings put）不再被电脑反控静默硬杀
+        JSONObject forceStopShell = new JSONObject().put("cmd", "am force-stop com.example.demo");
+        assertFalse("am force-stop must NOT be silently blocked as destructive",
+                RemoteRelayCommandPoller.evaluateSafetyGuard(
+                        false, false, "", "", blacklist, "mobile_action", forceStopShell).blocked);
+        JSONObject settingsPutShell = new JSONObject().put("cmd", "settings put system screen_off_timeout 60000");
+        assertFalse("settings put must NOT be silently blocked as destructive",
+                RemoteRelayCommandPoller.evaluateSafetyGuard(
+                        false, false, "", "", blacklist, "mobile_action", settingsPutShell).blocked);
+
         // 5e. 副屏后置返回 payment_blocked -> normalizeMobileOpOutcome 强制转为 blockedBySafetyGuard=true 且不透传截图
         JSONObject bgBlockedRaw = new JSONObject()
                 .put("ok", true)
@@ -575,6 +585,28 @@ public class ShellMindFrpBidirectionalTest {
         assertTrue(reportBody.getBoolean("blockedBySafetyGuard"));
         assertFalse("Must NEVER leak screenshot on payment_blocked",
                 reportBody.toString().contains("SENSITIVE_PIXELS"));
+
+        // 5e-2. 普通结果文案或普通报错中包含“支付/付款/密码”子串（无结构化安全拦截状态）绝不被抹零或误标 blockedBySafetyGuard
+        JSONObject benignPayTextOk = new JSONObject()
+                .put("ok", true)
+                .put("guardState", "normal")
+                .put("message", "已打开账单页，页面展示历史支付与付款记录说明");
+        RemoteRelayCommandPoller.ExecutionOutcome normBenignOk =
+                RemoteRelayCommandPoller.normalizeMobileOpOutcome(benignPayTextOk);
+        assertTrue("Benign success mentioning 支付/付款 must NOT be wiped", normBenignOk.ok);
+        assertFalse(normBenignOk.blockedBySafetyGuard);
+        assertNotNull(normBenignOk.result);
+
+        JSONObject benignPwdErr = new JSONObject()
+                .put("ok", false)
+                .put("guardState", "normal")
+                .put("error", "未找到修改密码帮助文档条目");
+        RemoteRelayCommandPoller.ExecutionOutcome normBenignErr =
+                RemoteRelayCommandPoller.normalizeMobileOpOutcome(benignPwdErr);
+        assertFalse(normBenignErr.ok);
+        assertFalse("Normal failure mentioning 密码 without guardState must NOT set blockedBySafetyGuard",
+                normBenignErr.blockedBySafetyGuard);
+        assertEquals("未找到修改密码帮助文档条目", normBenignErr.error);
 
         // 5f. 正常非敏感指令放行
         JSONObject benign = new JSONObject().put("op", "bg_search").put("app", "天气").put("query", "北京明天天气");

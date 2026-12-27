@@ -430,8 +430,11 @@ final class ExoMobileFilesClient {
         } catch (Throwable err) {
             ExoRemoteClient.logWarn(LOG_AREA, "buildListFilesPayload", err);
         }
-        ExoRemoteClient.EngineJsonResponse r = ExoRemoteClient.requestEngineJsonForRelay(
-                ctx, hostProfile, "POST", "/api/exoskeleton/mobile/files/recent", body, 25_000);
+        ExoRemoteClient.EngineJsonResponse r = PairedUpdate.hasEncryptedUpdateChannel(hostProfile)
+                ? ExoRemoteClient.requestEngineJsonOverPairedE2ee(
+                        ctx, hostProfile, "POST", "/api/exoskeleton/mobile/files/recent", body, 25_000, true)
+                : ExoRemoteClient.requestEngineJsonForRelay(
+                        ctx, hostProfile, "POST", "/api/exoskeleton/mobile/files/recent", body, 25_000);
         if (r == null || !r.ok || r.data == null) {
             String err = (r != null && r.data != null)
                     ? r.data.optString("error", r.error)
@@ -474,8 +477,11 @@ final class ExoMobileFilesClient {
         } catch (Throwable err) {
             ExoRemoteClient.logWarn(LOG_AREA, "buildDownloadFilePayload", err);
         }
-        ExoRemoteClient.EngineJsonResponse r = ExoRemoteClient.requestEngineJsonForRelay(
-                ctx, hostProfile, "POST", "/api/exoskeleton/mobile/files/download", body, 45_000);
+        ExoRemoteClient.EngineJsonResponse r = PairedUpdate.hasEncryptedUpdateChannel(hostProfile)
+                ? ExoRemoteClient.requestEngineJsonOverPairedE2ee(
+                        ctx, hostProfile, "POST", "/api/exoskeleton/mobile/files/download", body, 45_000, true)
+                : ExoRemoteClient.requestEngineJsonForRelay(
+                        ctx, hostProfile, "POST", "/api/exoskeleton/mobile/files/download", body, 45_000);
         if (r == null || !r.ok || r.data == null || !r.data.optBoolean("ok", false)) {
             String err = (r != null && r.data != null)
                     ? r.data.optString("error", r.error)

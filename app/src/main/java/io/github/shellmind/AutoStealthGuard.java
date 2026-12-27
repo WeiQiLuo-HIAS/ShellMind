@@ -26,9 +26,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 自动场景隐身本能 (AutoStealthGuard)：
- * 1. 100% 零商业包名源码硬编码：完全基于 Android 系统 ApplicationInfo.CATEGORY_GAME、
- *    通用金融/银行/支付/反作弊包名分段词干、通用应用标题语义特征及用户自选保护清单判定；
- * 2. 当前台切入受保护敏感场景时自动暂缓后台虚拟副屏与非必要调试辅助状态并记入诊断日志，
+ * 1. 100% 零商业包名硬编码与零泛词误杀：隐身盾仅认（a）用户在隐私黑名单
+ *    ConfigManager.getPrivacyBlacklist 中显式勾选的 App，以及（b）真正的密码输入框或付款确认弹窗；
+ * 2. 当前台切入显式受保护敏感场景时自动暂缓后台虚拟副屏与非必要调试辅助状态并记入诊断日志，
  *    退出切回常规应用后按需自动恢复；
  * 3. 严格尊重用户手动隐身覆盖权（若用户手动开启了隐身模式，自动护卫绝不擅自恢复）。
  */
@@ -49,33 +49,9 @@ public final class AutoStealthGuard {
             "com.android.inputmethod.latin"
     ));
 
-    // 通用行业分段词干（仅做包名段匹配，绝不包含任何商业品牌/公司名称）
-    private static final String[] FINANCE_PKG_TOKENS = {
-            "bank", "banking", "ebank", "mbank", "mobilebank",
-            "finance", "financial", "wallet", "pay", "payment",
-            "credit", "creditcard", "debit", "securities", "stock",
-            "fund", "broker", "wealth", "loan", "insure", "insurance",
-            "tax", "medicare", "socialsecurity"
-    };
-
-    private static final String[] GAME_OR_ANTICHEAT_PKG_TOKENS = {
-            "game", "games", "gaming", "esports", "anticheat", "tgp", "arcade"
-    };
-
-    // 通用中文/英文行业标题关键词（零品牌名）
-    private static final String[] FINANCE_LABEL_KEYWORDS = {
-            "银行", "支付", "钱包", "证券", "基金", "理财", "金融", "信用卡",
-            "手机银行", "个人所得税", "医保", "社保", "公积金", "保险", "期货",
-            "bank", "banking", "wallet", "payment", "finance", "securities"
-    };
-
-    private static final String[] GAME_LABEL_KEYWORDS = {
-            "游戏中心", "游戏空间", "云游戏", "电竞"
-    };
-
     public static final class Decision {
         public final boolean shouldStealth;
-        public final String category; // "none" | "custom" | "game" | "finance"
+        public final String category; // "none" | "custom" | "sensitive_control"
         public final String reason;
 
         public Decision(boolean shouldStealth, String category, String reason) {
@@ -633,7 +609,8 @@ public final class AutoStealthGuard {
     }
 
     /**
-     * 确定性核心判定函数（纯 JVM 可直接单测，零商业包名硬编码）。
+     * 确定性核心判定函数（纯 JVM 可直接单测，零商业包名硬编码，零泛词猜测）：
+     * 仅认用户在隐私黑名单中显式勾选的 App；不因宽泛金融/游戏语义词误触发隐身。
      */
     public static boolean shouldAutoStealth(
             String packageName,
@@ -650,6 +627,22 @@ public final class AutoStealthGuard {
             String appLabel,
             Set<String> customProtectedSet
     ) {
+        return evaluateWithControlState(
+                packageName, appCategory, appLabel, customProtectedSet, false, "");
+    }
+
+    /**
+     * 完整场景判定函数：仅认（a）用户在隐私黑名单中显式勾选的 App，
+     * 以及（b）真正的密码输入框或付款确认弹窗；绝不因包名或页面文本命中宽泛金融/钱包/账单等普通词触发隐身。
+     */
+    public static Decision evaluateWithControlState(
+            String packageName,
+            int appCategory,
+            String appLabel,
+            Set<String> customProtectedSet,
+            boolean isPasswordField,
+            String controlOrDialogText
+    ) {
         String pkg = packageName != null ? packageName.trim() : "";
         String lowPkg = pkg.toLowerCase(Locale.ROOT);
         String label = appLabel != null ? appLabel.trim() : "";
@@ -659,52 +652,24 @@ public final class AutoStealthGuard {
             return new Decision(false, "none", "系统界面或本应用无需隐身");
         }
 
-        // 1. 用户自选保护清单优先
+        // (a) 用户在隐私黑名单（ConfigManager.getPrivacyBlacklist）中显式勾选的 App
         if (customProtectedSet != null && !customProtectedSet.isEmpty()) {
             for (String item : customProtectedSet) {
                 if (item == null) continue;
                 String clean = item.trim().toLowerCase(Locale.ROOT);
                 if (clean.isEmpty()) continue;
                 if (clean.equals(lowPkg) || (!lowLabel.isEmpty() && clean.equals(lowLabel))) {
-                    return new Decision(true, "custom", "命中用户自选隐身保护清单");
+                    return new Decision(true, "custom", "命中用户隐私黑名单");
                 }
             }
         }
 
-        // 2. Android 系统原生 CATEGORY_GAME 分类（API 26+ 标准值 0）
-        if (appCategory == CATEGORY_GAME_COMPAT) {
-            return new Decision(true, "game", "系统识别为游戏分类 (CATEGORY_GAME)");
-        }
-
-        // 3. 通用包名分段语义特征（按 . / _ / - 分段精确或前后缀匹配，避免普通单词误判）
-        String[] segments = lowPkg.split("[._\\-]+");
-        for (String seg : segments) {
-            if (seg.isEmpty()) continue;
-            for (String token : FINANCE_PKG_TOKENS) {
-                if (seg.equals(token) || (token.length() >= 4 && seg.startsWith(token))
-                        || (token.length() >= 4 && seg.endsWith(token))) {
-                    return new Decision(true, "finance", "包名命中通用金融/支付语义特征 (" + token + ")");
-                }
-            }
-            for (String token : GAME_OR_ANTICHEAT_PKG_TOKENS) {
-                if (seg.equals(token) || (token.length() >= 4 && seg.endsWith(token))) {
-                    return new Decision(true, "game", "包名命中通用游戏/安全保护语义特征 (" + token + ")");
-                }
-            }
-        }
-
-        // 4. 通用应用标题语义特征（仅通用行业词，零商业品牌）
-        if (!lowLabel.isEmpty()) {
-            for (String kw : FINANCE_LABEL_KEYWORDS) {
-                if (lowLabel.contains(kw)) {
-                    return new Decision(true, "finance", "应用标题命中金融/支付保护特征 (" + kw + ")");
-                }
-            }
-            for (String kw : GAME_LABEL_KEYWORDS) {
-                if (lowLabel.contains(kw)) {
-                    return new Decision(true, "game", "应用标题命中游戏保护特征 (" + kw + ")");
-                }
-            }
+        // (b) 真正的密码输入框或付款确认弹窗
+        String cleanCtrl = controlOrDialogText != null ? controlOrDialogText.trim() : "";
+        if (isPasswordField
+                || ShellMindAccessibilityService.isPaymentConfirmText(cleanCtrl)
+                || "payment_blocked".equals(ShellMindAccessibilityService.classifyGuardState(isPasswordField, cleanCtrl))) {
+            return new Decision(true, "sensitive_control", "检测到密码输入框或付款确认弹窗");
         }
 
         return new Decision(false, "none", "");
@@ -780,22 +745,27 @@ public final class AutoStealthGuard {
 
     private static void suspendNonEssentialAssistQuietly(Context app, String pkg, Decision decision) {
         try {
+            // 仅允许在显式隐私黑名单 (custom) 或真正密码/付款确认控件 (sensitive_control) 时触发自动退守
+            if (decision == null || !decision.shouldStealth
+                    || (!"custom".equals(decision.category) && !"sensitive_control".equals(decision.category))) {
+                return;
+            }
             savePreStealthSnapshot(app);
             PrivilegeSeedManager.forceDisableOwnAccessibility(app);
             PrivilegeExecutor.releaseBgDisplay();
             boolean hasPriv = PrivilegeSeedManager.hasWriteSecureSettings(app)
                     || PrivilegeExecutor.detectBestMode() == PrivilegeExecutor.Mode.SHIZUKU
                     || PrivilegeExecutor.detectBestMode() == PrivilegeExecutor.Mode.ROOT;
-            // 仅当用户在 2 级自动隐身下明确勾选了同步断无线调试时才关 adb_wifi_enabled，避免默认静默杀死刚连上的后台副屏
-            if (ConfigManager.isAutoStealthDisableWifiAdb(app)) {
+            // 仅当命中用户显式勾选的隐私黑名单且用户在 2 级自动隐身下明确勾选了同步断无线调试时才关 adb_wifi_enabled
+            if ("custom".equals(decision.category) && ConfigManager.isAutoStealthDisableWifiAdb(app)) {
                 PrivilegeSeedManager.putGlobal(app, "adb_wifi_enabled", "0");
                 if (hasPriv && !PrivilegeSeedManager.isUsbPlugged(app)) {
                     PrivilegeSeedManager.putGlobal(app, "adb_enabled", "0");
                 }
             }
             SelfDiagnostics.log("AUTO_STEALTH",
-                    "2级自动真隐身触发: pkg=" + pkg + " cat=" + decision.category
-                            + " disableWifiAdb=" + ConfigManager.isAutoStealthDisableWifiAdb(app)
+                    "2级自动隐身触发: pkg=" + pkg + " cat=" + decision.category
+                            + " disableWifiAdb=" + ("custom".equals(decision.category) && ConfigManager.isAutoStealthDisableWifiAdb(app))
                             + " reason=" + decision.reason);
         } catch (Throwable ignored) {}
     }

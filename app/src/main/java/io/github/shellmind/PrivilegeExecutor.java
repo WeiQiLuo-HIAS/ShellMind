@@ -46,7 +46,7 @@ public class PrivilegeExecutor {
             "fastboot", "mkfs", "setenforce 0"
     };
 
-    // 短词/易误伤词采用词边界与命令语境正则匹配，拦截真高危命令但不误伤普通只读查询（如 grep/stat/getprop/dumpsys）
+    // 短词/易误伤词采用词边界与命令语境正则匹配，仅拦截真正毁机/清数据红线，放行 am force-stop、settings put 等日常运维与只读查询
     private static final Pattern RISKY_WORD_BOUNDARY_CMD = Pattern.compile(
             "(?i)(?:^|[;&|]\\s*|(?:su|sh|bash|toybox|busybox)\\s+(?:-c\\s+)?)(?:/[\\w/.-]+/)?"
                     + "(?:"
@@ -58,8 +58,6 @@ public class PrivilegeExecutor {
                     + "|sm\\s+format\\b"
                     + "|recovery\\b"
                     + "|edl\\b"
-                    + "|am\\s+force-stop\\b"
-                    + "|settings\\s+put\\b"
                     + ")"
     );
 
@@ -124,25 +122,116 @@ public class PrivilegeExecutor {
         return val;
     }
 
-    private static final Pattern UNPRIVILEGED_LOGCAT_CMD = Pattern.compile(
-            "(?i)(?:^|[;&|]\\s*|(?:sh|bash|toybox|busybox)\\s+(?:-c\\s+)?)(?:/[\\w/.-]+/)?logcat\\b"
+    private static final Pattern SHELL_WRAPPER_CMD = Pattern.compile(
+            "(?i)^(?:(?:/[\\w/.-]+/)?(?:sh|bash|toybox|busybox))\\s+(?:-c\\s+)?(.+)$"
+    );
+
+    private static final Pattern DIRECT_LOGCAT_SEGMENT = Pattern.compile(
+            "(?i)^(?:/[\\w/.-]+/)?logcat(?:\\s+(.*))?$"
     );
 
     /**
-     * 检测普通非特权进程是否试图直接执行全设备 logcat，避免在 Android 13/14+ 触发
+     * 按执行模式判断是否需要拦截全设备 logcat：
+     * - Shizuku / ADB / ROOT 高权限模式下绝不拦截；
+     * - 仅在非特权 Mode.SHELL 下拦截全设备 logcat，避免 Android 13/14+ 弹出 LogAccessDialogActivity，
+     *   同时不误伤普通诊断命令（如 grep/dumpsys/getprop、引号内含 logcat 字样或 logcat --help）。
+     */
+    static boolean isUnsafeUnprivilegedLogcatCommand(Mode mode, String cmd) {
+        if (mode == Mode.SHIZUKU || mode == Mode.ROOT) {
+            return false;
+        }
+        return isUnsafeUnprivilegedLogcatCommand(cmd);
+    }
+
+    /**
+     * 检测普通非特权进程（Mode.SHELL）是否试图直接执行全设备 logcat，避免在 Android 13/14+ 触发
      * LogAccessDialogActivity（"Allow ShellMind to access all device logs?"）系统敏感弹窗。
      */
     static boolean isUnsafeUnprivilegedLogcatCommand(String cmd) {
         if (cmd == null || cmd.trim().isEmpty()) return false;
-        String trimmed = cmd.trim();
-        if (!UNPRIVILEGED_LOGCAT_CMD.matcher(trimmed).find()) {
-            return false;
+        return containsUnprivilegedLogcatInvocation(cmd.trim(), 0);
+    }
+
+    private static boolean containsUnprivilegedLogcatInvocation(String cmd, int depth) {
+        if (cmd == null || cmd.isEmpty() || depth > 3) return false;
+        for (String seg : splitShellCommandSegments(cmd)) {
+            String trimmedSeg = seg.trim();
+            if (trimmedSeg.isEmpty()) continue;
+
+            java.util.regex.Matcher direct = DIRECT_LOGCAT_SEGMENT.matcher(trimmedSeg);
+            if (direct.matches()) {
+                String args = direct.group(1) != null ? direct.group(1).trim() : "";
+                if (isSafeLogcatArgs(args)) {
+                    continue;
+                }
+                return true;
+            }
+
+            java.util.regex.Matcher wrapper = SHELL_WRAPPER_CMD.matcher(trimmedSeg);
+            if (wrapper.matches()) {
+                String inner = unwrapSingleOrDoubleQuotes(wrapper.group(1).trim());
+                if (containsUnprivilegedLogcatInvocation(inner, depth + 1)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean isSafeLogcatArgs(String args) {
+        if (args == null || args.isEmpty()) return false;
+        if (args.equals("-h") || args.equals("--help")) {
+            return true;
         }
         int selfPid = android.os.Process.myPid();
-        if (selfPid > 0 && trimmed.contains("--pid=" + selfPid)) {
-            return false;
+        return selfPid > 0 && args.contains("--pid=" + selfPid);
+    }
+
+    /**
+     * 尊重单/双引号与转义，按顶层命令分隔符（; / & / | / 换行）拆分命令段，
+     * 防止把 grep -E "crash|logcat" 或 echo "a; logcat" 中的引号内容误判为执行 logcat。
+     */
+    private static java.util.List<String> splitShellCommandSegments(String cmd) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        StringBuilder cur = new StringBuilder();
+        boolean inSingle = false;
+        boolean inDouble = false;
+        boolean escaped = false;
+        for (int i = 0; i < cmd.length(); i++) {
+            char c = cmd.charAt(i);
+            if (escaped) {
+                cur.append(c);
+                escaped = false;
+                continue;
+            }
+            if (c == '\\' && !inSingle) {
+                cur.append(c);
+                escaped = true;
+                continue;
+            }
+            if (c == '\'' && !inDouble) {
+                inSingle = !inSingle;
+                cur.append(c);
+                continue;
+            }
+            if (c == '"' && !inSingle) {
+                inDouble = !inDouble;
+                cur.append(c);
+                continue;
+            }
+            if (!inSingle && !inDouble && (c == ';' || c == '&' || c == '|' || c == '\n')) {
+                if (cur.length() > 0) {
+                    out.add(cur.toString());
+                    cur.setLength(0);
+                }
+                continue;
+            }
+            cur.append(c);
         }
-        return true;
+        if (cur.length() > 0) {
+            out.add(cur.toString());
+        }
+        return out;
     }
 
     public static boolean isRiskyShellCommand(String cmd) {
@@ -295,8 +384,8 @@ public class PrivilegeExecutor {
                 return seedHandled;
             }
 
-            // 普通非特权 App 进程严禁盲调全设备 logcat（Android 13/14+ 会触发系统 LogAccessDialogActivity 弹窗）
-            if (isUnsafeUnprivilegedLogcatCommand(trimmed)) {
+            // 仅在非特权 Mode.SHELL 进程中拦截全设备 logcat（Android 13/14+ 会触发系统 LogAccessDialogActivity 弹窗）；Shizuku/ADB/ROOT 通道已在上方直接放行
+            if (isUnsafeUnprivilegedLogcatCommand(Mode.SHELL, trimmed)) {
                 SelfDiagnostics.log("SEED_EXEC", "Blocked unprivileged logcat in Mode.SHELL to prevent LogAccessDialog");
                 return "已拦截普通权限下的全设备 logcat 读取（避免触发系统日志权限弹窗）；请使用自诊断日志或开启高权限通道后再查。";
             }

@@ -142,23 +142,33 @@ public class ShellMindV4Test {
 
     @Test
     public void autoStealthGuardDetectsGamesFinanceCustomAndRespectsManualOverride() throws Exception {
-        Set<String> custom = new HashSet<>(Collections.singletonList("org.example.customvault"));
+        Set<String> custom = new HashSet<>(Arrays.asList("org.example.customvault", "org.example.ebank"));
 
-        // 1. 系统 CATEGORY_GAME（0）自动隐身
-        assertTrue(AutoStealthGuard.shouldAutoStealth(
+        // 1. 宽泛金融/钱包/账单/游戏包名与标题若未在隐私黑名单勾选，绝不误触发自动隐身或强关无障碍
+        assertFalse(AutoStealthGuard.shouldAutoStealth(
                 "org.example.sandbox", AutoStealthGuard.CATEGORY_GAME_COMPAT, "普通应用", null));
-
-        // 2. 通用金融/银行/支付包名分段与标题特征自动隐身
-        assertTrue(AutoStealthGuard.shouldAutoStealth(
+        assertFalse(AutoStealthGuard.shouldAutoStealth(
                 "org.example.mobilebank.app", AutoStealthGuard.CATEGORY_UNDEFINED_COMPAT, "App", null));
-        assertTrue(AutoStealthGuard.shouldAutoStealth(
-                "org.example.plain", AutoStealthGuard.CATEGORY_UNDEFINED_COMPAT, "某地农村商业银行", null));
-        assertTrue(AutoStealthGuard.shouldAutoStealth(
-                "org.example.wallet.core", AutoStealthGuard.CATEGORY_UNDEFINED_COMPAT, "工具", null));
+        assertFalse(AutoStealthGuard.shouldAutoStealth(
+                "org.example.plain", AutoStealthGuard.CATEGORY_UNDEFINED_COMPAT, "账单与金融资讯", null));
+        assertFalse(AutoStealthGuard.shouldAutoStealth(
+                "org.example.wallet.core", AutoStealthGuard.CATEGORY_UNDEFINED_COMPAT, "电子钱包说明", null));
 
-        // 3. 用户自选保护清单自动隐身
+        // 2. 隐身盾认 (a) 用户在隐私黑名单中显式勾选的 App
         assertTrue(AutoStealthGuard.shouldAutoStealth(
                 "org.example.customvault", AutoStealthGuard.CATEGORY_UNDEFINED_COMPAT, "记事本", custom));
+        assertEquals("custom", AutoStealthGuard.evaluate(
+                "org.example.ebank", AutoStealthGuard.CATEGORY_UNDEFINED_COMPAT, "手机银行", custom).category);
+
+        // 3. 隐身盾认 (b) 真正的密码输入框或付款确认弹窗；普通含“账单/钱包/金融”文本绝不误触发
+        assertTrue(AutoStealthGuard.evaluateWithControlState(
+                "org.example.shop", AutoStealthGuard.CATEGORY_UNDEFINED_COMPAT, "商城", null, true, "").shouldStealth);
+        assertEquals("sensitive_control", AutoStealthGuard.evaluateWithControlState(
+                "org.example.shop", AutoStealthGuard.CATEGORY_UNDEFINED_COMPAT, "商城", null, false, "确认付款").category);
+        assertTrue(AutoStealthGuard.evaluateWithControlState(
+                "org.example.shop", AutoStealthGuard.CATEGORY_UNDEFINED_COMPAT, "商城", null, false, "请输入支付密码").shouldStealth);
+        assertFalse(AutoStealthGuard.evaluateWithControlState(
+                "org.example.notes", AutoStealthGuard.CATEGORY_UNDEFINED_COMPAT, "账单笔记", null, false, "本月钱包账单与金融理财总结").shouldStealth);
 
         // 4. 普通生活应用与本应用放行
         assertFalse(AutoStealthGuard.shouldAutoStealth(
@@ -166,12 +176,12 @@ public class ShellMindV4Test {
         assertFalse(AutoStealthGuard.shouldAutoStealth(
                 "io.github.shellmind", AutoStealthGuard.CATEGORY_GAME_COMPAT, "ShellMind", custom));
 
-        // 5. 确定性状态机：切入敏感场景自动暂缓，退出后按需恢复；但若用户手动锁隐身则绝不擅自恢复
+        // 5. 确定性状态机：切入显式黑名单自动暂缓，退出后按需恢复；但若用户手动锁隐身则绝不擅自恢复
         AutoStealthGuard.RuntimeState sm = new AutoStealthGuard.RuntimeState();
         AutoStealthGuard.Decision bankHit = AutoStealthGuard.evaluate(
-                "org.example.ebank", -1, "手机银行", null);
+                "org.example.ebank", -1, "手机银行", custom);
         AutoStealthGuard.Decision normalApp = AutoStealthGuard.evaluate(
-                "org.example.reader", -1, "阅读器", null);
+                "org.example.reader", -1, "阅读器", custom);
 
         assertEquals("enter_auto_stealth", sm.onForegroundEvaluated(true, "org.example.ebank", bankHit).action);
         assertTrue(sm.isAutoStealthActive());

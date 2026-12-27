@@ -1,0 +1,2036 @@
+package io.github.shellmind;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.Color;
+import android.graphics.pdf.PdfRenderer;
+import android.net.Uri;
+import android.os.Build;
+import android.os.ParcelFileDescriptor;
+import android.provider.OpenableColumns;
+
+import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.RandomAccessFile;
+import java.io.ByteArrayInputStream;
+import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.URI;
+import java.net.URL;
+import java.net.URLDecoder;
+import java.net.SocketTimeoutException;
+import java.nio.charset.Charset;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
+import java.util.Base64;
+import java.util.LinkedHashSet;
+import java.util.Set;
+import java.util.WeakHashMap;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.zip.InflaterInputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.UnsupportedEncodingException;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.UUID;
+
+/**
+ * Exoskeleton & ShellMind Harness v2 — Framework F3: Barrier-Free Local Utility Tool Pack.
+ *
+ * Encapsulates four practical mobile tools that do NOT rely on Android Accessibility clicks
+ * (avoiding anti-automation blocks), exposed cleanly via standard OpenAI function-calling
+ * schemas so the LLM invokes them naturally from plain-language conversation.
+ */
+public final class LocalUtilityToolPack {
+
+    private LocalUtilityToolPack() {}
+
+    public static final String TOOL_WEB_SEARCH_AND_DIGEST = "web_search_and_digest";
+    public static final String TOOL_READ_LOCAL_DOCUMENT = "read_local_document";
+    public static final String TOOL_DELEGATE_TO_DESKTOP_SESSION = "delegate_to_desktop_session";
+    public static final String TOOL_FETCH_RETURN_CATCHUP = "fetch_return_catchup";
+
+    public static final List<String> TOOL_NAMES = Collections.unmodifiableList(Arrays.asList(
+            TOOL_WEB_SEARCH_AND_DIGEST,
+            TOOL_READ_LOCAL_DOCUMENT,
+            TOOL_DELEGATE_TO_DESKTOP_SESSION,
+            TOOL_FETCH_RETURN_CATCHUP
+    ));
+
+    public static final int DEFAULT_MAX_WEB_RESULTS = 5;
+    public static final int MAX_WEB_RESULTS = 8;
+    public static final int DEFAULT_WEB_TIMEOUT_MS = 10_000;
+
+    public static final int DEFAULT_DOC_MAX_CHARS = 8_000;
+    public static final int MAX_DOC_CHARS = 60_000;
+    public static final long MAX_TEXT_FILE_BYTES = 10L * 1024L * 1024L;
+    public static final long MAX_PDF_FILE_BYTES = 25L * 1024L * 1024L;
+
+    public static final int DEFAULT_DELEGATE_TIMEOUT_MS = 15_000;
+    public static final int DEFAULT_CATCHUP_TIMEOUT_MS = 8_000;
+
+    /**
+     * Keyword search first needs a result list (DuckDuckGo result anchors, Bing RSS items, or
+     * JSON items/results with public HTTPS links). Each selected URL then returns page text/HTML.
+     * To digest a single known page, pass its HTTPS URL as the query. A bare article returned by
+     * a search endpoint must never be attributed to a search hit.
+     */
+    public interface HttpPort {
+        HttpReply get(String url, Map<String, String> headers, int timeoutMs) throws IOException;
+    }
+
+    /** Normalized HTTP response returned by {@link HttpPort}. */
+    public static final class HttpReply {
+        public final int statusCode;
+        public final String finalUrl;
+        public final String contentType;
+        public final String body;
+
+        public HttpReply(int statusCode, String finalUrl, String contentType, String body) {
+            this.statusCode = statusCode;
+            this.finalUrl = safe(finalUrl);
+            this.contentType = safe(contentType);
+            this.body = body == null ? "" : body;
+        }
+
+        public boolean isSuccess() {
+            return statusCode >= 200 && statusCode < 300;
+        }
+    }
+
+    /**
+     * Transport port for tests or an authenticated client. Production uses pairedDesktop(), including on LAN.
+     */
+    public interface DesktopTransportPort {
+        TransportReply postJson(String route, JSONObject payload, int timeoutMs) throws IOException;
+
+        TransportReply getJson(String route, Map<String, String> queryParams, int timeoutMs) throws IOException;
+
+        default UtilityState state() {
+            synchronized (TRANSIENT) {
+                return TRANSIENT.computeIfAbsent(this, p -> new UtilityState());
+            }
+        }
+        default boolean originalChat() { return false; }
+        default String receiptScope(boolean lookup) { return ""; }
+        default ConversationMaterials.Item copySelected(String uri, int remainingBytes) throws Exception {
+            throw new IOException("请通过手机文件选择器重新选择本次附件");
+        }
+    }
+
+    private static final Map<DesktopTransportPort, UtilityState> TRANSIENT = new WeakHashMap<>();
+    private static final Set<String> ACTIVE_KEYS = new LinkedHashSet<>();
+
+    /** Synchronous commit before any non-idempotent network action. Store no message, URI, file name or reply. */
+    interface Values {
+        String read(String key);
+        boolean write(String key, String value);
+    }
+
+    public static final class UtilityState {
+        private final Values values;
+        private final String scope;
+        private final Map<String, List<HarnessV2Contracts.DualSpeedMessage>> history = new LinkedHashMap<>();
+        private final Map<String, BriefCache> briefs = new LinkedHashMap<>();
+        private final Map<String, DelegateResult> recent = new LinkedHashMap<>();
+
+        public UtilityState() {
+            this(UUID.randomUUID().toString(), new Values() {
+                final Map<String, String> data = new LinkedHashMap<>();
+                public synchronized String read(String key) { return data.getOrDefault(key, ""); }
+                public synchronized boolean write(String key, String value) { data.put(key, value); return true; }
+            });
+        }
+        UtilityState(String scope, Values values) { this.scope = scope; this.values = values; }
+
+        private String key(String kind, String id) { return kind + "." + RemoteTurnStore.hash(scope + "\n" + id); }
+        private void save(String key, String value) {
+            if (!values.write(key, value)) throw new IllegalStateException("无法持久化查收记录");
+        }
+
+        /** Only call when the timeline actually displayed this message. Fetching a brief never marks it read. */
+        public synchronized void markRead(String roomId, String messageId) {
+            String room = safe(roomId), id = safe(messageId);
+            if (room.isEmpty() || id.isEmpty()) throw new IllegalArgumentException("缺少群或原消息编号");
+            save(key("cursor", room), id);
+            briefs.remove(room);
+        }
+        public String cursor(String roomId) { return values.read(key("cursor", safe(roomId))); }
+
+        /** Replace with an ordered, oldest-first snapshot from this pairing's local conversation store. */
+        public synchronized void setTimeline(String roomId, List<HarnessV2Contracts.DualSpeedMessage> messages) {
+            String room = safe(roomId);
+            if (room.isEmpty()) throw new IllegalArgumentException("缺少群编号");
+            List<HarnessV2Contracts.DualSpeedMessage> copy = new ArrayList<>();
+            if (messages != null) for (HarnessV2Contracts.DualSpeedMessage m : messages)
+                if (m != null && room.equals(m.roomId) && !m.id.isEmpty()) copy.add(m);
+            history.put(room, Collections.unmodifiableList(copy));
+            briefs.remove(room);
+        }
+
+        private synchronized void remember(String key, DelegateResult result) {
+            recent.put(key, result);
+            if (recent.size() > 32) recent.remove(recent.keySet().iterator().next());
+        }
+    }
+
+    /** Pin both the computer and the user-selected content URIs for the lifetime of this adapter. */
+    public static DesktopTransportPort pairedDesktop(Context context, ExoHostProfileStore.HostProfile host,
+                                                       List<String> selectedUris) {
+        if (context == null || !PairedUpdate.hasEncryptedUpdateChannel(host))
+            throw new IllegalArgumentException("请先选择已配对的加密电脑");
+        Context app = context.getApplicationContext();
+        Set<String> selected = selectedUris == null ? Collections.emptySet() : new LinkedHashSet<>(selectedUris);
+        SharedPreferences prefs = app.getSharedPreferences("shellmind_utility_v2", Context.MODE_PRIVATE);
+        RemoteTurnStore receipts = new RemoteTurnStore(
+                app.getSharedPreferences("remote_codex_receipts", Context.MODE_PRIVATE), host);
+        UtilityState state = new UtilityState(RemoteTurnStore.pairKey(host), new Values() {
+            public String read(String key) { return prefs.getString(key, ""); }
+            public boolean write(String key, String value) { return prefs.edit().putString(key, value).commit(); }
+        });
+        return new DesktopTransportPort() {
+            public UtilityState state() { return state; }
+            public boolean originalChat() { return true; }
+            public String receiptScope(boolean lookup) { return lookup ? receipts.existingScope() : receipts.scope(); }
+            private void verifyPair() throws IOException {
+                if (!host.samePair(ExoHostProfileStore.getActiveHost(app))) throw new IOException("所选电脑已变化");
+            }
+            public ConversationMaterials.Item copySelected(String raw, int remainingBytes) throws Exception {
+                verifyPair();
+                Uri uri = Uri.parse(raw);
+                if (!selected.contains(raw) || !"content".equals(uri.getScheme())) throw new IOException("仅可上传本次选中的资料");
+                String name = "";
+                try (Cursor c = app.getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME},
+                        null, null, null)) {
+                    if (c != null && c.moveToFirst()) name = c.getString(0);
+                }
+                try (InputStream in = app.getContentResolver().openInputStream(uri)) {
+                    return ConversationMaterials.Item.copy(app.getCacheDir(), name,
+                            app.getContentResolver().getType(uri), in, remainingBytes);
+                }
+            }
+            public TransportReply postJson(String route, JSONObject body, int timeoutMs) throws IOException {
+                if (!ConversationMaterials.PATH.equals(route) && !RemoteCodexChat.CHAT.equals(route)
+                        && !HarnessV2Contracts.ROUTE_MOBILE_DELEGATE.equals(route)) throw new IOException("不支持的投递路径");
+                return call(route, body, timeoutMs, "receipt".equals(body.optString("action")));
+            }
+            public TransportReply getJson(String route, Map<String,String> query, int timeoutMs) throws IOException {
+                if (!HarnessV2Contracts.ROUTE_ROOM_CATCHUP.equals(route)
+                        && !HarnessV2Contracts.ROUTE_MOBILE_DELEGATE.equals(route)) throw new IOException("不支持的查询路径");
+                List<String> params = new ArrayList<>();
+                for (Map.Entry<String, String> entry : query.entrySet())
+                    params.add(urlEncodeUtf8(entry.getKey()) + "=" + urlEncodeUtf8(entry.getValue()));
+                return call(route + "?" + String.join("&", params), null, timeoutMs, true);
+            }
+            private TransportReply call(String route, JSONObject body, int timeoutMs, boolean readOnly) throws IOException {
+                verifyPair();
+                ExoRemoteClient.EngineJsonResponse reply = ExoRemoteClient.requestEngineJsonOverPairedE2ee(
+                        app, host, body == null ? "GET" : "POST", route, body, timeoutMs, readOnly);
+                verifyPair();
+                if (reply == null || !reply.encrypted || reply.outcomeUnknown) throw new IOException("加密通道尚未核实结果");
+                if (!reply.ok) return TransportReply.failure(reply.status,
+                        reply.status == 404 ? "电脑未提供此接口或原会话不可用" : "电脑暂未确认该请求");
+                return TransportReply.success(reply.status, reply.data);
+            }
+        };
+    }
+
+    /** Normalized desktop transport reply returned by {@link DesktopTransportPort}. */
+    public static final class TransportReply {
+        public final boolean ok;
+        public final int statusCode;
+        public final JSONObject json;
+        public final String rawBody;
+        public final String error;
+
+        public TransportReply(boolean ok, int statusCode, JSONObject json, String rawBody, String error) {
+            this.ok = ok;
+            this.statusCode = statusCode;
+            this.json = json;
+            this.rawBody = rawBody == null ? "" : rawBody;
+            this.error = safe(error);
+        }
+
+        public static TransportReply success(int statusCode, JSONObject json) {
+            return new TransportReply(true, statusCode, json, json == null ? "" : json.toString(), "");
+        }
+
+        public static TransportReply failure(int statusCode, String error) {
+            return new TransportReply(false, statusCode, null, "", error);
+        }
+    }
+
+    /** Single structured search hit and extracted readable excerpt. */
+    public static final class WebDigestItem {
+        public final String title;
+        public final String url;
+        public final String excerpt;
+        public final String source;
+
+        public WebDigestItem(String title, String url, String excerpt, String source) {
+            this.title = safe(title);
+            this.url = safe(url);
+            this.excerpt = safe(excerpt);
+            this.source = safe(source);
+        }
+
+        public JSONObject toJson() {
+            JSONObject obj = new JSONObject();
+            putQuiet(obj, "title", title);
+            putQuiet(obj, "url", url);
+            putQuiet(obj, "excerpt", excerpt);
+            putQuiet(obj, "source", source);
+            return obj;
+        }
+    }
+
+    /** Structured result for Tool 1: live web search and readable page digest. */
+    public static final class WebDigestResult {
+        public final boolean ok;
+        public final String query;
+        public final List<WebDigestItem> items;
+        public final boolean degraded;
+        public final String failureReason;
+
+        public WebDigestResult(
+                boolean ok,
+                String query,
+                List<WebDigestItem> items,
+                boolean degraded,
+                String failureReason
+        ) {
+            this.ok = ok;
+            this.query = safe(query);
+            this.items = items == null || items.isEmpty()
+                    ? Collections.emptyList()
+                    : Collections.unmodifiableList(new ArrayList<>(items));
+            this.degraded = degraded;
+            this.failureReason = safe(failureReason);
+        }
+
+        public JSONObject toJson() {
+            JSONObject obj = new JSONObject();
+            putQuiet(obj, "ok", ok);
+            putQuiet(obj, "query", query);
+            putQuiet(obj, "degraded", degraded);
+            putQuiet(obj, "failureReason", failureReason);
+            JSONArray arr = new JSONArray();
+            for (WebDigestItem item : items) {
+                arr.put(item.toJson());
+            }
+            putQuiet(obj, "items", arr);
+            return obj;
+        }
+    }
+
+    /** A potential identifier ambiguity in the returned excerpt, never an automatic correction. */
+    public static final class OcrReadingReview {
+        public final int page;
+        /** Zero-based UTF-16 offset in DocumentReadResult.excerpt. */
+        public final int offset;
+        public final String observed;
+        /** Empty unless a second local read of the same line actually produced a different spelling. */
+        public final String alternative;
+        /** First disputed position within the identifier, counted from one for readers. */
+        public final int position;
+        public final String observedCharacterName;
+        public final String alternativeCharacterName;
+
+        private OcrReadingReview(int page, int offset, String observed, String alternative) {
+            this.page = page;
+            this.offset = offset;
+            this.observed = observed;
+            this.alternative = alternative;
+            // collectOcrReviews supplies either equal-length, aligned candidates or a token
+            // containing the letter O/o. Don't invent a second reading when it was unavailable.
+            int at = 0;
+            while (at < observed.length() - 1 && (alternative.isEmpty()
+                    ? observed.charAt(at) != 'O' && observed.charAt(at) != 'o'
+                    : observed.charAt(at) == alternative.charAt(at))) at++;
+            position = at + 1;
+            observedCharacterName = characterName(observed.charAt(at));
+            alternativeCharacterName = alternative.isEmpty() ? "" : characterName(alternative.charAt(at));
+        }
+
+        private static String characterName(char c) {
+            return c == '0' ? "数字 0" : c == 'o' ? "小写字母 o" : "字母 O";
+        }
+
+        private String warning() {
+            String readings = alternative.isEmpty()
+                    ? "读作" + observedCharacterName + "，可能与数字 0 混淆"
+                    : "初读为" + observedCharacterName + "，复读为" + alternativeCharacterName
+                            + "（「" + alternative + "」）";
+            return "第 " + page + " 页「" + observed + "」的第 " + position + " 位" + readings
+                    + "。编号尚未核实，请对照原件。";
+        }
+
+        JSONObject toJson() {
+            JSONObject obj = new JSONObject();
+            putQuiet(obj, "page", page);
+            putQuiet(obj, "offset", offset);
+            putQuiet(obj, "observed", observed);
+            putQuiet(obj, "alternative", alternative);
+            putQuiet(obj, "position", position);
+            putQuiet(obj, "observedCharacterName", observedCharacterName);
+            putQuiet(obj, "alternativeCharacterName", alternativeCharacterName);
+            return obj;
+        }
+    }
+
+    /** Structured result for Tool 2: pure local document reading (PDF / TXT / MD / CSV / JSON). */
+    public static final class DocumentReadResult {
+        public final boolean ok;
+        public final String fileName;
+        public final String filePath;
+        public final String format;
+        public final long fileSizeBytes;
+        public final int totalChars;
+        public final boolean truncated;
+        public final String excerpt;
+        public final String failureReason;
+        /** One-based page numbers whose visible text came from the local image recognizer. */
+        public final List<Integer> ocrPages;
+        public final List<OcrReadingReview> ocrReview;
+        public final boolean reviewRequired;
+        public final String ocrWarning;
+
+        public DocumentReadResult(
+                boolean ok,
+                String fileName,
+                String filePath,
+                String format,
+                long fileSizeBytes,
+                int totalChars,
+                boolean truncated,
+                String excerpt,
+                String failureReason
+        ) {
+            this(ok, fileName, filePath, format, fileSizeBytes, totalChars, truncated, excerpt, failureReason,
+                    Collections.emptyList(), Collections.emptyList());
+        }
+
+        private DocumentReadResult(boolean ok, String fileName, String filePath, String format, long fileSizeBytes,
+                                   int totalChars, boolean truncated, String excerpt, String failureReason,
+                                   List<Integer> ocrPages, List<OcrReadingReview> ocrReview) {
+            this.ok = ok;
+            this.fileName = safe(fileName);
+            this.filePath = safe(filePath);
+            this.format = safe(format);
+            this.fileSizeBytes = Math.max(0L, fileSizeBytes);
+            this.totalChars = Math.max(0, totalChars);
+            this.truncated = truncated;
+            this.excerpt = excerpt == null ? "" : excerpt;
+            this.failureReason = safe(failureReason);
+            this.ocrPages = Collections.unmodifiableList(new ArrayList<>(ocrPages));
+            this.ocrReview = Collections.unmodifiableList(new ArrayList<>(ocrReview));
+            this.reviewRequired = !ocrReview.isEmpty();
+            if (reviewRequired) {
+                OcrReadingReview first = ocrReview.get(0);
+                this.ocrWarning = first.warning() + (ocrReview.size() > 1 ? "还有其他疑点。" : "")
+                        + "正文保留初次识别结果。";
+            } else {
+                this.ocrWarning = "";
+            }
+        }
+
+        public JSONObject toJson() {
+            JSONObject obj = new JSONObject();
+            putQuiet(obj, "ok", ok);
+            putQuiet(obj, "fileName", fileName);
+            putQuiet(obj, "filePath", filePath);
+            putQuiet(obj, "format", format);
+            putQuiet(obj, "fileSizeBytes", fileSizeBytes);
+            putQuiet(obj, "totalChars", totalChars);
+            putQuiet(obj, "truncated", truncated);
+            putQuiet(obj, "excerpt", excerpt);
+            putQuiet(obj, "failureReason", failureReason);
+            JSONArray pages = new JSONArray(), reviews = new JSONArray();
+            for (Integer page : ocrPages) pages.put(page.intValue());
+            for (OcrReadingReview review : ocrReview) reviews.put(review.toJson());
+            putQuiet(obj, "ocrPages", pages);
+            putQuiet(obj, "ocrReview", reviews);
+            putQuiet(obj, "reviewRequired", reviewRequired);
+            putQuiet(obj, "ocrWarning", ocrWarning);
+            return obj;
+        }
+    }
+
+    /** Request payload for Tool 3: delegating a subtask or media to a desktop session. */
+    public static final class DelegateRequest {
+        public final String targetHostId;
+        public final String targetSessionId;
+        public final String workspaceDir;
+        public final String instruction;
+        public final String refMessageId;
+        public final String refVersionId;
+        public final String idempotencyKey;
+        public final List<String> attachmentUris;
+        public final boolean waitForReply;
+        public final int timeoutMs;
+
+        public DelegateRequest(
+                String targetHostId,
+                String targetSessionId,
+                String workspaceDir,
+                String instruction,
+                String refMessageId,
+                String refVersionId,
+                String idempotencyKey,
+                List<String> attachmentUris,
+                boolean waitForReply,
+                int timeoutMs
+        ) {
+            this.targetHostId = safe(targetHostId);
+            this.targetSessionId = safe(targetSessionId);
+            this.workspaceDir = safe(workspaceDir);
+            this.instruction = instruction == null ? "" : instruction.trim();
+            this.refMessageId = safe(refMessageId);
+            this.refVersionId = safe(refVersionId);
+            String key = safe(idempotencyKey);
+            this.idempotencyKey = key.isEmpty() ? ("dlg_" + UUID.randomUUID().toString()) : key;
+            this.attachmentUris = attachmentUris == null || attachmentUris.isEmpty()
+                    ? Collections.emptyList()
+                    : Collections.unmodifiableList(new ArrayList<>(attachmentUris));
+            this.waitForReply = waitForReply;
+            this.timeoutMs = timeoutMs > 0 ? timeoutMs : DEFAULT_DELEGATE_TIMEOUT_MS;
+        }
+
+        public JSONObject toJson() {
+            JSONObject obj = new JSONObject();
+            putQuiet(obj, "protocol", HarnessV2Contracts.PROTOCOL);
+            putQuiet(obj, "targetHostId", targetHostId);
+            putQuiet(obj, "targetSessionId", targetSessionId);
+            putQuiet(obj, "workspaceDir", workspaceDir);
+            putQuiet(obj, "instruction", instruction);
+            putQuiet(obj, "refMessageId", refMessageId);
+            putQuiet(obj, "refVersionId", refVersionId);
+            putQuiet(obj, "versionLock", !refVersionId.isEmpty());
+            putQuiet(obj, "idempotencyKey", idempotencyKey);
+            putQuiet(obj, "waitForReply", waitForReply);
+            JSONArray atts = new JSONArray();
+            for (String uri : attachmentUris) {
+                if (uri != null && !uri.trim().isEmpty()) {
+                    atts.put(uri.trim());
+                }
+            }
+            putQuiet(obj, "attachmentUris", atts);
+            return obj;
+        }
+    }
+
+    /** Structured result for Tool 3: desktop session delegation receipt and optional reply. */
+    public static final class DelegateResult {
+        public final boolean ok;
+        public final String requestId;
+        public final String idempotencyKey;
+        public final String targetHostId;
+        public final String targetSessionId;
+        public final String status;
+        public final HarnessV2Contracts.LiveState liveState;
+        public final String deliveryId;
+        public final boolean readConfirmed;
+        /** Status and signature can be historical. Only a validated response in this call is fresh. */
+        public final boolean receiptFresh;
+        public final boolean receiptRefreshFailed;
+        public final long lastVerifiedAtMs;
+        public final String replyPreview;
+        public final String failureReason;
+
+        public DelegateResult(
+                boolean ok,
+                String requestId,
+                String idempotencyKey,
+                String targetHostId,
+                String targetSessionId,
+                String status,
+                HarnessV2Contracts.LiveState liveState,
+                String replyPreview,
+                String failureReason
+        ) {
+            this(ok, requestId, idempotencyKey, targetHostId, targetSessionId, status, liveState,
+                    replyPreview, failureReason, "", false, false, false, 0L);
+        }
+
+        private DelegateResult(boolean ok, String requestId, String idempotencyKey, String targetHostId,
+                               String targetSessionId, String status, HarnessV2Contracts.LiveState liveState,
+                               String replyPreview, String failureReason, String deliveryId, boolean readConfirmed) {
+            this(ok, requestId, idempotencyKey, targetHostId, targetSessionId, status, liveState,
+                    replyPreview, failureReason, deliveryId, readConfirmed, true, false, System.currentTimeMillis());
+        }
+
+        private DelegateResult(boolean ok, String requestId, String idempotencyKey, String targetHostId,
+                               String targetSessionId, String status, HarnessV2Contracts.LiveState liveState,
+                               String replyPreview, String failureReason, String deliveryId, boolean readConfirmed,
+                               boolean fresh, boolean refreshFailed, long lastVerifiedAtMs) {
+            this.receiptFresh = fresh;
+            this.receiptRefreshFailed = refreshFailed;
+            this.lastVerifiedAtMs = Math.max(0L, lastVerifiedAtMs);
+            this.deliveryId = safe(deliveryId);
+            this.readConfirmed = readConfirmed;
+            this.ok = ok;
+            this.requestId = safe(requestId);
+            this.idempotencyKey = safe(idempotencyKey);
+            this.targetHostId = safe(targetHostId);
+            this.targetSessionId = safe(targetSessionId);
+            this.status = safe(status).isEmpty() ? (ok ? "accepted" : "failed") : safe(status);
+            this.liveState = liveState == null
+                    ? (ok ? HarnessV2Contracts.LiveState.WAITING : HarnessV2Contracts.LiveState.OFFLINE)
+                    : liveState;
+            this.replyPreview = replyPreview == null ? "" : replyPreview.trim();
+            this.failureReason = safe(failureReason);
+        }
+
+        public JSONObject toJson() {
+            JSONObject obj = new JSONObject();
+            putQuiet(obj, "ok", ok);
+            putQuiet(obj, "requestId", requestId);
+            putQuiet(obj, "idempotencyKey", idempotencyKey);
+            putQuiet(obj, "targetHostId", targetHostId);
+            putQuiet(obj, "targetSessionId", targetSessionId);
+            putQuiet(obj, "status", status);
+            putQuiet(obj, "liveState", liveState.wire);
+            putQuiet(obj, "deliveryId", deliveryId);
+            putQuiet(obj, "readConfirmed", readConfirmed);
+            putQuiet(obj, "receiptFresh", receiptFresh);
+            putQuiet(obj, "receiptRefreshFailed", receiptRefreshFailed);
+            putQuiet(obj, "lastVerifiedAtMs", lastVerifiedAtMs);
+            putQuiet(obj, "replyPreview", replyPreview);
+            putQuiet(obj, "failureReason", failureReason);
+            return obj;
+        }
+    }
+
+    private static final int MAX_WEB_BYTES = 1024 * 1024;
+    private static final ThreadPoolExecutor WEB_IO = new ThreadPoolExecutor(4, 4, 15, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(12), r -> {
+                Thread worker = new Thread(r, "ShellMind-web-read");
+                worker.setDaemon(true);
+                return worker;
+            });
+    static { WEB_IO.allowCoreThreadTimeOut(true); }
+
+    /** Worker-thread entry point. Only public HTTPS results are followed, including every redirect. */
+    public static WebDigestResult webSearchAndDigest(String query, int maxResults) {
+        return webSearchAndDigest(query, maxResults, LocalUtilityToolPack::getPublicPage);
+    }
+
+    public static WebDigestResult webSearchAndDigest(String query, int maxResults, HttpPort http) {
+        String q = safe(query);
+        if (q.isEmpty() || q.length() > 1024 || http == null)
+            return new WebDigestResult(false, q, Collections.emptyList(), http == null,
+                    http == null ? "未配置联网通道" : "请提供 1 至 1024 个字符的搜索词");
+        int limit = clamp(maxResults <= 0 ? DEFAULT_MAX_WEB_RESULTS : maxResults, 1, MAX_WEB_RESULTS);
+        long deadline = deadline(DEFAULT_WEB_TIMEOUT_MS);
+        Map<String, WebDigestItem> hits = new LinkedHashMap<>();
+        Set<String> issues = new LinkedHashSet<>();
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("Accept", "text/html, application/rss+xml, application/json, text/plain;q=0.8");
+        headers.put("User-Agent", "ShellMind/4 (Android; document reader)");
+        if (q.matches("(?i)https?://\\S+")) {
+            if (!publicUrl(q)) return new WebDigestResult(false, q, Collections.emptyList(), false,
+                    "仅可读取公开的 HTTPS 网页");
+            hits.put(q, new WebDigestItem("", q, "", "direct"));
+        } else {
+            String encoded = urlEncodeUtf8(q);
+            String[] engines = {"https://html.duckduckgo.com/html/?q=" + encoded,
+                    "https://www.bing.com/search?format=rss&q=" + encoded};
+            for (int i = 0; i < engines.length && hits.size() < limit && remaining(deadline) > 0; i++) {
+                String source = i == 0 ? "DuckDuckGo" : "Bing";
+                try {
+                    HttpReply reply = timedGet(http, engines[i], headers, Math.min(3400, remaining(deadline)));
+                    // Determine whether the source succeeded before merging duplicate URLs.
+                    Map<String, WebDigestItem> sourceHits = new LinkedHashMap<>();
+                    collectHits(reply.body, source, sourceHits, limit);
+                    for (WebDigestItem item : sourceHits.values()) {
+                        if (hits.size() >= limit) break;
+                        hits.putIfAbsent(item.url, item);
+                    }
+                    if (sourceHits.isEmpty()) {
+                        boolean plainPage = reply.contentType.toLowerCase(Locale.ROOT).contains("html")
+                                && !reply.body.isEmpty() && !reply.body.contains("result__a")
+                                && !reply.body.contains("result-link") && !reply.body.contains("<item");
+                        issues.add(source + (plainPage
+                                ? " 返回普通网页，未找到搜索结果链接。若要摘录该网页，请直接提供其 HTTPS 地址"
+                                : " 没有可用的公开 HTTPS 搜索结果"));
+                    }
+                } catch (IOException e) {
+                    issues.add(source + " " + e.getMessage());
+                }
+            }
+        }
+        List<WebDigestItem> result = new ArrayList<>();
+        for (WebDigestItem hit : hits.values()) {
+            String excerpt = hit.excerpt, title = hit.title, url = hit.url;
+            try {
+                HttpReply page = timedGet(http, url, headers, Math.min(2300, remaining(deadline)));
+                if (!page.finalUrl.isEmpty() && !publicUrl(page.finalUrl)) throw new IOException("网页跳转被拒绝");
+                String body = page.body;
+                JSONObject returnedList = page.contentType.toLowerCase(Locale.ROOT).contains("json") ? parseJsonQuiet(body) : null;
+                if (returnedList != null && (returnedList.optJSONArray("items") != null
+                        || returnedList.optJSONArray("results") != null)) {
+                    if (excerpt.isEmpty()) throw new IOException("只返回了搜索列表，未找到网页正文");
+                    // Some services return the index again. Keep the attributed snippet, never raw search JSON.
+                } else {
+                    if (title.isEmpty()) title = cleanHtml(tag(body, "title"));
+                    String main = tag(body, "article");
+                    if (main.isEmpty()) main = tag(body, "main");
+                    String readable = cleanHtml(main.isEmpty() ? body : main);
+                    if (readable.isEmpty()) throw new IOException("未提取到网页正文");
+                    excerpt = clip(readable, 600);
+                }
+                if (!page.finalUrl.isEmpty()) url = page.finalUrl;
+            } catch (IOException e) {
+                issues.add("网页摘录" + e.getMessage());
+            }
+            if (!excerpt.isEmpty())
+                result.add(new WebDigestItem(title.isEmpty() ? url : clip(title, 180), url, excerpt, hit.source));
+        }
+        if (result.isEmpty() && issues.isEmpty()) issues.add("没有可读的网页正文");
+        String reason = issues.isEmpty() ? "" : (result.isEmpty() ? "没有找到可读结果。" : "已保留 " + result.size() + " 条结果。")
+                + String.join("，", issues);
+        return new WebDigestResult(!result.isEmpty(), q, result, !issues.isEmpty(), reason);
+    }
+
+    private static long deadline(int ms) { return System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(ms); }
+    private static int remaining(long end) {
+        return (int) Math.max(0, TimeUnit.NANOSECONDS.toMillis(end - System.nanoTime()));
+    }
+
+    private static HttpReply timedGet(HttpPort http, String url, Map<String, String> headers, int timeout) throws IOException {
+        if (timeout <= 0) throw new IOException("超时");
+        Future<HttpReply> f;
+        try {
+            f = WEB_IO.submit(() -> http.get(url, Collections.unmodifiableMap(headers), timeout));
+        } catch (RejectedExecutionException busy) { throw new IOException("网络任务繁忙"); }
+        try {
+            HttpReply r = f.get(timeout, TimeUnit.MILLISECONDS);
+            if (r == null) throw new IOException("无响应");
+            if (!r.isSuccess()) throw new IOException("HTTP " + r.statusCode + (r.statusCode == 429 ? " 限流" : ""));
+            if (r.body.length() > MAX_WEB_BYTES) throw new IOException("正文过大");
+            if (!r.contentType.isEmpty() && !r.contentType.toLowerCase(Locale.ROOT).matches(".*(html|json|xml|text/plain).*"))
+                throw new IOException("文档类型不受支持");
+            return r;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IOException("已中止");
+        } catch (TimeoutException timeoutError) {
+            throw new IOException("超时");
+        } catch (ExecutionException failed) {
+            throw new IOException(failed.getCause() instanceof SocketTimeoutException ? "超时" : "网络不可用");
+        } finally {
+            if (!f.isDone()) f.cancel(true);
+        }
+    }
+
+    private static boolean publicUrl(String url) {
+        try {
+            URI u = URI.create(url);
+            String h = safe(u.getHost()).toLowerCase(Locale.ROOT);
+            return "https".equalsIgnoreCase(u.getScheme()) && u.getUserInfo() == null
+                    && (u.getPort() == -1 || u.getPort() == 443) && h.contains(".")
+                    && !h.endsWith(".local") && !h.endsWith(".localhost") && !h.matches("[0-9.]+");
+        } catch (IllegalArgumentException invalid) { return false; }
+    }
+
+    private static HttpReply getPublicPage(String address, Map<String, String> headers, int timeout) throws IOException {
+        long end = deadline(timeout);
+        for (int redirects = 0; redirects <= 3; redirects++) {
+            if (!publicUrl(address)) throw new IOException();
+            URL url = new URL(address);
+            for (InetAddress ip : InetAddress.getAllByName(url.getHost())) {
+                byte[] b = ip.getAddress();
+                if (ip.isSiteLocalAddress() || ip.isLoopbackAddress() || ip.isLinkLocalAddress()
+                        || ip.isMulticastAddress() || ip.isAnyLocalAddress()
+                        || b.length == 16 && (b[0] & 254) == 252
+                        || b.length == 4 && (b[0] == 0 || b[0] == 100 && (b[1] & 192) == 64))
+                    throw new IOException();
+            }
+            if (remaining(end) == 0 || Thread.currentThread().isInterrupted()) throw new SocketTimeoutException();
+            HttpURLConnection c = (HttpURLConnection) url.openConnection();
+            c.setInstanceFollowRedirects(false);
+            c.setUseCaches(false);
+            c.setConnectTimeout(Math.max(1, remaining(end)));
+            c.setReadTimeout(Math.max(1, remaining(end)));
+            for (Map.Entry<String,String> h : headers.entrySet()) c.setRequestProperty(h.getKey(), h.getValue());
+            c.setRequestProperty("Accept-Encoding", "identity");
+            try {
+                int code = c.getResponseCode();
+                if (code >= 300 && code < 400 && c.getHeaderField("Location") != null) {
+                    address = new URL(url, c.getHeaderField("Location")).toExternalForm();
+                    continue;
+                }
+                String type = safe(c.getContentType());
+                if (code < 200 || code >= 300) return new HttpReply(code, address, type, "");
+                Matcher charset = Pattern.compile("(?i)charset\\s*=\\s*[\"']?([\\w.-]+)").matcher(type);
+                Charset cs = StandardCharsets.UTF_8;
+                if (charset.find() && Charset.isSupported(charset.group(1))) cs = Charset.forName(charset.group(1));
+                try (InputStream in = c.getInputStream()) {
+                    ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                    byte[] buf = new byte[8192];
+                    while (bytes.size() < MAX_WEB_BYTES) {
+                        if (remaining(end) == 0 || Thread.currentThread().isInterrupted()) throw new SocketTimeoutException();
+                        int n = in.read(buf, 0, Math.min(buf.length, MAX_WEB_BYTES - bytes.size()));
+                        if (n < 0) break;
+                        bytes.write(buf, 0, n);
+                    }
+                    return new HttpReply(code, address, type, new String(bytes.toByteArray(), cs));
+                }
+            } finally { c.disconnect(); }
+        }
+        throw new IOException();
+    }
+
+    private static String tag(String html, String name) {
+        Matcher m = Pattern.compile("(?is)<" + name + "\\b[^>]*>(.*?)</" + name + "\\s*>").matcher(html);
+        return m.find() ? m.group(1).replace("<![CDATA[", "").replace("]]>", "") : "";
+    }
+
+    private static final Pattern ENTITY = Pattern.compile("&#(?:[xX]([0-9a-fA-F]{1,6})|(\\d{1,7}));");
+    private static String entities(String raw) {
+        Matcher m = ENTITY.matcher(raw);
+        StringBuffer out = new StringBuffer();
+        while (m.find()) {
+            int n = m.group(1) != null ? Integer.parseInt(m.group(1), 16) : Integer.parseInt(m.group(2));
+            String value = Character.isValidCodePoint(n) && !(n >= 0xd800 && n <= 0xdfff)
+                    ? new String(Character.toChars(n)) : "";
+            m.appendReplacement(out, Matcher.quoteReplacement(value));
+        }
+        return m.appendTail(out).toString().replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">")
+                .replace("&quot;", "\"").replace("&apos;", "'").replace("&hellip;", "…")
+                .replace("&mdash;", "—").replace("&ndash;", "–").replace("&amp;", "&");
+    }
+
+    private static String cleanHtml(String raw) {
+        String text = raw.replaceAll("(?s)<!--.*?(?:-->|$)", " ")
+                .replaceAll("(?is)<(script|style|noscript|head|nav|footer|header|aside|form|svg|template)\\b[^>]*>.*?(?:</\\1\\s*>|$)", " ")
+                .replaceAll("(?s)<[^>]{1,4096}>", " ");
+        return entities(text).replaceAll("[\\s\\u00a0\\u3000]+", " ").trim();
+    }
+
+    private static void collectHits(String html, String source, Map<String, WebDigestItem> hits, int limit) {
+        JSONObject json = parseJsonQuiet(html);
+        if (json != null) {
+            JSONArray rows = json.optJSONArray("items");
+            if (rows == null) rows = json.optJSONArray("results");
+            for (int i = 0; rows != null && i < rows.length() && hits.size() < limit; i++) {
+                JSONObject row = rows.optJSONObject(i);
+                if (row != null) addHit(hits, row.optString("title"), row.optString("url"),
+                        row.optString("excerpt", row.optString("snippet")), row.optString("source", source));
+            }
+            return;
+        }
+        Matcher rss = Pattern.compile("(?is)<item\\b[^>]*>(.*?)</item>").matcher(html);
+        while (hits.size() < limit && rss.find()) {
+            String item = rss.group(1);
+            addHit(hits, tag(item, "title"), tag(item, "link"), tag(item, "description"), source);
+        }
+        Matcher anchor = Pattern.compile("(?is)<a\\b([^>]{1,4096})>(.*?)</a>").matcher(html);
+        Pattern href = Pattern.compile("(?i)href\\s*=\\s*[\"']([^\"']+)[\"']");
+        while (hits.size() < limit && anchor.find()) {
+            String attrs = anchor.group(1);
+            if (!attrs.contains("result__a") && !attrs.contains("result-link")) continue;
+            Matcher link = href.matcher(attrs);
+            if (!link.find()) continue;
+            String url = entities(link.group(1));
+            Matcher redirect = Pattern.compile("[?&]uddg=([^&]+)").matcher(url);
+            if (redirect.find()) {
+                try { url = URLDecoder.decode(redirect.group(1), "UTF-8"); }
+                catch (Exception malformed) { continue; }
+            }
+            String tail = html.substring(anchor.end(), Math.min(html.length(), anchor.end() + 2200));
+            Matcher snippet = Pattern.compile("(?is)result__snippet[^>]*>(.*?)</(?:a|div)>").matcher(tail);
+            addHit(hits, anchor.group(2), url, snippet.find() ? snippet.group(1) : "", source);
+        }
+    }
+
+    private static void addHit(Map<String, WebDigestItem> hits, String title, String link, String excerpt, String source) {
+        String url = entities(safe(link)).split("#", 2)[0];
+        if (publicUrl(url)) hits.putIfAbsent(url, new WebDigestItem(cleanHtml(title), url,
+                clip(cleanHtml(excerpt), 400), source));
+    }
+
+    static String clip(String text, int max) {
+        if (text.length() <= max) return text;
+        if (max <= 0) return "";
+        return text.substring(0, Character.isHighSurrogate(text.charAt(max - 1)) ? max - 1 : max);
+    }
+
+    /**
+     * Tool 2: Pure local document reading and digest for PDF / TXT / Markdown / CSV / JSON files.
+     */
+    public static DocumentReadResult readLocalDocument(File file, int maxChars) {
+        return readLocalDocument(null, file, maxChars);
+    }
+
+    /** Call on a worker, with the application context when using the bundled OCR engine. */
+    public static DocumentReadResult readLocalDocument(Context context, File file, int maxChars) {
+        if (file == null) {
+            return new DocumentReadResult(false, "", "", "unknown", 0L, 0, false, "", "未指定本地文件");
+        }
+        String fileName = safe(file.getName());
+        String filePath = safe(file.getPath());
+        String format = detectDocumentFormat(fileName);
+
+        if (!file.exists()) {
+            return new DocumentReadResult(false, fileName, filePath, format, 0L, 0, false, "", "本地文件不存在");
+        }
+        if (!file.isFile()) {
+            return new DocumentReadResult(false, fileName, filePath, format, 0L, 0, false, "", "目标路径不是普通文件");
+        }
+        if (!file.canRead()) {
+            return new DocumentReadResult(false, fileName, filePath, format, file.length(), 0, false, "", "没有读取该文件的权限");
+        }
+
+        long sizeBytes = file.length();
+        int charBudget = clamp(maxChars <= 0 ? DEFAULT_DOC_MAX_CHARS : maxChars, 1, MAX_DOC_CHARS);
+
+        if ("pdf".equals(format)) {
+            if (sizeBytes > MAX_PDF_FILE_BYTES) {
+                return new DocumentReadResult(
+                        false, fileName, filePath, format, sizeBytes, 0, false, "",
+                        "PDF 文件超过 25MB 上限，请先拆分或压缩后再读取"
+                );
+            }
+            return readPdf(context, file, charBudget);
+        }
+
+        if (!isSupportedPlainTextFormat(format)) {
+            return new DocumentReadResult(
+                    false, fileName, filePath, format, sizeBytes, 0, false, "",
+                    "暂不支持该本地文档格式：" + format
+            );
+        }
+
+        if (sizeBytes > MAX_TEXT_FILE_BYTES) {
+            return new DocumentReadResult(
+                    false, fileName, filePath, format, sizeBytes, 0, false, "",
+                    "文本文件超过 10MB 体积护栏，请先截取片段后再读取"
+            );
+        }
+
+        try {
+            return readEncodedText(file, format, sizeBytes, charBudget);
+        } catch (IOException | IllegalArgumentException e) {
+            return new DocumentReadResult(false, fileName, filePath, format, sizeBytes, 0, false, "",
+                    e instanceof CharacterCodingException ? "文件编码不完整或无法识别" : "文档读取失败，请检查大小、编码或文件是否正在变化");
+        }
+    }
+
+    /** Execute off the UI thread. A retry after an uncertain write is always a receipt lookup. */
+    public static CompletableFuture<DelegateResult> delegateAsync(DelegateRequest request,
+                                                                  DesktopTransportPort port, Executor worker) {
+        return CompletableFuture.supplyAsync(() -> delegateToDesktopSession(request, port), worker);
+    }
+
+    public static DelegateResult delegateToDesktopSession(DelegateRequest req, DesktopTransportPort transport) {
+        return delegate(req, transport, false);
+    }
+
+    public static DelegateResult lookupDelegateReceipt(DelegateRequest req, DesktopTransportPort transport) {
+        return delegate(req, transport, true);
+    }
+
+    private static DelegateResult failed(DelegateRequest req, String status, String reason) {
+        return new DelegateResult(false, req == null ? "" : req.idempotencyKey, req == null ? "" : req.idempotencyKey,
+                req == null ? "" : req.targetHostId, req == null ? "" : req.targetSessionId,
+                status, HarnessV2Contracts.LiveState.WAITING, "", reason);
+    }
+
+    private static DelegateResult historyResult(DelegateResult prior, boolean lookupFailed) {
+        String reason = prior.failureReason;
+        if (lookupFailed) {
+            String before = prior.readConfirmed ? "上次已签收" : "accepted".equals(prior.status) ? "上次已受理"
+                    : "queued".equals(prior.status) ? "上次已排队" : "仅保留上次核实的状态";
+            reason = before + "，本次查询未更新。请按原编号只读查回执，不要重发。";
+        }
+        return new DelegateResult(prior.ok && !lookupFailed, prior.requestId, prior.idempotencyKey, prior.targetHostId,
+                prior.targetSessionId, prior.status, prior.liveState, prior.replyPreview, reason,
+                prior.deliveryId, prior.readConfirmed, false, lookupFailed || prior.receiptRefreshFailed, prior.lastVerifiedAtMs);
+    }
+
+    /** Only restore previously verified facts, never text, attachment paths or credentials. */
+    private static DelegateResult recorded(DelegateRequest req, JSONObject row) {
+        String status = row.optString("status", "");
+        if (phase(status) == 0 || row.optString("requestId", "").isEmpty()) return null;
+        boolean ok = !"failed".equals(status) && !"rejected".equals(status) && !"cancelled".equals(status);
+        HarnessV2Contracts.LiveState live = HarnessV2Contracts.LiveState.fromWire(row.optString("liveState", "waiting"));
+        return new DelegateResult(ok, row.optString("requestId"), req.idempotencyKey, req.targetHostId,
+                req.targetSessionId, status, live, "", "", row.optString("deliveryId", ""),
+                row.optBoolean("readConfirmed"), false, false, row.optLong("lastVerifiedAtMs", 0L));
+    }
+
+    private static DelegateResult delegate(DelegateRequest req, DesktopTransportPort port, boolean lookupOnly) {
+        if (req == null || req.instruction.isEmpty()) return failed(req, "failed", "请说明要交给电脑处理的内容");
+        if (port == null) return failed(req, "offline", "电脑端通道未连接");
+        RemoteCodexChat.Target target = new RemoteCodexChat.Target(req.targetHostId, req.targetSessionId, req.workspaceDir, "");
+        if (!target.ready() || !target.session.matches("[a-zA-Z0-9._:@-]{1,120}"))
+            return failed(req, "failed", "请先明确选择原软件和原会话");
+        if (req.attachmentUris.size() > ConversationMaterials.FILES)
+            return failed(req, "failed", "附件超限，一次最多 8 份，请减少附件。未投递任务。");
+        if (!req.idempotencyKey.matches("[A-Za-z0-9._:@-]{1,80}")
+                || req.instruction.indexOf('\0') >= 0 || req.instruction.length() > 12000)
+            return failed(req, "failed", "请检查请求编号、正文长度和附件数量");
+        UtilityState state = port.state();
+        String key = state.key("turn", req.idempotencyKey);
+        synchronized (ACTIVE_KEYS) {
+            if (!ACTIVE_KEYS.add(key)) return failed(req, "pending", "原请求处理中，请按原编号查收");
+        }
+        try {
+            return exchange(req, target, port, state, key, lookupOnly);
+        } finally {
+            synchronized (ACTIVE_KEYS) { ACTIVE_KEYS.remove(key); }
+        }
+    }
+
+    private static DelegateResult exchange(DelegateRequest req, RemoteCodexChat.Target target,
+                                            DesktopTransportPort port, UtilityState state, String key, boolean lookupOnly) {
+        // Original chat understands attachment binding and scoped receipts. A version lock or citation
+        // needs the v2 endpoint. Never retry a v2 rejection through a route which ignores those fields.
+        boolean chat = port.originalChat() && req.refVersionId.isEmpty() && req.refMessageId.isEmpty();
+        String digest = RemoteTurnStore.hash(new JSONArray().put(target.key()).put(req.instruction)
+                .put(req.refMessageId).put(req.refVersionId).put(new JSONArray(req.attachmentUris)).put(chat).toString());
+        long end = deadline(clamp(req.timeoutMs, 1, 120000));
+        boolean dispatched = false;
+        boolean refreshing = false;
+        boolean persisting = false;
+        DelegateResult accepted = null;
+        try {
+            String raw = state.values.read(key);
+            JSONObject row = raw.isEmpty() ? new JSONObject() : new JSONObject(raw);
+            if (!raw.isEmpty() && !digest.equals(row.opt("digest")))
+                return failed(req, "conflict", "原编号已绑定其他内容、版本或会话，未发送");
+            dispatched = Boolean.TRUE.equals(row.opt("dispatched"));
+            if (!raw.isEmpty() && !(row.opt("dispatched") instanceof Boolean)) return failed(req, "unknown", "原记录不完整，请核对原会话");
+            if (lookupOnly && !dispatched) return failed(req, "missing", "未找到原投递记录，未发起新任务");
+            if (dispatched) {
+                synchronized (state) { accepted = state.recent.get(key); }
+                if (!lookupOnly && accepted != null && (terminal(accepted.status) || !req.waitForReply))
+                    return historyResult(accepted, false);
+                if (accepted == null) accepted = recorded(req, row);
+                refreshing = true;
+            }
+            String scope = chat && !"codex".equals(target.hostId) ? port.receiptScope(!raw.isEmpty()) : "";
+            if (!raw.isEmpty() && !RemoteTurnStore.hash(scope).equals(row.opt("scopeHash"))) {
+                if (accepted != null) return historyResult(accepted, true);
+                return failed(req, "unknown", "查收标记已改变，请核对原配对和会话");
+            }
+            if (!dispatched) {
+                JSONObject body;
+                if (chat) {
+                    body = RemoteCodexChat.body(target, RemoteCodexChat.Receipt.pending(req.idempotencyKey, ""),
+                            req.attachmentUris.isEmpty() ? req.instruction : ConversationMaterials.DEFAULT_TEXT, scope);
+                    body.put("text", req.instruction);
+                } else {
+                    body = req.toJson();
+                    body.remove("attachmentUris");
+                    body.put("requestId", req.idempotencyKey).put("strictVersionBinding", !req.refVersionId.isEmpty());
+                }
+                row.put("digest", digest).put("dispatched", false).put("scopeHash", RemoteTurnStore.hash(scope));
+                if (!req.attachmentUris.isEmpty()) {
+                    uploadSelected(req, target, port, state, row, key, scope, body, end);
+                }
+                int timeout = requireTime(end);
+                row.put("dispatched", true).put("requestId", req.idempotencyKey);
+                state.save(key, row.toString());
+                dispatched = true;
+                TransportReply response = port.postJson(chat ? RemoteCodexChat.CHAT : HarnessV2Contracts.ROUTE_MOBILE_DELEGATE,
+                        body, timeout);
+                if (response != null && !response.ok && response.statusCode >= 400 && response.statusCode < 500) {
+                    String detail = response.statusCode == 404 && !chat ? "电脑端尚未支持此版本的委派或版本锁，未改用旧接口"
+                            : "电脑未确认本次委派（HTTP " + response.statusCode + "），请核对原编号";
+                    return failed(req, "rejected", detail);
+                }
+                accepted = parseReceipt(req, target, chat, row, response, false);
+                persisting = true;
+                persistReceipt(state, key, row, accepted);
+                persisting = false;
+            }
+            int polls = 0;
+            while ((dispatched && accepted == null || refreshing && polls == 0 || req.waitForReply
+                    && accepted != null && !terminal(accepted.status)) && remaining(end) > 0) {
+                if (polls > 0) {
+                    int delay = Math.min(1600, 200 << Math.min(3, polls - 1));
+                    if (remaining(end) <= delay) break;
+                    Thread.sleep(delay);
+                }
+                polls++;
+                refreshing = true;
+                String requestId = row.getString("requestId"), deliveryId = row.optString("deliveryId", "");
+                TransportReply result;
+                if (chat) {
+                    JSONObject receipt = RemoteCodexChat.body(target, RemoteCodexChat.Receipt.pending(requestId, deliveryId),
+                            null, scope);
+                    result = port.postJson(RemoteCodexChat.CHAT, receipt, requireTime(end));
+                } else {
+                    Map<String, String> params = new LinkedHashMap<>();
+                    params.put("protocol", HarnessV2Contracts.PROTOCOL);
+                    params.put("action", "receipt");
+                    params.put("requestId", requestId);
+                    params.put("idempotencyKey", req.idempotencyKey);
+                    params.put("targetHostId", target.hostId);
+                    params.put("targetSessionId", target.session);
+                    params.put("workspaceDir", target.workspace);
+                    if (!deliveryId.isEmpty()) params.put("deliveryId", deliveryId);
+                    if (!req.refVersionId.isEmpty()) params.put("refVersionId", req.refVersionId);
+                    result = port.getJson(HarnessV2Contracts.ROUTE_MOBILE_DELEGATE, params, requireTime(end));
+                }
+                DelegateResult next = parseReceipt(req, target, chat, row, result, true);
+                if (accepted != null && (phase(next.status) < phase(accepted.status)
+                        || accepted.readConfirmed && !next.readConfirmed)) throw new IOException();
+                accepted = next;
+                persisting = true;
+                persistReceipt(state, key, row, accepted);
+                persisting = false;
+                refreshing = false;
+                if (!req.waitForReply || terminal(accepted.status)) break;
+            }
+            if (accepted != null) return refreshing ? historyResult(accepted, true) : accepted;
+        } catch (Exception bad) {
+            if (bad instanceof InterruptedException) Thread.currentThread().interrupt();
+            if (accepted != null) {
+                if (persisting) return new DelegateResult(false, accepted.requestId, accepted.idempotencyKey,
+                        accepted.targetHostId, accepted.targetSessionId, accepted.status, accepted.liveState,
+                        accepted.replyPreview, "回执已核实，手机未能保存。请按原编号只读核对，勿重发。",
+                        accepted.deliveryId, accepted.readConfirmed, true, false, accepted.lastVerifiedAtMs);
+                DelegateResult stale = historyResult(accepted, true);
+                state.remember(key, stale);
+                return stale;
+            }
+            if (!dispatched && bad instanceof AttachmentFailure)
+                return failed(req, "failed", bad.getMessage());
+            if (!dispatched) return failed(req, "failed", "请检查本机记录和原会话，未投递任务。");
+        }
+        if (refreshing) return new DelegateResult(false, req.idempotencyKey, req.idempotencyKey,
+                req.targetHostId, req.targetSessionId, "unknown", HarnessV2Contracts.LiveState.WAITING, "",
+                "本次查询未更新，请按原编号只读查回执，不要重发。", "", false, false, true, 0L);
+        return failed(req, "unknown", "投递结果待核实，请按原编号查回执，不要重新投递");
+    }
+
+    private static int phase(String status) {
+        switch (status) {
+            case "queued": return 1;
+            case "accepted": return 2;
+            case "delivered": return 3;
+            case "acknowledged": return 4;
+            case "working": case "in_progress": case "running": return 5;
+            case "failed": case "rejected": case "cancelled": case "done": return 6;
+            case "completed": case "replied": return 7;
+            default: return 0;
+        }
+    }
+    private static boolean terminal(String status) { return phase(status) >= 6; }
+    private static int requireTime(long end) throws SocketTimeoutException {
+        int time = remaining(end);
+        if (time <= 0 || Thread.currentThread().isInterrupted()) throw new SocketTimeoutException();
+        return time;
+    }
+
+    private static void persistReceipt(UtilityState state, String key, JSONObject row, DelegateResult result) throws JSONException {
+        row.put("requestId", result.requestId).put("deliveryId", result.deliveryId)
+                .put("status", result.status).put("readConfirmed", result.readConfirmed)
+                .put("liveState", result.liveState.wire).put("lastVerifiedAtMs", result.lastVerifiedAtMs);
+        state.save(key, row.toString());
+        state.remember(key, result);
+    }
+
+    private static JSONObject unpack(TransportReply response, String nested) throws IOException {
+        if (response == null || !response.ok || response.statusCode < 200 || response.statusCode >= 300) throw new IOException();
+        JSONObject body = response.json != null ? response.json : parseJsonQuiet(response.rawBody);
+        Map<String, Object> binding = new LinkedHashMap<>();
+        for (int depth = 0; depth < 5 && body != null; depth++) {
+            if (body.has("ok") && !Boolean.TRUE.equals(body.opt("ok"))) throw new IOException();
+            for (String field : Arrays.asList("requestId", "idempotencyKey", "deliveryId", "targetSessionId",
+                    "targetHostId", "sessionId", "hostId", "conversationId", "workspaceDir", "roomId",
+                    "sinceMessageId", "refMessageId", "refVersionId", "uploadId")) {
+                if (!body.has(field)) continue;
+                Object value = body.opt(field);
+                if (!(value instanceof String) || binding.containsKey(field) && !value.equals(binding.get(field)))
+                    throw new IOException("返回的对象与原请求不符");
+                binding.put(field, value);
+            }
+            JSONObject inner = body.optJSONObject(nested);
+            if (inner == null) inner = body.optJSONObject("data");
+            if (inner == null) {
+                // Validate envelope identifiers as well as leaf identifiers. Do not invent a missing
+                // receipt ID or signature from the surrounding request envelope.
+                for (Map.Entry<String, Object> entry : binding.entrySet()) {
+                    if (body.has(entry.getKey())) continue;
+                    if ("requestId".equals(entry.getKey()) || "deliveryId".equals(entry.getKey())) throw new IOException();
+                    putQuiet(body, entry.getKey(), entry.getValue());
+                }
+                return body;
+            }
+            body = inner;
+        }
+        throw new IOException();
+    }
+
+    private static void sameIfPresent(JSONObject data, String key, String expected) throws IOException {
+        if (data.has(key) && !expected.equals(data.opt(key))) throw new IOException();
+    }
+
+    private static DelegateResult parseReceipt(DelegateRequest req, RemoteCodexChat.Target target, boolean chat,
+                                               JSONObject row, TransportReply response, boolean polling) throws IOException {
+        JSONObject data = unpack(response, "receipt");
+        sameIfPresent(data, "targetHostId", target.hostId);
+        sameIfPresent(data, "targetSessionId", target.session);
+        sameIfPresent(data, "hostId", target.hostId);
+        sameIfPresent(data, "sessionId", target.session);
+        sameIfPresent(data, "conversationId", target.session);
+        sameIfPresent(data, "workspaceDir", target.workspace);
+        sameIfPresent(data, "idempotencyKey", req.idempotencyKey);
+        sameIfPresent(data, "refMessageId", req.refMessageId);
+        sameIfPresent(data, "refVersionId", req.refVersionId);
+        String request = safe(data.optString("requestId", ""));
+        String delivery = safe(data.optString("deliveryId", row.optString("deliveryId", "")));
+        if (!(data.opt("requestId") instanceof String) || request.isEmpty()
+                || polling && !request.equals(row.optString("requestId"))
+                || !row.optString("deliveryId", "").isEmpty() && !delivery.equals(row.optString("deliveryId")))
+            throw new IOException();
+        String status, preview;
+        boolean signed = Boolean.TRUE.equals(data.opt("readConfirmed"));
+        if (chat) {
+            RemoteCodexChat.Receipt route = RemoteCodexChat.Receipt.pending(req.idempotencyKey, row.optString("deliveryId", ""));
+            RemoteCodexChat.Receipt r = RemoteCodexChat.read(target, route, data);
+            if (!RemoteCodexChat.proof(target, route, data, r)) throw new IOException();
+            status = r.state;
+            preview = r.reply;
+        } else {
+            status = safe(data.optString("status", data.optString("state", "")));
+            preview = data.optString("replyPreview", data.optString("reply", data.optString("text", "")));
+            if (phase(status) == 0 && !"pending".equals(status)) throw new IOException();
+            if (data.optBoolean("partial") && terminal(status)) status = "working";
+        }
+        if (!req.attachmentUris.isEmpty() && !row.optBoolean("attachmentsVerified", false)) {
+            if (!row.optString("uploadId").equals(data.opt("uploadId")) || !Boolean.TRUE.equals(data.opt("attachmentsAccepted"))
+                    || data.optInt("acceptedAttachmentCount", -1) != req.attachmentUris.size()
+                    || delivery.isEmpty() || !req.idempotencyKey.equals(request)) throw new IOException();
+            putQuiet(row, "attachmentsVerified", true);
+        }
+        if (phase(status) < phase(row.optString("status")) || row.optBoolean("readConfirmed") && !signed) throw new IOException();
+        boolean ok = !"failed".equals(status) && !"rejected".equals(status) && !"cancelled".equals(status);
+        HarnessV2Contracts.LiveState live = !ok ? HarnessV2Contracts.LiveState.OFFLINE
+                : terminal(status) ? HarnessV2Contracts.LiveState.REPLIED
+                : phase(status) >= 5 || "working".equals(data.optString("liveState")) ? HarnessV2Contracts.LiveState.WORKING
+                : HarnessV2Contracts.LiveState.WAITING;
+        return new DelegateResult(ok, request, req.idempotencyKey, target.hostId, target.session, status, live,
+                clip(preview, 4000), ok ? "" : "电脑未完成该请求", delivery, signed);
+    }
+
+    /** Only fixed, path-free phrases cross the attachment boundary, never a provider's exception text. */
+    private static final class AttachmentFailure extends IOException {
+        AttachmentFailure(String message) { super(message + "。未投递任务。"); }
+    }
+
+    private static void uploadSelected(DelegateRequest req, RemoteCodexChat.Target target, DesktopTransportPort port,
+                                       UtilityState state, JSONObject row, String key, String scope,
+                                       JSONObject body, long end) throws Exception {
+        ConversationMaterials.Draft draft = new ConversationMaterials.Draft();
+        String stage = "附件尚未复制，请在手机重新选择文件并确认读取权限";
+        try {
+            JSONArray manifest = new JSONArray();
+            for (String uri : req.attachmentUris) {
+                stage = "附件尚未复制，请在手机重新选择文件并确认读取权限";
+                if (safe(uri).isEmpty()) throw new AttachmentFailure("没有选定附件，请在手机选择要发送的文件");
+                requireTime(end);
+                ConversationMaterials.Item item = port.copySelected(uri, ConversationMaterials.TOTAL - draft.bytes());
+                if (item == null) throw new AttachmentFailure(stage);
+                draft.add(Collections.singletonList(item));
+                stage = "附件副本未通过核对，请移除后重新选择文件";
+                item.verify();
+                manifest.put(item.metadata(manifest.length()));
+            }
+            String hash = RemoteTurnStore.hash(manifest.toString());
+            if (row.has("manifest") && !hash.equals(row.opt("manifest")))
+                throw new AttachmentFailure("附件与原批次不一致，请核对原文件和顺序");
+            stage = "手机未能保存附件批次，请检查可用空间";
+            String batch = row.optString("uploadId", UUID.randomUUID().toString());
+            row.put("uploadId", batch).put("manifest", hash);
+            state.save(key, row.toString());
+            stage = "附件上传未核对，请检查连接并按原编号继续上传";
+            int slot = 0;
+            for (ConversationMaterials.Item item : draft.items()) {
+                try (RandomAccessFile src = new RandomAccessFile(item.file, "r")) {
+                    for (int offset = 0; offset < item.size;) {
+                        int next = Math.min(item.size, offset + ConversationMaterials.CHUNK);
+                        byte[] part = new byte[next - offset];
+                        src.readFully(part);
+                        JSONObject chunk = item.metadata(slot).put("action", "chunk")
+                                .put("hostId", target.hostId).put("sessionId", target.session)
+                                .put("workspaceDir", target.workspace).put("requestId", req.idempotencyKey)
+                                .put("uploadId", batch).put("offset", offset)
+                                .put("dataB64", Base64.getEncoder().encodeToString(part));
+                        RemoteCodexChat.scoped(target, chunk, scope);
+                        TransportReply response = port.postJson(ConversationMaterials.PATH, chunk, requireTime(end));
+                        if (response != null && response.statusCode == 413)
+                            throw new AttachmentFailure("电脑拒收超限附件，请缩小文件或拆分");
+                        JSONObject ack = unpack(response, "chunk");
+                        if (!Boolean.TRUE.equals(ack.opt("ok")) || !batch.equals(ack.opt("uploadId"))
+                                || !item.sha256.equals(ack.opt("sha256")) || !Integer.valueOf(offset).equals(ack.opt("offset"))
+                                || !Integer.valueOf(next).equals(ack.opt("nextOffset"))
+                                || !Boolean.valueOf(next == item.size).equals(ack.opt("complete"))
+                                || ack.has("slot") && !Integer.valueOf(slot).equals(ack.opt("slot"))) throw new IOException();
+                        sameIfPresent(ack, "hostId", target.hostId);
+                        sameIfPresent(ack, "sessionId", target.session);
+                        sameIfPresent(ack, "workspaceDir", target.workspace);
+                        sameIfPresent(ack, "requestId", req.idempotencyKey);
+                        offset = next;
+                    }
+                }
+                slot++;
+            }
+            body.put("uploadId", batch).put("attachments", manifest);
+        } catch (AttachmentFailure specific) {
+            throw specific;
+        } catch (Exception bad) {
+            if (bad instanceof InterruptedException) Thread.currentThread().interrupt();
+            String reason = safe(bad.getMessage());
+            if (bad instanceof IllegalStateException && reason.contains("最多")) {
+                if (reason.contains("400000")) throw new AttachmentFailure("文本附件超限，请将每份文件缩小至 400000 字节以内");
+                if (reason.contains("100000")) throw new AttachmentFailure("文本附件总量超限，请将内容缩短至合计 10 万字以内");
+                if (reason.contains("8 MiB")) throw new AttachmentFailure("图片或 PDF 附件超限，请将单份文件缩小至 8 MiB 以内");
+                throw new AttachmentFailure("附件总量超限，请减少文件或将合计体积缩小至 12 MiB 以内");
+            }
+            if (bad instanceof IllegalStateException && (reason.contains("扩展名") || reason.contains("UTF-8")))
+                throw new AttachmentFailure("附件格式不受支持，请改用 PNG、JPEG、WebP、PDF 或 UTF-8 文本");
+            throw new AttachmentFailure(stage);
+        } finally { draft.clear(); }
+    }
+
+    private static final class BriefCache {
+        final HarnessV2Contracts.CatchupBrief brief;
+        final long expires = deadline(15000);
+        BriefCache(HarnessV2Contracts.CatchupBrief brief) { this.brief = brief; }
+    }
+
+    public static HarnessV2Contracts.CatchupBrief fetchReturnCatchup(String roomId, String sinceMessageId,
+                                                                     DesktopTransportPort transport) {
+        return fetchReturnCatchup(roomId, sinceMessageId, transport, transport == null ? new UtilityState() : transport.state());
+    }
+
+    /** No room guessing and no network access for offline/cache-only intent, even with a live port. */
+    public static HarnessV2Contracts.CatchupBrief fetchSuggestedCatchup(NaturalIntentBridge.IntentAnalysis intent,
+                                                            DesktopTransportPort transport, UtilityState state) {
+        if (intent == null || !TOOL_FETCH_RETURN_CATCHUP.equals(intent.suggestedToolName))
+            return new HarnessV2Contracts.CatchupBrief("", "", "not_catchup", Collections.emptyList());
+        if (intent.requiresRoomSelection || intent.suggestedRoomId.isEmpty())
+            return new HarnessV2Contracts.CatchupBrief("", "", "room_required", Collections.emptyList());
+        if (state == null && transport != null) state = transport.state();
+        return fetchReturnCatchup(intent.suggestedRoomId, "", intent.useCachedMessagesOnly ? null : transport, state);
+    }
+
+    /** Pass the same state and a null transport for an explicitly local-only request. */
+    public static HarnessV2Contracts.CatchupBrief fetchReturnCatchup(String roomId, String sinceMessageId,
+                                                        DesktopTransportPort transport, UtilityState state) {
+        String room = safe(roomId), since = safe(sinceMessageId);
+        if (room.isEmpty() || state == null)
+            return new HarnessV2Contracts.CatchupBrief(room, since, "offline", Collections.emptyList());
+        if (since.isEmpty()) since = state.cursor(room);
+        List<HarnessV2Contracts.DualSpeedMessage> snapshot;
+        synchronized (state) {
+            snapshot = state.history.get(room);
+            BriefCache cached = state.briefs.get(room);
+            if (transport != null && cached != null && remaining(cached.expires) > 0 && since.equals(cached.brief.sinceMessageId))
+                return cached.brief;
+        }
+        if (transport != null) {
+            Map<String, String> params = new LinkedHashMap<>();
+            params.put("protocol", HarnessV2Contracts.PROTOCOL);
+            params.put("roomId", room);
+            params.put("useFlash", "false");
+            if (!since.isEmpty()) params.put("sinceMessageId", since);
+            try {
+                JSONObject data = unpack(transport.getJson(HarnessV2Contracts.ROUTE_ROOM_CATCHUP, params,
+                        DEFAULT_CATCHUP_TIMEOUT_MS), "catchup");
+                sameIfPresent(data, "roomId", room);
+                sameIfPresent(data, "sinceMessageId", since);
+                if (data.optJSONArray("bullets") == null) throw new IOException();
+                HarnessV2Contracts.CatchupBrief parsed = HarnessV2Contracts.CatchupBrief.fromJson(data);
+                List<HarnessV2Contracts.CatchupBullet> lines = new ArrayList<>();
+                for (HarnessV2Contracts.CatchupBullet b : parsed.bullets)
+                    lines.add(new HarnessV2Contracts.CatchupBullet(b.kind, oneLine(b.text), b.targetMessageId,
+                            b.targetVersionId, b.threadId));
+                HarnessV2Contracts.CatchupBrief result = new HarnessV2Contracts.CatchupBrief(room, since, parsed.source, lines);
+                synchronized (state) {
+                    if (state.history.get(room) == snapshot) {
+                        state.briefs.put(room, new BriefCache(result));
+                        if (state.briefs.size() > 32) state.briefs.remove(state.briefs.keySet().iterator().next());
+                    }
+                }
+                return result;
+            } catch (IOException | RuntimeException unavailable) {
+                // Never fetch unrelated room history, append a synthetic update, or advance the cursor.
+            }
+        }
+        return localBrief(room, since, snapshot);
+    }
+
+    private static String oneLine(String raw) {
+        String line = safe(raw).replaceAll("\\s+", " ");
+        int end = 0;
+        while (end < line.length() && "。！？!?".indexOf(line.charAt(end)) < 0) end++;
+        if (end < line.length()) line = line.substring(0, end + 1);
+        return line.codePointCount(0, line.length()) > 80 ? line.substring(0, line.offsetByCodePoints(0, 79)) + "…" : line;
+    }
+
+    // Keep the deterministic reader consistent with room-summary-route. A displayed label
+    // is a reading aid, never permission to act or proof of a decision.
+    private static final Pattern BRIEF_PLEASANTRY = Pattern.compile("^(?:好(?:的|呀|哒)?|那太好了|谢谢(?:大家)?|辛苦(?:大家|你们)?(?:啦|了)?|已?收到|明白(?:了)?|看到了|知道了|记下了|明天见|嗯+|ok|thanks?)$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern BRIEF_SPECULATION = Pattern.compile("[?？]|建议|提议|如果|考虑|能否|要不要|是否|打算|可能|希望|拟定|还没决定|未决定|没决定|暂未决定|未定稿|尚未定稿|未批准|未同意|不取消|不撤回|不会取消|没改|尚未改|未改|讨论中|原话|转述|引用|[「“]|\\b(?:maybe|suggest|if)\\b", Pattern.CASE_INSENSITIVE);
+    private static final Pattern BRIEF_REVERSAL = Pattern.compile("撤回|撤销|取消|更正|作废|推翻|换成|改期|已改用|改为|改到|改在|改至|改成|改了|变更为|调到|调整为|reverted", Pattern.CASE_INSENSITIVE);
+    private static final Pattern BRIEF_CAUTION = Pattern.compile("暂不|先不|别再|先别|不要|不得|禁止|不能|不可|须等|尚未|未通过|没通过|未完成|未确认|待确认|待复核|待验收|不通过|未获|没获|没定|未定|另行通知|有误|暂停|延期|推迟|失败|无效|阻塞|受阻|卡住|无法|分歧|需要你确认|待你拍板|待复验|暂缓|还没回复|还没批准|不同意|还得|再问|blocked|failed", Pattern.CASE_INSENSITIVE);
+    private static final Pattern BRIEF_DECISION = Pattern.compile("已决定|决定(?:采用|改|选|取消|保留|暂停|今天|明天|今晚)|定在|定了|定的是|已定稿|确定采用|已拍板|确认由|以[^。！？]{1,32}为准|已签字|已经决定|decided", Pattern.CASE_INSENSITIVE);
+    private static final Pattern BRIEF_DELIVERED = Pattern.compile("已交付|已提交|已发布|交付完成|提交完成|发布完成|已生成|可供体验|新版已就绪|已整理好|已经整理好|已上传|附件|delivered", Pattern.CASE_INSENSITIVE);
+    private static final Pattern BRIEF_BREAKS = Pattern.compile("(?<=[。！？!?])");
+    private static final Pattern BRIEF_PUNCTUATION = Pattern.compile("[\\s，。！？!,.]+");
+    private static final Pattern BRIEF_SPACES = Pattern.compile("\\s+");
+    private static final Pattern BRIEF_JOIN = Pattern.compile("。\\s*(?=[^\\s”」』])");
+    private static final Pattern BRIEF_MORE = Pattern.compile("[！？!?].");
+
+    private static boolean courtesy(String body) {
+        if (body.isEmpty() || body.length() > 32) return false;
+        boolean found = false;
+        for (String part : BRIEF_PUNCTUATION.split(body)) {
+            if (part.isEmpty()) continue;
+            if (!BRIEF_PLEASANTRY.matcher(part).matches()) return false;
+            found = true;
+        }
+        return found;
+    }
+
+    private static int briefRank(String body, boolean file) {
+        if (!file && courtesy(body)) return -1;
+        if (!file && (body.endsWith("?") || body.endsWith("？"))) return 4;
+        boolean tentative = BRIEF_SPECULATION.matcher(body).find();
+        if (!tentative && BRIEF_REVERSAL.matcher(body).find()) return 0;
+        if (BRIEF_CAUTION.matcher(body).find()) return 1;
+        if (file) return 2;
+        if (tentative) return 4;
+        if (BRIEF_DECISION.matcher(body).find()) return 0;
+        return BRIEF_DELIVERED.matcher(body).find() ? 2 : 3;
+    }
+
+    private static String briefLine(String body) {
+        String raw = BRIEF_SPACES.matcher(body).replaceAll(" ");
+        if (raw.isEmpty()) return "";
+        String compact = BRIEF_JOIN.matcher(raw).replaceAll("，");
+        if (compact.codePointCount(0, compact.length()) <= 80 && !BRIEF_MORE.matcher(compact).find())
+            return compact;
+        String[] parts = BRIEF_BREAKS.split(raw);
+        int selected = 0;
+        for (int i = 1; i < parts.length; i++) {
+            if (BRIEF_REVERSAL.matcher(parts[i]).find() || BRIEF_CAUTION.matcher(parts[i]).find()
+                    || parts[i].endsWith("？") || parts[i].endsWith("?")) selected = i;
+        }
+        String line = (selected > 0 ? "…" : "") + parts[selected].trim();
+        int length = line.codePointCount(0, line.length());
+        if (length > 80) return line.substring(0, line.offsetByCodePoints(0, 79)) + "…";
+        return line + (selected + 1 < parts.length && length < 80 ? "…" : "");
+    }
+
+    private static HarnessV2Contracts.CatchupBrief localBrief(String room, String since,
+                                                              List<HarnessV2Contracts.DualSpeedMessage> history) {
+        if (history == null) return new HarnessV2Contracts.CatchupBrief(room, since, "offline", Collections.emptyList());
+        int start = 0;
+        if (!since.isEmpty()) {
+            int index = -1;
+            for (int i = history.size() - 1; i >= 0; i--) if (history.get(i).id.equals(since)) { index = i; break; }
+            if (index < 0) return new HarnessV2Contracts.CatchupBrief(room, since, "offline_cursor_missing", Collections.emptyList());
+            start = index + 1;
+        }
+        String[] labels = {"decision", "blocker", "deliverable", "update", "update"};
+        List<List<HarnessV2Contracts.CatchupBullet>> buckets = new ArrayList<>();
+        for (int i = 0; i < labels.length; i++) buckets.add(new ArrayList<>());
+        Set<List<String>> used = new LinkedHashSet<>(), versions = new LinkedHashSet<>();
+        Set<String> corrected = new LinkedHashSet<>();
+        for (int i = history.size() - 1; i >= start; i--) {
+            HarnessV2Contracts.DualSpeedMessage m = history.get(i);
+            String body = safe(m.text);
+            if (body.isEmpty() && m.attachments.isEmpty()) continue;
+            int rank = briefRank(body, !m.attachments.isEmpty());
+            if (rank < 0) continue;
+            if (!m.threadId.isEmpty()) {
+                if (corrected.contains(m.threadId) && (rank == 0 || !m.refVersionId.isEmpty())) continue;
+                if (rank == 0 && BRIEF_REVERSAL.matcher(body).find()) corrected.add(m.threadId);
+            }
+            if (buckets.get(rank).size() >= 3) continue;
+            String text = body.isEmpty() ? "新增了 " + m.attachments.size() + " 份附件" : briefLine(body);
+            if (rank == 0 && !m.refVersionId.isEmpty()
+                    && !versions.add(Arrays.asList(m.threadId, m.refVersionId))) continue;
+            // Keep the latest blocker per discussion, while independent tasks and deadlines
+            // in that discussion retain their own message anchors.
+            List<String> key = rank == 1 && !m.threadId.isEmpty()
+                    ? Arrays.asList("1", m.threadId)
+                    : Arrays.asList(String.valueOf(rank), m.threadId, m.refVersionId, text);
+            if (!used.add(key)) continue;
+            buckets.get(rank).add(new HarnessV2Contracts.CatchupBullet(labels[rank], text,
+                    m.id, m.refVersionId, m.threadId));
+        }
+        List<HarnessV2Contracts.CatchupBullet> bullets = new ArrayList<>();
+        for (List<HarnessV2Contracts.CatchupBullet> bucket : buckets)
+            for (HarnessV2Contracts.CatchupBullet bullet : bucket) {
+                if (bullets.size() == 3) break;
+                bullets.add(bullet);
+            }
+        return new HarnessV2Contracts.CatchupBrief(room, since, "offline_deterministic", bullets);
+    }
+
+    /**
+     * Exports standard OpenAI function-calling tool schemas for all four barrier-free utilities so
+     * the LLM can invoke them directly from natural conversation without slash commands.
+     */
+    public static JSONArray exportOpenAiToolSchemas() {
+        JSONArray tools = new JSONArray();
+
+        // 1. web_search_and_digest
+        JSONObject webProps = new JSONObject();
+        putQuiet(webProps, "query", jsonProp("string", "用户的自然语言搜索问题或关键词"));
+        putQuiet(webProps, "max_results", jsonProp("integer", "最多返回的网页结果条数，建议 1 到 8，默认 5"));
+        tools.put(buildOpenAiFunctionSchema(
+                TOOL_WEB_SEARCH_AND_DIGEST,
+                "实时联网检索并提取网页纯净正文摘录，不依赖模拟点击浏览器。",
+                webProps,
+                Collections.singletonList("query")
+        ));
+
+        // 2. read_local_document
+        JSONObject docProps = new JSONObject();
+        putQuiet(docProps, "file_path", jsonProp("string", "手机本地文档路径，支持 PDF、TXT、Markdown、CSV、JSON"));
+        putQuiet(docProps, "max_chars", jsonProp("integer", "返回正文的最大字符数，默认 8000"));
+        tools.put(buildOpenAiFunctionSchema(
+                TOOL_READ_LOCAL_DOCUMENT,
+                "纯本地直接读取手机中的 PDF、TXT、Markdown、CSV 或 JSON 文档并返回摘要片段。",
+                docProps,
+                Collections.singletonList("file_path")
+        ));
+
+        // 3. delegate_to_desktop_session
+        JSONObject delProps = new JSONObject();
+        putQuiet(delProps, "target_host_id", jsonProp("string", "已选原会话的宿主标识，如 antigravity、codex、dsh"));
+        putQuiet(delProps, "target_session_id", jsonProp("string", "已核对的原会话编号，多个候选时先确认"));
+        putQuiet(delProps, "workspace_dir", jsonProp("string", "可选的电脑项目目录路径"));
+        putQuiet(delProps, "instruction", jsonProp("string", "用自然语言写清要交给电脑执行的任务或问题"));
+        putQuiet(delProps, "ref_message_id", jsonProp("string", "可选，引用的原消息编号"));
+        putQuiet(delProps, "ref_version_id", jsonProp("string", "可选，锁定的方案版本编号，防止意见漂移到其他版本"));
+        putQuiet(delProps, "idempotency_key", jsonProp("string", "当前动作的稳定请求号，查收或重试时沿用"));
+        JSONObject selected = jsonProp("array", "仅可选择用户本次明确附上的手机文件引用");
+        putQuiet(selected, "items", jsonProp("string", "文件选择器授权的内容引用"));
+        putQuiet(selected, "maxItems", ConversationMaterials.FILES);
+        putQuiet(delProps, "attachment_uris", selected);
+        putQuiet(delProps, "wait_for_reply", jsonProp("boolean", "是否短时等待电脑端返回初步结果，默认 false"));
+        tools.put(buildOpenAiFunctionSchema(
+                TOOL_DELEGATE_TO_DESKTOP_SESSION,
+                "在手机对话中直接把图文或子任务发给电脑上的反重力、Codex 或 DSH 原会话并查回进展。",
+                delProps,
+                Arrays.asList("instruction", "target_host_id", "target_session_id", "idempotency_key")
+        ));
+
+        // 4. fetch_return_catchup
+        JSONObject catchupProps = new JSONObject();
+        putQuiet(catchupProps, "room_id", jsonProp("string", "房间或对话空间标识"));
+        putQuiet(catchupProps, "since_message_id", jsonProp("string", "上次离开时看到的消息编号，留空则按最近未读拉取"));
+        tools.put(buildOpenAiFunctionSchema(
+                TOOL_FETCH_RETURN_CATCHUP,
+                "离开一段时间回来后，按需拉取最多 3 句人话速览，快速看清最新进展与待拍板事项。",
+                catchupProps,
+                Collections.singletonList("room_id")
+        ));
+
+        return tools;
+    }
+
+    private static JSONObject buildOpenAiFunctionSchema(
+            String name,
+            String description,
+            JSONObject properties,
+            List<String> requiredFields
+    ) {
+        JSONObject params = new JSONObject();
+        putQuiet(params, "type", "object");
+        putQuiet(params, "properties", properties);
+        JSONArray req = new JSONArray();
+        for (String field : requiredFields) {
+            req.put(field);
+        }
+        putQuiet(params, "required", req);
+
+        JSONObject fn = new JSONObject();
+        putQuiet(fn, "name", name);
+        putQuiet(fn, "description", description);
+        putQuiet(fn, "parameters", params);
+
+        JSONObject wrapper = new JSONObject();
+        putQuiet(wrapper, "type", "function");
+        putQuiet(wrapper, "function", fn);
+        return wrapper;
+    }
+
+    private static JSONObject jsonProp(String type, String description) {
+        JSONObject prop = new JSONObject();
+        putQuiet(prop, "type", type);
+        putQuiet(prop, "description", description);
+        return prop;
+    }
+
+    private static DocumentReadResult readEncodedText(File file, String format, long size, int budget) throws IOException {
+        byte[] b = new byte[(int) Math.min(4096, size)];
+        try (RandomAccessFile in = new RandomAccessFile(file, "r")) { in.readFully(b); }
+        String signature = new String(b, StandardCharsets.ISO_8859_1);
+        if (signature.startsWith("\u00ef\u00bb\u00bf"))
+            return decodeText(file, format, size, budget, StandardCharsets.UTF_8, 3);
+        if (signature.startsWith("\u00ff\u00fe\u0000\u0000") || signature.startsWith("\u0000\u0000\u00fe\u00ff"))
+            return decodeText(file, format, size, budget,
+                    Charset.forName(b[0] == 0 ? "UTF-32BE" : "UTF-32LE"), 4);
+        if (signature.startsWith("\u00ff\u00fe") || signature.startsWith("\u00fe\u00ff"))
+            return decodeText(file, format, size, budget,
+                    b[0] == -1 ? StandardCharsets.UTF_16LE : StandardCharsets.UTF_16BE, 2);
+        int even = 0, odd = 0;
+        for (int i = 0; i + 1 < b.length; i += 2) {
+            if (b[i] == 0) even++;
+            if (b[i + 1] == 0) odd++;
+        }
+        if (size % 2 == 0 && Math.max(even, odd) > Math.max(b.length / 20, Math.min(even, odd) * 4))
+            return decodeText(file, format, size, budget,
+                    odd > even ? StandardCharsets.UTF_16LE : StandardCharsets.UTF_16BE, 0);
+        try { return decodeText(file, format, size, budget, StandardCharsets.UTF_8, 0); }
+        catch (CharacterCodingException notUtf8) {
+            // Validate the entire stream. A GB18030 file can start with many kilobytes of ASCII.
+            return decodeText(file, format, size, budget, Charset.forName("GB18030"), 0);
+        }
+    }
+
+    private static DocumentReadResult decodeText(File file, String format, long size, int budget,
+                                                  Charset charset, int bom) throws IOException {
+        StringBuilder prefix = new StringBuilder();
+        int total = 0;
+        int keep = "csv".equals(format) || "json".equals(format) ? Math.max(65536, budget + 1) : budget + 1;
+        JsonKeys keys = "json".equals(format) ? new JsonKeys() : null;
+        try (FileInputStream in = new FileInputStream(file)) {
+            in.getChannel().position(bom);
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(in, charset.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT)))) {
+                char[] block = new char[8192];
+                int n;
+                while ((n = reader.read(block)) >= 0) {
+                    if (in.getChannel().position() > MAX_TEXT_FILE_BYTES || Thread.currentThread().isInterrupted())
+                        throw new IOException();
+                    for (int i = 0; i < n; i++) {
+                        if (block[i] == '\0') throw new IOException();
+                        if (keys != null) keys.accept(block[i]);
+                    }
+                    if (prefix.length() < keep) prefix.append(block, 0, Math.min(n, keep - prefix.length()));
+                    total += n;
+                }
+                if (in.getChannel().position() != size || file.length() != size) throw new IOException();
+            }
+        }
+        String text = prefix.toString();
+        if (total > budget) {
+            if (keys != null && !keys.names.isEmpty())
+                text = "字段 " + String.join("、", keys.names) + "\n开头样本\n" + text;
+            if ("csv".equals(format)) text = csvSample(text, budget);
+        }
+        return new DocumentReadResult(true, file.getName(), file.getPath(), format, size, total,
+                total > budget, clip(text, budget), "");
+    }
+
+    // Streaming structural sample, never materialize the JSON tree or a huge quoted value.
+    private static final class JsonKeys {
+        final Set<String> names = new LinkedHashSet<>();
+        final StringBuilder token = new StringBuilder();
+        boolean quoted, escaped, possibleKey;
+        void accept(char c) {
+            if (names.size() >= 16) return;
+            if (quoted) {
+                if (!escaped && c == '"') { quoted = false; possibleKey = true; return; }
+                if (token.length() < 49) token.append(c);
+                escaped = !escaped && c == '\\';
+            } else if (!Character.isWhitespace(c)) {
+                if (possibleKey && c == ':' && token.length() > 0 && token.length() <= 48)
+                    names.add(token.toString());
+                possibleKey = false;
+                if (c == '"') { token.setLength(0); quoted = true; }
+            }
+        }
+    }
+
+    private static String csvSample(String text, int budget) {
+        StringBuilder sample = new StringBuilder("表头 ");
+        boolean quoted = false;
+        int start = 0, rows = 0;
+        for (int i = 0; i <= text.length() && rows < 5; i++) {
+            char c = i == text.length() ? '\n' : text.charAt(i);
+            if (c == '"') quoted = !quoted;
+            if ((c == '\n' || c == '\r') && !quoted) {
+                String row = text.substring(start, i).trim();
+                start = i + 1;
+                if (row.isEmpty()) continue;
+                if (rows == 1) sample.append("样本\n");
+                sample.append(clip(row, Math.max(16, budget / (rows == 0 ? 2 : 4)))).append('\n');
+                rows++;
+            }
+        }
+        return rows == 0 ? text : sample.toString().trim();
+    }
+
+    interface PdfPages {
+        int count();
+        String text(int page) throws IOException;
+        String ocr(int page, int timeoutMs) throws IOException;
+        default String secondOcr(int page, int timeoutMs) throws IOException { return ""; }
+    }
+
+    private static DocumentReadResult readPdf(Context context, File file, int budget) {
+        try {
+            List<String> simple = Build.VERSION.SDK_INT < 35 ? simplePdfText(file) : Collections.emptyList();
+            if (!simple.isEmpty() && !simple.contains("")) {
+                return readPdfPages(file, budget, new PdfPages() {
+                    public int count() { return simple.size(); }
+                    public String text(int i) { return simple.get(i); }
+                    public String ocr(int i, int timeoutMs) { return ""; }
+                });
+            }
+            try (ParcelFileDescriptor descriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY);
+                 PdfRenderer renderer = new PdfRenderer(descriptor)) {
+                return readPdfPages(file, budget, new PdfPages() {
+                    public int count() { return renderer.getPageCount(); }
+                    public String text(int i) {
+                        if (Build.VERSION.SDK_INT < 35)
+                            return simple.size() == count() ? simple.get(i) : "";
+                        try (PdfRenderer.Page p = renderer.openPage(i)) {
+                            StringBuilder text = new StringBuilder();
+                            for (android.graphics.pdf.content.PdfPageTextContent part : p.getTextContents()) {
+                                text.append(part.getText()).append('\n');
+                                if (text.length() > MAX_DOC_CHARS) break;
+                            }
+                            return text.toString();
+                        }
+                    }
+                    public String ocr(int i, int timeoutMs) {
+                        return readBitmap(i, 1600, timeoutMs);
+                    }
+                    public String secondOcr(int i, int timeoutMs) {
+                        return readBitmap(i, 800, timeoutMs);
+                    }
+                    private String readBitmap(int i, int longEdge, int timeoutMs) {
+                        try (PdfRenderer.Page p = renderer.openPage(i)) {
+                            int w = p.getWidth(), h = p.getHeight();
+                            if (w <= 0 || h <= 0) return "";
+                            double scale = (double) longEdge / Math.max(w, h);
+                            Bitmap image = Bitmap.createBitmap(Math.max(1, (int) (w * scale)),
+                                    Math.max(1, (int) (h * scale)), Bitmap.Config.ARGB_8888);
+                            try {
+                                image.eraseColor(Color.WHITE);
+                                p.render(image, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
+                                LocalOcrEngine.OcrResult result = LocalOcrEngine.recognizeBitmapSync(context, image, timeoutMs);
+                                return result != null && result.ok ? String.join("\n", result.toLineTexts()) : "";
+                            } finally { image.recycle(); }
+                        }
+                    }
+                });
+            }
+        } catch (IOException | RuntimeException e) {
+            return pdfError(file, "无法读取 PDF，请检查文件是否加密、损坏或不可访问");
+        }
+    }
+
+    private static DocumentReadResult pdfError(File file, String reason) {
+        return new DocumentReadResult(false, file.getName(), file.getPath(), "pdf", file.length(), 0, false, "", reason);
+    }
+
+    private static final int MAX_OCR_REVIEW_ITEMS = 8;
+    private static final Pattern SCANNED_NUMBER = Pattern.compile("(?<![A-Za-z0-9])[0-9Oo]{3,32}(?![A-Za-z0-9])");
+
+    private static boolean numericCandidate(String token) {
+        boolean zeroLike = false;
+        int digits = 0;
+        for (int i = 0; i < token.length(); i++) {
+            char c = token.charAt(i);
+            if (c >= '0' && c <= '9') digits++;
+            if (c == '0' || c == 'O' || c == 'o') zeroLike = true;
+        }
+        return zeroLike && digits >= 2;
+    }
+
+    private static boolean mayNeedSecondRead(String text, int visible) {
+        Matcher m = SCANNED_NUMBER.matcher(text).region(0, Math.min(text.length(), visible + 1));
+        while (m.find() && m.end() <= visible) if (numericCandidate(m.group())) return true;
+        return false;
+    }
+
+    // Only compare the same line with identical surrounding text. A different line, a
+    // changed digit, or a failed read cannot supply a candidate. Never rewrite the primary.
+    private static void collectOcrReviews(List<OcrReadingReview> reviews, int page, int offset,
+                                          String text, int visible, String second) {
+        String[] lines = clip(text, MAX_DOC_CHARS + 1).split("\n", -1);
+        String[] other = clip(second, MAX_DOC_CHARS + 1).split("\n", -1);
+        int start = 0;
+        for (int i = 0; i < lines.length && start < visible && reviews.size() < MAX_OCR_REVIEW_ITEMS; i++) {
+            String line = lines[i];
+            String comparison = i < other.length ? other[i] : "";
+            boolean aligned = !comparison.isEmpty() && line.length() == comparison.length()
+                    && line.replace('O', '0').replace('o', '0').equals(comparison.replace('O', '0').replace('o', '0'));
+            Matcher m = SCANNED_NUMBER.matcher(line);
+            while (reviews.size() < MAX_OCR_REVIEW_ITEMS && m.find() && start + m.end() <= visible) {
+                String observed = m.group();
+                if (!numericCandidate(observed)) continue;
+                String alternate = aligned ? comparison.substring(m.start(), m.end()) : "";
+                if (alternate.equals(observed)) alternate = "";
+                if (alternate.isEmpty() && observed.indexOf('O') < 0 && observed.indexOf('o') < 0) continue;
+                reviews.add(new OcrReadingReview(page, offset + start + m.start(), observed, alternate));
+            }
+            start += line.length() + 1;
+        }
+    }
+
+    static DocumentReadResult readPdfPages(File file, int budget, PdfPages pages) {
+        int count = pages.count(), scans = 0, total = 0, skipped = 0;
+        long end = deadline(30000);
+        List<Integer> ocrPages = new ArrayList<>();
+        List<OcrReadingReview> reviews = new ArrayList<>();
+        int secondReads = 0;
+        StringBuilder result = new StringBuilder();
+        int i = 0;
+        for (; i < count && i < 64 && result.length() < budget && remaining(end) > 300; i++) {
+            if (Thread.currentThread().isInterrupted()) break;
+            String text = "";
+            long scanEnd = 0;
+            boolean scanned = false;
+            try { text = safe(pages.text(i)); } catch (RuntimeException | IOException ignored) { }
+            if (text.isEmpty() && scans < 12 && remaining(end) > 300) {
+                scans++;
+                int timeout = Math.min(6500, remaining(end));
+                scanEnd = deadline(timeout);
+                try { text = safe(pages.ocr(i, timeout)); }
+                catch (RuntimeException | IOException ignored) { }
+                scanned = !text.isEmpty();
+            }
+            if (text.isEmpty()) { skipped++; continue; }
+            String header = (result.length() > 0 ? "\n\n" : "") + (count > 1 ? "第 " + (i+1) + " 页\n" : "");
+            int textOffset = result.length() + header.length();
+            String section = header + text;
+            total += section.length();
+            result.append(clip(section, budget - result.length()));
+            int visible = result.length() - textOffset;
+            if (scanned && visible > 0) {
+                ocrPages.add(i + 1);
+                if (reviews.size() < MAX_OCR_REVIEW_ITEMS && mayNeedSecondRead(text, visible)) {
+                    String second = "";
+                    int remainingMs = Math.min(remaining(end), remaining(scanEnd));
+                    if (secondReads < 4 && remainingMs > 300 && !Thread.currentThread().isInterrupted()) {
+                        secondReads++;
+                        try { second = safe(pages.secondOcr(i, Math.min(1500, remainingMs))); }
+                        catch (IOException | RuntimeException ignored) { }
+                    }
+                    collectOcrReviews(reviews, i + 1, textOffset, text, visible, second);
+                }
+            }
+        }
+        if (result.length() == 0) return pdfError(file, "未提取到 PDF 文字，本机离线识别也未返回可读内容");
+        return new DocumentReadResult(true, file.getName(), file.getPath(), "pdf", file.length(), total,
+                i < count || skipped > 0 || total > result.length(), result.toString(),
+                skipped > 0 ? "有 " + skipped + " 页未识别到正文" : "", ocrPages, reviews);
+    }
+
+    // On API 26–34 only handle a flat page tree and standard, single-byte Type 1 fonts.
+    // A custom encoding, object stream, indirect page tree or encrypted document goes to PdfRenderer.
+    private static List<String> simplePdfText(File file) throws IOException {
+        if (file.length() > 2 * 1024 * 1024 || file.length() < 16) return Collections.emptyList();
+        byte[] bytes = new byte[(int) file.length()];
+        try (RandomAccessFile in = new RandomAccessFile(file, "r")) { in.readFully(bytes); }
+        String pdf = new String(bytes, StandardCharsets.ISO_8859_1);
+        if (!pdf.startsWith("%PDF-") || !pdf.contains("%%EOF") || pdf.contains("/Encrypt")
+                || pdf.contains("/ToUnicode") || pdf.contains("/Differences") || pdf.contains("/Type0")
+                || pdf.contains("/ObjStm") || pdf.contains("/Prev") || !pdf.contains("/Type1"))
+            return Collections.emptyList();
+        Map<String, String> objects = new LinkedHashMap<>();
+        Matcher object = Pattern.compile("(?m)^[ \\t]*(\\d{1,9})\\s+0\\s+obj\\b").matcher(pdf);
+        int from = 0;
+        while (object.find(from)) {
+            int stop = pdf.indexOf("endobj", object.end());
+            if (stop < 0 || objects.size() >= 4000 || objects.put(object.group(1), pdf.substring(object.end(), stop)) != null)
+                return Collections.emptyList();
+            from = stop + 6;
+        }
+        Pattern reference = Pattern.compile("(\\d{1,9})\\s+0\\s+R\\b");
+        Pattern contentRef = Pattern.compile("/Contents\\s+(\\d{1,9})\\s+0\\s+R\\b");
+        Pattern kids = Pattern.compile("/Kids\\s*\\[([^]]+)]");
+        List<String> pages = new ArrayList<>();
+        int inflated = 0;
+        for (String tree : objects.values()) {
+            if (!tree.matches("(?s).*?/Type\\s*/Pages\\b.*")) continue;
+            Matcher pageList = kids.matcher(tree);
+            if (!pages.isEmpty() || !pageList.find()) return Collections.emptyList();
+            Matcher ids = reference.matcher(pageList.group(1));
+            while (ids.find()) {
+                String page = objects.getOrDefault(ids.group(1), "");
+                if (!page.matches("(?s).*?/Type\\s*/Page\\b.*") || pages.size() >= 64) return Collections.emptyList();
+                Matcher ref = contentRef.matcher(page);
+                String obj = ref.find() ? objects.getOrDefault(ref.group(1), "") : "";
+                String text = "";
+                int start = obj.indexOf("stream"), end = obj.lastIndexOf("endstream");
+                if (start >= 0 && end > start + 6) {
+                    String header = obj.substring(0, start);
+                    start += 6;
+                    if (obj.charAt(start) == '\r') start++;
+                    if (obj.charAt(start) == '\n') start++;
+                    if (!header.contains("/Filter") || header.matches("(?s).*?/Filter\\s*/FlateDecode\\b.*")) {
+                        byte[] data = obj.substring(start, end).getBytes(StandardCharsets.ISO_8859_1);
+                        try (InputStream raw = new ByteArrayInputStream(data);
+                             InputStream decoded = header.contains("/FlateDecode") ? new InflaterInputStream(raw) : raw) {
+                            ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+                            byte[] block = new byte[8192];
+                            int n;
+                            while ((n = decoded.read(block)) > 0) {
+                                inflated += n;
+                                if (inflated > 2 * 1024 * 1024) return Collections.emptyList();
+                                buffer.write(block, 0, n);
+                            }
+                            text = pdfOperators(new String(buffer.toByteArray(), StandardCharsets.ISO_8859_1));
+                        } catch (IOException invalid) { return Collections.emptyList(); }
+                    }
+                }
+                pages.add(text);
+            }
+        }
+        return pages;
+    }
+
+    private static String pdfOperators(String stream) {
+        StringBuilder text = new StringBuilder(), operand = new StringBuilder();
+        boolean inText = false;
+        for (int i = 0; i < stream.length() && text.length() <= MAX_DOC_CHARS;) {
+            char c = stream.charAt(i++);
+            if (c == '%') {
+                while (i < stream.length() && "\r\n".indexOf(stream.charAt(i)) < 0) i++;
+            } else if (c == '(') {
+                int depth = 1;
+                while (i < stream.length()) {
+                    c = stream.charAt(i++);
+                    if (c == ')' && --depth == 0) break;
+                    if (c == '(') depth++;
+                    if (c == '\\' && i < stream.length()) {
+                        c = stream.charAt(i++);
+                        if (c >= '0' && c <= '7') {
+                            int code = c - '0';
+                            for (int k = 0; k < 2 && i < stream.length() && stream.charAt(i) >= '0'
+                                    && stream.charAt(i) <= '7'; k++) code = code * 8 + stream.charAt(i++) - '0';
+                            c = (char) (code & 255);
+                        } else if (c == 'n' || c == 'r' || c == 't') c = ' ';
+                        else if (c == '\n' || c == '\r') continue;
+                    }
+                    if ((c < 32 && !Character.isWhitespace(c)) || c >= 127) return "";
+                    if (inText) operand.append(c);
+                }
+                if (depth != 0) return "";
+            } else if (c == '<' && inText) {
+                int close = stream.indexOf('>', i);
+                if (close < 0) return "";
+                String hex = stream.substring(i, close).replaceAll("\\s", "");
+                if (hex.length() % 2 != 0 || !hex.matches("[a-fA-F0-9]+")) return "";
+                for (int j = 0; j < hex.length(); j += 2) {
+                    int code = Integer.parseInt(hex.substring(j, j + 2), 16);
+                    if (code < 32 || code >= 127) return "";
+                    operand.append((char) code);
+                }
+                i = close + 1;
+            } else if (Character.isLetter(c) || c == '\'' || c == '"') {
+                int start = i - 1;
+                while (i < stream.length() && Character.isLetter(stream.charAt(i))) i++;
+                String op = stream.substring(start, i);
+                if ("BI".equals(op)) return "";
+                if ("BT".equals(op)) inText = true;
+                if ("ET".equals(op)) inText = false;
+                if (inText && ("Tj".equals(op) || "TJ".equals(op) || "'".equals(op) || "\"".equals(op))) {
+                    if (text.length() > 0) text.append('\n');
+                    text.append(operand);
+                }
+                operand.setLength(0);
+            }
+        }
+        return text.toString().trim();
+    }
+
+    static String detectDocumentFormat(String fileName) {
+        String lower = safe(fileName).toLowerCase(Locale.ROOT);
+        int dot = lower.lastIndexOf('.');
+        if (dot < 0 || dot == lower.length() - 1) {
+            return "txt";
+        }
+        String ext = lower.substring(dot + 1);
+        if ("markdown".equals(ext) || "md".equals(ext)) return "md";
+        if ("txt".equals(ext) || "log".equals(ext)) return "txt";
+        if ("csv".equals(ext) || "tsv".equals(ext)) return "csv";
+        if ("json".equals(ext)) return "json";
+        if ("pdf".equals(ext)) return "pdf";
+        return ext;
+    }
+
+    private static boolean isSupportedPlainTextFormat(String format) {
+        return "txt".equals(format)
+                || "md".equals(format)
+                || "csv".equals(format)
+                || "json".equals(format);
+    }
+
+    private static String urlEncodeUtf8(String value) {
+        try {
+            return URLEncoder.encode(value, "UTF-8");
+        } catch (UnsupportedEncodingException e) {
+            return value;
+        }
+    }
+
+    private static JSONObject parseJsonQuiet(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return null;
+        try {
+            return new JSONObject(raw.trim());
+        } catch (JSONException e) {
+            return null;
+        }
+    }
+
+    private static void putQuiet(JSONObject obj, String key, Object value) {
+        try {
+            obj.put(key, value);
+        } catch (JSONException ignored) {
+            // Safe static keys and non-NaN values never throw in practice.
+        }
+    }
+
+    private static int clamp(int value, int min, int max) {
+        return Math.max(min, Math.min(max, value));
+    }
+
+    private static String safe(String s) {
+        return s == null ? "" : s.trim();
+    }
+}

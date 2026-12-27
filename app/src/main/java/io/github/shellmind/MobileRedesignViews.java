@@ -154,6 +154,7 @@ final class MobileRedesignViews {
         boolean developerModeEnabled;
         PairedUpdate.Manifest availablePairedUpdate;
         String pinnedRemoteLabel = "";
+        boolean fullAccessModeEnabled;
     }
 
     interface Callbacks {
@@ -189,6 +190,7 @@ final class MobileRedesignViews {
         void onOpenSettingsDialog();
         void onOpenExternalWebBookmark();
         void onToggleLightDark();
+        default void onToggleAccessMode(boolean enableFullAccess) {}
     }
 
     // ==================== 1. 底部固定 4-Tab 导航栏 ====================
@@ -555,7 +557,7 @@ final class MobileRedesignViews {
         hero.setFocusable(true);
         hero.setOnClickListener(v -> {
             if (cb != null) {
-                if (st.pcConnected || st.hasSavedPc) cb.onOpenAllRoom();
+                if (st.pcConnected) cb.onOpenAllRoom();
                 else cb.onOpenPairConnect();
             }
         });
@@ -610,7 +612,7 @@ final class MobileRedesignViews {
         }
         View spacer = new View(ctx);
         avatarRow.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
-        TextView tvGoAll = text(ctx, st.pcConnected ? "进入大群 ›" : "去配对电脑 ›", 12.5f, true, t.accent);
+        TextView tvGoAll = text(ctx, st.pcConnected ? "进入大群 ›" : (st.hasSavedPc ? "连接电脑 ›" : "去配对电脑 ›"), 12.5f, true, t.accent);
         avatarRow.addView(tvGoAll);
         hero.addView(avatarRow);
         container.addView(hero);
@@ -1182,6 +1184,47 @@ final class MobileRedesignViews {
         btnPrivacy.setOnClickListener(v -> { if (cb != null) cb.onQuickChipPrivacy(); });
         c2Btns.addView(btnPrivacy, p2Lp);
         card2.addView(c2Btns);
+
+        // 操作确认模式两档切换（大白话，绝不暴露内部英文枚举）
+        View accessDiv = new View(ctx);
+        accessDiv.setBackgroundColor(c(t.border));
+        LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1);
+        divLp.topMargin = dp(ctx, 12);
+        divLp.bottomMargin = dp(ctx, 10);
+        card2.addView(accessDiv, divLp);
+
+        LinearLayout accessHead = hRow(ctx);
+        accessHead.addView(text(ctx, "操作确认模式", 13.5f, true, t.textPrimary),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        accessHead.addView(makeMiniPill(ctx,
+                st.fullAccessModeEnabled ? "完全访问" : "标准模式",
+                st.fullAccessModeEnabled ? t.amberSoftHex() : t.accentSoftHex(),
+                st.fullAccessModeEnabled ? t.amberTextHex() : t.accentTextHex(),
+                null));
+        card2.addView(accessHead);
+
+        TextView accessDesc = text(ctx,
+                st.fullAccessModeEnabled
+                        ? "当前为「完全访问（免逐条确认）」：本机操作直接放行不弹窗；若要求仅本机处理仍严守隐私红线。"
+                        : "当前为「标准模式（高危先问我）」：常规操作直通，改系统设置或删除等高危操作在消息内确认后执行。",
+                11.8f, false, t.textSecondary);
+        accessDesc.setPadding(0, dp(ctx, 4), 0, dp(ctx, 8));
+        card2.addView(accessDesc);
+
+        LinearLayout modeRow = hRow(ctx);
+        Button btnStd = makePillButton(ctx, t, MainActivity.ACCESS_MODE_LABEL_STANDARD, !st.fullAccessModeEnabled);
+        btnStd.setTextSize(11.6f);
+        btnStd.setOnClickListener(v -> { if (cb != null) cb.onToggleAccessMode(false); });
+        LinearLayout.LayoutParams stdLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        stdLp.setMarginEnd(dp(ctx, 6));
+        modeRow.addView(btnStd, stdLp);
+
+        Button btnFull = makePillButton(ctx, t, MainActivity.ACCESS_MODE_LABEL_FULL, st.fullAccessModeEnabled);
+        btnFull.setTextSize(11.6f);
+        btnFull.setOnClickListener(v -> { if (cb != null) cb.onToggleAccessMode(true); });
+        modeRow.addView(btnFull, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        card2.addView(modeRow);
+
         container.addView(card2);
 
         // 卡片 3：电脑外骨骼连接（加分项）
@@ -1294,9 +1337,24 @@ final class MobileRedesignViews {
             String[] out = new String[n];
             for (int i = 0; i < n; i++) {
                 ExoRemoteClient.AgentHostInfo h = st.liveEngineHosts.get(i);
-                String name = h != null && h.hostName != null && !h.hostName.trim().isEmpty()
-                        ? h.hostName.trim() : "AI";
-                out[i] = name.length() > 4 ? name.substring(0, 4) : name;
+                String hid = h != null && h.hostId != null ? h.hostId.trim().toLowerCase(java.util.Locale.ROOT) : "";
+                String name = h != null && h.hostName != null ? h.hostName.trim() : "";
+                String lower = name.toLowerCase(java.util.Locale.ROOT);
+                if ("antigravity".equals(hid) || lower.contains("antigravity") || name.contains("反重力")) {
+                    out[i] = "反重力";
+                } else if ("codex".equals(hid) || lower.contains("codex")) {
+                    out[i] = "Codex";
+                } else if ("dsh".equals(hid) || lower.contains("dsh") || lower.contains("deepseek")) {
+                    out[i] = "DSH";
+                } else if ("claude".equals(hid) || "claude-code".equals(hid) || lower.contains("claude")) {
+                    out[i] = "Claude";
+                } else if ("web-ai".equals(hid) || lower.contains("网页")) {
+                    out[i] = "网页 AI";
+                } else if (!name.isEmpty()) {
+                    out[i] = name.length() > 6 ? name.substring(0, 6) : name;
+                } else {
+                    out[i] = "AI";
+                }
             }
             return out;
         }

@@ -62,14 +62,29 @@ public final class ExecutionGuard {
     private static final AtomicReference<ExecutionContext> ACTIVE_TURN = new AtomicReference<>(null);
     private static final ThreadLocal<ExecutionContext> THREAD_TURN = new ThreadLocal<>();
     private static final AtomicBoolean AWAITING_RESUME_AFTER_TAKEOVER = new AtomicBoolean(false);
+    private static final AtomicBoolean EXPLICIT_OFFLINE_MODE_ENABLED = new AtomicBoolean(false);
 
-    private static final String[] LOCAL_ONLY_PHRASES = {
-            "别传到网上", "不要传到网上", "别发到网上", "不要发到网上",
-            "别上传", "不要上传", "不能上传", "禁止上传", "不准上传",
-            "别联网", "不要联网", "不要发到云端", "别发到云端", "别发给云端", "不要发给云端",
-            "仅本机", "只在本机", "留在本机", "留在本地", "只在本地", "仅本地",
-            "纯本地处理", "纯离线处理", "离线处理", "只做离线",
-            "local only", "do not upload", "offline only"
+    // 仅识别整句明确要求全流程纯离线/纯本地执行的表述，不再因“别上传/留在本地/不要联网查资料”等局部子串锁死整回合
+    private static final String[] WHOLE_TURN_OFFLINE_PHRASES = {
+            "全流程纯离线", "全流程离线", "全流程纯本地", "全流程仅本机",
+            "全程纯离线", "全程离线", "全程纯本地", "全程仅本机", "全程本地",
+            "完全离线", "纯离线执行", "纯离线处理", "纯本地执行", "纯本地处理",
+            "只做离线", "仅本机处理", "只在本机处理",
+            "offline only", "local only", "strictly offline", "full offline"
+    };
+
+    // 整句本身纯粹就是离线/不上传声明子句（必须至少包含一条全流程离线/纯本地核心表达，避免单句“别上传”误锁）
+    private static final String[] PURE_OFFLINE_SUPPORT_CLAUSES = {
+            "不要上传", "别上传", "别传到网上", "不要传到网上", "别发到云端", "不要发到云端",
+            "不要联网", "别联网", "留在本地", "留在本机", "只在本机", "仅本机"
+    };
+
+    // 混合句/跨端或在线并列任务特征：出现这些上下文时，“别上传/留在本地”仅修饰局部对象，绝不锁死整回合
+    private static final String[] MIXED_REMOTE_OR_MULTI_TASK_SIGNALS = {
+            "电脑", "桌面", "远端", "服务器", "代码", "仓库", "项目", "分支", "终端",
+            "帮我改", "改一下", "改下", "写代码", "查一下", "查下", "搜一下", "搜下",
+            "搜索", "天气", "发给", "发到", "同步", "汇总", "整理", "分析", "总结",
+            "顺便", "然后", "再帮我", "同时", "另外"
     };
 
     private static final String[] HUMAN_TAKEOVER_EXACT = {
@@ -85,11 +100,96 @@ public final class ExecutionGuard {
 
     private ExecutionGuard() {}
 
+    public static void setExplicitOfflineModeEnabled(boolean enabled) {
+        EXPLICIT_OFFLINE_MODE_ENABLED.set(enabled);
+    }
+
+    public static boolean isExplicitOfflineModeEnabled() {
+        return EXPLICIT_OFFLINE_MODE_ENABLED.get();
+    }
+
+    /**
+     * 仅当显式开启纯本地/离线模式开关，或用户输入整句明确要求全流程纯离线执行（非混合句）时才触发全局阻断。
+     */
+    public static boolean shouldEnforceLocalOnly(boolean explicitOfflineModeEnabled, String userText) {
+        if (explicitOfflineModeEnabled) {
+            return true;
+        }
+        return detectExplicitLocalOnlyConstraint(userText);
+    }
+
     public static boolean detectExplicitLocalOnlyConstraint(String userText) {
+        if (EXPLICIT_OFFLINE_MODE_ENABLED.get()) {
+            return true;
+        }
         if (userText == null || userText.trim().isEmpty()) return false;
-        String lower = userText.trim().toLowerCase(Locale.ROOT);
-        for (String p : LOCAL_ONLY_PHRASES) {
-            if (lower.contains(p)) return true;
+        String clean = stripTrailingPunctuation(userText.trim()).toLowerCase(Locale.ROOT);
+        if (clean.isEmpty()) return false;
+
+        // 1. 整句由一个或多个纯离线/不上传声明子句构成（例如“仅本机处理，不要上传”、“offline only”）
+        if (isPureOfflineDirectiveSentence(clean)) {
+            return true;
+        }
+
+        // 2. 混合句（如“这个截图别上传，帮我改下电脑代码”或局部限定对象 + 其他任务）绝不锁死整回合
+        if (isMixedMultiTaskSentence(clean)) {
+            return false;
+        }
+
+        // 3. 明确声明全流程/整回合纯离线或纯本地执行（无混合跨端任务）
+        for (String p : WHOLE_TURN_OFFLINE_PHRASES) {
+            if (clean.contains(p)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isPureOfflineDirectiveSentence(String lowerClean) {
+        String[] clauses = lowerClean.split("[，,。；;、/]+");
+        int matched = 0;
+        boolean hasCoreWholeTurnPhrase = false;
+        for (String rawClause : clauses) {
+            String c = rawClause.trim();
+            if (c.isEmpty()) continue;
+            boolean ok = false;
+            for (String core : WHOLE_TURN_OFFLINE_PHRASES) {
+                if (c.equals(core)) {
+                    ok = true;
+                    hasCoreWholeTurnPhrase = true;
+                    break;
+                }
+            }
+            if (!ok) {
+                for (String sup : PURE_OFFLINE_SUPPORT_CLAUSES) {
+                    if (c.equals(sup)) {
+                        ok = true;
+                        break;
+                    }
+                }
+            }
+            if (!ok) {
+                return false;
+            }
+            matched++;
+        }
+        return matched > 0 && hasCoreWholeTurnPhrase;
+    }
+
+    private static boolean isMixedMultiTaskSentence(String lowerClean) {
+        // 含跨端/联网/多动作并列信号，且句子包含分句标点或对象修饰
+        boolean hasMultiClause = lowerClean.contains("，") || lowerClean.contains(",")
+                || lowerClean.contains("；") || lowerClean.contains(";")
+                || lowerClean.contains("。") || lowerClean.contains("但")
+                || lowerClean.contains("不过") || lowerClean.contains("顺便")
+                || lowerClean.contains("然后") || lowerClean.contains("再帮我");
+        for (String sig : MIXED_REMOTE_OR_MULTI_TASK_SIGNALS) {
+            if (lowerClean.contains(sig)) {
+                if (hasMultiClause || lowerClean.contains("电脑") || lowerClean.contains("代码")
+                        || lowerClean.contains("远端") || lowerClean.contains("服务器")) {
+                    return true;
+                }
+            }
         }
         return false;
     }
@@ -174,11 +274,10 @@ public final class ExecutionGuard {
     }
 
     public static void assertCloudCallPermitted(ExecutionContext ctx, String targetLabel) {
-        if (ctx == null) return;
-        if (ctx.isCancelled()) {
+        if (ctx != null && ctx.isCancelled()) {
             throw new TurnCancelledException(ctx.getCancelReason());
         }
-        if (ctx.localOnly) {
+        if (EXPLICIT_OFFLINE_MODE_ENABLED.get() || (ctx != null && ctx.localOnly)) {
             throw new LocalOnlyBlockedException(targetLabel);
         }
     }
@@ -195,6 +294,7 @@ public final class ExecutionGuard {
         if (prev != null) prev.cancel("test_reset");
         THREAD_TURN.remove();
         AWAITING_RESUME_AFTER_TAKEOVER.set(false);
+        EXPLICIT_OFFLINE_MODE_ENABLED.set(false);
     }
 
     private static String stripTrailingPunctuation(String s) {

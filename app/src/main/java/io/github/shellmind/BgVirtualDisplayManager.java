@@ -1119,6 +1119,39 @@ public class BgVirtualDisplayManager {
         return out;
     }
 
+    /**
+     * 副屏启动/分配/恢复失败时接入 F2 {@link BgDisplayRecoveryEngine} 5 阶段探测与自愈：
+     * 恢复成功则返回新的有效 displayId（>0）；否则附加脱敏本地诊断文本与用户建议操作，绝不触碰主屏。
+     */
+    static int recoverBgDisplayOrAttachDiagnostic(Context app, String targetPackage, JSONObject out) {
+        String probePkg = (targetPackage != null && !targetPackage.trim().isEmpty())
+                ? targetPackage.trim()
+                : (app != null ? app.getPackageName() : "");
+        BgDisplayRecoveryEngine.RecoveryOutcome outcome =
+                BgDisplayRecoveryEngine.recoverOnDevice(app, probePkg);
+        if (outcome != null && outcome.isReady() && outcome.displayId > 0) {
+            return outcome.displayId;
+        }
+        if (out != null && outcome != null) {
+            try {
+                String diagText = BgDisplayRecoveryEngine.buildLocalFailureDiagnostic(outcome);
+                out.put("recoveryStatus", outcome.status.name());
+                out.put("failedStage", outcome.failedStage != null ? outcome.failedStage.name() : "");
+                out.put("mainDisplayTouched", outcome.mainDisplayTouched);
+                out.put("userActionHint", outcome.userActionHint);
+                out.put("recoveryDiagnostic", diagText);
+                String existingMsg = out.optString("message", "").trim();
+                String hintPart = !outcome.userActionHint.isEmpty() ? outcome.userActionHint : outcome.failureSummary;
+                if (existingMsg.isEmpty()) {
+                    out.put("message", hintPart + "\n\n" + diagText);
+                } else if (!existingMsg.contains("后台副屏本地诊断")) {
+                    out.put("message", existingMsg + "\n\n" + diagText);
+                }
+            } catch (Throwable ignored) {}
+        }
+        return -1;
+    }
+
     public static JSONObject executeMobileOp(Context ctx, String rawOp, JSONObject args) {
         JSONObject out = new JSONObject();
         String op = normalizeOp(rawOp);
@@ -1147,14 +1180,20 @@ public class BgVirtualDisplayManager {
                 int w = safeArgs.optInt("width", 720);
                 int h = safeArgs.optInt("height", 1600);
                 int dpi = safeArgs.optInt("dpi", 320);
-                final int displayId = ensureBgDisplayWithAutoRevive(app, w, h, dpi);
+                int ensuredDid = ensureBgDisplayWithAutoRevive(app, w, h, dpi);
+                if (ensuredDid <= 0) {
+                    ensuredDid = recoverBgDisplayOrAttachDiagnostic(app, pkg, out);
+                }
+                final int displayId = ensuredDid;
                 String bgDiag = PrivilegeExecutor.getBgDisplayDiag();
                 if (displayId <= 0) {
                     out.put("ok", false);
                     out.put("virtualDisplayReady", false);
                     out.put("bgDiag", bgDiag);
                     out.put("diag", bgDiag);
-                    out.put("message", "当前未唤醒 uid=2000 权限共享或系统限制虚拟副屏，请先在「快捷开关」或连无线调试唤醒后再试");
+                    if (!out.has("message") || out.optString("message", "").trim().isEmpty()) {
+                        out.put("message", "后台副屏暂未就绪，请检查守护服务与授权状态后重试");
+                    }
                     return out;
                 }
 
@@ -1315,6 +1354,9 @@ public class BgVirtualDisplayManager {
                 if (resolvedDid <= 0 && !rawAppArg.isEmpty()) {
                     resolvedDid = autoBootBgDisplayForOp(app, safeArgs, preferPkg);
                 }
+                if (resolvedDid <= 0) {
+                    resolvedDid = recoverBgDisplayOrAttachDiagnostic(app, preferPkg, out);
+                }
                 final int displayId = resolvedDid;
                 if (displayId <= 0) {
                     out.put("ok", false).put("error", "no_active_bg_display");
@@ -1386,6 +1428,9 @@ public class BgVirtualDisplayManager {
                 int resolvedDid = safeArgs.optInt("displayId", PrivilegeExecutor.getActiveBgDisplayId());
                 if (resolvedDid <= 0 && !rawAppArg.isEmpty()) {
                     resolvedDid = autoBootBgDisplayForOp(app, safeArgs, preferPkg);
+                }
+                if (resolvedDid <= 0) {
+                    resolvedDid = recoverBgDisplayOrAttachDiagnostic(app, preferPkg, out);
                 }
                 final int displayId = resolvedDid;
                 if (displayId <= 0) {
@@ -2110,12 +2155,16 @@ public class BgVirtualDisplayManager {
             resolvedDid = ensureBgDisplayWithAutoRevive(app, 720, 1600, 320);
         }
 
-        final int displayId = resolvedDid;
+        final int displayId = resolvedDid <= 0
+                ? recoverBgDisplayOrAttachDiagnostic(app, pkg, out)
+                : resolvedDid;
         if (displayId <= 0) {
             out.put("ok", false);
             out.put("virtualDisplayReady", false);
             out.put("error", "no_active_bg_display");
-            out.put("message", "后台自动查看暂未就绪，请先开启手机后台自动操作后再试");
+            if (!out.has("message") || out.optString("message", "").trim().isEmpty()) {
+                out.put("message", "后台自动查看暂未就绪，请先开启手机后台自动操作后再试");
+            }
             return out;
         }
 

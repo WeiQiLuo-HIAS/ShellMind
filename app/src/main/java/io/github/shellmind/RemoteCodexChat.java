@@ -393,7 +393,7 @@ final class RemoteCodexChat {
             body.put("action", "receipt");
             if (!previous.deliveryId.isEmpty()) body.put("deliveryId", previous.deliveryId);
         } else {
-            if (text.trim().isEmpty() || text.length() > 1600) throw new IllegalArgumentException("请输入 1 到 1600 个字符。");
+            if (text.trim().isEmpty() || text.length() > 6000) throw new IllegalArgumentException("请输入 1 到 6000 个字符。");
             body.put("mode", "existing").put("idempotencyKey", previous.requestId)
                     .put("autoActivateIdle", true).put("text", text.trim()).put("timeoutMs", 13000);
         }
@@ -975,7 +975,7 @@ final class RemoteCodexChat {
 
     static String relayReceipt(Target target, Receipt request, JSONObject response) {
         if ("codex".equals(target.hostId) || !target.ready() || !response.optBoolean("ok")
-                || !target.workspace.equals(response.optString("workspaceDir"))
+                || !workspaceMatches(target.workspace, response)
                 || !request.requestId.equals(response.optString("requestId"))) {
             throw new IllegalStateException("返回的回执与本次会话不一致，请重新核对。");
         }

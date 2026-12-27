@@ -68,7 +68,11 @@ final class RoomConversationLink {
         if (title.length() > 120 || title.contains("\r") || title.contains("\n")) title = "";
         RemoteCodexChat.Target target = new RemoteCodexChat.Target(host, session, dir, title);
         verify(target.ready());
-        boolean other = !"@all".equals(room) && (!dir.equals(room) || Boolean.TRUE.equals(data.opt("otherWorkspace")));
+        boolean isCustomGroup = room.startsWith("group-");
+        String normDir = dir.replace('\\', '/').replaceAll("/+$", "");
+        String normRoom = room.replace('\\', '/').replaceAll("/+$", "");
+        boolean other = !"@all".equals(room) && !isCustomGroup
+                && (!normDir.equalsIgnoreCase(normRoom) || Boolean.TRUE.equals(data.opt("otherWorkspace")));
         return new RoomConversationLink(target,"project".equals(source),other);
     }
 }

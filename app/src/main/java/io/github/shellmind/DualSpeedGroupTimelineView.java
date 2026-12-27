@@ -1,0 +1,1265 @@
+package io.github.shellmind;
+
+import android.content.Context;
+import android.graphics.Typeface;
+import android.widget.ImageView;
+import android.widget.HorizontalScrollView;
+import android.widget.ScrollView;
+import java.io.File;
+import java.io.IOException;
+import java.time.OffsetDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
+import android.util.AttributeSet;
+import android.view.Gravity;
+import android.view.View;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashSet;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Objects;
+import java.util.List;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import static io.github.shellmind.HarnessV2Contracts.*;
+import static io.github.shellmind.UnifiedHarnessShellController.Ui.*;
+
+/**
+ * Harness v2 双速度群聊时间线视图与纯投影器（框架 F4）：
+ * - 同一份原始 DualSpeedMessage 记录按需展开，不拆两套历史；
+ * - 默认模式：主时间线消息直接渲染，连续同 threadId 的 THREAD 消息原地聚合成可展开摘要条；
+ * - 原地展开：在原时间位置展开讨论串头、串内全部消息与行内插话入口；
+ * - 全展开模式：按原始时间顺序平铺全部消息；
+ * - 配套渲染：CatchupBrief 3 句离屏速览卡、InlineApprovalRequest 行内审批卡、
+ *   ContextualActionCard 回复下方按需操作卡，以及版本锁死引用提示条。
+ */
+public final class DualSpeedGroupTimelineView extends LinearLayout {
+
+    public static final String APPROVAL_ALLOW_ONCE_LABEL = "允许本次";
+    public static final String APPROVAL_DENY_LABEL = "拒绝";
+
+    private static final Pattern VERSION_DIGITS_PATTERN = Pattern.compile("[vV]?(\\d+)");
+
+    /** 时间线渲染块类型。 */
+    public enum BlockKind {
+        MAIN_MESSAGE,
+        COLLAPSED_THREAD,
+        EXPANDED_THREAD_HEADER,
+        EXPANDED_THREAD_MESSAGE,
+        EXPANDED_THREAD_INTERJECT
+    }
+
+    /** 单个不可变渲染投影块。 */
+    public static final class RenderBlock {
+        public final BlockKind kind;
+        public final String threadId;
+        public final HarnessV2Contracts.DualSpeedMessage message;
+        public final HarnessV2Contracts.ThreadSummaryLine threadSummary;
+        public final List<HarnessV2Contracts.DualSpeedMessage> threadMessages;
+        public final String interjectRefMessageId;
+        public final String interjectRefVersionId;
+
+        private RenderBlock(
+                BlockKind kind,
+                String threadId,
+                HarnessV2Contracts.DualSpeedMessage message,
+                HarnessV2Contracts.ThreadSummaryLine threadSummary,
+                List<HarnessV2Contracts.DualSpeedMessage> threadMessages,
+                String interjectRefMessageId,
+                String interjectRefVersionId
+        ) {
+            this.kind = kind;
+            this.threadId = safe(threadId);
+            this.message = message;
+            this.threadSummary = threadSummary;
+            this.threadMessages = threadMessages == null || threadMessages.isEmpty()
+                    ? Collections.emptyList()
+                    : Collections.unmodifiableList(new ArrayList<>(threadMessages));
+            this.interjectRefMessageId = safe(interjectRefMessageId);
+            this.interjectRefVersionId = safe(interjectRefVersionId);
+        }
+
+        public static RenderBlock mainMessage(HarnessV2Contracts.DualSpeedMessage msg) {
+            return new RenderBlock(BlockKind.MAIN_MESSAGE, msg.threadId, msg, null, null, "", "");
+        }
+
+        public static RenderBlock collapsedThread(
+                String threadId,
+                HarnessV2Contracts.ThreadSummaryLine summary,
+                List<HarnessV2Contracts.DualSpeedMessage> run
+        ) {
+            return new RenderBlock(BlockKind.COLLAPSED_THREAD, threadId, null, summary, run, "", "");
+        }
+
+        public static RenderBlock expandedThreadHeader(
+                String threadId,
+                HarnessV2Contracts.ThreadSummaryLine summary,
+                List<HarnessV2Contracts.DualSpeedMessage> run
+        ) {
+            return new RenderBlock(BlockKind.EXPANDED_THREAD_HEADER, threadId, null, summary, run, "", "");
+        }
+
+        public static RenderBlock expandedThreadMessage(
+                String threadId,
+                HarnessV2Contracts.DualSpeedMessage msg
+        ) {
+            return new RenderBlock(BlockKind.EXPANDED_THREAD_MESSAGE, threadId, msg, null, null, "", "");
+        }
+
+        public static RenderBlock expandedThreadInterject(
+                String threadId,
+                String refMessageId,
+                String refVersionId
+        ) {
+            return new RenderBlock(
+                    BlockKind.EXPANDED_THREAD_INTERJECT,
+                    threadId,
+                    null,
+                    null,
+                    null,
+                    refMessageId,
+                    refVersionId
+            );
+        }
+    }
+
+    /** 版本锁死引用条模型（显示“正在回复第 X 版”并附带取消动作）。 */
+    public static final class VersionLockedReplyBanner {
+        public final String refMessageId;
+        public final String refVersionId;
+        public final String bannerText;
+        public final String previewSnippet;
+
+        public VersionLockedReplyBanner(
+                String refMessageId,
+                String refVersionId,
+                String previewSnippet
+        ) {
+            this.refMessageId = safe(refMessageId);
+            this.refVersionId = safe(refVersionId);
+            this.bannerText = formatReplyVersionLabel(this.refVersionId, this.refMessageId);
+            this.previewSnippet = clipText(safe(previewSnippet)
+                    .replaceFirst("^\\*\\*([^*\\r\\n]+)\\*\\*", "$1"), 40);
+        }
+
+        public boolean isActive() {
+            return !bannerText.isEmpty();
+        }
+
+        public static String formatReplyVersionLabel(String refVersionId, String refMessageId) {
+            String ver = safe(refVersionId);
+            if (!ver.isEmpty()) {
+                Matcher m = VERSION_DIGITS_PATTERN.matcher(ver);
+                if (m.matches()) {
+                    return "正在回复第 " + m.group(1) + " 版";
+                }
+                return "正在回复版本 " + ver;
+            }
+            if (!safe(refMessageId).isEmpty()) {
+                return "正在回复指定消息";
+            }
+            return "";
+        }
+    }
+
+    /** 双速度时间线交互回调契约。 */
+    public interface TimelineCallbacks {
+        void onToggleThread(String threadId, boolean expand);
+
+        default void onMemberSelected(DualSpeedMessage message) {}
+
+        default void onOriginalRequested(String id, String versionId) {
+            onCatchupBulletSelected(new CatchupBullet("update", "", id, versionId, ""));
+        }
+
+        void onInterjectThread(String threadId, String refMessageId, String refVersionId);
+
+        void onCatchupBulletSelected(HarnessV2Contracts.CatchupBullet bullet);
+
+        void onInlineApprovalDecided(
+                HarnessV2Contracts.InlineApprovalRequest request,
+                HarnessV2Contracts.ApprovalDecision decision
+        );
+
+        void onContextualActionPrimary(HarnessV2Contracts.ContextualActionCard card);
+
+        void onContextualActionSecondary(HarnessV2Contracts.ContextualActionCard card);
+
+        void onCancelVersionLockedReply();
+
+        void onAttachmentPreviewRequested(
+                HarnessV2Contracts.DualSpeedMessage message,
+                RemoteCodexChat.Attachment attachment
+        );
+    }
+
+    public DualSpeedGroupTimelineView(Context context) {
+        super(context);
+        setOrientation(VERTICAL);
+    }
+
+    public DualSpeedGroupTimelineView(Context context, AttributeSet attrs) {
+        super(context, attrs);
+        setOrientation(VERTICAL);
+    }
+
+    /**
+     * 纯静态可单测双速度投影器：
+     * - expandAll == true：按原始时间顺序平铺全部消息为 MAIN_MESSAGE；
+     * - 默认模式：主时间线消息直接成 MAIN_MESSAGE 块；
+     *   连续且相同 threadId、visibility == THREAD 的消息聚合成 COLLAPSED_THREAD
+     *   （若 threadId 位于 expandedThreadIds 中，则原地展开出 EXPANDED_THREAD_HEADER +
+     *   串内全部 EXPANDED_THREAD_MESSAGE + EXPANDED_THREAD_INTERJECT 行内插话入口）。
+     */
+    public static List<RenderBlock> buildRenderBlocks(
+            List<HarnessV2Contracts.DualSpeedMessage> rawMessages,
+            Set<String> expandedThreadIds,
+            boolean expandAll
+    ) {
+        if (rawMessages == null || rawMessages.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<RenderBlock> blocks = new ArrayList<>();
+        if (expandAll) {
+            for (HarnessV2Contracts.DualSpeedMessage msg : rawMessages) {
+                if (msg != null) {
+                    blocks.add(RenderBlock.mainMessage(msg));
+                }
+            }
+            return Collections.unmodifiableList(blocks);
+        }
+
+        Set<String> expanded = expandedThreadIds == null ? Collections.emptySet() : expandedThreadIds;
+        int n = rawMessages.size();
+        int i = 0;
+        while (i < n) {
+            HarnessV2Contracts.DualSpeedMessage current = rawMessages.get(i);
+            if (current == null) {
+                i++;
+                continue;
+            }
+            boolean isThreadMsg = collapsible(current);
+            if (!isThreadMsg) {
+                blocks.add(RenderBlock.mainMessage(current));
+                i++;
+                continue;
+            }
+
+            String tid = current.threadId;
+            List<HarnessV2Contracts.DualSpeedMessage> run = new ArrayList<>();
+            int j = i;
+            while (j < n) {
+                HarnessV2Contracts.DualSpeedMessage next = rawMessages.get(j);
+                if (next == null) {
+                    j++;
+                    continue;
+                }
+                boolean sameRun = collapsible(next) && tid.equals(next.threadId)
+                        && current.roomId.equals(next.roomId) && current.spaceKind == next.spaceKind;
+                if (!sameRun) break;
+                run.add(next);
+                j++;
+            }
+
+            HarnessV2Contracts.ThreadSummaryLine summary = buildThreadSummary(tid, run);
+            if (expanded.contains(tid)) {
+                blocks.add(RenderBlock.expandedThreadHeader(tid, summary, run));
+                for (HarnessV2Contracts.DualSpeedMessage item : run) {
+                    blocks.add(RenderBlock.expandedThreadMessage(tid, item));
+                }
+                HarnessV2Contracts.DualSpeedMessage tail = run.get(run.size() - 1);
+                blocks.add(RenderBlock.expandedThreadInterject(tid, tail.id, tail.refVersionId));
+            } else {
+                blocks.add(RenderBlock.collapsedThread(tid, summary, run));
+            }
+            i = j;
+        }
+        return Collections.unmodifiableList(blocks);
+    }
+
+    // Important entries already arrive as MAIN via the shared contract. A pending decision
+    // must not disappear inside discussion even when an older sender labels it THREAD.
+    private static boolean collapsible(DualSpeedMessage m) {
+        return m.visibility == MessageVisibility.THREAD && !m.threadId.isEmpty()
+                && m.liveState != LiveState.WAITING;
+    }
+
+    private static HarnessV2Contracts.ThreadSummaryLine buildThreadSummary(
+            String threadId,
+            List<HarnessV2Contracts.DualSpeedMessage> run
+    ) {
+        Set<String> participants = new LinkedHashSet<>();
+        boolean active = false;
+        String firstNonEmptyText = "";
+        String lastNonEmptyText = "";
+        for (HarnessV2Contracts.DualSpeedMessage msg : run) {
+            String who = !msg.actor.isEmpty() ? msg.actor : msg.role;
+            if (!who.isEmpty()) {
+                participants.add(who);
+            }
+            if (msg.liveState == HarnessV2Contracts.LiveState.WORKING) {
+                active = true;
+            }
+            String cleanText = safe(msg.text);
+            if (!cleanText.isEmpty()) {
+                if (firstNonEmptyText.isEmpty()) firstNonEmptyText = cleanText;
+                lastNonEmptyText = cleanText;
+            }
+        }
+        String topic = firstNonEmptyText.isEmpty() ? "内部讨论" : clipText(firstNonEmptyText, 24);
+        String preview = clipText(lastNonEmptyText, 48);
+        return new HarnessV2Contracts.ThreadSummaryLine(
+                threadId,
+                new ArrayList<>(participants),
+                topic,
+                run.size(),
+                preview,
+                active
+        );
+    }
+
+    /** A target must satisfy every supplied identifier. Never substitute the latest revision. */
+    public static DualSpeedMessage resolveAnchor(List<DualSpeedMessage> messages, CatchupBullet target) {
+        if (messages == null || target == null || (target.targetMessageId.isEmpty()
+                && target.targetVersionId.isEmpty() && target.threadId.isEmpty())) return null;
+        DualSpeedMessage found = null;
+        for (DualSpeedMessage m : messages) {
+            if (m == null || m.id.isEmpty()) continue;
+            if (!target.targetMessageId.isEmpty() && !target.targetMessageId.equals(m.id)) continue;
+            if (!target.targetVersionId.isEmpty() && !target.targetVersionId.equals(m.refVersionId)) continue;
+            if (!target.threadId.isEmpty() && !target.threadId.equals(m.threadId)) continue;
+            found = m;
+            break;
+        }
+        // Rendering and scroll restoration address a row by id. Even if one version
+        // matches, two rows with that id would let the other row steal the jump.
+        if (found == null || duplicateId(messages, found.id)) return null;
+        return found;
+    }
+
+    static boolean duplicateId(List<DualSpeedMessage> messages, String id) {
+        if (messages == null || id == null || id.isEmpty()) return false;
+        int count = 0;
+        for (DualSpeedMessage m : messages)
+            if (m != null && id.equals(m.id) && ++count > 1) return true;
+        return false;
+    }
+
+    static boolean shouldFollow(boolean firstFrame, boolean hasRestoredPosition, boolean wasAtBottom,
+                                boolean incoming, boolean composing, boolean touching) {
+        return !touching && !composing && (firstFrame ? !hasRestoredPosition : wasAtBottom && incoming);
+    }
+
+    /** The raw room history is a separate source of evidence. Never infer a read from a
+     * transport label, reply, delivery ID, the current room membership or a live-state dot. */
+    static final class ReceiptTarget {
+        final String id, name, status, deliveryId, at, ackSummary, reply;
+        final boolean confirmed;
+
+        ReceiptTarget(JSONObject source) {
+            id = safe(string(source, "id"));
+            name = safe(string(source, "name"));
+            status = safe(string(source, "status"));
+            deliveryId = safe(string(source, "deliveryId"));
+            at = safe(string(source, "at"));
+            ackSummary = string(source, "ackSummary");
+            reply = string(source, "reply");
+            confirmed = Boolean.TRUE.equals(source.opt("readConfirmed"));
+        }
+
+        String identity() { return name.isEmpty() ? id : name; }
+
+        @Override public boolean equals(Object other) {
+            if (!(other instanceof ReceiptTarget)) return false;
+            ReceiptTarget that = (ReceiptTarget) other;
+            return id.equals(that.id) && name.equals(that.name) && status.equals(that.status)
+                    && deliveryId.equals(that.deliveryId) && at.equals(that.at)
+                    && ackSummary.equals(that.ackSummary) && reply.equals(that.reply) && confirmed == that.confirmed;
+        }
+
+        @Override public int hashCode() {
+            return Objects.hash(id, name, status, deliveryId, at, ackSummary, reply, confirmed);
+        }
+    }
+
+    private static String string(JSONObject obj, String key) {
+        Object value = obj.opt(key);
+        return value instanceof String ? (String) value : "";
+    }
+
+    static final class MessageReceipts {
+        final List<ReceiptTarget> people;
+        final int readCount;
+
+        private MessageReceipts(List<ReceiptTarget> people) {
+            this.people = Collections.unmodifiableList(people);
+            int read = 0;
+            for (ReceiptTarget person : people) if (person.confirmed) read++;
+            readCount = read;
+        }
+
+        String countLabel() { return "已读 " + readCount + "/" + people.size(); }
+
+        private static MessageReceipts from(JSONArray targets) {
+            if (targets == null || targets.length() == 0) return null;
+            Map<String, ReceiptTarget> distinct = new LinkedHashMap<>();
+            for (int i = 0; i < targets.length(); i++) {
+                JSONObject raw = targets.optJSONObject(i);
+                if (raw == null) continue;
+                ReceiptTarget person = new ReceiptTarget(raw);
+                if (person.id.isEmpty()) continue;
+                ReceiptTarget previous = distinct.put(person.id, person);
+                // A contradictory duplicate cannot be reconciled by display order.
+                if (previous != null && !previous.equals(person)) return null;
+            }
+            return distinct.isEmpty() ? null : new MessageReceipts(new ArrayList<>(distinct.values()));
+        }
+    }
+
+    /** Only join unique rows in the selected group's authorized snapshot. Some older
+     * history endpoints put the group ID on the request instead of on each raw row.
+     * Those rows must also have matching original text. */
+    static Map<String, MessageReceipts> receiptIndex(String spaceId, SpaceKind kind,
+                                                     List<DualSpeedMessage> messages, JSONArray originals) {
+        if (safe(spaceId).isEmpty() || (kind != SpaceKind.PROJECT_ROOM && kind != SpaceKind.GLOBAL_ROOM)
+                || originals == null || messages == null || messages.isEmpty()) return Collections.emptyMap();
+        Map<String, DualSpeedMessage> byId = new HashMap<>();
+        Set<String> rejected = new LinkedHashSet<>();
+        for (DualSpeedMessage m : messages) {
+            if (m == null || m.id.isEmpty() || m.spaceKind != kind || !spaceId.equals(m.roomId)) continue;
+            if (byId.put(m.id, m) != null) rejected.add(m.id);
+        }
+        Map<String, MessageReceipts> result = new HashMap<>();
+        Set<String> seen = new LinkedHashSet<>();
+        for (int i = 0; i < originals.length(); i++) {
+            JSONObject source = originals.optJSONObject(i);
+            if (source == null) continue;
+            String id = safe(string(source, "id"));
+            DualSpeedMessage m = byId.get(id);
+            if (m == null || rejected.contains(id)) continue;
+            if (source.has("roomId") && !spaceId.equals(string(source, "roomId"))) continue;
+            if (source.has("spaceKind") && !kind.wire.equals(string(source, "spaceKind"))) continue;
+            if (!seen.add(id)) { result.remove(id); continue; }
+            if (!source.has("roomId") && !source.has("text")) continue;
+            if (source.has("text") && !m.text.equals(source.opt("text"))) continue;
+            if (source.has("refVersionId") && !m.refVersionId.equals(source.opt("refVersionId"))) continue;
+            MessageReceipts line = MessageReceipts.from(source.optJSONArray("targets"));
+            if (line != null) result.put(id, line);
+        }
+        return Collections.unmodifiableMap(result);
+    }
+
+    private static final class BoundRow {
+        final RenderBlock block;
+        final View view;
+        final ContextualActionCard card;
+
+        final MessageReceipts receipts;
+
+        BoundRow(RenderBlock block, View view, ContextualActionCard card, MessageReceipts receipts) {
+            this.receipts = receipts;
+            this.block = block;
+            this.view = view;
+            this.card = card;
+        }
+
+        boolean matches(RenderBlock next, ContextualActionCard nextCard, MessageReceipts nextReceipts) {
+            if (receipts != nextReceipts && (nextReceipts == null || receipts == null
+                    || !receipts.people.equals(nextReceipts.people))) return false;
+            if (card != nextCard || block.kind != next.kind || !block.threadId.equals(next.threadId)) return false;
+            if (block.message != null) return sameMessage(block.message, next.message);
+            if (block.kind == BlockKind.EXPANDED_THREAD_INTERJECT) {
+                return block.interjectRefMessageId.equals(next.interjectRefMessageId)
+                        && block.interjectRefVersionId.equals(next.interjectRefVersionId);
+            }
+            ThreadSummaryLine a = block.threadSummary, b = next.threadSummary;
+            return a.messageCount == b.messageCount && a.active == b.active
+                    && a.participants.equals(b.participants) && a.topicLabel.equals(b.topicLabel)
+                    && a.latestPreview.equals(b.latestPreview);
+        }
+    }
+
+    static boolean sameMessage(DualSpeedMessage a, DualSpeedMessage b) {
+        if (a == b) return true;
+        if (a == null || b == null || !a.id.equals(b.id) || !a.roomId.equals(b.roomId)
+                || !a.role.equals(b.role) || !a.actor.equals(b.actor) || !a.sessionId.equals(b.sessionId)
+                || a.visibility != b.visibility || a.spaceKind != b.spaceKind || a.liveState != b.liveState
+                || !a.createdAt.equals(b.createdAt) || !a.threadId.equals(b.threadId) || !a.text.equals(b.text)
+                || !a.refMessageId.equals(b.refMessageId) || !a.refVersionId.equals(b.refVersionId)
+                || !a.deliveryChannel.equals(b.deliveryChannel) || a.attachments.size() != b.attachments.size()) return false;
+        for (int i = 0; i < a.attachments.size(); i++) {
+            RemoteCodexChat.Attachment x = a.attachments.get(i), y = b.attachments.get(i);
+            if (x == y) continue;
+            if (x == null || y == null || !x.name.equals(y.name) || !x.localPath.equals(y.localPath)
+                    || !x.mediaToken.equals(y.mediaToken) || !x.sha256.equals(y.sha256) || !x.kind.equals(y.kind)
+                    || !x.mimeType.equals(y.mimeType) || x.sizeBytes != y.sizeBytes) return false;
+        }
+        return true;
+    }
+
+    private Map<String, BoundRow> rows = new HashMap<>();
+    private final Map<String, View> targets = new HashMap<>();
+    // Cleared when a row leaves the authorized snapshot. Keys are scoped to a single room.
+    private final Set<String> expandedRecipients = new LinkedHashSet<>();
+    private String receiptRoomId = "";
+    private SpaceKind receiptRoomKind;
+    private ThemeManager boundTheme;
+    private TimelineCallbacks boundCallbacks;
+    private CatchupBrief boundBrief;
+    private View briefView;
+    private static final class BriefLabels {
+        final TextView kind, speaker, reason, body, extra;
+        final String summary;
+        String alternatives = "";
+        boolean unverified, expanded;
+        BriefLabels(TextView kind, TextView speaker, TextView reason, TextView body, TextView extra, String summary) {
+            this.kind = kind;
+            this.speaker = speaker;
+            this.reason = reason;
+            this.body = body;
+            this.extra = extra;
+            this.summary = summary;
+        }
+        void bind(boolean pending, String choices) {
+            if (pending != unverified || !alternatives.equals(choices)) expanded = false;
+            unverified = pending;
+            alternatives = choices;
+            String text = pending ? (choices.isEmpty() ? "查看未核实的摘要" : choices) : summary;
+            if (!text.contentEquals(body.getText())) body.setText(text);
+            refreshExtra();
+        }
+        void refreshExtra() {
+            extra.setVisibility(unverified && expanded ? VISIBLE : GONE);
+            if (unverified && alternatives.isEmpty())
+                body.setText(expanded ? "收起未核实的摘要" : "查看未核实的摘要");
+        }
+        boolean open() {
+            if (!unverified) return true;
+            expanded = !expanded;
+            refreshExtra();
+            return expanded;
+        }
+    }
+    private final Map<CatchupBullet, BriefLabels> briefLabels = new LinkedHashMap<>();
+    private static final Object SENDER_LABEL = new Object();
+    private View locatedRow;
+    private TextView locatedSender;
+    private CharSequence senderText, senderDescription;
+    private android.graphics.drawable.Drawable previousForeground;
+
+    public void renderTimeline(List<DualSpeedMessage> messages, Set<String> expanded,
+                               boolean all, ThemeManager theme, TimelineCallbacks listener) {
+        renderTimeline(messages, expanded, all, theme, listener, null, Collections.emptyMap());
+    }
+
+    /** Only changed rows are replaced. Text selection, horizontal code scroll and thumbnails survive live updates. */
+    public void renderTimeline(List<DualSpeedMessage> messages, Set<String> expanded, boolean all,
+                               ThemeManager theme, TimelineCallbacks listener, CatchupBrief brief,
+                               Map<String, ContextualActionCard> actions) {
+        renderTimeline(messages, expanded, all, theme, listener, brief, actions, Collections.emptyMap());
+    }
+
+    void renderTimeline(List<DualSpeedMessage> messages, Set<String> expanded, boolean all,
+                        ThemeManager theme, TimelineCallbacks listener, CatchupBrief brief,
+                        Map<String, ContextualActionCard> actions, Map<String, MessageReceipts> receiptLines) {
+        Context c = getContext();
+        DualSpeedMessage firstMessage = messages == null || messages.isEmpty() ? null : messages.get(0);
+        if (firstMessage == null || !receiptRoomId.equals(firstMessage.roomId)
+                || receiptRoomKind != firstMessage.spaceKind) {
+            clearLocation();
+            expandedRecipients.clear();
+            receiptRoomId = firstMessage == null ? "" : firstMessage.roomId;
+            receiptRoomKind = firstMessage == null ? null : firstMessage.spaceKind;
+        }
+        expandedRecipients.retainAll(receiptLines.keySet());
+        ThemeManager t = theme != null ? theme : ThemeManager.load(c);
+        List<RenderBlock> blocks = buildRenderBlocks(messages, expanded, all);
+        boolean reuse = t == boundTheme && listener == boundCallbacks;
+        Map<String, BoundRow> next = new HashMap<>();
+        targets.clear();
+        if (!reuse || brief != boundBrief) {
+            briefLabels.clear();
+            briefView = brief == null ? null : renderCatchupBriefCard(c, brief, t, listener, briefLabels);
+        }
+        // The authorized page may arrive later than the brief. Refresh the names in place
+        // so a late message neither reopens a collapsed card nor leaves a stale byline.
+        for (Map.Entry<CatchupBullet, BriefLabels> entry : briefLabels.entrySet()) {
+            CatchupBullet bullet = entry.getKey();
+            TextView label = entry.getValue().speaker, kind = entry.getValue().kind;
+            DualSpeedMessage source = briefOriginal(receiptRoomId, brief.roomId, messages, bullet);
+            String category = briefCategory(source, bullet);
+            if (!category.contentEquals(kind.getText())) kind.setText(category);
+            TextView reason = entry.getValue().reason;
+            String detail = briefCaution(source, messages, bullet);
+            if (!detail.contentEquals(reason.getText())) reason.setText(detail);
+            reason.setVisibility(detail.isEmpty() ? GONE : VISIBLE);
+            entry.getValue().bind(source == null, source == null
+                    ? briefAlternatives(receiptRoomId, brief.roomId, messages, bullet) : "");
+            String who = speakerName(source);
+            if (!who.contentEquals(label.getText())) label.setText(who);
+            label.setVisibility(who.isEmpty() ? GONE : VISIBLE);
+        }
+        boundTheme = t;
+        boundCallbacks = listener;
+        boundBrief = brief;
+
+        List<View> ordered = new ArrayList<>();
+        int after = 0;
+        for (RenderBlock block : blocks) {
+            DualSpeedMessage first = block.message != null ? block.message
+                    : block.threadMessages.isEmpty() ? null : block.threadMessages.get(0);
+            String key = block.kind + "/" + (first == null ? block.interjectRefMessageId : first.id);
+            if (next.containsKey(key)) key += "/" + ordered.size();
+            ContextualActionCard card = actions == null || block.message == null ? null : actions.get(block.message.id);
+            BoundRow prev = rows.get(key);
+            MessageReceipts receipts = block.message == null ? null : receiptLines.get(block.message.id);
+            View v = reuse && prev != null && prev.matches(block, card, receipts) ? prev.view
+                    : buildRow(c, block, t, listener, card, receipts);
+            next.put(key, new BoundRow(block, v, card, receipts));
+            ordered.add(v);
+            if (first != null) {
+                v.setTag(first.id);
+                targets.put(first.id, v);
+                if (brief != null && first.id.equals(brief.sinceMessageId)) after = ordered.size();
+            }
+            if (block.kind == BlockKind.COLLAPSED_THREAD) {
+                for (DualSpeedMessage m : block.threadMessages) {
+                    targets.put(m.id, v);
+                    if (brief != null && m.id.equals(brief.sinceMessageId)) after = ordered.size();
+                }
+            }
+        }
+        rows = next;
+        if (briefView != null) ordered.add(after, briefView);
+        // Detach obsolete rows before insertion, so adding one line never detaches all later rows.
+        Set<View> retained = new LinkedHashSet<>(ordered);
+        if (locatedRow != null && (!retained.contains(locatedRow)
+                || targets.get(locatedRow.getTag()) != locatedRow
+                || resolveAnchor(messages, new CatchupBullet("", "", (String) locatedRow.getTag(), "", "")) == null))
+            clearLocation();
+        for (int i = getChildCount() - 1; i >= 0; i--) {
+            if (!retained.contains(getChildAt(i))) removeViewAt(i);
+        }
+        for (int i = 0; i < ordered.size(); i++) {
+            View v = ordered.get(i);
+            if (v == getChildAt(i)) continue;
+            if (v.getParent() == this) removeView(v);
+            addView(v, i);
+        }
+    }
+
+    View rowAt(int offset) {
+        for (int i = 0; i < getChildCount(); i++) {
+            View v = getChildAt(i);
+            if (v.getBottom() > offset && v.getTag() instanceof String) return v;
+        }
+        return null;
+    }
+
+    View findMessage(String id) { return targets.get(id); }
+
+    /** Avoid queuing another, unscoped toast when the reason is already on
+     * this row. Links outside the summary still need their own feedback. */
+    boolean announceBriefIssue(CatchupBullet target) {
+        BriefLabels labels = briefLabels.get(target);
+        if (labels == null || !labels.reason.isShown() || labels.reason.length() == 0) return false;
+        labels.reason.announceForAccessibility(labels.reason.getText());
+        return true;
+    }
+
+    void clearLocation() {
+        if (locatedRow == null) return;
+        locatedRow.setForeground(previousForeground);
+        locatedSender.setText(senderText);
+        locatedSender.setContentDescription(senderDescription);
+        previousForeground = null;
+        senderText = senderDescription = null;
+        locatedRow = locatedSender = null;
+    }
+
+    void clearLocationIfOutside(int top, int height) {
+        if (locatedRow == null || height <= 0) return;
+        if (locatedRow.getBottom() + getTop() <= top || locatedRow.getTop() + getTop() >= top + height)
+            clearLocation();
+    }
+
+    static int originalScrollTop(int current, int height, int top, int bottom, int inset) {
+        // When both the summary and its source already fit, keep the other
+        // summary rows under the reader's fingers. Otherwise reveal the source.
+        if (height > 0 && top >= current && bottom <= current + height) return current;
+        return Math.max(0, top - inset);
+    }
+
+    boolean jumpTo(ScrollView scroll, String id) {
+        clearLocation();
+        View target = targets.get(id);
+        if (target == null || scroll == null) return false;
+        TextView sender = target.findViewWithTag(SENDER_LABEL);
+        if (sender == null) return false;
+        scroll.scrollTo(0, originalScrollTop(scroll.getScrollY(), scroll.getHeight(),
+                target.getTop() + getTop(), target.getBottom() + getTop(), dp(getContext(), 12)));
+        // The user may take several seconds to read before comparing with the
+        // summary. Preserve the marker until they navigate away, even at scroll end.
+        locatedRow = target;
+        locatedSender = sender;
+        senderText = sender.getText();
+        senderDescription = sender.getContentDescription();
+        previousForeground = target.getForeground();
+        sender.setText("原话  ·  " + senderText);
+        sender.setContentDescription("已定位到原话，" + senderDescription);
+        android.graphics.drawable.GradientDrawable outline = new android.graphics.drawable.GradientDrawable();
+        outline.setCornerRadius(dp(getContext(), boundTheme.cornerRadiusDp));
+        outline.setStroke(dp(getContext(), 2), ink(boundTheme.accentTextHex()));
+        outline.setColor((ink(boundTheme.accent) & 0x00ffffff) | 0x10000000);
+        target.setForeground(outline);
+        target.announceForAccessibility("已定位到原话，" + senderText);
+        return true;
+    }
+
+    private View buildRow(Context ctx, RenderBlock block, ThemeManager t,
+                          TimelineCallbacks cb, ContextualActionCard card, MessageReceipts receipts) {
+        switch (block.kind) {
+            case MAIN_MESSAGE:
+            case EXPANDED_THREAD_MESSAGE:
+                LinearLayout message = messageView(ctx, block.message, block.kind == BlockKind.EXPANDED_THREAD_MESSAGE, t, cb);
+                if (receipts != null) message.addView(receiptPanel(ctx, block.message.id, receipts, t));
+                if (card != null) message.addView(renderContextualActionCard(ctx, card, t, cb));
+                return message;
+            case EXPANDED_THREAD_INTERJECT:
+                LinearLayout footer = row(ctx);
+                footer.setPaddingRelative(dp(ctx, 30), 0, dp(ctx, 12), dp(ctx, 8));
+                footer.addView(button(ctx, "在这里插话", t.accentTextHex(), t.accentSoftHex(), t, v -> {
+                    if (cb != null) cb.onInterjectThread(block.threadId, block.interjectRefMessageId, block.interjectRefVersionId);
+                }), WRAP, WRAP);
+                return footer;
+            default:
+                boolean collapsed = block.kind == BlockKind.COLLAPSED_THREAD;
+                ThreadSummaryLine s = block.threadSummary;
+                LinearLayout line = card(ctx, t, collapsed ? t.inputBg : t.accentSoftHex());
+                LinearLayout meta = row(ctx);
+                String names = String.join("、", s.participants);
+                meta.addView(single(label(ctx, names, 13, t.accentTextHex(), t)), weight());
+                meta.addView(label(ctx, (s.active ? "讨论中 · " : "") + s.messageCount + " 条", 12, t.textSecondary, t), WRAP, WRAP);
+                meta.addView(icon(ctx, collapsed ? MonoIcons.Icon.CHEVRON_RIGHT : MonoIcons.Icon.CHEVRON_DOWN, 19, t.textSecondary));
+                line.addView(meta);
+                line.addView(single(label(ctx, s.topicLabel, 14, t.textPrimary, t)));
+                line.setContentDescription((collapsed ? "展开" : "收起") + names + "的讨论，" + s.topicLabel
+                        + "，" + s.messageCount + " 条" + (s.active ? "，讨论中" : ""));
+                clickable(line, v -> { if (cb != null) cb.onToggleThread(block.threadId, collapsed); });
+                return line;
+        }
+    }
+
+    private static String localTime(String value) {
+        if (value.isEmpty()) return "";
+        try {
+            return OffsetDateTime.parse(value).atZoneSameInstant(ZoneId.systemDefault())
+                    .format(DateTimeFormatter.ofPattern("MM-dd HH:mm"));
+        } catch (DateTimeParseException ignored) { return value; }
+    }
+
+    private LinearLayout receiptPanel(Context c, String id, MessageReceipts receipts, ThemeManager t) {
+        LinearLayout panel = column(c);
+        LinearLayout head = row(c);
+        TextView count = label(c, receipts.countLabel(), 13, t.accentTextHex(), t);
+        TextView toggle = label(c, "", 13, t.accentTextHex(), t);
+        head.addView(count, weight());
+        head.addView(toggle, WRAP, WRAP);
+        panel.addView(head);
+        LinearLayout details = column(c);
+        panel.addView(details);
+        Runnable bind = () -> {
+            boolean open = expandedRecipients.contains(id);
+            toggle.setText(open ? "收起名单" : "查看名单");
+            head.setContentDescription(receipts.countLabel() + "，" + toggle.getText());
+            details.setVisibility(open ? VISIBLE : GONE);
+            if (!open || details.getChildCount() > 0) return;
+            details.addView(label(c, "已读只表示确认收到原文，处理结果请看回复。", 12, t.textSecondary, t));
+            for (ReceiptTarget target : receipts.people) {
+                LinearLayout entry = column(c);
+                entry.setPadding(dp(c, 10), dp(c, 9), dp(c, 10), dp(c, 9));
+                entry.setBackground(rounded(c, t.surface, 10));
+                String marker = target.confirmed ? "已读" : "未确认已读";
+                TextView who = label(c, target.identity() + " · " + marker, 14,
+                        target.confirmed ? t.accentTextHex() : t.textPrimary, t);
+                who.setTypeface(Typeface.DEFAULT_BOLD);
+                entry.addView(who);
+                if (!target.status.isEmpty()) {
+                    entry.addView(label(c, "宿主状态  " + target.status, 13, t.textSecondary, t));
+                }
+                String timeText = localTime(target.at);
+                if (!timeText.isEmpty()) {
+                    entry.addView(label(c, "更新时间  " + timeText, 12, t.textSecondary, t));
+                }
+                if (!target.ackSummary.isEmpty()) {
+                    entry.addView(label(c, "回执摘要  " + target.ackSummary, 13, t.textSecondary, t));
+                }
+                if (!target.reply.isEmpty()) {
+                    TextView heading = label(c, "原回复", 12, t.accentTextHex(), t);
+                    heading.setPadding(0, dp(c, 7), 0, dp(c, 3));
+                    entry.addView(heading);
+                    TextView original = label(c, target.reply, 15, t.textPrimary, t);
+                    original.setTextIsSelectable(true);
+                    entry.addView(original);
+                }
+                LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(MATCH, WRAP);
+                params.topMargin = dp(c, 6);
+                details.addView(entry, params);
+            }
+        };
+        clickable(head, view -> {
+            if (!expandedRecipients.remove(id)) expandedRecipients.add(id);
+            bind.run();
+        });
+        bind.run();
+        return panel;
+    }
+
+    static String replyActionLabel(DualSpeedMessage message) {
+        return message.refMessageId.isEmpty() && !message.refVersionId.isEmpty() ? "回复此版" : "引用";
+    }
+
+    static String referenceCaption(DualSpeedMessage message) {
+        if (message.refMessageId.isEmpty()) return "版本 " + message.refVersionId;
+        String version = message.refVersionId.isEmpty() ? "" : " " + message.refVersionId + " ·";
+        String ref = message.refMessageId;
+        if (ref.length() > 20 && (ref.startsWith("room-") || ref.contains("-"))) {
+            ref = ref.substring(0, 12) + "…";
+        }
+        return "回复" + version + " 消息 " + ref;
+    }
+
+    private static LinearLayout messageView(Context c, DualSpeedMessage m, boolean nested, ThemeManager t, TimelineCallbacks cb) {
+        boolean own = "user".equals(m.role) || "human".equals(m.role);
+        LinearLayout box = column(c);
+        LinearLayout.LayoutParams margin = new LinearLayout.LayoutParams(MATCH, WRAP);
+        margin.setMargins(dp(c, own ? 36 : nested ? 28 : 12), dp(c, 4), dp(c, 12), dp(c, 4));
+        box.setLayoutParams(margin);
+        box.setPaddingRelative(dp(c, 12), 0, dp(c, 10), dp(c, 12));
+        if (own || nested) box.setBackground(rounded(c, own ? t.userCard : t.surface, t.cornerRadiusDp));
+        String who = m.actor.isEmpty() ? (own ? "我" : m.role) : m.actor;
+        LinearLayout meta = row(c);
+        TextView sender = single(label(c, who, 13, t.accentTextHex(), t));
+        sender.setTag(SENDER_LABEL);
+        sender.setTypeface(Typeface.DEFAULT_BOLD);
+        sender.setContentDescription(who + (m.sessionId.isEmpty() ? "" : "，查看成员资料"));
+        if (!own && !m.sessionId.isEmpty() && cb != null) clickable(sender, v -> cb.onMemberSelected(m));
+        meta.addView(sender, weight());
+        String state = m.liveState == LiveState.WAITING ? "待确认" : m.liveState == LiveState.WORKING ? "处理中"
+                : m.liveState == LiveState.OFFLINE ? "离线" : "";
+        String time = localTime(m.createdAt);
+        TextView when = single(label(c, state.isEmpty() ? time : state + " · " + time, 12,
+                m.liveState == LiveState.WAITING ? t.amberTextHex() : t.textSecondary, t));
+        when.setMaxWidth(dp(c, 116));
+        when.setContentDescription(state + " " + m.createdAt);
+        meta.addView(when, WRAP, WRAP);
+        View.OnClickListener replyToThis = v -> {
+            if (cb != null) cb.onInterjectThread(m.threadId, m.id, m.refVersionId);
+        };
+        if (!m.id.isEmpty()) {
+            TextView reply = label(c, replyActionLabel(m), 13, t.accentTextHex(), t);
+            reply.setGravity(Gravity.CENTER);
+            reply.setMinimumWidth(dp(c, 48));
+            reply.setPaddingRelative(dp(c, 8), 0, 0, 0);
+            reply.setContentDescription(replyActionLabel(m) + "，" + who + " " + m.refVersionId);
+            clickable(reply, replyToThis);
+            meta.addView(reply, WRAP, WRAP);
+        }
+        box.addView(meta);
+        if (!m.refMessageId.isEmpty() || !m.refVersionId.isEmpty()) {
+            TextView link = single(label(c, referenceCaption(m), 13, t.accentTextHex(), t));
+            if (!m.refMessageId.isEmpty()) {
+                link.setContentDescription(referenceCaption(m) + "，查看原文");
+                clickable(link, v -> { if (cb != null) cb.onOriginalRequested(m.refMessageId, m.refVersionId); });
+            } else if (!m.id.isEmpty()) {
+                link.setContentDescription("回复此版 " + m.refVersionId);
+                clickable(link, replyToThis);
+            }
+            box.addView(link);
+        }
+        if (!m.text.isEmpty()) {
+            LinearLayout body = column(c);
+            MarkdownRenderer.renderInto(c, body, m.text, t, nested ? 14f : 16f, t.textPrimary);
+            box.addView(body);
+        } else if (m.attachments.isEmpty() && state.isEmpty()) {
+            box.addView(label(c, "原文暂不可用", 14, t.textSecondary, t));
+        }
+        for (RemoteCodexChat.Attachment att : m.attachments) {
+            if (att != null) box.addView(attachment(c, m, att, t, cb));
+        }
+        return box;
+    }
+
+    static File localMedia(File filesDir, String path) {
+        if (filesDir == null || safe(path).isEmpty()) return null;
+        try {
+            File f = new File(path).getCanonicalFile();
+            File parent = f.getParentFile();
+            if (new File(filesDir, "remote_media").getCanonicalFile().equals(parent)
+                    || new File(filesDir, ChatAttachmentMedia.MEDIA_DIR_NAME).getCanonicalFile().equals(parent)) {
+                return f.isFile() ? f : null;
+            }
+        } catch (IOException | SecurityException ignored) {}
+        return null;
+    }
+
+    private static View attachment(Context c, DualSpeedMessage m, RemoteCodexChat.Attachment file,
+                                   ThemeManager t, TimelineCallbacks cb) {
+        String name = file.name.isEmpty() ? file.badgeLabel() : file.name;
+        LinearLayout panel = column(c);
+        panel.setContentDescription((file.isImage() ? "查看原图 " : "打开附件 ") + name);
+        if (file.isImage()) {
+            ImageView preview = icon(c, MonoIcons.Icon.IMAGE, 36, t.textSecondary);
+            preview.setBackground(rounded(c, t.inputBg, 10));
+            preview.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            preview.setClipToOutline(true);
+            int width = dp(c, 320), height = dp(c, 184);
+            panel.addView(preview, MATCH, height);
+            AppExecutors.runIo(() -> {
+                File source = localMedia(c.getFilesDir(), file.localPath);
+                if (source == null && !file.mediaToken.isEmpty()) {
+                    source = new RemoteAttachmentStore(c).getCachedMediaFile(file.mediaToken);
+                }
+                if (source != null) {
+                    String path = source.getAbsolutePath();
+                    AppExecutors.postMain(() -> ChatAttachmentMedia.loadThumbnailAsync(preview, path, width, height));
+                }
+            });
+        }
+        TextView caption = single(label(c, file.badgeLabel() + "   " + name, 13, t.accentTextHex(), t));
+        caption.setMinimumHeight(dp(c, 48));
+        panel.addView(caption);
+        clickable(panel, v -> { if (cb != null) cb.onAttachmentPreviewRequested(m, file); });
+        return panel;
+    }
+
+    private static LinearLayout card(Context c, ThemeManager t, String bg) {
+        LinearLayout box = column(c);
+        box.setPadding(dp(c, 12), dp(c, 10), dp(c, 12), dp(c, 10));
+        box.setBackground(rounded(c, bg, t.cornerRadiusDp));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        lp.setMargins(dp(c, 12), dp(c, 5), dp(c, 12), dp(c, 5));
+        box.setLayoutParams(lp);
+        return box;
+    }
+
+    static String category(String kind) {
+        switch (safe(kind)) {
+            case "decision": return "决定";
+            case "deliverable": return "成果";
+            case "blocker": return "受阻";
+            case "reversal": return "纠正";
+            case "disagreement": return "分歧";
+            default: return "进展";
+        }
+    }
+
+    /** Only an exact, unique match in the displayed conversation may supply a speaker.
+     * A version-only jump or a summary containing a name is insufficient. */
+    static DualSpeedMessage briefOriginal(String room, String briefRoom, List<DualSpeedMessage> messages, CatchupBullet target) {
+        if (room == null || room.isEmpty() || !room.equals(briefRoom) || messages == null
+                || target == null || target.targetMessageId.isEmpty()) return null;
+        DualSpeedMessage source = resolveAnchor(messages, target);
+        if (source == null || !room.equals(source.roomId)
+                || (source.text.trim().isEmpty() && source.attachments.isEmpty())) return null;
+        return source;
+    }
+
+    static String briefCategory(DualSpeedMessage source, CatchupBullet target) {
+        return source == null || target == null ? "待核对" : category(target.kind);
+    }
+
+    // Show uncertainty next to the claim. A toast disappears before a reader
+    // returning to the conversation can tell why this item was not verified.
+    static String briefCaution(DualSpeedMessage source, List<DualSpeedMessage> page, CatchupBullet target) {
+        if (source != null) return "";
+        if (target != null && duplicateId(page, target.targetMessageId))
+            return "有多条原话，暂时无法确认";
+        return "当前记录里找不到对应原话，摘要未核实";
+    }
+
+    /** Only quote rows already visible to this room. A repeated id must never
+     * make a single cached summary look like a decision by either speaker. */
+    static String briefAlternatives(String room, String briefRoom, List<DualSpeedMessage> page, CatchupBullet target) {
+        if (room == null || room.isEmpty() || !room.equals(briefRoom) || target == null
+                || target.targetMessageId.isEmpty() || page == null) return "";
+        int count = 0;
+        List<String> excerpts = new ArrayList<>();
+        for (DualSpeedMessage m : page) {
+            if (m == null || !room.equals(m.roomId) || !target.targetMessageId.equals(m.id)
+                    || (!target.targetVersionId.isEmpty() && !target.targetVersionId.equals(m.refVersionId))
+                    || (!target.threadId.isEmpty() && !target.threadId.equals(m.threadId))
+                    || m.text.trim().isEmpty()) continue;
+            if (++count > 2) continue;
+            String actor = speakerName(m);
+            excerpts.add((actor.isEmpty() ? "群成员" : clipText(actor, 12)) + "　" + clipText(m.text, 44));
+        }
+        if (count < 2) return "";
+        if (count > 2) excerpts.add("还有 " + (count - 2) + " 条，请查看群记录");
+        return String.join("\n", excerpts);
+    }
+
+    static String briefSpeaker(String room, String briefRoom, List<DualSpeedMessage> messages, CatchupBullet target) {
+        return speakerName(briefOriginal(room, briefRoom, messages, target));
+    }
+
+    private static String speakerName(DualSpeedMessage source) {
+        if (source == null) return "";
+        String name = clipText(source.actor, 64);
+        if (name.isEmpty() || source.actor.equals(source.sessionId) || source.actor.equals(source.id)
+                || name.matches("(?i)(?:[a-f0-9]{8}-[a-f0-9-]{27}|session-[a-f0-9-]{12,})")) return "";
+        return name;
+    }
+
+    public static LinearLayout renderCatchupBriefCard(Context c, CatchupBrief brief, ThemeManager theme, TimelineCallbacks cb) {
+        return renderCatchupBriefCard(c, brief, theme, cb, null);
+    }
+
+    private static LinearLayout renderCatchupBriefCard(Context c, CatchupBrief brief, ThemeManager theme,
+                                                         TimelineCallbacks cb, Map<CatchupBullet, BriefLabels> labels) {
+        ThemeManager t = theme != null ? theme : ThemeManager.load(c);
+        LinearLayout box = card(c, t, t.accentSoftHex());
+        if (brief == null || brief.bullets.isEmpty()) { box.setVisibility(GONE); return box; }
+        LinearLayout head = row(c), body = column(c);
+        TextView title = label(c, "离开后发生了什么", 15, t.accentTextHex(), t);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        head.addView(title, weight());
+        TextView toggle = label(c, "收起", 13, t.accentTextHex(), t);
+        toggle.setMinimumWidth(dp(c, 48));
+        toggle.setGravity(Gravity.CENTER);
+        clickable(toggle, v -> {
+            boolean show = body.getVisibility() != VISIBLE;
+            body.setVisibility(show ? VISIBLE : GONE);
+            toggle.setText(show ? "收起" : "展开");
+        });
+        head.addView(toggle, WRAP, WRAP);
+        box.addView(head);
+        for (CatchupBullet b : brief.bullets) {
+            if (body.getChildCount() == 3) break;
+            if (b == null || b.text.isEmpty()) continue;
+            LinearLayout line = row(c);
+            TextView kind = label(c, briefCategory(null, b), 12, t.accentTextHex(), t);
+            kind.setTypeface(Typeface.DEFAULT_BOLD);
+            LinearLayout byline = column(c);
+            byline.setPaddingRelative(0, 0, dp(c, 10), 0);
+            byline.addView(kind, WRAP, WRAP);
+            LinearLayout content = column(c);
+            TextView reason = label(c, briefCaution(null, null, b), 12, t.amberTextHex(), t);
+            reason.setTypeface(Typeface.DEFAULT_BOLD);
+            content.addView(reason, MATCH, WRAP);
+            TextView text = label(c, b.text, 14, t.textPrimary, t);
+            content.addView(text, MATCH, WRAP);
+            if (labels != null) {
+                TextView speaker = single(label(c, "", 12, t.textSecondary, t));
+                speaker.setMaxWidth(dp(c, 65));
+                speaker.setVisibility(GONE);
+                TextView extra = label(c, "未核实的摘要\n" + b.text, 13, t.textSecondary, t);
+                extra.setVisibility(GONE);
+                content.addView(extra, MATCH, WRAP);
+                labels.put(b, new BriefLabels(kind, speaker, reason, text, extra, b.text));
+                byline.addView(speaker, WRAP, WRAP);
+            }
+            line.addView(byline, WRAP, WRAP);
+            line.addView(content, weight());
+            line.addView(icon(c, MonoIcons.Icon.CHEVRON_RIGHT, 16, t.accentTextHex()));
+            clickable(line, v -> {
+                BriefLabels bound = labels == null ? null : labels.get(b);
+                if (bound != null && !bound.open()) return;
+                if (cb != null) cb.onCatchupBulletSelected(b);
+            });
+            body.addView(line);
+        }
+        box.addView(body);
+        if (body.getChildCount() == 0) box.setVisibility(GONE);
+        return box;
+    }
+
+    /** A tap is pending until the host explicitly acknowledges it. Each space owns one ledger. */
+    public static final class ApprovalLedger {
+        private final Map<String, ApprovalDecision> submitted = new HashMap<>();
+        private final Set<String> confirmed = new LinkedHashSet<>();
+
+        public boolean submit(String id, ApprovalDecision decision) {
+            if (safe(id).isEmpty() || decision == null || submitted.containsKey(id)) return false;
+            submitted.put(id, decision);
+            return true;
+        }
+
+        public void confirm(String id, ApprovalDecision decision) {
+            if (safe(id).isEmpty() || decision == null || confirmed.contains(id)) return;
+            submitted.put(id, decision);
+            confirmed.add(id);
+        }
+
+        public void retry(String id) {
+            if (!confirmed.contains(id)) submitted.remove(id);
+        }
+
+        public boolean locked(String id) { return submitted.containsKey(id); }
+
+        public String receipt(String id) {
+            if (!locked(id)) return "";
+            if (!confirmed.contains(id)) return "等待处理回执";
+            return submitted.get(id) == ApprovalDecision.ALLOW_ONCE ? "已允许本次" : "已拒绝";
+        }
+    }
+
+    public static LinearLayout renderInlineApprovalCard(Context c, InlineApprovalRequest request,
+                                                       ThemeManager theme, TimelineCallbacks cb) {
+        return renderInlineApprovalCard(c, request, theme, cb, new ApprovalLedger());
+    }
+
+    public static LinearLayout renderInlineApprovalCard(Context c, InlineApprovalRequest request, ThemeManager theme,
+                                                       TimelineCallbacks cb, ApprovalLedger ledger) {
+        ThemeManager t = theme != null ? theme : ThemeManager.load(c);
+        LinearLayout box = card(c, t, t.amberSoftHex());
+        if (request == null || request.approvalId.isEmpty()) { box.setVisibility(GONE); return box; }
+        String id = request.approvalId;
+        TextView title = label(c, request.title.isEmpty() ? "需要你确认" : request.title, 16, t.textPrimary, t);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        box.addView(title);
+        String impact = approvalImpact(request.actionKind);
+        if (!impact.equals(request.title) && !impact.equals(request.summary)) {
+            box.addView(label(c, impact, 14, t.amberTextHex(), t));
+        }
+        if (!request.summary.isEmpty()) box.addView(label(c, request.summary, 14, t.textPrimary, t));
+        if (!request.commandPreview.isEmpty()) {
+            HorizontalScrollView scroller = new HorizontalScrollView(c);
+            TextView code = label(c, request.commandPreview, 14, t.textPrimary, t);
+            code.setTypeface(Typeface.MONOSPACE);
+            code.setTextIsSelectable(true);
+            code.setPadding(dp(c, 10), dp(c, 10), dp(c, 10), dp(c, 10));
+            scroller.setBackground(rounded(c, t.surface, 8));
+            scroller.addView(code, WRAP, WRAP);
+            TextView toggle = label(c, "收起操作原文", 13, t.accentTextHex(), t);
+            clickable(toggle, v -> {
+                boolean show = scroller.getVisibility() != VISIBLE;
+                scroller.setVisibility(show ? VISIBLE : GONE);
+                toggle.setText(show ? "收起操作原文" : "展开操作原文");
+            });
+            box.addView(toggle);
+            box.addView(scroller);
+        }
+        LinearLayout actions = row(c);
+        actions.setPadding(0, dp(c, 8), 0, 0);
+        TextView receipt = label(c, ledger.receipt(id), 14, t.textSecondary, t);
+        receipt.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
+        receipt.setMinimumHeight(dp(c, 48));
+        receipt.setVisibility(ledger.locked(id) ? VISIBLE : GONE);
+        actions.setVisibility(ledger.locked(id) ? GONE : VISIBLE);
+        for (ApprovalDecision decision : ApprovalDecision.values()) {
+            boolean allow = decision == ApprovalDecision.ALLOW_ONCE;
+            TextView action = button(c, allow ? APPROVAL_ALLOW_ONCE_LABEL : APPROVAL_DENY_LABEL,
+                    allow ? t.primaryBtnFg : t.textPrimary, allow ? t.primaryBtnBg : t.surface, t, v -> {
+                        if (cb == null || !ledger.submit(id, decision)) return;
+                        actions.setVisibility(GONE);
+                        receipt.setText(ledger.receipt(id));
+                        receipt.setVisibility(VISIBLE);
+                        cb.onInlineApprovalDecided(request, decision);
+                    });
+            action.setEnabled(cb != null);
+            actions.addView(action, weight());
+            if (allow) actions.addView(new View(c), dp(c, 8), 1);
+        }
+        box.addView(actions);
+        box.addView(receipt);
+        return box;
+    }
+
+    /** Explain the effect to the owner. Keep the exact command preview and decision binding separate. */
+    static String approvalImpact(String kind) {
+        switch (safe(kind)) {
+            case "system_settings_write": return "更改可能影响其他应用，请核对设置项和新值。";
+            case "app_lifecycle_control": return "应用可能被中断，尚未保存的内容可能丢失。";
+            case "destructive_file_op": return "文件可能无法恢复，请先核对文件名和位置。";
+            case "system_privilege_op": return "这会影响系统或应用权限，请核对涉及的应用和权限。";
+            case "external_control": return "内容可能发到其他应用或设备，请核对接收方和发送内容。";
+            case "subshell_command": return "无法确定这项操作的全部影响。看不清用途时请选择拒绝。";
+            default: return "请先核对操作内容和影响范围。";
+        }
+    }
+
+    static MonoIcons.Icon actionIcon(String kind) {
+        switch (safe(kind)) {
+            case "delegate_desktop": return MonoIcons.Icon.MONITOR;
+            case "compare_versions": return MonoIcons.Icon.SPLIT_PANE;
+            case "restore_snapshot": return MonoIcons.Icon.REFRESH;
+            case "open_file": return MonoIcons.Icon.FILE;
+            default: return MonoIcons.Icon.TOOLBOX;
+        }
+    }
+
+    public static LinearLayout renderContextualActionCard(Context c, ContextualActionCard model,
+                                                          ThemeManager theme, TimelineCallbacks cb) {
+        ThemeManager t = theme != null ? theme : ThemeManager.load(c);
+        LinearLayout box = card(c, t, t.surface);
+        if (model == null || model.cardId.isEmpty()) { box.setVisibility(GONE); return box; }
+        box.setElevation(dp(c, 2));
+        LinearLayout header = row(c);
+        header.addView(icon(c, actionIcon(model.kind), 20, t.accentTextHex()));
+        TextView title = label(c, model.title, 15, t.textPrimary, t);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setPaddingRelative(dp(c, 8), 0, 0, 0);
+        header.addView(title, weight());
+        box.addView(header);
+        if (!model.summary.isEmpty()) box.addView(label(c, model.summary, 14, t.textSecondary, t));
+        if (!model.refVersionId.isEmpty()) box.addView(label(c, "版本 " + model.refVersionId, 13, t.accentTextHex(), t));
+        LinearLayout actions = row(c);
+        if (!model.primaryLabel.isEmpty()) {
+            actions.addView(button(c, model.primaryLabel, t.primaryBtnFg, t.primaryBtnBg, t, v -> {
+                if (cb != null) cb.onContextualActionPrimary(model);
+            }), weight());
+        }
+        if (!model.secondaryLabel.isEmpty()) {
+            if (actions.getChildCount() > 0) actions.addView(new View(c), dp(c, 8), 1);
+            actions.addView(button(c, model.secondaryLabel, t.textPrimary, t.inputBg, t, v -> {
+                if (cb != null) cb.onContextualActionSecondary(model);
+            }), weight());
+        }
+        if (actions.getChildCount() > 0) {
+            actions.setPadding(0, dp(c, 10), 0, 0);
+            box.addView(actions);
+        }
+        return box;
+    }
+
+    public static LinearLayout renderVersionLockedReplyBanner(Context c, VersionLockedReplyBanner banner,
+                                                             ThemeManager theme, TimelineCallbacks cb) {
+        ThemeManager t = theme != null ? theme : ThemeManager.load(c);
+        LinearLayout bar = row(c);
+        bar.setBackground(rounded(c, t.accentSoftHex(), 12));
+        if (banner == null || !banner.isActive()) { bar.setVisibility(GONE); return bar; }
+        String caption = banner.bannerText + (banner.previewSnippet.isEmpty() ? "" : " · " + banner.previewSnippet);
+        TextView anchor = single(label(c, caption, 13, t.accentTextHex(), t));
+        anchor.setPaddingRelative(dp(c, 12), 0, 0, 0);
+        anchor.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
+        anchor.setContentDescription(caption + "，查看原文");
+        clickable(anchor, v -> { if (cb != null) cb.onOriginalRequested(banner.refMessageId, banner.refVersionId); });
+        bar.addView(anchor, weight());
+        bar.addView(iconButton(c, MonoIcons.Icon.CLOSE, "取消引用", t.textSecondary,
+                v -> { if (cb != null) cb.onCancelVersionLockedReply(); }));
+        bar.setAlpha(0f);
+        bar.setTranslationY(dp(c, 6));
+        bar.animate().alpha(1f).translationY(0f).setDuration(150).start();
+        return bar;
+    }
+
+    private static String clipText(String raw, int max) {
+        String text = safe(raw).replaceAll("\\s+", " ");
+        return text.codePointCount(0, text.length()) <= max ? text
+                : text.substring(0, text.offsetByCodePoints(0, max - 1)) + "…";
+    }
+
+    private static String safe(String s) { return s == null ? "" : s.trim(); }
+}

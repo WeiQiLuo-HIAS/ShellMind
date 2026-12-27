@@ -1208,13 +1208,13 @@ public final class RemoteRelayCommandPoller {
             }
             AutoStealthGuard.Decision d = AutoStealthGuard.evaluate(
                     pkg, AutoStealthGuard.CATEGORY_UNDEFINED_COMPAT, "", customSet);
-            if (d.shouldStealth && ("finance".equals(d.category) || "custom".equals(d.category))) {
-                return SafetyGuardVerdict.block("检测到银行或金融支付类应用，安全守卫已物理拦截");
+            if (d.shouldStealth && ("custom".equals(d.category) || "sensitive_control".equals(d.category))) {
+                return SafetyGuardVerdict.block("目标或前台应用属于隐私黑名单或敏感保护场景，安全守卫已拦截");
             }
         }
 
         if (payload != null) {
-            // 扫描载荷中的文本参数、点击目标、命令与步骤列表，拦截支付确认/密码输入/高危 Shell
+            // 扫描载荷中的文本参数、点击目标、命令与步骤列表，拦截支付确认/密码输入/毁机级高危 Shell
             List<String> inspectedTexts = collectInspectableTextsFromPayload(payload);
             for (String text : inspectedTexts) {
                 if (text == null || text.trim().isEmpty()) continue;
@@ -1225,12 +1225,13 @@ public final class RemoteRelayCommandPoller {
                     return SafetyGuardVerdict.block("检测到支付密码或敏感验证画面，已由安全守卫物理拦截");
                 }
             }
+            // 仅拦截毁机/清数据高危红线命令（如 rm -rf、mkfs、dd、分区刷写、pm uninstall/clear），放行 am force-stop、settings put 等日常运维命令
             String rawShell = firstNonEmpty(
                     payload.optString("shell", ""),
                     payload.optString("command", ""),
                     payload.optString("cmd", ""));
-            if (!rawShell.isEmpty() && (PrivilegeExecutor.isHighRisk(rawShell) || PrivilegeExecutor.isRiskyShellCommand(rawShell))) {
-                return SafetyGuardVerdict.block("远程高危系统命令已由安全守卫拦截");
+            if (!rawShell.isEmpty() && PrivilegeExecutor.isRiskyShellCommand(rawShell)) {
+                return SafetyGuardVerdict.block("远程毁机/清数据高危系统命令已由安全守卫拦截");
             }
             if (payload.optBoolean("isPassword", false) || payload.optBoolean("passwordField", false)) {
                 return SafetyGuardVerdict.block("禁止远程读取或操作密码输入框");
@@ -1244,7 +1245,8 @@ public final class RemoteRelayCommandPoller {
     }
 
     /**
-     * 执行后结果红线复核：若副屏/OCR 返回 payment_blocked 或安全阻断，强制剥离截图并标记 blockedBySafetyGuard=true。
+     * 执行后结果红线复核：仅认结构化安全拦截状态（如 guardState=payment_blocked / blockedBySafetyGuard=true），
+     * 绝不因普通文案或错误信息中包含“支付/付款/密码”子串而整条抹除结果。
      */
     public static ExecutionOutcome normalizeMobileOpOutcome(JSONObject opResult) {
         if (opResult == null) {
@@ -1256,10 +1258,10 @@ public final class RemoteRelayCommandPoller {
                 opResult.optString("guardReason", ""),
                 opResult.optString("message", ""));
         boolean hitGuard = "payment_blocked".equals(guardState)
+                || "password_blocked".equals(guardState)
+                || "safety_blocked".equals(guardState)
                 || opResult.optBoolean("blockedBySafetyGuard", false)
-                || errText.contains("支付")
-                || errText.contains("付款")
-                || errText.contains("密码");
+                || opResult.optBoolean("safetyBlocked", false);
         if (hitGuard) {
             return ExecutionOutcome.blocked(!errText.isEmpty() ? errText : "检测到支付或密码敏感界面，已由安全守卫拦截");
         }

@@ -221,23 +221,23 @@ public class ShellMindV422LocalOcrTest {
                         AutoStealthGuard.CATEGORY_UNDEFINED_COMPAT, Collections.emptySet(),
                         false, false, Collections.emptyList()));
 
-        // 4. 银行/钱包/金融包名或应用标题 -> 绝不触发 OCR
-        assertFalse("Banking package must NEVER trigger OCR",
+        // 4. 仅凭泛金融/钱包词（未在用户隐私黑名单中）不再误杀 OCR 兜底
+        assertTrue("Non-blacklisted app with generic wallet/finance label should allow OCR",
                 BgVirtualDisplayManager.shouldTriggerOcrFallback(
-                        "normal", "com.example.mobilebank", "手机客户端",
-                        AutoStealthGuard.CATEGORY_UNDEFINED_COMPAT, Collections.emptySet(),
-                        false, false, Collections.emptyList()));
-        assertFalse("Finance app label must NEVER trigger OCR",
-                BgVirtualDisplayManager.shouldTriggerOcrFallback(
-                        "normal", "com.example.demoapp", "某某手机银行",
+                        "normal", "com.example.walletnotes", "账单与钱包笔记",
                         AutoStealthGuard.CATEGORY_UNDEFINED_COMPAT, Collections.emptySet(),
                         false, false, Collections.emptyList()));
 
-        // 5. 用户自选隐私保护清单 -> 绝不触发 OCR
-        Set<String> customProtected = new HashSet<>(Collections.singletonList("com.example.privatevault"));
+        // 5. 用户显式隐私黑名单（包括银行 App）-> 绝不触发 OCR
+        Set<String> customProtected = new HashSet<>(Arrays.asList("com.example.privatevault", "com.example.mobilebank"));
         assertFalse("Custom protected app must NEVER trigger OCR",
                 BgVirtualDisplayManager.shouldTriggerOcrFallback(
                         "normal", "com.example.privatevault", "私密记账",
+                        AutoStealthGuard.CATEGORY_UNDEFINED_COMPAT, customProtected,
+                        false, false, Collections.emptyList()));
+        assertFalse("Blacklisted banking app must NEVER trigger OCR",
+                BgVirtualDisplayManager.shouldTriggerOcrFallback(
+                        "normal", "com.example.mobilebank", "某某手机银行",
                         AutoStealthGuard.CATEGORY_UNDEFINED_COMPAT, customProtected,
                         false, false, Collections.emptyList()));
 

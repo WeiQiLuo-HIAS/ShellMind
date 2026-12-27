@@ -210,7 +210,8 @@ public class UnifiedScreenEngineTest {
 
     @Test
     public void paymentPasswordFingerprintAndBankScreensAreStrictlyBlocked() throws Exception {
-        // 1. 银行包名：截帧前即拦截，0 截帧、0 OCR、0 点击
+        // 1. 显式加入隐私黑名单的银行 App：截帧前即拦截，0 截帧、0 OCR、0 点击
+        bridge.customProtected.add("com.example.mobilebank");
         bridge.a11ySnap = new JSONObject()
                 .put("displayId", 0)
                 .put("package", "com.example.mobilebank")
@@ -223,8 +224,8 @@ public class UnifiedScreenEngineTest {
         UnifiedScreenEngine.ScreenSnapshot bankSnap = UnifiedScreenEngine.readScreen(null, 0, "", 60, true);
         assertTrue(bankSnap.sensitive);
         assertEquals("payment_blocked", bankSnap.guardState);
-        assertEquals("Banking screen must NEVER capture frames", 0, bridge.captureCalls.get());
-        assertEquals("Banking screen must NEVER run OCR", 0, bridge.ocrCalls.get());
+        assertEquals("Blacklisted banking screen must NEVER capture frames", 0, bridge.captureCalls.get());
+        assertEquals("Blacklisted banking screen must NEVER run OCR", 0, bridge.ocrCalls.get());
 
         UnifiedScreenEngine.ActionOutcome bankClick =
                 UnifiedScreenEngine.clickText(null, null, PrivilegeExecutor.Mode.SHIZUKU, 0, "转账", "test");

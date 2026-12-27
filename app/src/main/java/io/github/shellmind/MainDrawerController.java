@@ -197,6 +197,14 @@ final class MainDrawerController {
         host.drawerActionSearchSection.addView(host.drawerActionSearchList);
         body.addView(host.drawerActionSearchSection);
 
+        // 段 0.5：F4 统一会话侧栏（手机本地对话 + 电脑会话 + 群聊统一收口，3 态圆点与轻筛选）
+        host.unifiedDrawerSessionHost = new LinearLayout(host);
+        host.unifiedDrawerSessionHost.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams udlp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        udlp.bottomMargin = host.dp(8);
+        body.addView(host.unifiedDrawerSessionHost, udlp);
+
         // 段 1：临时备忘
         host.drawerTempCount = addDrawerSectionHeader(body, "临时备忘", "暂无", false);
         host.drawerTempList = new LinearLayout(host);
@@ -305,6 +313,49 @@ final class MainDrawerController {
 
         if (host.drawerRemoteShortcutRow != null) {
             host.drawerRemoteShortcutRow.setVisibility(View.GONE);
+        }
+
+        // 0.25 F4 统一侧栏：本地对话 + 电脑会话 + 群聊统一收口（无搜索词时展示）
+        if (host.unifiedDrawerSessionHost != null) {
+            if (q.isEmpty()) {
+                host.unifiedDrawerSessionHost.setVisibility(View.VISIBLE);
+                List<HarnessV2Contracts.UnifiedSessionItem> unifiedSessions =
+                        host.buildUnifiedSessionItemsSnapshot();
+                host.unifiedSessionDrawerController.renderDrawerInto(
+                        host.unifiedDrawerSessionHost,
+                        unifiedSessions,
+                        host.activeUnifiedDrawerFilter,
+                        host.getUnifiedRecentSpaceIds(),
+                        host.getActiveUnifiedSpaceId(),
+                        theme,
+                        new UnifiedSessionDrawerController.DrawerCallbacks() {
+                            @Override
+                            public void onFilterSelected(UnifiedSessionDrawerController.FilterTab filter) {
+                                host.activeUnifiedDrawerFilter = filter;
+                            }
+
+                            @Override
+                            public void onSessionSelected(HarnessV2Contracts.UnifiedSessionItem item) {
+                                closeMobileDrawer();
+                                host.onUnifiedDrawerSessionSelected(item);
+                            }
+
+                            @Override
+                            public void onNewLocalChatRequested() {
+                                closeMobileDrawer();
+                                host.createAndSwitchNewSession();
+                            }
+
+                            @Override
+                            public void onUtilityActionSelected(UnifiedSessionDrawerController.UtilityAction action) {
+                                closeMobileDrawer();
+                                host.onUnifiedUtilityActionSelected(action);
+                            }
+                        }
+                );
+            } else {
+                host.unifiedDrawerSessionHost.setVisibility(View.GONE);
+            }
         }
 
         // 0.5 抽屉统一搜索：匹配任意高频/低频功能入口
@@ -636,6 +687,7 @@ final class MainDrawerController {
         refreshDrawerData();
         host.syncRemoteMemoryCardsAsync();
         host.mobileDrawerOpen = true;
+        host.syncDrawerOpenToHarnessShell(true);
         host.drawerScrim.setVisibility(View.VISIBLE);
         host.drawerScrim.setAlpha(0f);
         host.drawerScrim.animate().alpha(1f).setDuration(200).start();
@@ -649,6 +701,7 @@ final class MainDrawerController {
     void closeMobileDrawer() {
         if (!host.mobileDrawerOpen) return;
         host.mobileDrawerOpen = false;
+        host.syncDrawerOpenToHarnessShell(false);
         if (host.drawerScrim != null) {
             host.drawerScrim.animate().alpha(0f).setDuration(180)
                     .withEndAction(() -> {

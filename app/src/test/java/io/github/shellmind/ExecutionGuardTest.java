@@ -85,9 +85,40 @@ public class ExecutionGuardTest {
 
     @Test
     public void localOnlyHardBlocksCloudRequestBeforeNetworkHit() throws Exception {
-        assertTrue(ExecutionGuard.detectExplicitLocalOnlyConstraint("帮我识别这张发票里的文字，别传到网上"));
+        // 整句明确要求全流程纯离线执行 -> 触发全局 localOnly
+        assertTrue(ExecutionGuard.detectExplicitLocalOnlyConstraint("全流程纯离线执行"));
         assertTrue(ExecutionGuard.detectExplicitLocalOnlyConstraint("仅本机处理，不要上传"));
+        assertTrue(ExecutionGuard.detectExplicitLocalOnlyConstraint("offline only"));
+        assertTrue(ExecutionGuard.shouldEnforceLocalOnly(true, "帮我查一下明天的天气"));
+
+        // 局部出现“别上传/留在本地”的混合句绝不能锁死整回合
+        assertFalse("Mixed sentence with local-only clause must NOT lock whole turn",
+                ExecutionGuard.detectExplicitLocalOnlyConstraint("这个截图别上传，帮我改下电脑代码"));
+        assertFalse("Mixed sentence with 留在本地 must NOT lock whole turn",
+                ExecutionGuard.detectExplicitLocalOnlyConstraint("这个文件留在本地，顺便帮我查下明天的天气"));
+        assertFalse("Local attachment restriction + normal request must NOT lock whole turn",
+                ExecutionGuard.detectExplicitLocalOnlyConstraint("日志别上传，帮我分析一下这个报错"));
+        assertFalse("Don't search web instruction must NOT crash normal LLM call",
+                ExecutionGuard.detectExplicitLocalOnlyConstraint("不要联网查资料，直接帮我润色这段话"));
         assertFalse(ExecutionGuard.detectExplicitLocalOnlyConstraint("帮我查一下明天的天气"));
+
+        // 混合句开启的普通回合调用 assertCloudCallPermitted 不抛 LocalOnlyBlockedException
+        ExecutionGuard.ExecutionContext mixedTurn = ExecutionGuard.beginTurn(
+                ExecutionGuard.shouldEnforceLocalOnly(false, "这个截图别上传，帮我改下电脑代码"));
+        assertFalse(mixedTurn.localOnly);
+        ExecutionGuard.assertCloudCallPermitted(mixedTurn, "deepseek-chat");
+
+        // 显式开启全局离线开关时，即使普通回合也必须阻断云端调用
+        ExecutionGuard.setExplicitOfflineModeEnabled(true);
+        boolean blockedBySwitch = false;
+        try {
+            ExecutionGuard.assertCloudCallPermitted(mixedTurn, "deepseek-chat");
+        } catch (ExecutionGuard.LocalOnlyBlockedException ex) {
+            blockedBySwitch = true;
+        } finally {
+            ExecutionGuard.setExplicitOfflineModeEnabled(false);
+        }
+        assertTrue("Explicit offline mode switch must block cloud call", blockedBySwitch);
 
         File tmpDir = Files.createTempDirectory("sm_localonly_test").toFile();
         final AtomicBoolean running = new AtomicBoolean(true);

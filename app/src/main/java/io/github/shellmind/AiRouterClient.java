@@ -566,7 +566,7 @@ public class AiRouterClient {
                 .append("4. 原厂能力与第三方协同：翻译、识屏、原厂能力调 `invoke_oem_capability`；实时语音通话或协同调 `launch_companion_ai`；并行小窗调 `launch_app_freeform`。\n")
                 .append("5. 记录经验、长期偏好与临时待办：跑通的新路径调 `record_asset_route` 记录；取件码和临时待办记入 `manage_pocket_ledger`，长期偏好和纠偏写入 `manage_memory_vault`。\n")
                 .append("6. 克制调用界面卡片：平时纯聊天绝不主动摆卡片打扰机主；只有当机主明确要求打开某项功能面板或急需点选操作时，才按需调用 `assemble_surface` 展示 1–2 张最相关卡片，用完可传 `dismiss` 收起。\n")
-                .append("7. 诚实平实、零黑话：只陈述工具核验过的真实结果，用温和、平实、简洁的自然中文回复，不用夸张大词、满屏加粗或感叹号，对新手一律用大白话分步引导，不抛出代码术语。\n\n");
+                .append("7. 免无障碍实用工具与诚实原则：查公开网页用 `web_search_and_digest`，读手机本地文档/PDF 用 `read_local_document`（若返回 `ocrWarning` 或 `reviewRequired=true`，必须原样保留正文初读并提醒机主对照原件核实编号，绝不擅自篡改数字），回群看进展用 `fetch_return_catchup`，转交电脑原会话用 `delegate_to_desktop_session`。只陈述工具核验过的真实结果，用温和、平实、简洁的自然中文回复，不用夸张大词、满屏加粗或感叹号，对新手一律用大白话分步引导，不抛出代码术语。\n\n");
 
         // 随身外骨骼完全自解释活说明书（放于冻结前缀，兼顾新手自助引导与 KV Cache 命中率）
         sb.append(SelfExplainGuide.buildSystemPromptGuideBlock()).append("\n");
@@ -1129,8 +1129,59 @@ public class AiRouterClient {
                         .put("required", new JSONArray().put("action"))));
 
         decls.put(buildShellmindControlToolDeclaration());
+        appendLocalUtilityToolDeclarations(decls);
 
         return decls;
+    }
+
+    /**
+     * 将 F3 {@link LocalUtilityToolPack} 提供的 4 类免无障碍本地实用工具正式挂入本机工具声明：
+     * 1. web_search_and_digest（联网直查）
+     * 2. read_local_document（本机文档/PDF/扫描件读取）
+     * 3. delegate_to_desktop_session（跨端会话委派）
+     * 4. fetch_return_catchup（群聊三句速览）
+     */
+    static void appendLocalUtilityToolDeclarations(JSONArray decls) throws Exception {
+        if (decls == null) return;
+        JSONArray openAiTools = LocalUtilityToolPack.exportOpenAiToolSchemas();
+        for (int i = 0; i < openAiTools.length(); i++) {
+            JSONObject wrapper = openAiTools.optJSONObject(i);
+            if (wrapper == null) continue;
+            JSONObject fn = wrapper.optJSONObject("function");
+            if (fn == null) continue;
+            String name = fn.optString("name", "").trim();
+            if (name.isEmpty()) continue;
+            JSONObject decl = new JSONObject()
+                    .put("name", name)
+                    .put("description", fn.optString("description", ""))
+                    .put("parameters", upperSchemaTypes(fn.optJSONObject("parameters")));
+            decls.put(decl);
+        }
+    }
+
+    private static JSONObject upperSchemaTypes(JSONObject schema) throws Exception {
+        if (schema == null) return new JSONObject().put("type", "OBJECT").put("properties", new JSONObject());
+        JSONObject copy = new JSONObject(schema.toString());
+        if (copy.has("type")) {
+            copy.put("type", copy.getString("type").toUpperCase(Locale.ROOT));
+        }
+        JSONObject props = copy.optJSONObject("properties");
+        if (props != null) {
+            JSONArray names = props.names();
+            if (names != null) {
+                for (int i = 0; i < names.length(); i++) {
+                    String k = names.getString(i);
+                    JSONObject child = props.optJSONObject(k);
+                    if (child != null) {
+                        props.put(k, upperSchemaTypes(child));
+                    }
+                }
+            }
+        }
+        if (copy.has("items") && copy.optJSONObject("items") != null) {
+            copy.put("items", upperSchemaTypes(copy.optJSONObject("items")));
+        }
+        return copy;
     }
 
     static JSONObject buildShellmindControlToolDeclaration() throws Exception {

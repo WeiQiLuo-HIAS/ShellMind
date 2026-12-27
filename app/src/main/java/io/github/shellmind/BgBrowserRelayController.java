@@ -206,9 +206,16 @@ public final class BgBrowserRelayController {
         }
 
         if (ctx == null || !isBgDisplayReady(ctx)) {
-            return new RelayResult(Status.FALLBACK_CCT, "",
-                    "后台小屏当前未就绪，已帮你复制好这句话，点下方按钮直接通过本机浏览器免密打开备用远程网页。",
-                    false, "");
+            BgDisplayRecoveryEngine.RecoveryOutcome recovery =
+                    ctx != null ? BgDisplayRecoveryEngine.recoverOnDevice(ctx, relayPkg) : null;
+            if (recovery == null || !recovery.isReady()) {
+                String diagSuffix = recovery != null
+                        ? ("\n\n" + BgDisplayRecoveryEngine.buildLocalFailureDiagnostic(recovery))
+                        : "";
+                return new RelayResult(Status.FALLBACK_CCT, "",
+                        "后台小屏当前未就绪，已帮你复制好这句话，点下方按钮直接通过本机浏览器免密打开备用远程网页。" + diagSuffix,
+                        false, "");
+            }
         }
 
         if (relayPkg.isEmpty()) {
@@ -225,8 +232,17 @@ public final class BgBrowserRelayController {
             openArgs.put("includeScreenshot", false);
             JSONObject openRes = BgVirtualDisplayManager.executeMobileOp(ctx, "bg_open", openArgs);
             if (openRes == null || !openRes.optBoolean("ok", false)) {
+                String diag = openRes != null ? openRes.optString("recoveryDiagnostic", "").trim() : "";
+                if (diag.isEmpty()) {
+                    BgDisplayRecoveryEngine.RecoveryOutcome recovery =
+                            BgDisplayRecoveryEngine.recoverOnDevice(ctx, relayPkg);
+                    if (recovery != null && !recovery.isReady()) {
+                        diag = BgDisplayRecoveryEngine.buildLocalFailureDiagnostic(recovery);
+                    }
+                }
+                String diagSuffix = diag.isEmpty() ? "" : ("\n\n" + diag);
                 return new RelayResult(Status.FALLBACK_CCT, "",
-                        "后台小屏暂时无法拉起远程网页，已为你复制好这句话，点下方按钮直接打开备用远程网页。",
+                        "后台小屏暂时无法拉起远程网页，已为你复制好这句话，点下方按钮直接打开备用远程网页。" + diagSuffix,
                         false, "");
             }
 

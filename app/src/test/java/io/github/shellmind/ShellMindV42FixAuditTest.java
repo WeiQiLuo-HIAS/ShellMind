@@ -185,8 +185,29 @@ public class ShellMindV42FixAuditTest {
         assertTrue(PrivilegeExecutor.isRiskyShellCommand("sm format public:179,1"));
         assertTrue(PrivilegeExecutor.isRiskyShellCommand("echo ok; reboot"));
         assertTrue(PrivilegeExecutor.isHighRisk("pm uninstall com.example.app"));
-        assertTrue(PrivilegeExecutor.isHighRisk("am force-stop com.tencent.mm"));
-        assertTrue(PrivilegeExecutor.isHighRisk("settings put system screen_off_timeout 1800000"));
+        assertTrue(PrivilegeExecutor.isHighRisk("pm clear com.example.app"));
+        assertTrue(PrivilegeExecutor.isHighRisk("mkfs.ext4 /dev/block/sda1"));
+
+        // 日常运维命令（am force-stop / settings put）不再归为毁机红线
+        assertFalse(PrivilegeExecutor.isHighRisk("am force-stop com.tencent.mm"));
+        assertFalse(PrivilegeExecutor.isRiskyShellCommand("am force-stop com.example.app"));
+        assertFalse(PrivilegeExecutor.isHighRisk("settings put system screen_off_timeout 1800000"));
+        assertFalse(PrivilegeExecutor.isRiskyShellCommand("settings put global stay_on_while_plugged_in 3"));
+
+        // 亮屏时 keyevent 26 / KEYCODE_POWER / KEYCODE_SLEEP 必须放行，仅跳过亮屏重复 KEYCODE_WAKEUP
+        assertFalse(CommandCoordinator.isRedundantWakeupKeyeventWhenScreenOn(true, "input keyevent 26"));
+        assertFalse(CommandCoordinator.isRedundantWakeupKeyeventWhenScreenOn(true, "input keyevent KEYCODE_POWER"));
+        assertFalse(CommandCoordinator.isRedundantWakeupKeyeventWhenScreenOn(true, "input keyevent KEYCODE_SLEEP"));
+        assertTrue(CommandCoordinator.isRedundantWakeupKeyeventWhenScreenOn(true, "input keyevent KEYCODE_WAKEUP"));
+        assertTrue(CommandCoordinator.isRedundantWakeupKeyeventWhenScreenOn(true, "input keyevent 224"));
+        assertFalse(CommandCoordinator.isRedundantWakeupKeyeventWhenScreenOn(false, "input keyevent KEYCODE_WAKEUP"));
+
+        // 非毁机命令在无前台 UI（sink == null）时也直接放行，不再被死锁；真正毁机命令仍需当面确认
+        assertTrue(CommandCoordinator.canExecuteShellWithoutUiSink("input keyevent 26"));
+        assertTrue(CommandCoordinator.canExecuteShellWithoutUiSink("am force-stop com.example.app"));
+        assertTrue(CommandCoordinator.canExecuteShellWithoutUiSink("settings put system screen_off_timeout 60000"));
+        assertFalse(CommandCoordinator.canExecuteShellWithoutUiSink("rm -rf /sdcard/Download"));
+        assertFalse(CommandCoordinator.canExecuteShellWithoutUiSink("pm uninstall com.example.app"));
 
         // 普通含 format / recovery / dd / edl 片段的只读查询绝不误伤
         assertFalse(PrivilegeExecutor.isRiskyShellCommand("stat --format=%s /sdcard/Download/demo.txt"));
@@ -770,12 +791,31 @@ public class ShellMindV42FixAuditTest {
                 voiceEngineSrc.contains("(RECORD_AUDIO)"));
         assertTrue(voiceEngineSrc.contains("还没开启麦克风权限，点下方「说话」即可授权"));
 
-        // 4) 普通非特权路径拦截全设备 logcat，避免 Android 14 弹出 LogAccessDialogActivity
+        // 4) 仅在非特权 Mode.SHELL 路径拦截全设备 logcat，Shizuku/ROOT 绝不拦截，且不误伤普通诊断命令
         assertTrue(PrivilegeExecutor.isUnsafeUnprivilegedLogcatCommand("logcat -d"));
         assertTrue(PrivilegeExecutor.isUnsafeUnprivilegedLogcatCommand("/system/bin/logcat -d -t 50"));
         assertTrue(PrivilegeExecutor.isUnsafeUnprivilegedLogcatCommand("echo hi; logcat -d"));
+        assertTrue(PrivilegeExecutor.isUnsafeUnprivilegedLogcatCommand(PrivilegeExecutor.Mode.SHELL, "logcat -d"));
+        assertFalse("Shizuku mode must NEVER block logcat",
+                PrivilegeExecutor.isUnsafeUnprivilegedLogcatCommand(PrivilegeExecutor.Mode.SHIZUKU, "logcat -d"));
+        assertFalse("ROOT mode must NEVER block logcat",
+                PrivilegeExecutor.isUnsafeUnprivilegedLogcatCommand(PrivilegeExecutor.Mode.ROOT, "logcat -d"));
         assertFalse(PrivilegeExecutor.isUnsafeUnprivilegedLogcatCommand("getprop ro.product.model"));
         assertFalse(PrivilegeExecutor.isUnsafeUnprivilegedLogcatCommand("dumpsys battery"));
+        assertFalse("Quoted grep regex containing |logcat must not be misclassified",
+                PrivilegeExecutor.isUnsafeUnprivilegedLogcatCommand("dumpsys dropbox | grep -E \"crash|logcat\""));
+        assertFalse(PrivilegeExecutor.isUnsafeUnprivilegedLogcatCommand("logcat --help"));
+
+        // 4b) CommandCoordinator.requestEmergencyStop 仅收回脉冲无障碍，绝不误杀用户手动开启的无障碍
+        String ccSrc = readMainJava("CommandCoordinator.java");
+        int stopStart = ccSrc.indexOf("public static void requestEmergencyStop(");
+        int stopEnd = ccSrc.indexOf("public static void requestHumanTakeover(", stopStart);
+        assertTrue(stopStart > 0 && stopEnd > stopStart);
+        String stopBody = ccSrc.substring(stopStart, stopEnd);
+        assertFalse("requestEmergencyStop must NOT call forceDisableOwnAccessibility",
+                stopBody.contains("forceDisableOwnAccessibility"));
+        assertTrue("requestEmergencyStop must use disableOwnAccessibilityIfPulsedOnly",
+                stopBody.contains("disableOwnAccessibilityIfPulsedOnly"));
 
         // 5) HudForegroundService.demoteMicQuietly 严禁调 startForegroundService，防止 dismissAll 竞态引发 ForegroundServiceDidNotStartInTimeException
         String fgsSrc = readMainJava("HudForegroundService.java");

@@ -667,7 +667,13 @@ final class RemoteConversationPane {
             if (nested && ("all".equals(hostId) || "project".equals(hostId))) roomDestination = hostId;
             screen.dismiss();
             if ("reports".equals(hostId)) app.startActivity(new Intent(app, DesktopReportActivity.class));
-            else if (!nested) new ProjectRoomDialog(app, computer, "project".equals(hostId), state).show();
+            else if (!nested) {
+                if (app instanceof MainActivity) {
+                    ((MainActivity) app).openProjectRoomDirect(computer, "", "project".equals(hostId));
+                } else {
+                    new ProjectRoomDialog(app, computer, "project".equals(hostId), state).show();
+                }
+            }
             return;
         }
         if (!hostId.equals(state.host) || state.current == null) {
@@ -2051,8 +2057,8 @@ final class RemoteConversationPane {
             submitMaterials(t, rawBody);
             return;
         }
-        if (rawBody.length() > 1600) {
-            showBanner("普通消息最多 1600 字，已保留全文，请缩短后再发。", "warn", false);
+        if (rawBody.length() > 6000) {
+            showBanner("普通消息最多 6000 字，已保留全文，请缩短后再发。", "warn", false);
             return;
         }
         if (rawBody.trim().isEmpty()) {

@@ -28,16 +28,45 @@ final class ProjectRoomClient {
     }
 
     static final class Project {
-        final String dir, baseTitle;
-        final boolean active;
+        final String dir, baseTitle, lastPreview;
+        final boolean active, isCustomGroup;
+        final int memberCount, activeCount, unreadCount;
+        final long lastAtMs;
         String title;
         Project(JSONObject data) {
             dir = str(data, "workspaceDir");
             String name = str(data, "title");
             String path = dir.replace('\\', '/');
             baseTitle = name.isEmpty() ? path.substring(path.lastIndexOf('/') + 1) : name;
-            title=baseTitle;
+            title = baseTitle;
             active = data.optBoolean("active", false);
+            isCustomGroup = data.optBoolean("isCustomGroup", false)
+                    || "custom".equalsIgnoreCase(str(data, "kind"))
+                    || dir.startsWith("group-");
+            memberCount = Math.max(0, data.optInt("memberCount", 0));
+            activeCount = Math.max(0, data.optInt("activeCount", 0));
+            unreadCount = Math.max(0, data.optInt("unreadCount", 0));
+            lastPreview = str(data, "lastPreview");
+            long parsedTs = parseIsoTimeMs(str(data, "lastAt"));
+            lastAtMs = parsedTs > 0 ? parsedTs : 0L;
+        }
+    }
+    private static long parseIsoTimeMs(String raw) {
+        if (raw == null || raw.isEmpty()) return 0L;
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 26) {
+                return java.time.Instant.parse(raw).toEpochMilli();
+            }
+        } catch (Throwable ignored) {}
+        try {
+            java.text.SimpleDateFormat sdf = new java.text.SimpleDateFormat(
+                    "yyyy-MM-dd'T'HH:mm:ss", java.util.Locale.US);
+            sdf.setTimeZone(java.util.TimeZone.getTimeZone("UTC"));
+            String trimmed = raw.length() >= 19 ? raw.substring(0, 19) : raw;
+            java.util.Date d = sdf.parse(trimmed);
+            return d != null ? d.getTime() : 0L;
+        } catch (Throwable ignored) {
+            return 0L;
         }
     }
     static List<Project> projects(JSONObject data) {
@@ -96,8 +125,9 @@ final class ProjectRoomClient {
 
     static final class Person {
         final String id, label;
-        final boolean canSend, active;
-        final String projectName, invitationId;
+        final boolean canSend, active, busy, muted;
+        final String projectName, invitationId, liveState, activityText;
+        final int typicalReplySec;
         Person(JSONObject data) {
             id = str(data, "id");
             String name = str(data, "name");
@@ -106,6 +136,11 @@ final class ProjectRoomClient {
                     + (hint.isEmpty() || name.contains(hint) ? "" : " · " + hint);
             canSend = data.optBoolean("canSend", false);
             active = data.optBoolean("active", false);
+            busy = data.optBoolean("busy", false);
+            muted = data.optBoolean("muted", false);
+            liveState = str(data, "liveState");
+            activityText = str(data, "activityText");
+            typicalReplySec = Math.max(0, data.optInt("typicalReplySec", 0));
             projectName = str(data, "projectName");
             invitationId = str(data, "messageId");
         }
@@ -127,11 +162,14 @@ final class ProjectRoomClient {
 
     static final class Message {
         final String id, at, from, fromId, kind, title, text, replyTo, ticketId;
+        final String threadId, visibility, refVersionId;
         final boolean broadcast, self;
         final String origin,recordType,recordVersion,verificationId,previewVersionId;
         final List<Recipient> targets = new ArrayList<>();
         final String fingerprint;
+        final JSONObject rawJson;
         Message(JSONObject row) {
+            rawJson = row != null ? row : new JSONObject();
             id = str(row, "id");
             at = str(row, "at");
             from = str(row, "from");
@@ -141,12 +179,16 @@ final class ProjectRoomClient {
             text = row.opt("text") instanceof String ? row.optString("text") : "";
             replyTo = str(row, "replyTo");
             ticketId = str(row, "ticketId");
+            threadId = str(row, "threadId");
+            visibility = str(row, "visibility");
             JSONObject record=row.optJSONObject("record");
             origin=str(record,"origin");
             recordType=str(record,"type");
             recordVersion=str(record,"version");
             verificationId=str(record,"verificationId");
             previewVersionId=str(record,"previewVersionId");
+            String explicitVer = str(row, "refVersionId");
+            refVersionId = !explicitVer.isEmpty() ? explicitVer : recordVersion;
             self = Boolean.TRUE.equals(row.opt("self")) || "owner".equals(fromId);
             JSONArray list = row.optJSONArray("targets");
             for (int i = 0; list != null && i < list.length(); i++) {
@@ -155,6 +197,41 @@ final class ProjectRoomClient {
             }
             broadcast=Boolean.TRUE.equals(row.opt("broadcast")) && !targets.isEmpty();
             fingerprint = row.toString();
+        }
+        HarnessV2Contracts.DualSpeedMessage toDualSpeedMessage(
+                String roomId, HarnessV2Contracts.SpaceKind kind, Feed feed) {
+            String actor = self ? "我" : (feed != null ? feed.person(fromId, from) : (from.isEmpty() ? "群成员" : from));
+            HarnessV2Contracts.MessageVisibility vis = HarnessV2Contracts.MessageVisibility.fromWire(visibility);
+            HarnessV2Contracts.LiveState state = HarnessV2Contracts.LiveState.REPLIED;
+            if (!targets.isEmpty()) {
+                boolean anyWorking = false;
+                boolean anyUnconfirmed = false;
+                for (Recipient r : targets) {
+                    if (!r.readConfirmed) anyUnconfirmed = true;
+                    if (r.status.contains("处理") || r.status.contains("思考") || r.status.contains("运行")) {
+                        anyWorking = true;
+                    }
+                }
+                if (anyWorking) state = HarnessV2Contracts.LiveState.WORKING;
+                else if (anyUnconfirmed && readCount() == 0) state = HarnessV2Contracts.LiveState.WAITING;
+            }
+            return new HarnessV2Contracts.DualSpeedMessage(
+                    id,
+                    roomId,
+                    kind,
+                    self ? "user" : "assistant",
+                    actor,
+                    fromId,
+                    text,
+                    at,
+                    vis,
+                    threadId,
+                    replyTo,
+                    refVersionId,
+                    state,
+                    broadcast ? "broadcast" : "room",
+                    Collections.emptyList()
+            );
         }
         String mode() {return targets.isEmpty() ? "普通讨论" : broadcast ? "群发" : "定向投递";}
         String recordLabel() {
@@ -280,21 +357,62 @@ final class ProjectRoomClient {
             Person p = people.get(id);
             return p != null && !p.label.isEmpty() ? p.label : label.isEmpty() ? "未标注会话" : label;
         }
+        List<HarnessV2Contracts.DualSpeedMessage> toDualSpeedMessages(
+                String roomId, HarnessV2Contracts.SpaceKind kind) {
+            List<HarnessV2Contracts.DualSpeedMessage> out = new ArrayList<>(messages.size());
+            for (Message m : messages.values()) {
+                if (m != null && !m.id.isEmpty()) {
+                    out.add(m.toDualSpeedMessage(roomId, kind, this));
+                }
+            }
+            return out;
+        }
+        JSONArray toAuthorizedRoomMessagesJson() {
+            JSONArray arr = new JSONArray();
+            for (Message m : messages.values()) {
+                if (m != null && m.rawJson != null) {
+                    arr.put(m.rawJson);
+                }
+            }
+            return arr;
+        }
     }
 
     static final class Draft {
-        final String dir, text, replyTo, requestId;
+        final String dir, text, replyTo, refVersionId, requestId;
         final List<String> targets;
-        final boolean broadcast;
+        final boolean broadcast, reusingRequest;
         Draft(Project p, String text, String replyTo, List<String> ids, Feed feed) {
+            this(p, text, replyTo, "", ids, feed);
+        }
+        Draft(Project p, String text, String replyTo, String refVersionId, List<String> ids, Feed feed) {
+            this(p, text, replyTo, refVersionId, ids, feed, null);
+        }
+        Draft(Project p, String text, String replyTo, String refVersionId, List<String> ids, Feed feed, JSONObject pending) {
             this.dir = p.dir;
             this.text = text.trim();
-            this.replyTo = replyTo;
+            this.replyTo = replyTo == null ? "" : replyTo.trim();
+            this.refVersionId = refVersionId == null ? "" : refVersionId.trim();
             this.broadcast = ids.isEmpty();
-            this.targets = Collections.unmodifiableList(broadcast ? new ArrayList<>(feed.people.keySet()) : new ArrayList<>(ids));
-            this.requestId = UUID.randomUUID().toString();
-            if (this.text.isEmpty() || this.text.length() > 1600) throw new IllegalStateException("请输入 1 到 1600 个字符。");
-            if (!replyTo.isEmpty() && !feed.messages.containsKey(replyTo)) throw new IllegalStateException("引用的消息已变化。");
+            List<String> targetList = broadcast ? new ArrayList<>(feed.people.keySet()) : new ArrayList<>(ids);
+            // Only reuse the id with the original body, reference and exact audience.
+            JSONArray previous = pending == null ? null : pending.optJSONArray("targets");
+            boolean same = previous != null && previous.length() == targetList.size()
+                    && dir.equals(pending.optString("workspaceDir")) && this.text.equals(pending.optString("text"))
+                    && this.replyTo.equals(pending.optString("replyTo"))
+                    && this.refVersionId.equals(pending.optString("refVersionId"))
+                    && broadcast == pending.optBoolean("broadcast") && !str(pending, "requestId").isEmpty();
+            if (same) {
+                List<String> order = new ArrayList<>();
+                for (int i = 0; i < previous.length(); i++) order.add(previous.optString(i));
+                same = new HashSet<>(order).equals(new HashSet<>(targetList));
+                if (same) targetList = order;
+            }
+            this.targets = Collections.unmodifiableList(targetList);
+            this.reusingRequest = same;
+            this.requestId = same ? str(pending, "requestId") : UUID.randomUUID().toString();
+            if (this.text.isEmpty() || this.text.length() > 6000) throw new IllegalStateException("请输入 1 到 6000 个字符。");
+            if (!this.replyTo.isEmpty() && !feed.messages.containsKey(this.replyTo)) throw new IllegalStateException("引用的消息已变化。");
             checkRecipients(feed);
         }
         void checkRecipients(Feed feed) {
@@ -315,6 +433,12 @@ final class ProjectRoomClient {
                     .put("requestId", requestId).put("text", text).put("targets", new JSONArray(targets));
             if (broadcast) obj.put("broadcast", true);
             if (!replyTo.isEmpty()) obj.put("replyTo", replyTo);
+            if (!refVersionId.isEmpty()) {
+                JSONObject locked = NaturalIntentBridge.buildVersionLockedReplyPayload(
+                        text, replyTo, refVersionId, requestId, "", Collections.emptyList());
+                obj.put("refMessageId", locked.optString("refMessageId", replyTo));
+                obj.put("refVersionId", locked.optString("refVersionId", refVersionId));
+            }
             return obj;
         }
     }
@@ -332,12 +456,14 @@ final class ProjectRoomClient {
     }
 
     private JSONObject call(JSONObject body) {
-        if (host == null || !host.hasToken() || !host.hasE2ee() || !host.hasRemoteEngine()) {
-            throw new IllegalStateException("请先在“我的电脑”检查已配对的远程连接。");
+        if (host == null || !PairedUpdate.hasEncryptedUpdateChannel(host)) {
+            throw new IllegalStateException("请先在“我的电脑”检查已配对的加密连接。");
         }
         requireComputer();
-        ExoRemoteClient.EngineJsonResponse r = ExoRemoteClient.requestEngineJsonOverRemoteE2eeOnly(
-                app, host, "POST", PATH, body, 26000);
+        String act = body != null ? body.optString("action", "") : "";
+        boolean readOnly = "projects".equals(act) || "history".equals(act) || "conversation".equals(act);
+        ExoRemoteClient.EngineJsonResponse r = ExoRemoteClient.requestEngineJsonOverPairedE2ee(
+                app, host, "POST", PATH, body, 26000, readOnly);
         requireComputer();
         if(r==null)throw new IllegalStateException("未收到电脑的群聊回包。");
         if (!r.ok || !r.encrypted || r.data == null || !r.data.optBoolean("ok", false)) {
@@ -358,7 +484,9 @@ final class ProjectRoomClient {
         return r.data;
     }
 
-    List<Project> loadProjects() throws Exception { return projects(call(new JSONObject().put("action", "projects"))); }
+    List<Project> loadProjects() throws Exception {
+        return projects(call(new JSONObject().put("action", "projects").put("summary", "overview")));
+    }
     Page history(Project project, String cursor) throws Exception {
         return new Page(project,call(historyRequest(project,cursor,"")));
     }
