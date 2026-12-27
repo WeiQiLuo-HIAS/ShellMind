@@ -291,12 +291,14 @@ public final class LocalUtilityToolPack {
     public static final class WebDigestItem {
         public final String title;
         public final String url;
+        public final String domain;
         public final String excerpt;
         public final String source;
 
         public WebDigestItem(String title, String url, String excerpt, String source) {
             this.title = safe(title);
             this.url = safe(url);
+            this.domain = extractDomain(this.url);
             this.excerpt = safe(excerpt);
             this.source = safe(source);
         }
@@ -305,8 +307,19 @@ public final class LocalUtilityToolPack {
             JSONObject obj = new JSONObject();
             putQuiet(obj, "title", title);
             putQuiet(obj, "url", url);
+            putQuiet(obj, "domain", domain);
             putQuiet(obj, "excerpt", excerpt);
             putQuiet(obj, "source", source);
+            return obj;
+        }
+
+        /** 面向前端信息来源卡片条的统一结构：{ title, url, domain, snippet }。 */
+        public JSONObject toSourceCardJson() {
+            JSONObject obj = new JSONObject();
+            putQuiet(obj, "title", title.isEmpty() ? domain : title);
+            putQuiet(obj, "url", url);
+            putQuiet(obj, "domain", domain);
+            putQuiet(obj, "snippet", clip(excerpt, 180));
             return obj;
         }
     }
@@ -335,6 +348,19 @@ public final class LocalUtilityToolPack {
             this.failureReason = safe(failureReason);
         }
 
+        /** 输出严格过滤后的结构化来源数组 [{ title, url, domain, snippet }]。 */
+        public JSONArray toSourcesJsonArray() {
+            JSONArray sources = new JSONArray();
+            Set<String> seenUrls = new LinkedHashSet<>();
+            for (WebDigestItem item : items) {
+                if (item == null || !isSafeWebUrl(item.url)) continue;
+                if (seenUrls.add(item.url)) {
+                    sources.put(item.toSourceCardJson());
+                }
+            }
+            return sources;
+        }
+
         public JSONObject toJson() {
             JSONObject obj = new JSONObject();
             putQuiet(obj, "ok", ok);
@@ -346,6 +372,7 @@ public final class LocalUtilityToolPack {
                 arr.put(item.toJson());
             }
             putQuiet(obj, "items", arr);
+            putQuiet(obj, "sources", toSourcesJsonArray());
             return obj;
         }
     }
@@ -637,12 +664,47 @@ public final class LocalUtilityToolPack {
             });
     static { WEB_IO.allowCoreThreadTimeOut(true); }
 
-    /** Worker-thread entry point. Only public HTTPS results are followed, including every redirect. */
+    static final class SearchEngineEndpoint {
+        final String source;
+        final String url;
+
+        SearchEngineEndpoint(String source, String url) {
+            this.source = source;
+            this.url = url;
+        }
+    }
+
+    /**
+     * 构建检索源列表：
+     * - preferChinaEngines=true（生产默认）：优先国内稳定源（Bing 中文 RSS -> Bing 中文网页 -> 搜狗移动 -> 百度移动 -> DuckDuckGo 兜底）；
+     * - preferChinaEngines=false（自定义 HttpPort 兼容模式）：保持 DuckDuckGo -> Bing RSS 顺序以兼容既有注入测试。
+     */
+    static List<SearchEngineEndpoint> buildSearchEngineEndpoints(String encodedQuery, boolean preferChinaEngines) {
+        List<SearchEngineEndpoint> list = new ArrayList<>();
+        if (preferChinaEngines) {
+            list.add(new SearchEngineEndpoint("Bing中文RSS", "https://cn.bing.com/search?format=rss&q=" + encodedQuery));
+            list.add(new SearchEngineEndpoint("Bing中文", "https://cn.bing.com/search?q=" + encodedQuery + "&setlang=zh-Hans&mkt=zh-CN"));
+            list.add(new SearchEngineEndpoint("搜狗", "https://m.sogou.com/web/searchList.jsp?keyword=" + encodedQuery));
+            list.add(new SearchEngineEndpoint("百度", "https://m.baidu.com/s?word=" + encodedQuery));
+            list.add(new SearchEngineEndpoint("DuckDuckGo", "https://html.duckduckgo.com/html/?q=" + encodedQuery));
+        } else {
+            list.add(new SearchEngineEndpoint("DuckDuckGo", "https://html.duckduckgo.com/html/?q=" + encodedQuery));
+            list.add(new SearchEngineEndpoint("Bing", "https://www.bing.com/search?format=rss&q=" + encodedQuery));
+        }
+        return list;
+    }
+
+    /** Worker-thread entry point. Uses China-stable search chain by default; only public HTTPS results are followed. */
     public static WebDigestResult webSearchAndDigest(String query, int maxResults) {
-        return webSearchAndDigest(query, maxResults, LocalUtilityToolPack::getPublicPage);
+        return webSearchAndDigest(query, maxResults, LocalUtilityToolPack::getPublicPage, true);
     }
 
     public static WebDigestResult webSearchAndDigest(String query, int maxResults, HttpPort http) {
+        return webSearchAndDigest(query, maxResults, http, false);
+    }
+
+    public static WebDigestResult webSearchAndDigest(
+            String query, int maxResults, HttpPort http, boolean preferChinaEngines) {
         String q = safe(query);
         if (q.isEmpty() || q.length() > 1024 || http == null)
             return new WebDigestResult(false, q, Collections.emptyList(), http == null,
@@ -653,19 +715,21 @@ public final class LocalUtilityToolPack {
         Set<String> issues = new LinkedHashSet<>();
         Map<String, String> headers = new LinkedHashMap<>();
         headers.put("Accept", "text/html, application/rss+xml, application/json, text/plain;q=0.8");
-        headers.put("User-Agent", "ShellMind/4 (Android; document reader)");
+        headers.put("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8");
+        headers.put("User-Agent", "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36");
         if (q.matches("(?i)https?://\\S+")) {
             if (!publicUrl(q)) return new WebDigestResult(false, q, Collections.emptyList(), false,
                     "仅可读取公开的 HTTPS 网页");
             hits.put(q, new WebDigestItem("", q, "", "direct"));
         } else {
             String encoded = urlEncodeUtf8(q);
-            String[] engines = {"https://html.duckduckgo.com/html/?q=" + encoded,
-                    "https://www.bing.com/search?format=rss&q=" + encoded};
-            for (int i = 0; i < engines.length && hits.size() < limit && remaining(deadline) > 0; i++) {
-                String source = i == 0 ? "DuckDuckGo" : "Bing";
+            List<SearchEngineEndpoint> engines = buildSearchEngineEndpoints(encoded, preferChinaEngines);
+            int perEngineBudget = preferChinaEngines ? 2600 : 3400;
+            for (int i = 0; i < engines.size() && hits.size() < limit && remaining(deadline) > 0; i++) {
+                SearchEngineEndpoint engine = engines.get(i);
+                String source = engine.source;
                 try {
-                    HttpReply reply = timedGet(http, engines[i], headers, Math.min(3400, remaining(deadline)));
+                    HttpReply reply = timedGet(http, engine.url, headers, Math.min(perEngineBudget, remaining(deadline)));
                     // Determine whether the source succeeded before merging duplicate URLs.
                     Map<String, WebDigestItem> sourceHits = new LinkedHashMap<>();
                     collectHits(reply.body, source, sourceHits, limit);
@@ -675,8 +739,13 @@ public final class LocalUtilityToolPack {
                     }
                     if (sourceHits.isEmpty()) {
                         boolean plainPage = reply.contentType.toLowerCase(Locale.ROOT).contains("html")
-                                && !reply.body.isEmpty() && !reply.body.contains("result__a")
-                                && !reply.body.contains("result-link") && !reply.body.contains("<item");
+                                && !reply.body.isEmpty()
+                                && !reply.body.contains("result__a")
+                                && !reply.body.contains("result-link")
+                                && !reply.body.contains("b_algo")
+                                && !reply.body.contains("c-result")
+                                && !reply.body.contains("vrwrap")
+                                && !reply.body.contains("<item");
                         issues.add(source + (plainPage
                                 ? " 返回普通网页，未找到搜索结果链接。若要摘录该网页，请直接提供其 HTTPS 地址"
                                 : " 没有可用的公开 HTTPS 搜索结果"));
@@ -747,6 +816,42 @@ public final class LocalUtilityToolPack {
             throw new IOException(failed.getCause() instanceof SocketTimeoutException ? "超时" : "网络不可用");
         } finally {
             if (!f.isDone()) f.cancel(true);
+        }
+    }
+
+    /** 仅放行公开的 http/https 外链，严禁 javascript:/file:/intent:/内网地址。 */
+    public static boolean isSafeWebUrl(String url) {
+        if (url == null || url.trim().isEmpty()) return false;
+        try {
+            URI u = URI.create(url.trim());
+            String scheme = safe(u.getScheme()).toLowerCase(Locale.ROOT);
+            if (!"https".equals(scheme) && !"http".equals(scheme)) return false;
+            String h = safe(u.getHost()).toLowerCase(Locale.ROOT);
+            int port = u.getPort();
+            boolean okPort = port == -1 || ("https".equals(scheme) && port == 443) || ("http".equals(scheme) && port == 80);
+            return u.getUserInfo() == null
+                    && okPort
+                    && h.contains(".")
+                    && !h.endsWith(".local")
+                    && !h.endsWith(".localhost")
+                    && !h.matches("[0-9.]+");
+        } catch (IllegalArgumentException invalid) {
+            return false;
+        }
+    }
+
+    /** 提取规范化域名（去掉 www. 前缀），供来源卡片徽章展示。 */
+    public static String extractDomain(String url) {
+        if (url == null || url.trim().isEmpty()) return "";
+        try {
+            URI u = URI.create(url.trim());
+            String host = safe(u.getHost()).toLowerCase(Locale.ROOT);
+            if (host.startsWith("www.") && host.length() > 4) {
+                host = host.substring(4);
+            }
+            return host;
+        } catch (IllegalArgumentException ignored) {
+            return "";
         }
     }
 
@@ -835,6 +940,15 @@ public final class LocalUtilityToolPack {
         return entities(text).replaceAll("[\\s\\u00a0\\u3000]+", " ").trim();
     }
 
+    /** 纯静态检索结果 HTML/RSS/JSON 解析入口，便于单测验证 Bing/搜狗/百度/DuckDuckGo 解析与非法链接过滤。 */
+    static List<WebDigestItem> parseSearchResults(String html, String source, int limit) {
+        Map<String, WebDigestItem> hits = new LinkedHashMap<>();
+        if (html != null && !html.isEmpty() && limit > 0) {
+            collectHits(html, safe(source), hits, limit);
+        }
+        return new ArrayList<>(hits.values());
+    }
+
     private static void collectHits(String html, String source, Map<String, WebDigestItem> hits, int limit) {
         JSONObject json = parseJsonQuiet(html);
         if (json != null) {
@@ -847,11 +961,25 @@ public final class LocalUtilityToolPack {
             }
             return;
         }
+        // 1. RSS (<item>) — Bing 中文/国际 RSS
         Matcher rss = Pattern.compile("(?is)<item\\b[^>]*>(.*?)</item>").matcher(html);
         while (hits.size() < limit && rss.find()) {
             String item = rss.group(1);
             addHit(hits, tag(item, "title"), tag(item, "link"), tag(item, "description"), source);
         }
+        // 2. Bing 中文网页 HTML (<li class="b_algo">)
+        if (hits.size() < limit && html.contains("b_algo")) {
+            collectBingHtmlHits(html, source, hits, limit);
+        }
+        // 3. 百度移动结果 HTML (class="c-result" / data-log mu)
+        if (hits.size() < limit && (html.contains("c-result") || html.contains("data-log"))) {
+            collectBaiduMobileHits(html, source, hits, limit);
+        }
+        // 4. 搜狗搜索结果 HTML (vrwrap / rb / results)
+        if (hits.size() < limit && (html.contains("vrwrap") || html.contains("sogou"))) {
+            collectSogouHits(html, source, hits, limit);
+        }
+        // 5. DuckDuckGo HTML (result__a / result-link)
         Matcher anchor = Pattern.compile("(?is)<a\\b([^>]{1,4096})>(.*?)</a>").matcher(html);
         Pattern href = Pattern.compile("(?i)href\\s*=\\s*[\"']([^\"']+)[\"']");
         while (hits.size() < limit && anchor.find()) {
@@ -868,6 +996,95 @@ public final class LocalUtilityToolPack {
             String tail = html.substring(anchor.end(), Math.min(html.length(), anchor.end() + 2200));
             Matcher snippet = Pattern.compile("(?is)result__snippet[^>]*>(.*?)</(?:a|div)>").matcher(tail);
             addHit(hits, anchor.group(2), url, snippet.find() ? snippet.group(1) : "", source);
+        }
+    }
+
+    private static void collectBingHtmlHits(
+            String html, String source, Map<String, WebDigestItem> hits, int limit) {
+        Matcher block = Pattern.compile("(?is)<li\\b[^>]*class\\s*=\\s*[\"'][^\"']*b_algo[^\"']*[\"'][^>]*>(.*?)</li>")
+                .matcher(html);
+        Pattern h2Link = Pattern.compile("(?is)<h2\\b[^>]*>.*?<a\\b[^>]*href\\s*=\\s*[\"']([^\"']+)[\"'][^>]*>(.*?)</a>.*?</h2>");
+        Pattern snippetP = Pattern.compile("(?is)<p\\b[^>]*>(.*?)</p>");
+        while (hits.size() < limit && block.find()) {
+            String item = block.group(1);
+            Matcher mLink = h2Link.matcher(item);
+            if (!mLink.find()) continue;
+            String rawUrl = unwrapBingRedirectUrl(entities(mLink.group(1)));
+            String title = mLink.group(2);
+            Matcher mSnip = snippetP.matcher(item);
+            String snippet = mSnip.find() ? mSnip.group(1) : "";
+            addHit(hits, title, rawUrl, snippet, source);
+        }
+    }
+
+    static String unwrapBingRedirectUrl(String rawUrl) {
+        String u = safe(rawUrl);
+        Matcher m = Pattern.compile("[?&]u=a1([A-Za-z0-9_-]+)").matcher(u);
+        if (m.find()) {
+            try {
+                byte[] decoded = Base64.getUrlDecoder().decode(m.group(1));
+                String target = new String(decoded, StandardCharsets.UTF_8).trim();
+                if (target.startsWith("https://")) {
+                    return target;
+                }
+            } catch (IllegalArgumentException ignored) {}
+        }
+        return u;
+    }
+
+    private static void collectBaiduMobileHits(
+            String html, String source, Map<String, WebDigestItem> hits, int limit) {
+        Matcher block = Pattern.compile("(?is)<div\\b([^>]*class\\s*=\\s*[\"'][^\"']*c-result[^\"']*[\"'][^>]*)>(.*?)(?=<div\\b[^>]*class\\s*=\\s*[\"'][^\"']*c-result|$)")
+                .matcher(html);
+        Pattern muPat = Pattern.compile("[\"']mu[\"']\\s*:\\s*[\"'](https?://[^\"']+)[\"']");
+        Pattern titlePat = Pattern.compile("(?is)<(?:h3|span|div)\\b[^>]*class\\s*=\\s*[\"'][^\"']*c-title[^\"']*[\"'][^>]*>(.*?)</(?:h3|span|div)>");
+        Pattern h3Fallback = Pattern.compile("(?is)<h3\\b[^>]*>(.*?)</h3>");
+        Pattern absPat = Pattern.compile("(?is)<(?:p|div|span)\\b[^>]*class\\s*=\\s*[\"'][^\"']*(?:c-abstract|c-line-clamp|c-gap-top-small)[^\"']*[\"'][^>]*>(.*?)</(?:p|div|span)>");
+        while (hits.size() < limit && block.find()) {
+            String attrs = entities(block.group(1));
+            String body = block.group(2);
+            Matcher mu = muPat.matcher(attrs);
+            if (!mu.find()) {
+                mu = muPat.matcher(entities(body));
+                if (!mu.find()) continue;
+            }
+            String url = mu.group(1).replace("\\/", "/");
+            Matcher mt = titlePat.matcher(body);
+            String title = mt.find() ? mt.group(1) : "";
+            if (title.isEmpty()) {
+                Matcher mh = h3Fallback.matcher(body);
+                if (mh.find()) title = mh.group(1);
+            }
+            Matcher ma = absPat.matcher(body);
+            String snippet = ma.find() ? ma.group(1) : "";
+            addHit(hits, title, url, snippet, source);
+        }
+    }
+
+    private static void collectSogouHits(
+            String html, String source, Map<String, WebDigestItem> hits, int limit) {
+        Matcher block = Pattern.compile("(?is)<div\\b[^>]*class\\s*=\\s*[\"'][^\"']*(?:vrwrap|rb|vrResult)[^\"']*[\"'][^>]*>(.*?)(?=<div\\b[^>]*class\\s*=\\s*[\"'][^\"']*(?:vrwrap|rb|vrResult)|$)")
+                .matcher(html);
+        Pattern dataUrl = Pattern.compile("(?i)(?:data-url|href)\\s*=\\s*[\"'](https://[^\"']+)[\"']");
+        Pattern titlePat = Pattern.compile("(?is)<(?:h3|a)\\b[^>]*>(.*?)</(?:h3|a)>");
+        Pattern snipPat = Pattern.compile("(?is)<(?:p|div)\\b[^>]*class\\s*=\\s*[\"'][^\"']*(?:str-text|space-txt|text-layout|ft)[^\"']*[\"'][^>]*>(.*?)</(?:p|div)>");
+        while (hits.size() < limit && block.find()) {
+            String body = block.group(1);
+            Matcher mu = dataUrl.matcher(body);
+            String pickedUrl = "";
+            while (mu.find()) {
+                String cand = entities(mu.group(1));
+                if (!cand.contains("sogou.com/web/") && !cand.contains("sogou.com/link")) {
+                    pickedUrl = cand;
+                    break;
+                }
+            }
+            if (pickedUrl.isEmpty()) continue;
+            Matcher mt = titlePat.matcher(body);
+            String title = mt.find() ? mt.group(1) : "";
+            Matcher ms = snipPat.matcher(body);
+            String snippet = ms.find() ? ms.group(1) : "";
+            addHit(hits, title, pickedUrl, snippet, source);
         }
     }
 

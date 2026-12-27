@@ -33,6 +33,10 @@ public class ShellMindVoiceSessionService extends VoiceInteractionSessionService
         @Override
         public void onShow(Bundle args, int showFlags) {
             super.onShow(args, showFlags);
+            if (AutoStealthGuard.isTrueStealthActive(getContext())) {
+                hide();
+                return;
+            }
             FeedbackController.pulseListen(getContext());
             OverlayHudManager.showInspector(getContext(), true);
             hide(); // 由我们自己的无抢焦 OverlayHudManager 接管视觉交互，不遮挡全屏

@@ -55,6 +55,34 @@ public class AiRouterClient {
         }
     }
 
+    /** SSE 流式文本回调接口（兼容 OpenAI stream:true 与 Gemini streamGenerateContent?alt=sse）。 */
+    public interface StreamListener {
+        void onDelta(String textChunk);
+
+        void onComplete(String fullText);
+
+        void onError(String err);
+    }
+
+    /** 单行 SSE 事件解析结果（纯静态无副作用，便于单元测试）。 */
+    public static final class SseParseResult {
+        public static final SseParseResult EMPTY = new SseParseResult("", "", false);
+
+        public final String deltaText;
+        public final String thoughtChunk;
+        public final boolean done;
+
+        public SseParseResult(String deltaText, String thoughtChunk, boolean done) {
+            this.deltaText = deltaText != null ? deltaText : "";
+            this.thoughtChunk = thoughtChunk != null ? thoughtChunk : "";
+            this.done = done;
+        }
+
+        public boolean hasDelta() {
+            return !deltaText.isEmpty();
+        }
+    }
+
     private static final long PRIMARY_FAILOVER_COOLDOWN_MS = 90_000L;
     private static volatile String cooldownPrimaryModel = "";
     private static volatile long primaryCooldownUntilMs = 0L;
@@ -1743,5 +1771,429 @@ public class AiRouterClient {
             while ((line = br.readLine()) != null) sb.append(line);
         }
         return sb.toString();
+    }
+
+    /**
+     * 纯静态 OpenAI SSE 行解析器：支持 `data: {...}` 增量提取 `choices[0].delta.content`、
+     * 思考流 `reasoning_content` 与 `data: [DONE]` 结束标记。
+     */
+    public static SseParseResult parseOpenAiSseLine(String rawLine) {
+        if (rawLine == null) return SseParseResult.EMPTY;
+        String trimmed = rawLine.trim();
+        if (trimmed.isEmpty() || trimmed.startsWith(":") || !trimmed.startsWith("data:")) {
+            return SseParseResult.EMPTY;
+        }
+        String payload = trimmed.substring(5).trim();
+        if (payload.isEmpty()) return SseParseResult.EMPTY;
+        if ("[DONE]".equals(payload)) {
+            return new SseParseResult("", "", true);
+        }
+        try {
+            JSONObject obj = new JSONObject(payload);
+            JSONArray choices = obj.optJSONArray("choices");
+            if (choices == null || choices.length() == 0) {
+                return SseParseResult.EMPTY;
+            }
+            JSONObject first = choices.optJSONObject(0);
+            if (first == null) return SseParseResult.EMPTY;
+            JSONObject delta = first.optJSONObject("delta");
+            if (delta == null) {
+                delta = first.optJSONObject("message");
+            }
+            String content = "";
+            String thought = "";
+            if (delta != null) {
+                if (delta.has("content") && !delta.isNull("content")) {
+                    content = delta.optString("content", "");
+                }
+                if (delta.has("reasoning_content") && !delta.isNull("reasoning_content")) {
+                    thought = delta.optString("reasoning_content", "");
+                }
+            }
+            String finishReason = first.isNull("finish_reason") ? "" : first.optString("finish_reason", "").trim();
+            boolean done = !finishReason.isEmpty() && !"null".equalsIgnoreCase(finishReason);
+            if (content.isEmpty() && thought.isEmpty() && !done) {
+                return SseParseResult.EMPTY;
+            }
+            return new SseParseResult(content, thought, done);
+        } catch (Throwable ignored) {
+            return SseParseResult.EMPTY;
+        }
+    }
+
+    /**
+     * 纯静态 Gemini SSE 行解析器：支持 `streamGenerateContent?alt=sse` 返回的 `data: {...}`，
+     * 过滤 `thought=true` 思考块并提取正文增量片段。
+     */
+    public static SseParseResult parseGeminiSseLine(String rawLine) {
+        if (rawLine == null) return SseParseResult.EMPTY;
+        String trimmed = rawLine.trim();
+        if (trimmed.isEmpty() || trimmed.startsWith(":") || !trimmed.startsWith("data:")) {
+            return SseParseResult.EMPTY;
+        }
+        String payload = trimmed.substring(5).trim();
+        if (payload.isEmpty()) return SseParseResult.EMPTY;
+        if ("[DONE]".equals(payload)) {
+            return new SseParseResult("", "", true);
+        }
+        try {
+            JSONObject obj = new JSONObject(payload);
+            JSONArray candidates = obj.optJSONArray("candidates");
+            if (candidates == null || candidates.length() == 0) {
+                return SseParseResult.EMPTY;
+            }
+            JSONObject first = candidates.optJSONObject(0);
+            if (first == null) return SseParseResult.EMPTY;
+            JSONObject content = first.optJSONObject("content");
+            JSONArray parts = content != null ? content.optJSONArray("parts") : null;
+            StringBuilder deltaBuf = new StringBuilder();
+            StringBuilder thoughtBuf = new StringBuilder();
+            if (parts != null) {
+                for (int i = 0; i < parts.length(); i++) {
+                    JSONObject p = parts.optJSONObject(i);
+                    if (p == null || !p.has("text") || p.isNull("text")) continue;
+                    String piece = p.optString("text", "");
+                    if (piece.isEmpty()) continue;
+                    if (p.optBoolean("thought", false)) {
+                        thoughtBuf.append(piece);
+                    } else {
+                        deltaBuf.append(piece);
+                    }
+                }
+            }
+            String finishReason = first.isNull("finishReason") ? "" : first.optString("finishReason", "").trim();
+            boolean done = !finishReason.isEmpty() && !"null".equalsIgnoreCase(finishReason);
+            if (deltaBuf.length() == 0 && thoughtBuf.length() == 0 && !done) {
+                return SseParseResult.EMPTY;
+            }
+            return new SseParseResult(deltaBuf.toString(), thoughtBuf.toString(), done);
+        } catch (Throwable ignored) {
+            return SseParseResult.EMPTY;
+        }
+    }
+
+    /**
+     * 纯静态 SSE 流消费器：逐行读取输入流并按协议分发 onDelta，流结束触发 onComplete。
+     * 若上游代理不支持 SSE 而直接返回完整 JSON 响应，亦自动容错抽取正文。
+     */
+    public static String consumeSseStream(
+            InputStream is,
+            boolean openAiMode,
+            StreamListener listener
+    ) throws IOException {
+        StringBuilder fullText = new StringBuilder();
+        StringBuilder nonSseFallback = new StringBuilder();
+        boolean sawSseDataLine = false;
+        if (is != null) {
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    String trimmed = line.trim();
+                    if (trimmed.startsWith("data:")) {
+                        sawSseDataLine = true;
+                        SseParseResult parsed = openAiMode
+                                ? parseOpenAiSseLine(trimmed)
+                                : parseGeminiSseLine(trimmed);
+                        if (parsed.hasDelta()) {
+                            fullText.append(parsed.deltaText);
+                            if (listener != null) {
+                                listener.onDelta(parsed.deltaText);
+                            }
+                        }
+                        if (parsed.done && "[DONE]".equals(trimmed.substring(5).trim())) {
+                            break;
+                        }
+                    } else if (!sawSseDataLine && nonSseFallback.length() < 262_144) {
+                        nonSseFallback.append(line);
+                    }
+                }
+            }
+        }
+        if (!sawSseDataLine && nonSseFallback.length() > 0) {
+            String fallbackText = extractFallbackNonSseText(nonSseFallback.toString(), openAiMode);
+            if (!fallbackText.isEmpty()) {
+                fullText.append(fallbackText);
+                if (listener != null) {
+                    listener.onDelta(fallbackText);
+                }
+            }
+        }
+        String finalText = fullText.toString();
+        if (listener != null) {
+            listener.onComplete(finalText);
+        }
+        return finalText;
+    }
+
+    private static String extractFallbackNonSseText(String rawJson, boolean openAiMode) {
+        if (rawJson == null || rawJson.trim().isEmpty()) return "";
+        try {
+            JSONObject obj = new JSONObject(rawJson.trim());
+            if (openAiMode) {
+                JSONArray choices = obj.optJSONArray("choices");
+                if (choices != null && choices.length() > 0) {
+                    JSONObject msg = choices.optJSONObject(0).optJSONObject("message");
+                    if (msg != null && msg.has("content") && !msg.isNull("content")) {
+                        return msg.optString("content", "");
+                    }
+                }
+                return "";
+            }
+            return extractPlainText(obj);
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    static JSONObject buildOpenAiStreamingRequestBody(
+            String model,
+            String sysPrompt,
+            JSONArray geminiHistory,
+            JSONArray geminiDecls
+    ) throws Exception {
+        JSONObject req = buildOpenAiRequestBody(model, sysPrompt, geminiHistory, geminiDecls);
+        req.put("stream", true);
+        return req;
+    }
+
+    static String buildGeminiStreamingUrl(String baseUrl, String model) {
+        String cleanBase = baseUrl != null && baseUrl.endsWith("/")
+                ? baseUrl.substring(0, baseUrl.length() - 1)
+                : (baseUrl != null ? baseUrl : "");
+        return cleanBase + "/models/" + model + ":streamGenerateContent?alt=sse";
+    }
+
+    /**
+     * SSE 流式对话调用入口（同时兼容 OpenAI stream:true 与 Gemini streamGenerateContent?alt=sse），
+     * 保留原有同步 generateWithFailover 100% 兼容，供语音流式抢跑播报与逐字打字机上屏接入。
+     */
+    public static String generateStreaming(
+            Context ctx,
+            String baseUrl,
+            String apiKey,
+            String preferredModel,
+            String thinkingLevel,
+            String modeDesc,
+            String currentThemeJson,
+            JSONArray history,
+            boolean sensitiveScreenConfinement,
+            String latestUserText,
+            StreamListener listener
+    ) {
+        return generateStreaming(
+                ctx, baseUrl, apiKey, preferredModel, thinkingLevel,
+                modeDesc, currentThemeJson, history, sensitiveScreenConfinement,
+                latestUserText, true, listener
+        );
+    }
+
+    public static String generateStreaming(
+            Context ctx,
+            String baseUrl,
+            String apiKey,
+            String preferredModel,
+            String thinkingLevel,
+            String modeDesc,
+            String currentThemeJson,
+            JSONArray history,
+            boolean sensitiveScreenConfinement,
+            String latestUserText,
+            boolean disableTools,
+            StreamListener listener
+    ) {
+        try {
+            ExecutionGuard.assertCloudCallPermitted(ExecutionGuard.getCurrentOrActiveTurn(), preferredModel);
+            ModelProfileManager.syncPrimaryFromPrefs(ctx);
+            JSONObject primarySlot = ModelProfileManager.getSlot(ctx, "primary");
+            String slotRoute = primarySlot.optString("networkRoute", "auto");
+            boolean openAiMode = ModelProfileManager.PROTO_OPENAI.equals(primarySlot.optString("wireProtocol"))
+                    || isOpenAiProtocol(ctx, baseUrl);
+            String effectiveThink = resolveAdaptiveThinking(ctx, thinkingLevel, latestUserText, 1);
+            String sysPrompt = buildFrozenSystemInstruction(
+                    ctx, modeDesc, currentThemeJson, sensitiveScreenConfinement);
+            JSONArray toolDecls = disableTools
+                    ? new JSONArray()
+                    : buildToolDeclarations(ctx, sensitiveScreenConfinement, latestUserText);
+
+            if (openAiMode) {
+                String cleanBase = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
+                String endpoint = cleanBase.endsWith("/chat/completions") ? cleanBase : (cleanBase + "/chat/completions");
+                URL url = new URL(endpoint);
+                Proxy proxy = ModelProfileManager.resolveProxy(ctx, cleanBase, slotRoute);
+                final boolean[] emitted = {false};
+                StreamListener guardListener = wrapEmissionTracker(listener, emitted);
+                try {
+                    return executeOpenAiStreamingOnce(
+                            url, apiKey, preferredModel, sysPrompt, toolDecls, history, proxy, guardListener);
+                } catch (IOException transportErr) {
+                    if (!emitted[0] && proxy != Proxy.NO_PROXY) {
+                        ExecutionGuard.assertCloudCallPermitted(ExecutionGuard.getCurrentOrActiveTurn(), preferredModel);
+                        ModelProfileManager.invalidateHostRoute(cleanBase);
+                        return executeOpenAiStreamingOnce(
+                                url, apiKey, preferredModel, sysPrompt, toolDecls, history, Proxy.NO_PROXY, guardListener);
+                    }
+                    throw transportErr;
+                }
+            }
+
+            List<String> models = ModelProfileManager.getFailoverCascade(ctx, preferredModel);
+            String primaryModel = models.isEmpty()
+                    ? (preferredModel != null ? preferredModel.trim() : "")
+                    : models.get(0);
+            if (models.size() > 1 && shouldSkipCoolingPrimary(primaryModel, System.currentTimeMillis())) {
+                models = orderCandidatesWithCooldown(models, primaryModel, preferredFailoverModel);
+            }
+            Exception lastErr = null;
+            for (int i = 0; i < models.size(); i++) {
+                ExecutionGuard.assertCloudCallPermitted(ExecutionGuard.getCurrentOrActiveTurn(), preferredModel);
+                String candidateModel = models.get(i);
+                URL url = new URL(buildGeminiStreamingUrl(baseUrl, candidateModel));
+                String cleanBase = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
+                Proxy proxy = ModelProfileManager.resolveProxy(ctx, cleanBase, slotRoute);
+                final boolean[] emitted = {false};
+                StreamListener guardListener = wrapEmissionTracker(listener, emitted);
+                int connTimeout = i == 0 ? 6000 : 8000;
+                int readTimeout = 60_000;
+                try {
+                    return executeGeminiStreamingOnce(
+                            url, apiKey, effectiveThink, sysPrompt, toolDecls, history,
+                            candidateModel.startsWith("gemini-4"), connTimeout, readTimeout, proxy, guardListener);
+                } catch (IOException transportErr) {
+                    if (!emitted[0] && proxy != Proxy.NO_PROXY) {
+                        try {
+                            ModelProfileManager.invalidateHostRoute(cleanBase);
+                            return executeGeminiStreamingOnce(
+                                    url, apiKey, effectiveThink, sysPrompt, toolDecls, history,
+                                    candidateModel.startsWith("gemini-4"), connTimeout, readTimeout, Proxy.NO_PROXY, guardListener);
+                        } catch (Exception retryErr) {
+                            lastErr = retryErr;
+                        }
+                    } else {
+                        lastErr = transportErr;
+                    }
+                } catch (Exception e) {
+                    lastErr = e;
+                }
+                if (emitted[0] || !isRetryableModelError(lastErr)) {
+                    throw lastErr;
+                }
+            }
+            throw lastErr != null ? lastErr : new RuntimeException("所有候选流式模型均不可用");
+        } catch (Exception e) {
+            if (listener != null) {
+                listener.onError(humanizeApiError(e));
+            }
+            return "";
+        }
+    }
+
+    private static StreamListener wrapEmissionTracker(StreamListener delegate, boolean[] emitted) {
+        return new StreamListener() {
+            @Override
+            public void onDelta(String textChunk) {
+                if (textChunk != null && !textChunk.isEmpty()) {
+                    emitted[0] = true;
+                }
+                if (delegate != null) delegate.onDelta(textChunk);
+            }
+
+            @Override
+            public void onComplete(String fullText) {
+                if (delegate != null) delegate.onComplete(fullText);
+            }
+
+            @Override
+            public void onError(String err) {
+                if (delegate != null) delegate.onError(err);
+            }
+        };
+    }
+
+    private static String executeOpenAiStreamingOnce(
+            URL url,
+            String apiKey,
+            String model,
+            String sysPrompt,
+            JSONArray geminiDecls,
+            JSONArray geminiHistory,
+            Proxy proxy,
+            StreamListener listener
+    ) throws Exception {
+        HttpURLConnection conn = (HttpURLConnection) (proxy == Proxy.NO_PROXY
+                ? url.openConnection() : url.openConnection(proxy));
+        try {
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(8000);
+            conn.setReadTimeout(60_000);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+            conn.setRequestProperty("Accept", "text/event-stream");
+            conn.setRequestProperty("Authorization", "Bearer " + apiKey);
+
+            JSONObject req = buildOpenAiStreamingRequestBody(model, sysPrompt, geminiHistory, geminiDecls);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(req.toString().getBytes(StandardCharsets.UTF_8));
+            }
+
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) {
+                String errBody = readStream(conn.getErrorStream());
+                throw new RuntimeException("OpenAI-API HTTP " + code + ": " + errBody);
+            }
+            return consumeSseStream(conn.getInputStream(), true, listener);
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    private static String executeGeminiStreamingOnce(
+            URL url,
+            String apiKey,
+            String thinkingLevel,
+            String sysPrompt,
+            JSONArray toolDecls,
+            JSONArray history,
+            boolean withThinking,
+            int connectTimeoutMs,
+            int readTimeoutMs,
+            Proxy proxy,
+            StreamListener listener
+    ) throws Exception {
+        HttpURLConnection conn = (HttpURLConnection) (proxy == Proxy.NO_PROXY
+                ? url.openConnection() : url.openConnection(proxy));
+        try {
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(connectTimeoutMs);
+            conn.setReadTimeout(readTimeoutMs);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+            conn.setRequestProperty("Accept", "text/event-stream");
+            conn.setRequestProperty("x-goog-api-key", apiKey);
+
+            JSONObject payload = new JSONObject()
+                    .put("systemInstruction", new JSONObject().put("parts",
+                            new JSONArray().put(new JSONObject().put("text", sysPrompt))))
+                    .put("contents", history);
+            if (toolDecls != null && toolDecls.length() > 0) {
+                payload.put("tools", new JSONArray().put(new JSONObject().put("functionDeclarations", toolDecls)));
+            }
+            if (withThinking) {
+                payload.put("generationConfig", new JSONObject().put("thinkingConfig",
+                        new JSONObject().put("includeThoughts", true).put("thinkingLevel", thinkingLevel)));
+            }
+
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(payload.toString().getBytes(StandardCharsets.UTF_8));
+            }
+
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) {
+                String errBody = readStream(conn.getErrorStream());
+                throw new RuntimeException("HTTP " + code + ": " + errBody);
+            }
+            return consumeSseStream(conn.getInputStream(), false, listener);
+        } finally {
+            conn.disconnect();
+        }
     }
 }

@@ -2,6 +2,7 @@ package io.github.shellmind;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Context;
 import android.content.Intent;
 import android.provider.Settings;
 import android.content.pm.PackageManager;
@@ -24,6 +25,7 @@ import java.time.format.DateTimeFormatter;
 
 public final class DesktopReportActivity extends Activity {
     private LinearLayout timeline;
+    private Button headUpdateButton;
     private String shown = "";
     private static final int ASK_REPORTS=22419;
     private boolean askedNotifications;
@@ -33,9 +35,24 @@ public final class DesktopReportActivity extends Activity {
     private ThemeManager theme;
     private RemoteConversationState conversations = new RemoteConversationState();
     private String conversationComputer="";
+
+    static boolean shouldShowPairedUpdateControls(Context ctx) {
+        return ConfigManager.isDeveloperModeEnabled(ctx);
+    }
+
+    static boolean shouldShowPairedUpdateControls(boolean developerModeEnabled) {
+        return developerModeEnabled;
+    }
+
+    static boolean canTriggerPairedUpdate(boolean developerModeEnabled, PairedUpdate.Manifest offer) {
+        return developerModeEnabled && (offer == null || offer.newer());
+    }
+
     @Override protected void onActivityResult(int requestCode,int resultCode,android.content.Intent data) {
         super.onActivityResult(requestCode,resultCode,data);
-        if(!PairedUpdate.activityResult(this,requestCode,resultCode))conversations.picker.result(requestCode,resultCode,data);
+        if(!shouldShowPairedUpdateControls(this) || !PairedUpdate.activityResult(this,requestCode,resultCode)) {
+            conversations.picker.result(requestCode,resultCode,data);
+        }
     }
     @Override protected void onDestroy() {
         if(openDialog!=null)openDialog.dismiss();
@@ -97,9 +114,46 @@ public final class DesktopReportActivity extends Activity {
         v.setPadding(dp(6),dp(8),dp(6),dp(8));
         return v;
     }
+    private void applySystemBarColors() {
+        android.view.Window win = getWindow();
+        if (win == null || theme == null) return;
+        int bgColor = ThemeManager.parseColorSafe(theme.surface, Color.WHITE);
+        int navColor = ThemeManager.parseColorSafe(theme.bg, Color.WHITE);
+        win.clearFlags(android.view.WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS);
+        win.clearFlags(android.view.WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION);
+        win.addFlags(android.view.WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+        win.setStatusBarColor(bgColor);
+        win.setNavigationBarColor(navColor);
+        View decor = win.getDecorView();
+        if (decor == null) return;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            android.view.WindowInsetsController controller = win.getInsetsController();
+            if (controller != null) {
+                int lightMask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                        | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                controller.setSystemBarsAppearance(theme.isDark ? 0 : lightMask, lightMask);
+            }
+        } else {
+            int flags = decor.getSystemUiVisibility();
+            if (!theme.isDark) {
+                flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                }
+            } else {
+                flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    flags &= ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                }
+            }
+            decor.setSystemUiVisibility(flags);
+        }
+    }
+
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         theme = ThemeManager.load(this);
+        applySystemBarColors();
         pendingAction=state==null?reportAction(getIntent()):state.getString("currentReport","");
         askedNotifications=state!=null && state.getBoolean("askedNotifications",false);
         LinearLayout root = new LinearLayout(this);
@@ -117,9 +171,13 @@ public final class DesktopReportActivity extends Activity {
         headTitle.setTypeface(null, android.graphics.Typeface.BOLD);
         headTitle.setPadding(dp(12), dp(4), dp(8), dp(4));
         head.addView(headTitle,new LinearLayout.LayoutParams(0,-2,1));
-        Button update = styledBtn("检查更新", true);
-        update.setOnClickListener(v -> PairedUpdate.show(this));
-        head.addView(update);
+        headUpdateButton = styledBtn("检查更新", true);
+        headUpdateButton.setOnClickListener(v -> {
+            if (!ConfigManager.isDeveloperModeEnabled(this)) return;
+            PairedUpdate.show(this);
+        });
+        headUpdateButton.setVisibility(ConfigManager.isDeveloperModeEnabled(this) ? View.VISIBLE : View.GONE);
+        head.addView(headUpdateButton);
         root.addView(head);
         View headDiv = new View(this);
         headDiv.setBackgroundColor(ThemeManager.parseColorSafe(theme.border, Color.LTGRAY));
@@ -134,6 +192,9 @@ public final class DesktopReportActivity extends Activity {
     }
     @Override protected void onResume() {
         super.onResume();
+        if (headUpdateButton != null) {
+            headUpdateButton.setVisibility(ConfigManager.isDeveloperModeEnabled(this) ? View.VISIBLE : View.GONE);
+        }
         display();
         if(!pendingAction.isEmpty()) {
             String target=pendingAction;
@@ -208,8 +269,12 @@ public final class DesktopReportActivity extends Activity {
             ExoHostProfileStore.HostProfile host = ExoHostProfileStore.getActiveHost(this);
             JSONArray rows = host == null ? new JSONArray() : DesktopReports.read(this,host);
             boolean enabled=DesktopReports.notificationsEnabled(this);
+            boolean developerMode=ConfigManager.isDeveloperModeEnabled(this);
+            if (headUpdateButton != null) {
+                headUpdateButton.setVisibility(developerMode ? View.VISIBLE : View.GONE);
+            }
             StringBuilder key = new StringBuilder(host==null ? "" : DesktopReports.pair(host));
-            key.append(enabled).append(askedNotifications);
+            key.append(enabled).append(askedNotifications).append(developerMode);
             for (int i=0; i<rows.length(); i++) {
                 JSONObject row=rows.getJSONObject(i);
                 key.append('\n').append(row.getString("reportId")).append(row.optLong("at")).append(DesktopReports.status(row));
@@ -240,7 +305,7 @@ public final class DesktopReportActivity extends Activity {
                 TextView title=text(report.title,17);
                 title.setTypeface(null,android.graphics.Typeface.BOLD);
                 card.addView(title);
-                if(report.update!=null)card.addView(text(report.update.summary()+"  ·  "+
+                if(developerMode && report.update!=null)card.addView(text(report.update.summary()+"  ·  "+
                         (report.update.newer()?"点开可下载":report.update.installedLabel()),14));
                 String source=report.hostId.isEmpty() ? "电脑" : report.hostId;
                 card.addView(text(source+"   ·   查看详情  ›",13));
@@ -272,7 +337,8 @@ public final class DesktopReportActivity extends Activity {
         body.setTextIsSelectable(true);
         body.setLineSpacing(dp(3),1f);
         content.addView(body);
-        if(report.update!=null) {
+        boolean developerMode = ConfigManager.isDeveloperModeEnabled(this);
+        if(developerMode && report.update!=null) {
             PairedUpdate.Manifest update=report.update;
             TextView info=text(update.summary()+"\n"+(update.newer()?"来源和清单核对后下载，安装须由你在手机上确认。":update.installedLabel()),15);
             info.setTypeface(null,android.graphics.Typeface.BOLD);
@@ -283,6 +349,7 @@ public final class DesktopReportActivity extends Activity {
                 download.setAllCaps(false);
                 download.setText("下载并校验 v"+update.name);
                 download.setOnClickListener(v->{
+                    if(!ConfigManager.isDeveloperModeEnabled(this)) return;
                     if(!sameComputer(host) || original(host,action)==null) {explain("原电脑或汇报已变化，请重新核对。");return;}
                     PairedUpdate.show(this,host,update);
                 });
@@ -292,7 +359,8 @@ public final class DesktopReportActivity extends Activity {
         pane.addView(content);
         AlertDialog.Builder builder=new AlertDialog.Builder(this)
                 .setTitle(report.title).setView(pane).setNegativeButton("返回列表",null);
-        if(report.update==null)builder.setNeutralButton("检查更新",(d,w) -> {
+        if(developerMode && report.update==null)builder.setNeutralButton("检查更新",(d,w) -> {
+            if(!ConfigManager.isDeveloperModeEnabled(this)) return;
             if(sameComputer(host))PairedUpdate.show(this,host,null);
             else explain("当前电脑已切换。");
         });

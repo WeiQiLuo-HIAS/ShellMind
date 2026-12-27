@@ -17,18 +17,21 @@ import android.os.PowerManager;
 import android.os.Process;
 import android.provider.Settings;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 自动场景隐身本能 (AutoStealthGuard)：
- * 1. 100% 零商业包名硬编码与零泛词误杀：隐身盾仅认（a）用户在隐私黑名单
- *    ConfigManager.getPrivacyBlacklist 中显式勾选的 App，以及（b）真正的密码输入框或付款确认弹窗；
- * 2. 当前台切入显式受保护敏感场景时自动暂缓后台虚拟副屏与非必要调试辅助状态并记入诊断日志，
+ * 1. 零商业包名硬编码：隐身盾综合判定（a）用户在隐私黑名单 ConfigManager.getPrivacyBlacklistSet
+ *    中勾选的 App，（b）系统游戏分类与通用游戏包结构特征，以及（c）真正的密码输入框或付款确认弹窗；
+ * 2. 当前台切入受保护敏感场景时自动暂缓后台虚拟副屏与非必要调试辅助状态并记入诊断日志，
  *    退出切回常规应用后按需自动恢复；
  * 3. 严格尊重用户手动隐身覆盖权（若用户手动开启了隐身模式，自动护卫绝不擅自恢复）。
  */
@@ -608,9 +611,139 @@ public final class AutoStealthGuard {
         }
     }
 
+    private static final List<String> COMMON_GAME_PACKAGE_SEGMENTS = Arrays.asList(
+            ".tmgp.",
+            ".game.",
+            ".games.",
+            ".gaming.",
+            ".moba.",
+            ".pubg",
+            ".unity3d.",
+            ".unreal.",
+            ".supercell.",
+            ".riotgames.",
+            ".hypergryph.",
+            ".kurogame.",
+            ".lilithgames.",
+            ".garena.",
+            ".epicgames.",
+            ".blizzard.",
+            ".activision.",
+            ".gameloft.",
+            ".hoyoverse.",
+            ".cognosphere.",
+            ".playrix.",
+            ".miniclip.",
+            ".zynga."
+    );
+
+    private static final List<String> COMMON_GAME_PACKAGE_SUFFIXES = Arrays.asList(
+            ".game",
+            ".games",
+            ".moba",
+            ".fps",
+            ".rpg"
+    );
+
+    /** 设置弹窗「隐私黑名单」勾选列表数据项。 */
+    public static final class SelectablePrivacyApp {
+        public final String packageName;
+        public final String label;
+        public final boolean isGame;
+        public final boolean blacklisted;
+
+        public SelectablePrivacyApp(String packageName, String label, boolean isGame, boolean blacklisted) {
+            this.packageName = packageName != null ? packageName.trim() : "";
+            this.label = label != null && !label.trim().isEmpty() ? label.trim() : this.packageName;
+            this.isGame = isGame;
+            this.blacklisted = blacklisted;
+        }
+    }
+
     /**
-     * 确定性核心判定函数（纯 JVM 可直接单测，零商业包名硬编码，零泛词猜测）：
-     * 仅认用户在隐私黑名单中显式勾选的 App；不因宽泛金融/游戏语义词误触发隐身。
+     * 通用游戏包结构特征识别（零商业品牌词硬编码，覆盖常见手游包名段落与引擎后缀）。
+     */
+    public static boolean isLikelyGamePackage(String packageName) {
+        if (packageName == null || packageName.trim().isEmpty()) return false;
+        String lowPkg = packageName.trim().toLowerCase(Locale.ROOT);
+        if (SAFE_SYSTEM_PACKAGES.contains(lowPkg) || lowPkg.startsWith("com.android.")) {
+            return false;
+        }
+        for (String seg : COMMON_GAME_PACKAGE_SEGMENTS) {
+            if (lowPkg.contains(seg)) return true;
+        }
+        for (String suffix : COMMON_GAME_PACKAGE_SUFFIXES) {
+            if (lowPkg.endsWith(suffix)) return true;
+        }
+        return false;
+    }
+
+    /** 综合 Android 系统游戏元数据（CATEGORY_GAME / FLAG_IS_GAME）与包名结构识别常见游戏应用。 */
+    public static boolean isLikelyGameApp(String packageName, int appCategory, boolean isGameFlag) {
+        if (packageName == null || packageName.trim().isEmpty()) return false;
+        String lowPkg = packageName.trim().toLowerCase(Locale.ROOT);
+        if (SAFE_SYSTEM_PACKAGES.contains(lowPkg) || lowPkg.startsWith("com.android.launcher")) {
+            return false;
+        }
+        return appCategory == CATEGORY_GAME_COMPAT || isGameFlag || isLikelyGamePackage(lowPkg);
+    }
+
+    /** 扫描本机已安装的第三方应用供设置弹窗一键勾选隐私黑名单（已勾选与游戏优先置顶）。 */
+    public static List<SelectablePrivacyApp> listSelectablePrivacyApps(Context ctx) {
+        if (ctx == null) return Collections.emptyList();
+        Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        PackageManager pm = app.getPackageManager();
+        if (pm == null) return Collections.emptyList();
+        Set<String> currentBlacklist = ConfigManager.getPrivacyBlacklistSet(app);
+        Set<String> lowerBl = new HashSet<>();
+        for (String item : currentBlacklist) {
+            lowerBl.add(item.trim().toLowerCase(Locale.ROOT));
+        }
+
+        List<SelectablePrivacyApp> out = new ArrayList<>();
+        try {
+            List<ApplicationInfo> installed = pm.getInstalledApplications(0);
+            for (ApplicationInfo ai : installed) {
+                if (ai == null || ai.packageName == null) continue;
+                String pkg = ai.packageName.trim();
+                String lowPkg = pkg.toLowerCase(Locale.ROOT);
+                if (pkg.isEmpty() || SAFE_SYSTEM_PACKAGES.contains(lowPkg)) continue;
+                boolean isSystem = (ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0
+                        && (ai.flags & ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0;
+                boolean checked = lowerBl.contains(lowPkg);
+                if (isSystem && !checked) continue;
+
+                int category = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                        ? ai.category : CATEGORY_UNDEFINED_COMPAT;
+                @SuppressWarnings("deprecation")
+                boolean gameFlag = (ai.flags & ApplicationInfo.FLAG_IS_GAME) != 0;
+                boolean isGame = isLikelyGameApp(pkg, category, gameFlag);
+
+                String label = pkg;
+                try {
+                    CharSequence cs = pm.getApplicationLabel(ai);
+                    if (cs != null && cs.length() > 0) {
+                        label = cs.toString().trim();
+                    }
+                } catch (Throwable ignored) {}
+                out.add(new SelectablePrivacyApp(pkg, label, isGame, checked));
+            }
+        } catch (Throwable ignored) {}
+
+        out.sort(new Comparator<SelectablePrivacyApp>() {
+            @Override
+            public int compare(SelectablePrivacyApp a, SelectablePrivacyApp b) {
+                if (a.blacklisted != b.blacklisted) return a.blacklisted ? -1 : 1;
+                if (a.isGame != b.isGame) return a.isGame ? -1 : 1;
+                return a.label.compareToIgnoreCase(b.label);
+            }
+        });
+        return out;
+    }
+
+    /**
+     * 确定性核心判定函数（纯 JVM 可直接单测，零商业包名硬编码）：
+     * 认用户自定义黑名单与通用游戏包结构特征；不因宽泛金融/钱包/账单普通词误触发。
      */
     public static boolean shouldAutoStealth(
             String packageName,
@@ -632,14 +765,40 @@ public final class AutoStealthGuard {
     }
 
     /**
-     * 完整场景判定函数：仅认（a）用户在隐私黑名单中显式勾选的 App，
-     * 以及（b）真正的密码输入框或付款确认弹窗；绝不因包名或页面文本命中宽泛金融/钱包/账单等普通词触发隐身。
+     * 完整场景判定函数：认（a）用户隐私黑名单（支持精确包名、通配前缀 pkg.* 与应用名）、
+     * （b）常见游戏包结构特征，以及（c）真正的密码输入框或付款确认弹窗。
      */
     public static Decision evaluateWithControlState(
             String packageName,
             int appCategory,
             String appLabel,
             Set<String> customProtectedSet,
+            boolean isPasswordField,
+            String controlOrDialogText
+    ) {
+        return evaluateForAutoStealth(
+                packageName,
+                appCategory,
+                false,
+                appLabel,
+                customProtectedSet,
+                false,
+                isPasswordField,
+                controlOrDialogText
+        );
+    }
+
+    /**
+     * 2 级前台自动隐身完整判定函数：在自定义黑名单与游戏包特征基础上，
+     * 按用户「游戏自动隐身」开关启用 Android 系统 CATEGORY_GAME / FLAG_IS_GAME 识别。
+     */
+    public static Decision evaluateForAutoStealth(
+            String packageName,
+            int appCategory,
+            boolean isGameFlag,
+            String appLabel,
+            Set<String> customProtectedSet,
+            boolean autoStealthSystemGames,
             boolean isPasswordField,
             String controlOrDialogText
     ) {
@@ -652,19 +811,32 @@ public final class AutoStealthGuard {
             return new Decision(false, "none", "系统界面或本应用无需隐身");
         }
 
-        // (a) 用户在隐私黑名单（ConfigManager.getPrivacyBlacklist）中显式勾选的 App
+        // (a) 用户在隐私黑名单（ConfigManager.getPrivacyBlacklistSet）中显式勾选的 App
         if (customProtectedSet != null && !customProtectedSet.isEmpty()) {
             for (String item : customProtectedSet) {
                 if (item == null) continue;
                 String clean = item.trim().toLowerCase(Locale.ROOT);
                 if (clean.isEmpty()) continue;
-                if (clean.equals(lowPkg) || (!lowLabel.isEmpty() && clean.equals(lowLabel))) {
+                if (clean.endsWith(".*")) {
+                    String prefix = clean.substring(0, clean.length() - 1);
+                    if (lowPkg.startsWith(prefix)) {
+                        return new Decision(true, "custom", "命中用户隐私黑名单前缀");
+                    }
+                } else if (clean.equals(lowPkg) || (!lowLabel.isEmpty() && clean.equals(lowLabel))) {
                     return new Decision(true, "custom", "命中用户隐私黑名单");
                 }
             }
         }
 
-        // (b) 真正的密码输入框或付款确认弹窗
+        // (b) 常见游戏包特征或系统声明的游戏应用（CATEGORY_GAME / FLAG_IS_GAME）
+        if (isLikelyGamePackage(lowPkg)) {
+            return new Decision(true, "game", "检测到常见游戏应用");
+        }
+        if (autoStealthSystemGames && (appCategory == CATEGORY_GAME_COMPAT || isGameFlag)) {
+            return new Decision(true, "game", "检测到系统游戏分类应用");
+        }
+
+        // (c) 真正的密码输入框或付款确认弹窗
         String cleanCtrl = controlOrDialogText != null ? controlOrDialogText.trim() : "";
         if (isPasswordField
                 || ShellMindAccessibilityService.isPaymentConfirmText(cleanCtrl)
@@ -715,7 +887,9 @@ public final class AutoStealthGuard {
         }
 
         boolean guardEnabled = ConfigManager.isAutoStealthEnabled(app);
+        boolean autoStealthGames = ConfigManager.isAutoStealthGamesEnabled(app);
         int category = CATEGORY_UNDEFINED_COMPAT;
+        boolean isGameFlag = false;
         String label = "";
         try {
             PackageManager pm = app.getPackageManager();
@@ -725,14 +899,18 @@ public final class AutoStealthGuard {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                         category = ai.category;
                     }
+                    @SuppressWarnings("deprecation")
+                    boolean gf = (ai.flags & ApplicationInfo.FLAG_IS_GAME) != 0;
+                    isGameFlag = gf;
                     CharSequence cs = pm.getApplicationLabel(ai);
                     if (cs != null) label = cs.toString().trim();
                 }
             }
         } catch (Throwable ignored) {}
 
-        Set<String> customSet = parseCustomProtectedSet(ConfigManager.getPrivacyBlacklist(app));
-        Decision decision = evaluate(pkg, category, label, customSet);
+        Set<String> customSet = ConfigManager.getPrivacyBlacklistSet(app);
+        Decision decision = evaluateForAutoStealth(
+                pkg, category, isGameFlag, label, customSet, autoStealthGames, false, "");
         Transition tr = GLOBAL_STATE.onForegroundEvaluated(guardEnabled, pkg, decision);
 
         if ("enter_auto_stealth".equals(tr.action)) {
@@ -745,9 +923,11 @@ public final class AutoStealthGuard {
 
     private static void suspendNonEssentialAssistQuietly(Context app, String pkg, Decision decision) {
         try {
-            // 仅允许在显式隐私黑名单 (custom) 或真正密码/付款确认控件 (sensitive_control) 时触发自动退守
+            // 仅允许在显式隐私黑名单 (custom)、识别到的游戏应用 (game) 或真正密码/付款确认控件 (sensitive_control) 时触发自动退守
             if (decision == null || !decision.shouldStealth
-                    || (!"custom".equals(decision.category) && !"sensitive_control".equals(decision.category))) {
+                    || (!"custom".equals(decision.category)
+                        && !"game".equals(decision.category)
+                        && !"sensitive_control".equals(decision.category))) {
                 return;
             }
             savePreStealthSnapshot(app);
@@ -756,8 +936,10 @@ public final class AutoStealthGuard {
             boolean hasPriv = PrivilegeSeedManager.hasWriteSecureSettings(app)
                     || PrivilegeExecutor.detectBestMode() == PrivilegeExecutor.Mode.SHIZUKU
                     || PrivilegeExecutor.detectBestMode() == PrivilegeExecutor.Mode.ROOT;
-            // 仅当命中用户显式勾选的隐私黑名单且用户在 2 级自动隐身下明确勾选了同步断无线调试时才关 adb_wifi_enabled
-            if ("custom".equals(decision.category) && ConfigManager.isAutoStealthDisableWifiAdb(app)) {
+            // 命中隐私黑名单或游戏应用且用户开启了同步断无线调试时关闭 adb_wifi_enabled
+            boolean shouldCutWifiAdb = ("custom".equals(decision.category) || "game".equals(decision.category))
+                    && ConfigManager.isAutoStealthDisableWifiAdb(app);
+            if (shouldCutWifiAdb) {
                 PrivilegeSeedManager.putGlobal(app, "adb_wifi_enabled", "0");
                 if (hasPriv && !PrivilegeSeedManager.isUsbPlugged(app)) {
                     PrivilegeSeedManager.putGlobal(app, "adb_enabled", "0");
@@ -765,7 +947,7 @@ public final class AutoStealthGuard {
             }
             SelfDiagnostics.log("AUTO_STEALTH",
                     "2级自动隐身触发: pkg=" + pkg + " cat=" + decision.category
-                            + " disableWifiAdb=" + ("custom".equals(decision.category) && ConfigManager.isAutoStealthDisableWifiAdb(app))
+                            + " disableWifiAdb=" + shouldCutWifiAdb
                             + " reason=" + decision.reason);
         } catch (Throwable ignored) {}
     }

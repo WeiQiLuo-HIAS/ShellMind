@@ -313,9 +313,9 @@ public class ShellMindV401EngineTest {
 
     @Test
     public void v401UiAuditInvariantsAndZeroCrashColdStartChips() throws Exception {
-        // 1. 版本号升级至 4.3.9 (versionCode 52)
-        assertEquals("4.3.9", BuildConfig.VERSION_NAME);
-        assertEquals(52, BuildConfig.VERSION_CODE);
+        // 1. 版本号升级至 4.4.0 (versionCode 53)
+        assertEquals("4.4.0", BuildConfig.VERSION_NAME);
+        assertEquals(53, BuildConfig.VERSION_CODE);
 
         // 2. 远程通道名称默认回退
         assertEquals(RemoteWebChannelManager.DEFAULT_LABEL, MainActivity.resolveRemoteChannelLabel(null));
@@ -349,7 +349,11 @@ public class ShellMindV401EngineTest {
                 "ModelApiSettingsDialog.java",
                 "DesktopFilesBrowserDialog.java",
                 "MainDrawerController.java",
-                "PocketAndMemoryDialogController.java")) {
+                "UnifiedSessionDrawerController.java",
+                "PocketAndMemoryDialogController.java",
+                "NotificationAndScheduleDialogController.java",
+                "QuickScenesDialogController.java",
+                "EnhancedShareAndVisualController.java")) {
             String cSrc = readMainFile("java/io/github/shellmind/" + ctrlName);
             assertEquals("Extracted controller must never instantiate raw AlertDialog.Builder: " + ctrlName,
                     0, countOccurrences(cSrc, "new AlertDialog.Builder("));
@@ -400,7 +404,7 @@ public class ShellMindV401EngineTest {
         assertTrue(uiCombinedSrc.contains("createThemedSingleChoiceAdapter("));
         assertFalse("OnboardingWizard must have zero color emoji", MonoIcons.containsColorEmoji(wizSrc));
 
-        // 5. CHANGELOG 与在线演示页同步至 4.3.8 且零彩色 emoji
+        // 5. CHANGELOG 与在线演示页同步至 4.4.0 且零彩色 emoji
         String changelog = readRepoFile("CHANGELOG.md");
         String demoHtml = readRepoFile("docs/demo/index.html");
         assertTrue(changelog.contains("## [4.0.1]"));
@@ -414,7 +418,8 @@ public class ShellMindV401EngineTest {
         assertTrue(changelog.contains("## [4.3.5]"));
         assertTrue(changelog.contains("## [4.3.7]"));
         assertTrue(changelog.contains("## v4.3.8") || changelog.contains("## [4.3.8]"));
-        assertTrue(demoHtml.contains("ShellMind v4.3.8"));
+        assertTrue(changelog.contains("## v4.4.0") || changelog.contains("## [4.4.0]"));
+        assertTrue(demoHtml.contains("ShellMind v4.4.0"));
         assertFalse("docs/demo/index.html must contain zero color emoji", MonoIcons.containsColorEmoji(demoHtml));
     }
 

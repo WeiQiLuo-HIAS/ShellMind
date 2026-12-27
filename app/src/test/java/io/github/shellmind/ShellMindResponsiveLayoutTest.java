@@ -49,7 +49,11 @@ public class ShellMindResponsiveLayoutTest {
                 "java/io/github/shellmind/ModelApiSettingsDialog.java",
                 "java/io/github/shellmind/DesktopFilesBrowserDialog.java",
                 "java/io/github/shellmind/MainDrawerController.java",
-                "java/io/github/shellmind/PocketAndMemoryDialogController.java"
+                "java/io/github/shellmind/UnifiedSessionDrawerController.java",
+                "java/io/github/shellmind/PocketAndMemoryDialogController.java",
+                "java/io/github/shellmind/NotificationAndScheduleDialogController.java",
+                "java/io/github/shellmind/QuickScenesDialogController.java",
+                "java/io/github/shellmind/EnhancedShareAndVisualController.java"
         );
         List<String> violations = new ArrayList<>();
         for (String rel : layoutGuardFiles) {

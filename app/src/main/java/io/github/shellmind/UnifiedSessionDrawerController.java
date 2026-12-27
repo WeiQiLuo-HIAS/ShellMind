@@ -9,6 +9,7 @@ import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import java.io.File;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -123,6 +124,84 @@ public final class UnifiedSessionDrawerController {
         void onNewLocalChatRequested();
 
         void onUtilityActionSelected(UtilityAction action);
+    }
+
+    /** 侧栏渲染选项：独立模式保留完整顶/底栏，嵌入模式交由外层抽屉统一管理顶栏与底栏以消除重复。 */
+    public static final class RenderOptions {
+        public final boolean showHeader;
+        public final boolean showUtilities;
+        public final boolean nestedInParentScroll;
+
+        public RenderOptions(boolean showHeader, boolean showUtilities, boolean nestedInParentScroll) {
+            this.showHeader = showHeader;
+            this.showUtilities = showUtilities;
+            this.nestedInParentScroll = nestedInParentScroll;
+        }
+
+        public static RenderOptions standalone() {
+            return new RenderOptions(true, true, false);
+        }
+
+        public static RenderOptions embeddedInMainDrawer() {
+            return new RenderOptions(false, false, true);
+        }
+    }
+
+    /** 按搜索词过滤统一会话列表，同时按 ID 去重。 */
+    public static List<HarnessV2Contracts.UnifiedSessionItem> filterSessionsByQuery(
+            List<HarnessV2Contracts.UnifiedSessionItem> all,
+            String rawQuery
+    ) {
+        return filterSessionsByQuery((File) null, all, rawQuery);
+    }
+
+    /**
+     * 按搜索词过滤统一会话列表，同时对本地对话调用 {@link HarnessSessionStore#matchesQuery}
+     * 检索被标题截断的长正文与历史消息内容，确保按关键词可精准定位旧聊天。
+     */
+    public static List<HarnessV2Contracts.UnifiedSessionItem> filterSessionsByQuery(
+            Context ctx,
+            List<HarnessV2Contracts.UnifiedSessionItem> all,
+            String rawQuery
+    ) {
+        File localRoot = ctx != null ? HarnessSessionStore.getDefaultRootDir(ctx) : null;
+        return filterSessionsByQuery(localRoot, all, rawQuery);
+    }
+
+    /** 纯目录可单测的统一会话检索（标题/摘要匹配 + 本地会话长正文匹配 + 按 ID 去重）。 */
+    public static List<HarnessV2Contracts.UnifiedSessionItem> filterSessionsByQuery(
+            File localSessionRootDir,
+            List<HarnessV2Contracts.UnifiedSessionItem> all,
+            String rawQuery
+    ) {
+        if (all == null || all.isEmpty()) {
+            return Collections.emptyList();
+        }
+        String q = rawQuery == null ? "" : rawQuery.trim().toLowerCase(java.util.Locale.ROOT);
+        List<HarnessV2Contracts.UnifiedSessionItem> out = new ArrayList<>();
+        Set<String> seenIds = new HashSet<>();
+        for (HarnessV2Contracts.UnifiedSessionItem item : all) {
+            if (item == null || item.id.isEmpty() || !seenIds.add(item.id)) continue;
+            if (q.isEmpty()) {
+                out.add(item);
+                continue;
+            }
+            String haystack = (item.title + " " + item.subtitle + " " + item.hostId + " " + item.workspaceDir)
+                    .toLowerCase(java.util.Locale.ROOT);
+            if (haystack.contains(q)) {
+                out.add(item);
+                continue;
+            }
+            if (localSessionRootDir != null
+                    && item.spaceKind == HarnessV2Contracts.SpaceKind.DIRECT_LOCAL) {
+                HarnessSessionStore.SessionMeta meta =
+                        HarnessSessionStore.getSessionMeta(localSessionRootDir, item.id);
+                if (meta != null && HarnessSessionStore.matchesQuery(localSessionRootDir, meta, q)) {
+                    out.add(item);
+                }
+            }
+        }
+        return out;
     }
 
     public UnifiedSessionDrawerController() {}
@@ -319,31 +398,60 @@ public final class UnifiedSessionDrawerController {
             ThemeManager theme,
             DrawerCallbacks callbacks
     ) {
+        renderDrawerInto(
+                container, allSessions, activeFilter, recentIds, activeSpaceId,
+                theme, callbacks, RenderOptions.standalone()
+        );
+    }
+
+    public void renderDrawerInto(
+            LinearLayout container,
+            List<HarnessV2Contracts.UnifiedSessionItem> allSessions,
+            FilterTab activeFilter,
+            List<String> recentIds,
+            String activeSpaceId,
+            ThemeManager theme,
+            DrawerCallbacks callbacks,
+            RenderOptions options
+    ) {
         if (container == null) return;
+        RenderOptions opt = options != null ? options : RenderOptions.standalone();
         Context ctx = container.getContext();
         ThemeManager t = theme != null ? theme : ThemeManager.load(ctx);
         DrawerPartition partition = partitionSessions(allSessions, activeFilter, recentIds);
-        int oldOffset = container.getChildAt(1) instanceof ScrollView ? container.getChildAt(1).getScrollY() : 0;
+        int oldOffset = (!opt.nestedInParentScroll && container.getChildAt(1) instanceof ScrollView)
+                ? container.getChildAt(1).getScrollY() : 0;
         container.removeAllViews();
         container.setOrientation(LinearLayout.VERTICAL);
         container.setBackgroundColor(ink(t.surface));
-        container.setPadding(dp(ctx, 12), dp(ctx, 4), dp(ctx, 12), dp(ctx, 4));
+        if (opt.nestedInParentScroll) {
+            container.setPadding(0, 0, 0, dp(ctx, 2));
+        } else {
+            container.setPadding(dp(ctx, 12), dp(ctx, 4), dp(ctx, 12), dp(ctx, 4));
+        }
 
-        LinearLayout head = row(ctx);
-        TextView title = label(ctx, "会话", 19, t.textPrimary, t);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setPaddingRelative(dp(ctx, 8), 0, 0, 0);
-        head.addView(title, weight());
-        head.addView(iconButton(ctx, MonoIcons.Icon.NEW_CHAT, "新建本地对话", t.accentTextHex(),
-                v -> { if (callbacks != null) callbacks.onNewLocalChatRequested(); }));
-        container.addView(head);
+        if (opt.showHeader) {
+            LinearLayout head = row(ctx);
+            TextView title = label(ctx, "会话", 19, t.textPrimary, t);
+            title.setTypeface(Typeface.DEFAULT_BOLD);
+            title.setPaddingRelative(dp(ctx, 8), 0, 0, 0);
+            head.addView(title, weight());
+            head.addView(iconButton(ctx, MonoIcons.Icon.NEW_CHAT, "新建本地对话", t.accentTextHex(),
+                    v -> { if (callbacks != null) callbacks.onNewLocalChatRequested(); }));
+            container.addView(head);
+        }
 
-        ScrollView scroller = new ScrollView(ctx);
-        scroller.setVerticalScrollBarEnabled(false);
-        scroller.setClipToPadding(false);
+        ScrollView scroller = null;
         LinearLayout list = column(ctx);
-        scroller.addView(list, MATCH, WRAP);
-        container.addView(scroller, new LinearLayout.LayoutParams(MATCH, 0, 1f));
+        if (opt.nestedInParentScroll) {
+            container.addView(list, new LinearLayout.LayoutParams(MATCH, WRAP));
+        } else {
+            scroller = new ScrollView(ctx);
+            scroller.setVerticalScrollBarEnabled(false);
+            scroller.setClipToPadding(false);
+            scroller.addView(list, MATCH, WRAP);
+            container.addView(scroller, new LinearLayout.LayoutParams(MATCH, 0, 1f));
+        }
         if (!partition.pinnedAndRecent.isEmpty()) {
             list.addView(section(ctx, SECTION_PINNED_TITLE, t));
             for (HarnessV2Contracts.UnifiedSessionItem item : partition.pinnedAndRecent) {
@@ -375,9 +483,16 @@ public final class UnifiedSessionDrawerController {
             filters.addView(filter, WRAP, WRAP);
         }
         applyFilter(filters, remaining, partition, activeSpaceId, t, callbacks);
-        if (oldOffset > 0) scroller.post(() -> scroller.scrollTo(0, oldOffset));
+        if (scroller != null && oldOffset > 0) {
+            final ScrollView targetScroller = scroller;
+            targetScroller.post(() -> targetScroller.scrollTo(0, oldOffset));
+        }
         View activeTab = filters.getChildAt(partition.activeFilter.ordinal());
         choices.post(() -> choices.scrollTo(Math.max(0, activeTab.getRight() - choices.getWidth()), 0));
+
+        if (!opt.showUtilities) {
+            return;
+        }
 
         View rule = new View(ctx);
         rule.setBackgroundColor(ink(t.border));

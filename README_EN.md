@@ -8,14 +8,15 @@ Not sure how to configure it after installing? Just type your question straight 
 
 ---
 
-## What ShellMind Does (v4.3.8)
+## What ShellMind Does (v4.4.0)
 
 ShellMind uses a clean 4-tab bottom navigation: **Assistant** (`助理`), **Rooms & Chats** (`群聊`), **Toolbox** (`百宝箱`), and **Me** (`我的`).
 
 ### 1. Rootless Standalone Mobile AI Brain (Works Without a PC)
 
 - **Bring your own model key, encrypted on device**: Open **Me** -> **Settings** -> **Standalone Model & Key** (`手机独立模型与密钥`) to connect DeepSeek, Gemini, Doubao, SiliconFlow, Qwen, OpenRouter, or any OpenAI-compatible provider. Keys are verified via a free read-only probe before saving, stored encrypted in Android Keystore (excluded from cloud backups), and removable anytime.
-- **Multimodal chat with images, PDFs, voice & full-screen zoom**: Tap `+` to take a photo for OCR/analysis, pick images from your gallery, or attach PDFs/files. Bubbles show crisp rounded thumbnails with pinch-to-zoom full-screen preview; voice input works with hold-to-talk or continuous voice mode. Offline pickup codes, text cleanup, on-device Chinese OCR, and quick phone controls work even with zero network.
+- **Multimodal chat, Circle-to-Ask, unified Live Camera & streaming voice**: Tap `+` to open the unified **Live Vision Camera** (Look & Ask + offline live OCR), pick gallery images, read local PDFs/docs offline without a PC, or trigger **Quick Scenes**; long-press the floating ball for **Circle-to-Ask** anytime; open **Toolbox** (`百宝箱`) for daily tools including **Notification Hub & Natural Scheduler** (with deterministic one-time reminder guard) and **Quick Scenes**. Replies render crisp rounded thumbnails with pinch-to-zoom preview, clickable horizontal **Reference Source** cards for web searches, and sentence-level streaming TTS with natural voice barge-in.
+- **System-wide text selection, multi-file share intake & 4×1 home widget**: Select text in any app to polish, translate, summarize, draft a reply, or replace in place via Android's text selection menu; share multiple images, PDFs, or short links for automatic web digests, offline OCR, and pocket preservation. Built-in 7-day Notification Hub extracts parcel pickup codes, train/flight tickets, and bills with 3-tap Smart Replies, alongside a natural-language recurring/calendar scheduler and a 4×1 quick home widget.
 - **Personal memory & strict privacy controls**: Say "do not upload" or "local only" to enforce a physical outbound block (images automatically fall back to offline on-device OCR). Say "stop" or "my turn" anytime to halt an ongoing action immediately.
 
 ### 2. Hidden Background Screen + Unified Visual OCR Clicking

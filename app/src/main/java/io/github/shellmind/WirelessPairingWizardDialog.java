@@ -60,6 +60,54 @@ final class WirelessPairingWizardDialog {
         }
     }
 
+    static String sanitizeChannelLabelForUser(String rawChannel) {
+        String s = rawChannel == null ? "" : rawChannel.trim();
+        if (s.isEmpty()) return "本机后台服务";
+        s = s.replaceAll("(?i)\\(\\s*uid\\s*=\\s*\\d+\\s*\\)", "")
+                .replaceAll("(?i)uid\\s*=\\s*\\d+", "本机后台授权")
+                .replaceAll("(?i)sm_shz_hub", "本机后台服务")
+                .replaceAll("(?i)shizuku", "本机后台服务")
+                .replaceAll("\\s{2,}", " ")
+                .trim();
+        return s.isEmpty() ? "本机后台服务" : s;
+    }
+
+    static String sanitizeDiagForUser(String rawDiag) {
+        String s = rawDiag == null ? "" : rawDiag.trim();
+        if (s.isEmpty()) return "";
+        s = s.replaceAll("(?i)virtual\\s*display", "后台小屏")
+                .replaceAll("(?i)display\\s*id\\s*=\\s*-?\\d+", "后台小屏已分配")
+                .replaceAll("(?i)uid\\s*=\\s*\\d+", "本机后台授权")
+                .replaceAll("(?i)sm_shz_hub", "后台服务")
+                .replaceAll("\\s{2,}", " ")
+                .trim();
+        return s;
+    }
+
+    static String formatBgDisplayStatusCard(String rawChannel, int activeScreenNumber, String rawDiag) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("当前通道：").append(sanitizeChannelLabelForUser(rawChannel));
+        sb.append("\n后台小屏：").append(activeScreenNumber > 0
+                ? "已就绪并运行中"
+                : "待命（需要查软件时自动开启，点下方测试可立即检查）");
+        String cleanDiag = sanitizeDiagForUser(rawDiag);
+        if (!cleanDiag.isEmpty()) {
+            sb.append("\n状态说明：").append(cleanDiag);
+        }
+        return sb.toString();
+    }
+
+    static String formatBgDisplayTestFeedback(boolean ok, String rawDiag) {
+        String cleanDiag = sanitizeDiagForUser(rawDiag);
+        if (ok) {
+            return cleanDiag.isEmpty()
+                    ? "后台副屏测试通过，后台小屏已就绪，可以静默帮你查软件。"
+                    : ("后台副屏测试通过，后台小屏已就绪（" + cleanDiag + "）。");
+        }
+        return "后台服务已在线，但本次没能开启后台小屏："
+                + (cleanDiag.isEmpty() ? "受当前系统限制，请稍后重试" : cleanDiag);
+    }
+
     /**
      * 当后台副屏已就绪时，点击卡片直接展示「后台副屏运行中」状态卡（含「测试副屏」与「关闭副屏」），不再跳回 6 位码配对向导。
      */
@@ -86,7 +134,7 @@ final class WirelessPairingWizardDialog {
         container.addView(tvHeader);
 
         TextView tvDesc = new TextView(host);
-        tvDesc.setText("内置高权限服务 (uid=2000) 已在线。助手查软件时会在后台不可见小屏里静默完成，不打断你的主屏。");
+        tvDesc.setText("本机后台服务已在线。助手查软件时会在后台不可见小屏里静默完成，不打断你正常使用主屏。");
         tvDesc.setTextColor(textSub);
         tvDesc.setTextSize(12.5f);
         tvDesc.setLineSpacing(host.dp(2), 1.0f);
@@ -98,9 +146,8 @@ final class WirelessPairingWizardDialog {
         final TextView tvDiag = new TextView(host);
         int activeId = PrivilegeExecutor.getActiveBgDisplayId();
         String initDiag = PrivilegeExecutor.getBgDisplayDiag();
-        tvDiag.setText("当前通道：" + PrivilegeSeedManager.describeInternalPrivilegeTag(host)
-                + "\n当前虚拟屏：" + (activeId > 0 ? ("displayId=" + activeId) : "按需惰性创建（点下方测试可立即创建验证）")
-                + (initDiag != null && !initDiag.isEmpty() ? ("\n诊断摘要：" + initDiag) : ""));
+        tvDiag.setText(formatBgDisplayStatusCard(
+                PrivilegeSeedManager.describeInternalPrivilegeTag(host), activeId, initDiag));
         tvDiag.setTextColor(textPrimary);
         tvDiag.setTextSize(12.2f);
         tvDiag.setLineSpacing(host.dp(2), 1.0f);
@@ -125,7 +172,7 @@ final class WirelessPairingWizardDialog {
         btnTest.setOnClickListener(v -> {
             btnTest.setEnabled(false);
             btnTest.setText("正在创建并检测后台副屏…");
-            tvTestFeedback.setText("正在请求系统创建离屏 VirtualDisplay…");
+            tvTestFeedback.setText("正在请系统开启后台小屏并检查连通状态…");
             tvTestFeedback.setTextColor(textSub);
             tvTestFeedback.setVisibility(View.VISIBLE);
             AppExecutors.runIo(() -> {
@@ -135,24 +182,16 @@ final class WirelessPairingWizardDialog {
                     if (host.isFinishing() || host.isDestroyed()) return;
                     btnTest.setEnabled(true);
                     btnTest.setText("测试副屏（立即创建并检查）");
-                    if (did > 0) {
-                        tvTestFeedback.setText("后台副屏测试通过！已成功分配虚拟屏 displayId=" + did
-                                + (diag != null && !diag.isEmpty() ? ("（" + diag + "）") : ""));
-                        tvTestFeedback.setTextColor(greenText);
-                    } else {
-                        tvTestFeedback.setText("高权限服务在线，但后台虚拟副屏创建失败："
-                                + (diag != null && !diag.isEmpty() ? diag : "未知系统限制"));
-                        tvTestFeedback.setTextColor(redText);
-                    }
-                    tvDiag.setText("当前通道：" + PrivilegeSeedManager.describeInternalPrivilegeTag(host)
-                            + "\n当前虚拟屏：" + (did > 0 ? ("displayId=" + did) : "创建未成功")
-                            + (diag != null && !diag.isEmpty() ? ("\n诊断摘要：" + diag) : ""));
+                    tvTestFeedback.setText(formatBgDisplayTestFeedback(did > 0, diag));
+                    tvTestFeedback.setTextColor(did > 0 ? greenText : redText);
+                    tvDiag.setText(formatBgDisplayStatusCard(
+                            PrivilegeSeedManager.describeInternalPrivilegeTag(host), did, diag));
                 });
             });
         });
         container.addView(btnTest);
 
-        Button btnStop = host.makeActionBtn("关闭副屏（释放虚拟屏与后台服务）", t.surface, t.redTextHex());
+        Button btnStop = host.makeActionBtn("关闭副屏（释放后台小屏与服务）", t.surface, t.redTextHex());
         host.applyBtnHeightSpec(btnStop, 40, 12, 7);
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -326,7 +365,7 @@ final class WirelessPairingWizardDialog {
                         onBgDisplayIgnitedSuccessUi.run();
                     } else if (uRes.ok) {
                         usbIgniteSucceeded[0] = false;
-                        usbIgniteStatusText[0] = "电脑已通过 USB 启动内核进程，但本机尚未感知到连接；请点上方按钮再刷新一次。";
+                        usbIgniteStatusText[0] = "电脑已通过数据线启动后台服务，但手机暂时还没连上；请点上方按钮再刷新一次。";
                         if (renderStepHolder[0] != null) renderStepHolder[0].run();
                     } else {
                         usbIgniteSucceeded[0] = false;
@@ -499,7 +538,7 @@ final class WirelessPairingWizardDialog {
                     usbIgniteCard.addView(btnUsbIgnite);
 
                     TextView tvUsbHint = new TextView(host);
-                    tvUsbHint.setText("由已连电脑直接经 USB 调试拉起内核并开启脱机保活，纯 4G/5G 拔线出门后继续生效。");
+                    tvUsbHint.setText("由已连电脑直接通过数据线启动后台服务并开启离线保活，拔线出门用 4G/5G 依然有效。");
                     tvUsbHint.setTextColor(textMuted);
                     tvUsbHint.setTextSize(11.3f);
                     tvUsbHint.setPadding(0, host.dp(6), 0, 0);

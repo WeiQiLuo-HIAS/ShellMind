@@ -665,7 +665,7 @@ public class ShellMindV42FixAuditTest {
         assertFalse("Must NOT mislead user with 已检测到加密备份", mainSrc.contains("已检测到加密备份"));
 
         String hudSrc = readMainJava("OverlayHudManager.java");
-        assertTrue(hudSrc.contains("\"已关闭悬浮球，可在 抽屉 → 设置 → 屏幕边缘轻滑唤起 重新开启\""));
+        assertTrue(hudSrc.contains("\"已关闭悬浮球，可在 抽屉 → 设置 → 隐私与隐身 → 屏幕边缘轻滑唤起 重新开启\""));
         assertTrue(hudSrc.contains("btnToggleKeyboard.setText(\"⌨ 键盘\")"));
         assertFalse("Must NOT have inconsistent no-space ⌨键盘 label", hudSrc.contains("\"⌨键盘\""));
     }

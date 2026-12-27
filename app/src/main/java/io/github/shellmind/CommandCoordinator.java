@@ -41,6 +41,26 @@ public class CommandCoordinator {
     public static final String FAILURE_INTERRUPTED = "interrupted";
     public static final String FAILURE_EMPTY_REPLY = "empty_reply";
 
+    private static final ConcurrentHashMap<String, JSONArray> LATEST_WEB_SOURCES =
+            new ConcurrentHashMap<>();
+
+    static void recordLatestWebSources(String sessionId, JSONArray sources) {
+        if (sources == null || sources.length() == 0) return;
+        String key = (sessionId != null && !sessionId.trim().isEmpty()) ? sessionId.trim() : "_default";
+        LATEST_WEB_SOURCES.put(key, sources);
+        LATEST_WEB_SOURCES.put("_latest", sources);
+    }
+
+    public static JSONArray consumeLatestWebSources(String sessionId) {
+        String key = (sessionId != null && !sessionId.trim().isEmpty()) ? sessionId.trim() : "_default";
+        JSONArray res = LATEST_WEB_SOURCES.remove(key);
+        if (res != null) {
+            LATEST_WEB_SOURCES.remove("_latest");
+            return res;
+        }
+        return LATEST_WEB_SOURCES.remove("_latest");
+    }
+
     /**
      * 真死循环/停滞检测守卫 (StepLoopGuard)：
      * - 放宽硬上限至可配置大步数（默认 64 步），不腰斩 DeepSeek 等多步深度排查模型；
@@ -3319,10 +3339,20 @@ public class CommandCoordinator {
                 String out;
                 if (!notifAllowed) {
                     out = ShellMindNotificationService.NOTIF_ACCESS_MISSING_HINT;
+                } else if ("reply".equalsIgnoreCase(act)) {
+                    out = ShellMindNotificationService.replyDirect(app, args.optString("target"), args.optString("message"));
+                } else if ("brief".equalsIgnoreCase(act)) {
+                    out = ShellMindNotificationService.getNotificationBriefText(app, 24L * 3600L * 1000L);
+                } else if ("summary".equalsIgnoreCase(act) || "hub".equalsIgnoreCase(act)) {
+                    out = ShellMindNotificationService.getNotificationHubSummaryJson(app).toString(2);
+                } else if ("smart_replies".equalsIgnoreCase(act)) {
+                    JSONArray arr = new JSONArray();
+                    for (String s : ShellMindNotificationService.getSmartRepliesForTarget(args.optString("target"))) {
+                        arr.put(s);
+                    }
+                    out = arr.toString();
                 } else {
-                    out = "reply".equalsIgnoreCase(act)
-                            ? ShellMindNotificationService.replyDirect(app, args.optString("target"), args.optString("message"))
-                            : ShellMindNotificationService.getRecentNotificationsJson().toString(2);
+                    out = ShellMindNotificationService.getRecentNotificationsJson().toString(2);
                 }
                 boolean okNotif = notifAllowed
                         && !out.contains("失败")
@@ -3471,6 +3501,9 @@ public class CommandCoordinator {
             LocalUtilityToolPack.WebDigestResult res = httpOverride != null
                     ? LocalUtilityToolPack.webSearchAndDigest(query, maxResults, httpOverride)
                     : LocalUtilityToolPack.webSearchAndDigest(query, maxResults);
+            if (res != null && res.ok) {
+                recordLatestWebSources(sessionId, res.toSourcesJsonArray());
+            }
             String out = res.toJson().toString();
             emitToolAudit(app, sessionId, res.ok, "联网直查", out);
             return out;

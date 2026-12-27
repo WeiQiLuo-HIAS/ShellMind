@@ -74,6 +74,11 @@ final class MobileRedesignViews {
             "习惯与「照上次」"
     };
 
+    static final String[] TOOLBOX_DAILY_TOOL_TITLES = {
+            "通知摘要与定时",
+            "一键快捷语"
+    };
+
     static final String[] TOOLBOX_PC_BONUS_TITLES = {
             "电脑文件与 PDF 直看",
             "电脑进度汇报与原会话回信",
@@ -136,6 +141,8 @@ final class MobileRedesignViews {
         String pcDisplayName = "";
         String pcChannelLabel = "";
         int activePocketCount;
+        int activeScheduledTaskCount;
+        int quickSceneCount;
         int memoryCardCount;
         int auditLogCount;
         String themeModeDesc = "跟随系统";
@@ -174,6 +181,8 @@ final class MobileRedesignViews {
         default void onToggleExpandDirectTargets() {}
         void onOpenTurnReplyInbox();
         void onToggleFloatingCapsule();
+        default void onOpenNotificationHubAndScheduler() {}
+        default void onOpenQuickScenes() {}
         void onOpenMemoryManager();
         void onOpenDesktopFiles();
         void onOpenDesktopReports();
@@ -965,8 +974,8 @@ final class MobileRedesignViews {
         String bgDot = bgReady ? ThemeManager.SEMANTIC_GREEN : t.textMuted;
 
         String capsuleBadge = st.overlayShowing
-                ? "已开启 · 点关闭"
-                : (st.overlayPermGranted ? "已关闭 · 点开启" : "去授悬浮权");
+                ? "已开启 · 悬浮球与隐身"
+                : (st.overlayPermGranted ? "已关闭 · 悬浮球与隐身" : "去开启悬浮球与隐身");
         String capsuleDot = st.overlayShowing ? ThemeManager.SEMANTIC_GREEN : t.textMuted;
 
         String stealthBadge = st.manualStealthActive
@@ -978,6 +987,12 @@ final class MobileRedesignViews {
 
         String pocketBadge = st.activePocketCount > 0 ? (st.activePocketCount + " 条待办") : "点击查看或新增";
         String memBadge = st.memoryCardCount > 0 ? ("已记住 " + st.memoryCardCount + " 条偏好") : "查看长期习惯";
+        String notifSchedBadge = st.activeScheduledTaskCount > 0
+                ? (st.activeScheduledTaskCount + " 项定时 · 通知摘要")
+                : "通知摘要 / 自然语言定时";
+        String quickSceneBadge = st.quickSceneCount > 0
+                ? (st.quickSceneCount + " 条高频指令 · 点此即跑")
+                : "自定义高频指令模板";
 
         // 3 行 × 2 列精排手机独立能力卡
         container.addView(makeTwoColGridRow(ctx,
@@ -999,6 +1014,17 @@ final class MobileRedesignViews {
                 makeToolboxGridCard(ctx, t, MonoIcons.Icon.SPARK, TOOLBOX_PHONE_TITLES[5], memBadge,
                         st.memoryCardCount > 0 ? ThemeManager.SEMANTIC_GREEN : t.textMuted,
                         false, v -> { if (cb != null) cb.onOpenMemoryManager(); })));
+
+        // 第 4 行：日常随身数据本与快捷工具单一归口（通知摘要与定时 / 一键快捷语，绝不混入系统设置）
+        container.addView(makeTwoColGridRow(ctx,
+                makeToolboxGridCard(ctx, t, MonoIcons.Icon.BELL, TOOLBOX_DAILY_TOOL_TITLES[0], notifSchedBadge,
+                        st.activeScheduledTaskCount > 0 ? ThemeManager.SEMANTIC_GREEN : t.textMuted,
+                        st.activeScheduledTaskCount > 0,
+                        v -> { if (cb != null) cb.onOpenNotificationHubAndScheduler(); }),
+                makeToolboxGridCard(ctx, t, MonoIcons.Icon.LIST, TOOLBOX_DAILY_TOOL_TITLES[1], quickSceneBadge,
+                        st.quickSceneCount > 0 ? ThemeManager.SEMANTIC_GREEN : t.textMuted,
+                        false,
+                        v -> { if (cb != null) cb.onOpenQuickScenes(); })));
 
         // 下区清晰分隔：电脑外骨骼联动（可选超级加分项）
         LinearLayout bonusHead = hRow(ctx);

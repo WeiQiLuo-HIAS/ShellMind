@@ -43,10 +43,75 @@ public class OverlayHudManager {
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
 
+    public static final String LABEL_SCREEN_CIRCLE_ASK = "识当前屏 / 圈选即问";
+    public static final String LABEL_LIVE_VISION_CAMERA = "边看边问";
+    public static final String LABEL_LIVE_OFFLINE_OCR = "实时离线提字";
+    public static final String CLOSE_BALL_REOPEN_TOAST =
+            "已关闭悬浮球，可在 抽屉 → 设置 → 隐私与隐身 → 屏幕边缘轻滑唤起 重新开启";
+
+    /**
+     * 悬浮球长按快捷盘与 L1 语音舱顶栏视觉快捷动作回调接口：
+     * 主界面可按需注册以接管唤起流程；未注册或回调返回 false 时，直接唤起独立 Activity。
+     */
+    public interface QuickActionCallback {
+        boolean onScreenCircleAskRequested(Context ctx);
+
+        boolean onLiveVisionCameraRequested(Context ctx, String initialMode);
+    }
+
+    private static volatile QuickActionCallback quickActionCallback;
+
+    public static void setQuickActionCallback(QuickActionCallback callback) {
+        quickActionCallback = callback;
+    }
+
+    public static QuickActionCallback getQuickActionCallback() {
+        return quickActionCallback;
+    }
+
+    public static String getCloseBallReopenToast() {
+        return CLOSE_BALL_REOPEN_TOAST;
+    }
+
+    public static void triggerScreenCircleAsk(Context ctx) {
+        if (ctx == null) return;
+        final Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        hideL0QuickTrayInternal();
+        try { UniversalVoiceEngine.stopListening(app); } catch (Throwable ignored) {}
+        QuickActionCallback cb = quickActionCallback;
+        if (cb != null) {
+            try {
+                if (cb.onScreenCircleAskRequested(app)) {
+                    return;
+                }
+            } catch (Throwable ignored) {}
+        }
+        ScreenCircleOverlayActivity.launchWithAutoCapture(app);
+    }
+
+    public static void triggerLiveVisionCamera(Context ctx, String initialMode) {
+        if (ctx == null) return;
+        final Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        final String safeMode = LiveVisionCameraActivity.normalizeMode(initialMode);
+        hideL0QuickTrayInternal();
+        try { UniversalVoiceEngine.stopListening(app); } catch (Throwable ignored) {}
+        QuickActionCallback cb = quickActionCallback;
+        if (cb != null) {
+            try {
+                if (cb.onLiveVisionCameraRequested(app, safeMode)) {
+                    return;
+                }
+            } catch (Throwable ignored) {}
+        }
+        LiveVisionCameraActivity.launch(app, safeMode);
+    }
+
     private static WindowManager wm;
     private static FloatingBallView l0Ball;
     private static WindowManager.LayoutParams l0Params;
     private static Runnable l0AutoTuckRunnable;
+    private static LinearLayout l0QuickTray;
+    private static WindowManager.LayoutParams l0QuickTrayParams;
 
     private static LinearLayout l1Root;
     private static VoiceWaveView waveView;
@@ -68,6 +133,7 @@ public class OverlayHudManager {
     private static Runnable imeSilenceSubmitRunnable;
 
     private static volatile boolean showingL0 = false;
+    private static volatile boolean showingL0QuickTray = false;
     private static volatile boolean showingL1 = false;
     private static volatile boolean keyboardModeActive = false;
     private static volatile boolean imeAutoVoiceArmed = false;
@@ -78,7 +144,7 @@ public class OverlayHudManager {
     private static volatile String currentDetailText = "请直接说话，或点右上 [⌨ 键盘] 文字输入";
 
     public static boolean isShowingAny() {
-        return showingL0 || showingL1;
+        return showingL0 || showingL1 || showingL0QuickTray;
     }
 
     public static boolean isShowingL1() {
@@ -430,8 +496,10 @@ public class OverlayHudManager {
             float downRawX, downRawY;
             int startX, startY;
             boolean moved;
+            boolean longPressTriggered;
             long lastTapUpTime = 0;
             Runnable singleTapAction;
+            Runnable longPressAction;
 
             @Override
             public boolean onTouch(View v, MotionEvent ev) {
@@ -443,20 +511,53 @@ public class OverlayHudManager {
                         startX = l0Params.x;
                         startY = l0Params.y;
                         moved = false;
+                        longPressTriggered = false;
+                        if (longPressAction != null) MAIN.removeCallbacks(longPressAction);
+                        longPressAction = () -> {
+                            if (!moved && showingL0) {
+                                longPressTriggered = true;
+                                if (singleTapAction != null) MAIN.removeCallbacks(singleTapAction);
+                                lastTapUpTime = 0;
+                                FeedbackController.pulseListen(app);
+                                showL0QuickTrayInternal(app, ballSize);
+                            }
+                        };
+                        MAIN.postDelayed(longPressAction, 420);
                         return true;
                     case MotionEvent.ACTION_MOVE:
+                        if (longPressTriggered) {
+                            return true;
+                        }
                         float dx = ev.getRawX() - downRawX;
                         float dy = ev.getRawY() - downRawY;
                         if (Math.abs(dx) > dp(app, 6) || Math.abs(dy) > dp(app, 6)) {
                             moved = true;
+                            if (longPressAction != null) MAIN.removeCallbacks(longPressAction);
+                            hideL0QuickTrayInternal();
                             l0Params.x = Math.round(startX + dx);
                             l0Params.y = Math.max(dp(app, 48),
                                     Math.min(dm.heightPixels - dp(app, 72), Math.round(startY + dy)));
                             try { wm.updateViewLayout(l0Ball, l0Params); } catch (Throwable ignored) {}
                         }
                         return true;
+                    case MotionEvent.ACTION_CANCEL:
+                        if (longPressAction != null) MAIN.removeCallbacks(longPressAction);
+                        if (!showingL0QuickTray) {
+                            scheduleL0AutoTuck(app, ballSize);
+                        }
+                        return true;
                     case MotionEvent.ACTION_UP:
+                        if (longPressAction != null) MAIN.removeCallbacks(longPressAction);
+                        if (longPressTriggered) {
+                            longPressTriggered = false;
+                            return true;
+                        }
                         if (!moved) {
+                            if (showingL0QuickTray) {
+                                hideL0QuickTrayInternal();
+                                scheduleL0AutoTuck(app, ballSize);
+                                return true;
+                            }
                             long now = System.currentTimeMillis();
                             if (now - lastTapUpTime < 280) {
                                 // 双击悬浮球：0.1s 极速撤回上一步操作！
@@ -504,6 +605,135 @@ public class OverlayHudManager {
         } catch (Throwable ignored) {}
     }
 
+    private static void showL0QuickTrayInternal(Context app, int ballSize) {
+        if (isTrueStealthBlockingHud(app)) return;
+        ensureWindowManager(app);
+        hideL0QuickTrayInternal();
+        if (wm == null) return;
+
+        DisplayMetrics dm = app.getResources().getDisplayMetrics();
+        boolean edgeRight = ConfigManager.prefs(app).getBoolean("hud_edge_right", true);
+        int trayW = dp(app, 206);
+
+        l0QuickTray = new LinearLayout(app);
+        l0QuickTray.setOrientation(LinearLayout.VERTICAL);
+        l0QuickTray.setPadding(dp(app, 10), dp(app, 10), dp(app, 10), dp(app, 10));
+        GradientDrawable trayBg = new GradientDrawable();
+        trayBg.setColor(Color.parseColor("#F0101614"));
+        trayBg.setStroke(dp(app, 1), Color.parseColor("#3BA387"));
+        trayBg.setCornerRadius(dp(app, 16));
+        l0QuickTray.setBackground(trayBg);
+
+        TextView tvHead = new TextView(app);
+        tvHead.setText("长按快捷盘");
+        tvHead.setTextColor(Color.parseColor("#7AD4BC"));
+        tvHead.setTextSize(11.2f);
+        tvHead.setTypeface(null, Typeface.BOLD);
+        tvHead.setPadding(dp(app, 4), 0, dp(app, 4), dp(app, 6));
+        l0QuickTray.addView(tvHead);
+
+        Button btnCircle = makePillBtn(app, LABEL_SCREEN_CIRCLE_ASK, "#1F6F5B", "#F7F7F5");
+        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp1.bottomMargin = dp(app, 6);
+        btnCircle.setLayoutParams(lp1);
+        btnCircle.setOnClickListener(v -> triggerScreenCircleAsk(app));
+        l0QuickTray.addView(btnCircle);
+
+        Button btnLiveCam = makePillBtn(app, LABEL_LIVE_VISION_CAMERA, "#1C352E", "#E5F3EE");
+        LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp2.bottomMargin = dp(app, 6);
+        btnLiveCam.setLayoutParams(lp2);
+        btnLiveCam.setOnClickListener(v -> triggerLiveVisionCamera(app, LiveVisionCameraActivity.MODE_LOOK_AND_ASK));
+        l0QuickTray.addView(btnLiveCam);
+
+        Button btnLiveOcr = makePillBtn(app, LABEL_LIVE_OFFLINE_OCR, "#192421", "#CBD5E1");
+        LinearLayout.LayoutParams lp3 = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp3.bottomMargin = dp(app, 6);
+        btnLiveOcr.setLayoutParams(lp3);
+        btnLiveOcr.setOnClickListener(v -> triggerLiveVisionCamera(app, LiveVisionCameraActivity.MODE_LIVE_OCR));
+        l0QuickTray.addView(btnLiveOcr);
+
+        LinearLayout footerRow = new LinearLayout(app);
+        footerRow.setOrientation(LinearLayout.HORIZONTAL);
+        footerRow.setBaselineAligned(false);
+
+        Button btnVoicePod = makePillBtn(app, "语音舱", "#1E2536", "#F1F5F9");
+        LinearLayout.LayoutParams vpLp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        vpLp.setMarginEnd(dp(app, 6));
+        btnVoicePod.setLayoutParams(vpLp);
+        btnVoicePod.setOnClickListener(v -> {
+            hideL0QuickTrayInternal();
+            try {
+                Intent trig = new Intent(app, VoiceTriggerActivity.class);
+                trig.setAction("io.github.shellmind.ACTION_VOICE_TRIGGER");
+                trig.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION);
+                app.startActivity(trig);
+            } catch (Throwable t) {
+                showInspector(app, true);
+            }
+        });
+        footerRow.addView(btnVoicePod);
+
+        Button btnDismissTray = makePillBtn(app, "收起", "#262C3F", "#94A3B8");
+        btnDismissTray.setLayoutParams(new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.85f));
+        btnDismissTray.setOnClickListener(v -> {
+            hideL0QuickTrayInternal();
+            scheduleL0AutoTuck(app, ballSize);
+        });
+        footerRow.addView(btnDismissTray);
+        l0QuickTray.addView(footerRow);
+
+        l0QuickTray.setOnTouchListener((v, ev) -> {
+            if (ev != null && ev.getActionMasked() == MotionEvent.ACTION_OUTSIDE) {
+                hideL0QuickTrayInternal();
+                scheduleL0AutoTuck(app, ballSize);
+                return true;
+            }
+            return false;
+        });
+
+        l0QuickTrayParams = new WindowManager.LayoutParams(
+                trayW,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                        | WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED,
+                PixelFormat.TRANSLUCENT
+        );
+        l0QuickTrayParams.gravity = Gravity.TOP | Gravity.START;
+        int ballY = l0Params != null ? l0Params.y : Math.round(dm.heightPixels * 0.42f);
+        int estimatedH = dp(app, 224);
+        int clampedY = Math.max(dp(app, 60), Math.min(dm.heightPixels - estimatedH - dp(app, 32), ballY - dp(app, 60)));
+        l0QuickTrayParams.y = clampedY;
+        l0QuickTrayParams.x = edgeRight
+                ? Math.max(dp(app, 8), dm.widthPixels - ballSize - trayW - dp(app, 12))
+                : Math.min(dm.widthPixels - trayW - dp(app, 8), ballSize + dp(app, 12));
+
+        try {
+            wm.addView(l0QuickTray, l0QuickTrayParams);
+            showingL0QuickTray = true;
+        } catch (Throwable ignored) {
+            l0QuickTray = null;
+            showingL0QuickTray = false;
+        }
+    }
+
+    private static void hideL0QuickTrayInternal() {
+        if (l0QuickTray != null && wm != null && showingL0QuickTray) {
+            try { wm.removeView(l0QuickTray); } catch (Throwable ignored) {}
+        }
+        showingL0QuickTray = false;
+        l0QuickTray = null;
+        l0QuickTrayParams = null;
+    }
+
     private static void untuckL0Ball(Context app, int ballSize) {
         if (l0AutoTuckRunnable != null) MAIN.removeCallbacks(l0AutoTuckRunnable);
         if (!showingL0 || l0Ball == null || l0Params == null || wm == null) return;
@@ -517,7 +747,7 @@ public class OverlayHudManager {
     private static void scheduleL0AutoTuck(Context app, int ballSize) {
         if (l0AutoTuckRunnable != null) MAIN.removeCallbacks(l0AutoTuckRunnable);
         l0AutoTuckRunnable = () -> {
-            if (!showingL0 || l0Ball == null || l0Params == null || wm == null) return;
+            if (!showingL0 || showingL0QuickTray || l0Ball == null || l0Params == null || wm == null) return;
             DisplayMetrics dm = app.getResources().getDisplayMetrics();
             boolean edgeRight = ConfigManager.prefs(app).getBoolean("hud_edge_right", true);
             int tuck = dp(app, 13);
@@ -529,6 +759,7 @@ public class OverlayHudManager {
     }
 
     private static void hideL0Internal() {
+        hideL0QuickTrayInternal();
         if (l0AutoTuckRunnable != null) {
             MAIN.removeCallbacks(l0AutoTuckRunnable);
             l0AutoTuckRunnable = null;
@@ -675,12 +906,70 @@ public class OverlayHudManager {
         btnCollapseOrClose.setOnClickListener(v -> showCapsule(app));
         btnCollapseOrClose.setOnLongClickListener(v -> {
             FeedbackController.pulseWarn(app);
-            android.widget.Toast.makeText(app, "已关闭悬浮球，可在 抽屉 → 设置 → 屏幕边缘轻滑唤起 重新开启", android.widget.Toast.LENGTH_SHORT).show();
+            android.widget.Toast.makeText(app, CLOSE_BALL_REOPEN_TOAST, android.widget.Toast.LENGTH_SHORT).show();
             dismissAll(app);
             return true;
         });
         header.addView(btnCollapseOrClose);
         l1Root.addView(header);
+
+        // 顶栏视觉快捷胶囊条：[识当前屏 / 圈选即问] + [边看边问]
+        LinearLayout headerVisualBar = new LinearLayout(app);
+        headerVisualBar.setOrientation(LinearLayout.HORIZONTAL);
+        headerVisualBar.setBaselineAligned(false);
+        headerVisualBar.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams hvbLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        hvbLp.topMargin = dp(app, 8);
+        headerVisualBar.setLayoutParams(hvbLp);
+
+        TextView btnHeaderCircleAsk = new TextView(app);
+        btnHeaderCircleAsk.setText(LABEL_SCREEN_CIRCLE_ASK);
+        btnHeaderCircleAsk.setTextColor(Color.parseColor("#7AD4BC"));
+        btnHeaderCircleAsk.setTextSize(11.8f);
+        btnHeaderCircleAsk.setTypeface(null, Typeface.BOLD);
+        btnHeaderCircleAsk.setGravity(Gravity.CENTER);
+        btnHeaderCircleAsk.setSingleLine(true);
+        btnHeaderCircleAsk.setEllipsize(TextUtils.TruncateAt.END);
+        btnHeaderCircleAsk.setPadding(dp(app, 10), dp(app, 6), dp(app, 10), dp(app, 6));
+        GradientDrawable circleChipBg = new GradientDrawable();
+        circleChipBg.setColor(Color.parseColor("#16312A"));
+        circleChipBg.setStroke(1, Color.parseColor("#2F6F5B"));
+        circleChipBg.setCornerRadius(dp(app, 10));
+        btnHeaderCircleAsk.setBackground(circleChipBg);
+        LinearLayout.LayoutParams hcLp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.35f);
+        hcLp.setMarginEnd(dp(app, 6));
+        btnHeaderCircleAsk.setLayoutParams(hcLp);
+        btnHeaderCircleAsk.setOnClickListener(v -> {
+            switchKeyboardMode(app, false);
+            triggerScreenCircleAsk(app);
+        });
+        headerVisualBar.addView(btnHeaderCircleAsk);
+
+        TextView btnHeaderLiveVision = new TextView(app);
+        btnHeaderLiveVision.setText(LABEL_LIVE_VISION_CAMERA);
+        btnHeaderLiveVision.setTextColor(Color.parseColor("#E5F3EE"));
+        btnHeaderLiveVision.setTextSize(11.8f);
+        btnHeaderLiveVision.setTypeface(null, Typeface.BOLD);
+        btnHeaderLiveVision.setGravity(Gravity.CENTER);
+        btnHeaderLiveVision.setSingleLine(true);
+        btnHeaderLiveVision.setEllipsize(TextUtils.TruncateAt.END);
+        btnHeaderLiveVision.setPadding(dp(app, 10), dp(app, 6), dp(app, 10), dp(app, 6));
+        GradientDrawable liveChipBg = new GradientDrawable();
+        liveChipBg.setColor(Color.parseColor("#1C2D33"));
+        liveChipBg.setStroke(1, Color.parseColor("#3BA387"));
+        liveChipBg.setCornerRadius(dp(app, 10));
+        btnHeaderLiveVision.setBackground(liveChipBg);
+        btnHeaderLiveVision.setLayoutParams(new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.9f));
+        btnHeaderLiveVision.setOnClickListener(v -> {
+            switchKeyboardMode(app, false);
+            triggerLiveVisionCamera(app, LiveVisionCameraActivity.MODE_LOOK_AND_ASK);
+        });
+        headerVisualBar.addView(btnHeaderLiveVision);
+
+        l1Root.addView(headerVisualBar);
 
         // 中部流式语音字幕 / 执行结果大字展示区
         tvL1Transcript = new TextView(app);

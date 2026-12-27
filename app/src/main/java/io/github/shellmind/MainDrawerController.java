@@ -24,8 +24,11 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * 左侧边栏历史会话、临时备忘、记忆卡与功能搜索抽屉控制器：
- * 从 {@link MainActivity} 拆出，兼顾手机左滑抽屉与平板常驻左栏。
+ * 统一左侧边栏会话、临时备忘、记忆卡与功能搜索抽屉控制器：
+ * - 顶栏保留唯一的新建本地对话图标与搜索栏；
+ * - 中部统一由 UnifiedSessionDrawerController（嵌入无嵌套滚动模式）收口手机本地、电脑 AI 与群聊会话，
+ *   彻底合并重复的本地「新对话」列表；
+ * - 底部保留唯一一套免 Token 工具入口（电脑文件、设备与权限、设置与明暗主题切换）。
  */
 final class MainDrawerController {
 
@@ -49,10 +52,10 @@ final class MainDrawerController {
         host.drawerContentRoot.setOrientation(LinearLayout.VERTICAL);
         host.drawerContentRoot.setBackgroundColor(surfaceColor);
 
-        // 顶部标题与搜索框
+        // 顶部标题与唯一新建对话按钮 + 搜索框
         LinearLayout topWrap = new LinearLayout(host);
         topWrap.setOrientation(LinearLayout.VERTICAL);
-        topWrap.setPadding(host.dp(14), host.dp(12), host.dp(14), host.dp(10));
+        topWrap.setPadding(host.dp(14), host.dp(12), host.dp(14), host.dp(8));
 
         LinearLayout headRow = new LinearLayout(host);
         headRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -75,7 +78,9 @@ final class MainDrawerController {
         headRow.addView(tvHead);
 
         ImageView btnDrawerNew = new ImageView(host);
-        btnDrawerNew.setImageDrawable(MonoIcons.create(host, MonoIcons.Icon.NEW_CHAT, 17, textSub));
+        btnDrawerNew.setImageDrawable(MonoIcons.create(host, MonoIcons.Icon.NEW_CHAT, 17,
+                ThemeManager.parseColorSafe(theme.accentTextHex(), textSub)));
+        btnDrawerNew.setContentDescription("新建本地对话");
         btnDrawerNew.setPadding(host.dp(8), host.dp(8), host.dp(8), host.dp(8));
         btnDrawerNew.setOnClickListener(v -> {
             closeMobileDrawer();
@@ -129,65 +134,30 @@ final class MainDrawerController {
         searchWrap.addView(host.etDrawerSearch);
         topWrap.addView(searchWrap);
 
-        // 左侧抽屉快捷直达（备用网页入口）
+        // 保留宿主字段引用（默认隐藏，避免外部引用空指针）
         host.drawerRemoteShortcutRow = new LinearLayout(host);
         host.drawerRemoteShortcutRow.setOrientation(LinearLayout.HORIZONTAL);
         host.drawerRemoteShortcutRow.setBaselineAligned(false);
         host.drawerRemoteShortcutRow.setGravity(Gravity.CENTER_VERTICAL);
-        host.drawerRemoteShortcutRow.setPadding(host.dp(11), host.dp(8), host.dp(11), host.dp(8));
-        GradientDrawable drBg = new GradientDrawable();
-        drBg.setColor(bgColor);
-        drBg.setStroke(Math.max(1, host.dp(1) / 2), borderColor);
-        drBg.setCornerRadius(host.dp(10));
-        host.drawerRemoteShortcutRow.setBackground(drBg);
-        LinearLayout.LayoutParams drlp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        drlp.topMargin = host.dp(8);
-        host.drawerRemoteShortcutRow.setLayoutParams(drlp);
-
-        host.tvDrawerRemoteLabel = new TextView(host);
-        host.tvDrawerRemoteLabel.setText("打开备用远程网页");
-        host.tvDrawerRemoteLabel.setTextColor(textPrimary);
-        host.tvDrawerRemoteLabel.setTextSize(12.8f);
-        host.tvDrawerRemoteLabel.setTypeface(null, Typeface.BOLD);
-        host.tvDrawerRemoteLabel.setSingleLine(true);
-        host.tvDrawerRemoteLabel.setEllipsize(TextUtils.TruncateAt.END);
-        host.tvDrawerRemoteLabel.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        host.drawerRemoteShortcutRow.addView(host.tvDrawerRemoteLabel);
-
-        ImageView ivRemoteArrow = new ImageView(host);
-        ivRemoteArrow.setImageDrawable(MonoIcons.create(host, MonoIcons.Icon.CHEVRON_RIGHT, 14, textSub));
-        host.drawerRemoteShortcutRow.addView(ivRemoteArrow, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-        host.drawerRemoteShortcutRow.setOnClickListener(v -> {
-            closeMobileDrawer();
-            RemoteWebChannelManager.Config rc = RemoteWebChannelManager.loadConfig(host);
-            if (rc.hasValidUrl()) {
-                boolean ok = RemoteWebChannelManager.openInCustomTab(
-                        host, rc.url, host.currentTheme().isDark, rc.preferredBrowserPackage);
-                if (!ok) {
-                    host.toastLong("未能拉起本机浏览器，请检查系统浏览器设置");
-                }
-            } else {
-                host.openPairConnectDialog();
-            }
-        });
         host.drawerRemoteShortcutRow.setVisibility(View.GONE);
+        host.tvDrawerRemoteLabel = new TextView(host);
+        host.tvDrawerRemoteLabel.setText("备用远程网页");
+        host.drawerRemoteShortcutRow.addView(host.tvDrawerRemoteLabel);
         topWrap.addView(host.drawerRemoteShortcutRow);
 
         host.drawerContentRoot.addView(topWrap);
 
-        // 中部可滚三段（临时备忘 / 我记住的事 / 以前聊过）
+        // 中部唯一滚动容器：直达功能（搜索时）/ 统一会话列表 / 临时备忘 / 我记住的事
         ScrollView drawerScroll = new ScrollView(host);
         drawerScroll.setVerticalScrollBarEnabled(false);
         drawerScroll.setLayoutParams(new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
         LinearLayout body = new LinearLayout(host);
         body.setOrientation(LinearLayout.VERTICAL);
-        body.setPadding(host.dp(14), host.dp(4), host.dp(14), host.dp(14));
+        body.setPadding(host.dp(14), host.dp(2), host.dp(14), host.dp(14));
         drawerScroll.addView(body);
 
-        // 段 0：功能直达
+        // 段 0：功能直达（搜索时显示）
         host.drawerActionSearchSection = new LinearLayout(host);
         host.drawerActionSearchSection.setOrientation(LinearLayout.VERTICAL);
         host.drawerActionSearchSection.setVisibility(View.GONE);
@@ -197,7 +167,7 @@ final class MainDrawerController {
         host.drawerActionSearchSection.addView(host.drawerActionSearchList);
         body.addView(host.drawerActionSearchSection);
 
-        // 段 0.5：F4 统一会话侧栏（手机本地对话 + 电脑会话 + 群聊统一收口，3 态圆点与轻筛选）
+        // 段 1：统一会话列表（手机本地 + 电脑 AI + 群聊唯一收口，无重复顶栏与底栏）
         host.unifiedDrawerSessionHost = new LinearLayout(host);
         host.unifiedDrawerSessionHost.setOrientation(LinearLayout.VERTICAL);
         LinearLayout.LayoutParams udlp = new LinearLayout.LayoutParams(
@@ -205,37 +175,72 @@ final class MainDrawerController {
         udlp.bottomMargin = host.dp(8);
         body.addView(host.unifiedDrawerSessionHost, udlp);
 
-        // 段 1：临时备忘
-        host.drawerTempCount = addDrawerSectionHeader(body, "临时备忘", "暂无", false);
+        // 保留兼容宿主字段（统一由 unifiedDrawerSessionHost 渲染会话，本容器仅用于搜索无命中兜底提示）
+        host.drawerHistoryList = new LinearLayout(host);
+        host.drawerHistoryList.setOrientation(LinearLayout.VERTICAL);
+        host.drawerHistoryList.setVisibility(View.GONE);
+        body.addView(host.drawerHistoryList);
+
+        // 段 2：临时备忘
+        host.drawerTempCount = addDrawerSectionHeader(body, "临时备忘", "暂无", true);
         host.drawerTempList = new LinearLayout(host);
         host.drawerTempList.setOrientation(LinearLayout.VERTICAL);
         body.addView(host.drawerTempList);
 
-        // 段 2：我记住的事
+        // 段 3：我记住的事
         host.drawerMemSyncLabel = addDrawerSectionHeader(body, "我记住的事",
                 host.memorySyncedWithDesktop ? "与电脑同步" : "本机保存", true);
         host.drawerMemList = new LinearLayout(host);
         host.drawerMemList.setOrientation(LinearLayout.VERTICAL);
         body.addView(host.drawerMemList);
 
-        // 段 3：以前聊过
-        addDrawerSectionHeader(body, "以前聊过", "按时间", true);
-        host.drawerHistoryList = new LinearLayout(host);
-        host.drawerHistoryList.setOrientation(LinearLayout.VERTICAL);
-        body.addView(host.drawerHistoryList);
-
         host.drawerContentRoot.addView(drawerScroll);
 
-        // 底部固定栏：设置 + 亮暗一键切
+        // 底部唯一固定工具栏：快捷入口（电脑文件 / 设备与权限）+ 设置 + 明暗主题切换
         View footDiv = new View(host);
         footDiv.setBackgroundColor(borderColor);
         host.drawerContentRoot.addView(footDiv, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1));
 
-        LinearLayout footer = new LinearLayout(host);
-        footer.setOrientation(LinearLayout.HORIZONTAL);
-        footer.setBaselineAligned(false);
-        footer.setGravity(Gravity.CENTER_VERTICAL);
-        footer.setPadding(host.dp(12), host.dp(8), host.dp(12), host.dp(10));
+        LinearLayout footerWrap = new LinearLayout(host);
+        footerWrap.setOrientation(LinearLayout.VERTICAL);
+        footerWrap.setPadding(host.dp(12), host.dp(8), host.dp(12), host.dp(10));
+
+        LinearLayout quickStrip = new LinearLayout(host);
+        quickStrip.setOrientation(LinearLayout.HORIZONTAL);
+        quickStrip.setBaselineAligned(false);
+        quickStrip.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams qslp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        qslp.bottomMargin = host.dp(6);
+        quickStrip.setLayoutParams(qslp);
+
+        LinearLayout btnFiles = buildFooterChip(
+                MonoIcons.Icon.FILE,
+                UnifiedSessionDrawerController.ENTRY_DESKTOP_FILES,
+                bgColor, borderColor, textPrimary, textSub,
+                v -> {
+                    closeMobileDrawer();
+                    host.onUnifiedUtilityActionSelected(UnifiedSessionDrawerController.UtilityAction.DESKTOP_FILES);
+                });
+        LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        flp.setMarginEnd(host.dp(6));
+        quickStrip.addView(btnFiles, flp);
+
+        LinearLayout btnPerms = buildFooterChip(
+                MonoIcons.Icon.SHIELD,
+                UnifiedSessionDrawerController.ENTRY_DEVICE_PERMISSIONS,
+                bgColor, borderColor, textPrimary, textSub,
+                v -> {
+                    closeMobileDrawer();
+                    host.onUnifiedUtilityActionSelected(UnifiedSessionDrawerController.UtilityAction.DEVICE_PERMISSIONS);
+                });
+        quickStrip.addView(btnPerms, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        footerWrap.addView(quickStrip);
+
+        LinearLayout footerMain = new LinearLayout(host);
+        footerMain.setOrientation(LinearLayout.HORIZONTAL);
+        footerMain.setBaselineAligned(false);
+        footerMain.setGravity(Gravity.CENTER_VERTICAL);
 
         LinearLayout btnSettingsRow = new LinearLayout(host);
         btnSettingsRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -256,8 +261,11 @@ final class MainDrawerController {
         tvSet.setTextSize(13.5f);
         tvSet.setTypeface(null, Typeface.BOLD);
         btnSettingsRow.addView(tvSet);
-        btnSettingsRow.setOnClickListener(v -> host.openSettingsDialogBridge());
-        footer.addView(btnSettingsRow);
+        btnSettingsRow.setOnClickListener(v -> {
+            closeMobileDrawer();
+            host.openSettingsDialogBridge();
+        });
+        footerMain.addView(btnSettingsRow);
 
         host.drawerThemeBtn = new ImageView(host);
         host.drawerThemeBtn.setImageDrawable(MonoIcons.create(host,
@@ -269,10 +277,50 @@ final class MainDrawerController {
             host.applyTheme();
             host.toast(host.currentTheme().isDark ? "已切换为暗色" : "已切换为亮色");
         });
-        footer.addView(host.drawerThemeBtn, new LinearLayout.LayoutParams(
+        footerMain.addView(host.drawerThemeBtn, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        host.drawerContentRoot.addView(footer);
+        footerWrap.addView(footerMain);
+        host.drawerContentRoot.addView(footerWrap);
+    }
+
+    private LinearLayout buildFooterChip(
+            MonoIcons.Icon icon,
+            String label,
+            int bgColor,
+            int borderColor,
+            int textPrimary,
+            int iconColor,
+            View.OnClickListener onClick
+    ) {
+        LinearLayout chip = new LinearLayout(host);
+        chip.setOrientation(LinearLayout.HORIZONTAL);
+        chip.setBaselineAligned(false);
+        chip.setGravity(Gravity.CENTER);
+        chip.setMinimumHeight(host.dp(34));
+        chip.setPadding(host.dp(8), host.dp(6), host.dp(8), host.dp(6));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(bgColor);
+        bg.setStroke(Math.max(1, host.dp(1) / 2), borderColor);
+        bg.setCornerRadius(host.dp(10));
+        chip.setBackground(bg);
+
+        ImageView iv = new ImageView(host);
+        iv.setImageDrawable(MonoIcons.create(host, icon, 14, iconColor));
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        ilp.setMarginEnd(host.dp(5));
+        chip.addView(iv, ilp);
+
+        TextView tv = new TextView(host);
+        tv.setText(label);
+        tv.setTextColor(textPrimary);
+        tv.setTextSize(12f);
+        tv.setSingleLine(true);
+        tv.setEllipsize(TextUtils.TruncateAt.END);
+        chip.addView(tv);
+        chip.setOnClickListener(onClick);
+        return chip;
     }
 
     private TextView addDrawerSectionHeader(LinearLayout parent, String title, String meta, boolean withTopGap) {
@@ -315,50 +363,71 @@ final class MainDrawerController {
             host.drawerRemoteShortcutRow.setVisibility(View.GONE);
         }
 
-        // 0.25 F4 统一侧栏：本地对话 + 电脑会话 + 群聊统一收口（无搜索词时展示）
+        // 1. 统一会话列表（本地对话 + 电脑 AI + 群聊唯一收口，搜索时原地按词过滤，彻底消除双「新对话」）
+        int matchedSessionCount = 0;
         if (host.unifiedDrawerSessionHost != null) {
-            if (q.isEmpty()) {
-                host.unifiedDrawerSessionHost.setVisibility(View.VISIBLE);
-                List<HarnessV2Contracts.UnifiedSessionItem> unifiedSessions =
-                        host.buildUnifiedSessionItemsSnapshot();
-                host.unifiedSessionDrawerController.renderDrawerInto(
-                        host.unifiedDrawerSessionHost,
-                        unifiedSessions,
-                        host.activeUnifiedDrawerFilter,
-                        host.getUnifiedRecentSpaceIds(),
-                        host.getActiveUnifiedSpaceId(),
-                        theme,
-                        new UnifiedSessionDrawerController.DrawerCallbacks() {
-                            @Override
-                            public void onFilterSelected(UnifiedSessionDrawerController.FilterTab filter) {
-                                host.activeUnifiedDrawerFilter = filter;
-                            }
-
-                            @Override
-                            public void onSessionSelected(HarnessV2Contracts.UnifiedSessionItem item) {
-                                closeMobileDrawer();
-                                host.onUnifiedDrawerSessionSelected(item);
-                            }
-
-                            @Override
-                            public void onNewLocalChatRequested() {
-                                closeMobileDrawer();
-                                host.createAndSwitchNewSession();
-                            }
-
-                            @Override
-                            public void onUtilityActionSelected(UnifiedSessionDrawerController.UtilityAction action) {
-                                closeMobileDrawer();
-                                host.onUnifiedUtilityActionSelected(action);
-                            }
+            List<HarnessV2Contracts.UnifiedSessionItem> allUnified =
+                    host.buildUnifiedSessionItemsSnapshot();
+            List<HarnessV2Contracts.UnifiedSessionItem> visibleUnified = q.isEmpty()
+                    ? allUnified
+                    : UnifiedSessionDrawerController.filterSessionsByQuery(host, allUnified, q);
+            matchedSessionCount = visibleUnified.size();
+            host.unifiedDrawerSessionHost.setVisibility(View.VISIBLE);
+            host.unifiedSessionDrawerController.renderDrawerInto(
+                    host.unifiedDrawerSessionHost,
+                    visibleUnified,
+                    q.isEmpty() ? host.activeUnifiedDrawerFilter : UnifiedSessionDrawerController.FilterTab.ALL,
+                    q.isEmpty() ? host.getUnifiedRecentSpaceIds() : Collections.emptyList(),
+                    host.getActiveUnifiedSpaceId(),
+                    theme,
+                    new UnifiedSessionDrawerController.DrawerCallbacks() {
+                        @Override
+                        public void onFilterSelected(UnifiedSessionDrawerController.FilterTab filter) {
+                            host.activeUnifiedDrawerFilter = filter;
                         }
-                );
-            } else {
-                host.unifiedDrawerSessionHost.setVisibility(View.GONE);
-            }
+
+                        @Override
+                        public void onSessionSelected(HarnessV2Contracts.UnifiedSessionItem item) {
+                            closeMobileDrawer();
+                            host.onUnifiedDrawerSessionSelected(item);
+                        }
+
+                        @Override
+                        public void onNewLocalChatRequested() {
+                            closeMobileDrawer();
+                            host.createAndSwitchNewSession();
+                        }
+
+                        @Override
+                        public void onUtilityActionSelected(UnifiedSessionDrawerController.UtilityAction action) {
+                            closeMobileDrawer();
+                            host.onUnifiedUtilityActionSelected(action);
+                        }
+                    },
+                    UnifiedSessionDrawerController.RenderOptions.embeddedInMainDrawer()
+            );
         }
 
-        // 0.5 抽屉统一搜索：匹配任意高频/低频功能入口
+        // 搜索无命中会话时给出「让助理帮你找」轻量引导；正常状态不重复渲染旧「以前聊过」
+        host.drawerHistoryList.removeAllViews();
+        if (!q.isEmpty() && matchedSessionCount == 0) {
+            host.drawerHistoryList.setVisibility(View.VISIBLE);
+            TextView tvAskAi = new TextView(host);
+            tvAskAi.setText("没翻到？点这里让助理帮你找「" + host.drawerSearchQuery + "」");
+            tvAskAi.setTextColor(textPrimary);
+            tvAskAi.setTextSize(12.5f);
+            tvAskAi.setPadding(host.dp(8), host.dp(6), host.dp(8), host.dp(6));
+            tvAskAi.setOnClickListener(v -> {
+                String term = host.drawerSearchQuery;
+                closeMobileDrawer();
+                CommandCoordinator.dispatchAsync(host, "帮我从记忆和历史记录里找一下关于：" + term, false);
+            });
+            host.drawerHistoryList.addView(tvAskAi);
+        } else {
+            host.drawerHistoryList.setVisibility(View.GONE);
+        }
+
+        // 2. 抽屉统一搜索：匹配任意高频/低频功能入口
         if (host.drawerActionSearchSection != null && host.drawerActionSearchList != null) {
             host.drawerActionSearchList.removeAllViews();
             List<FeatureActionCatalog.ActionEntry> matchedActions =
@@ -416,7 +485,7 @@ final class MainDrawerController {
             }
         }
 
-        // 1. 临时备忘
+        // 3. 临时备忘
         host.drawerTempList.removeAllViews();
         JSONArray pocket = DualMemoryVault.loadPocketItems(host, false);
         int activePocketCount = 0;
@@ -521,7 +590,7 @@ final class MainDrawerController {
             host.drawerTempList.addView(tvEmpty);
         }
 
-        // 2. 我记住的事
+        // 4. 我记住的事
         host.drawerMemList.removeAllViews();
         if (host.drawerMemSyncLabel != null) {
             host.drawerMemSyncLabel.setText(host.memorySyncedWithDesktop ? "与电脑同步" : "本机保存");
@@ -589,80 +658,6 @@ final class MainDrawerController {
             tvEmpty.setTextSize(12f);
             tvEmpty.setPadding(host.dp(4), host.dp(4), host.dp(4), host.dp(4));
             host.drawerMemList.addView(tvEmpty);
-        }
-
-        // 3. 以前聊过
-        host.drawerHistoryList.removeAllViews();
-        HarnessSessionStore.SessionMeta active = HarnessSessionStore.ensureActiveSession(host);
-        List<HarnessSessionStore.SessionMeta> sessions = HarnessSessionStore.listSessions(host);
-        long nowMs = System.currentTimeMillis();
-        String lastGroup = "";
-        int shownSessions = 0;
-        for (HarnessSessionStore.SessionMeta s : sessions) {
-            if (s == null) continue;
-            String title = (s.title != null && !s.title.trim().isEmpty())
-                    ? s.title.trim()
-                    : HarnessSessionStore.DEFAULT_SESSION_TITLE;
-            if (!q.isEmpty() && !HarnessSessionStore.matchesQuery(host, s, q)) continue;
-            shownSessions++;
-            String grp = formatSessionDateGroup(s.updatedAt > 0 ? s.updatedAt : s.createdAt, nowMs);
-            if (!grp.equals(lastGroup)) {
-                lastGroup = grp;
-                TextView tvGrp = new TextView(host);
-                tvGrp.setText(grp);
-                tvGrp.setTextColor(textMuted);
-                tvGrp.setTextSize(11f);
-                tvGrp.setPadding(host.dp(6), host.dp(6), host.dp(4), host.dp(2));
-                host.drawerHistoryList.addView(tvGrp);
-            }
-            boolean isActive = active != null && s.id.equals(active.id);
-            TextView tvItem = new TextView(host);
-            tvItem.setText(title);
-            tvItem.setTextColor(isActive ? textPrimary : textSub);
-            tvItem.setTextSize(13f);
-            tvItem.setTypeface(null, isActive ? Typeface.BOLD : Typeface.NORMAL);
-            tvItem.setSingleLine(true);
-            tvItem.setEllipsize(TextUtils.TruncateAt.END);
-            tvItem.setPadding(host.dp(10), host.dp(8), host.dp(10), host.dp(8));
-            if (isActive) {
-                GradientDrawable abg = new GradientDrawable();
-                abg.setColor(bgColor);
-                abg.setStroke(Math.max(1, host.dp(1) / 2), borderColor);
-                abg.setCornerRadius(host.dp(10));
-                tvItem.setBackground(abg);
-            }
-            tvItem.setOnClickListener(v -> {
-                if (CommandCoordinator.isAgentLoopRunning()) {
-                    host.toast("当前有任务执行中，请稍候");
-                    return;
-                }
-                HarnessSessionStore.switchSession(host, s.id);
-                CommandCoordinator.reloadActiveSessionIntoMemory(host);
-                host.rightPreviewOpen = false;
-                host.activeTab = "chat";
-                closeMobileDrawer();
-                host.applySplitPaneLayout(false);
-                host.renderActiveHarnessTimeline();
-                refreshDrawerData();
-            });
-            tvItem.setOnLongClickListener(v -> {
-                host.openSessionManagerDialog();
-                return true;
-            });
-            host.drawerHistoryList.addView(tvItem);
-        }
-        if (shownSessions == 0 && !q.isEmpty()) {
-            TextView tvAskAi = new TextView(host);
-            tvAskAi.setText("没翻到？点这里让助理帮你找「" + host.drawerSearchQuery + "」");
-            tvAskAi.setTextColor(textPrimary);
-            tvAskAi.setTextSize(12.5f);
-            tvAskAi.setPadding(host.dp(8), host.dp(8), host.dp(8), host.dp(8));
-            tvAskAi.setOnClickListener(v -> {
-                String term = host.drawerSearchQuery;
-                closeMobileDrawer();
-                CommandCoordinator.dispatchAsync(host, "帮我从记忆和历史记录里找一下关于：" + term, false);
-            });
-            host.drawerHistoryList.addView(tvAskAi);
         }
     }
 

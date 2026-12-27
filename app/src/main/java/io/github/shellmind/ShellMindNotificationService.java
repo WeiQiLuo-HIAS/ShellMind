@@ -2,9 +2,12 @@ package io.github.shellmind;
 
 import android.app.Notification;
 import android.app.PendingIntent;
+import android.app.Person;
 import android.app.RemoteInput;
 import android.content.Intent;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Parcelable;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
 
@@ -12,16 +15,21 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Deque;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
- * 实时通知感知与免解锁 RemoteInput 秒回服务：
- * 1. 自动识别快递取件码/驿站通知并写入「一本多相跑腿账本」(PocketLedger)；
- * 2. 缓存近期支持直接回复的通知动作（微信/QQ/短信等），支持锁屏或游戏悬浮态 0 切屏秒回。
+ * 实时通知感知、富文本信息自动捕手与免解锁 RemoteInput 秒回服务：
+ * 1. 完整提取 EXTRA_BIG_TEXT、EXTRA_MESSAGES（MessagingStyle 多条合并消息）与 EXTRA_TEXT_LINES，
+ *    不再漏抓折叠长通知与微信/QQ多条合并消息；
+ * 2. 每次收到通知同步写入 7 天本地 SQLite 通知聚合库 {@link NotificationVaultDb}，
+ *    并通过 {@link NotificationInfoExtractor} 自动归档 6 类结构化卡片
+ *    （快递取件码、外卖取餐码、电影/演出取票码、高铁车次座位、航班号登机口、账单消费金额），
+ *    同时兼容同步写入瞬态跑腿账本 {@link DualMemoryVault}；
+ * 3. 缓存近期支持直接回复的通知动作（微信/QQ/钉钉/飞书/短信等），提供 3 选 1 Smart Reply 快捷回复建议并直通 RemoteInput 秒回。
  */
 public class ShellMindNotificationService extends NotificationListenerService {
 
@@ -50,17 +58,8 @@ public class ShellMindNotificationService extends NotificationListenerService {
     private static final Deque<JSONObject> RECENT_NOTIFS = new ArrayDeque<>();
     private static final Map<String, ReplyActionHolder> REPLY_MAP = new ConcurrentHashMap<>();
 
-    private static final Pattern PICKUP_PATTERN = Pattern.compile(
-            "(?:取件码|提货码|取货码|凭取件码|凭提货码)[：:为是\\s]*([A-Za-z0-9\\-]{3,14})");
-
     static String extractPickupCode(String text) {
-        if (text == null || text.isEmpty()) return null;
-        Matcher m = PICKUP_PATTERN.matcher(text);
-        if (m.find()) {
-            String code = m.group(1);
-            if (code != null && !code.isEmpty()) return code;
-        }
-        return null;
+        return NotificationInfoExtractor.extractPickupCode(text);
     }
 
     public static boolean isServiceConnected() {
@@ -115,6 +114,17 @@ public class ShellMindNotificationService extends NotificationListenerService {
     }
 
     @Override
+    public void onNotificationRemoved(StatusBarNotification sbn) {
+        if (sbn == null) return;
+        try {
+            String key = sbn.getKey();
+            if (key != null && !key.isEmpty()) {
+                NotificationVaultDb.getInstance(this).markNotificationKeyRead(key);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    @Override
     public void onNotificationPosted(StatusBarNotification sbn) {
         if (sbn == null || !ConfigManager.isPartEnabled(this, "notif-responder")) return;
         String pkg = sbn.getPackageName();
@@ -123,23 +133,60 @@ public class ShellMindNotificationService extends NotificationListenerService {
         Notification n = sbn.getNotification();
         if (n == null || n.extras == null) return;
 
-        CharSequence titleCs = n.extras.getCharSequence(Notification.EXTRA_TITLE);
-        CharSequence textCs = n.extras.getCharSequence(Notification.EXTRA_TEXT);
-        String title = titleCs != null ? titleCs.toString().trim() : "";
-        String text = textCs != null ? textCs.toString().trim() : "";
-        if (title.isEmpty() && text.isEmpty()) return;
+        String title = extractEffectiveTitle(n.extras);
+        String fullText = extractRichTextFromExtras(n.extras);
+        if (title.isEmpty() && fullText.isEmpty()) return;
 
-        // 1. 记录最近 25 条通知摘要（仅驻留本地内存供本机查询）
+        String previewText = fullText.length() > 160 ? fullText.substring(0, 160) : fullText;
+        long postTime = sbn.getPostTime() > 0L ? sbn.getPostTime() : System.currentTimeMillis();
+        boolean canReply = extractReplyAction(sbn.getKey(), pkg, title, fullText, n);
+
+        // 1. 同步写入 7 天 SQLite 通知聚合库并触发全类型 6 类信息自动捕手
+        List<NotificationInfoExtractor.ExtractedCard> capturedCards = new ArrayList<>();
+        try {
+            NotificationVaultDb.RecordResult rec = NotificationVaultDb.getInstance(this).recordNotification(
+                    sbn.getKey(),
+                    pkg,
+                    title,
+                    extractSenderFromExtras(n.extras, title),
+                    previewText,
+                    fullText,
+                    canReply,
+                    postTime
+            );
+            if (rec != null && rec.extractedCards != null) {
+                capturedCards.addAll(rec.extractedCards);
+            }
+        } catch (Throwable ignored) {}
+
+        // 2. 记录最近 25 条通知摘要（仅驻留本地内存供本机快速查询，含 3 选 1 快捷回复与结构化卡片）
         try {
             JSONObject item = new JSONObject();
             item.put("key", sbn.getKey());
             item.put("pkg", pkg);
+            item.put("appName", NotificationInfoExtractor.getFriendlyAppName(pkg));
             item.put("title", title);
-            item.put("text", text.length() > 160 ? text.substring(0, 160) : text);
-            item.put("ts", sbn.getPostTime());
-
-            boolean canReply = extractReplyAction(sbn.getKey(), pkg, title, text, n);
+            item.put("text", previewText);
+            if (!fullText.equals(previewText)) {
+                item.put("fullText", fullText.length() > 600 ? fullText.substring(0, 600) : fullText);
+            }
+            item.put("ts", postTime);
             item.put("canReply", canReply);
+
+            if (canReply || NotificationInfoExtractor.isInstantMessagingPackage(pkg)) {
+                JSONArray replies = new JSONArray();
+                for (String s : NotificationInfoExtractor.suggestSmartReplies(pkg, title, fullText)) {
+                    replies.put(s);
+                }
+                item.put("smartReplies", replies);
+            }
+            if (!capturedCards.isEmpty()) {
+                JSONArray cardsArr = new JSONArray();
+                for (NotificationInfoExtractor.ExtractedCard c : capturedCards) {
+                    cardsArr.put(c.toJson());
+                }
+                item.put("extractedCards", cardsArr);
+            }
 
             synchronized (RECENT_NOTIFS) {
                 while (RECENT_NOTIFS.size() >= 25) RECENT_NOTIFS.pollLast();
@@ -147,21 +194,104 @@ public class ShellMindNotificationService extends NotificationListenerService {
             }
         } catch (Throwable ignored) {}
 
-        // 2. 自动识别快递取件码并记入瞬态跑腿账本 PocketLedger
-        if (ConfigManager.isPartEnabled(this, "dual-memory")) {
-            String combined = title + " " + text;
-            String code = extractPickupCode(combined);
-            if (code != null) {
-                DualMemoryVault.addPocketItem(
-                        this,
-                        "pickup",
-                        "取件码 " + code,
-                        combined.length() > 100 ? combined.substring(0, 100) : combined,
-                        36
-                );
-                SelfDiagnostics.log("NOTIF_PICKUP", "auto captured pickup code=" + code + " from=" + pkg);
+        // 3. 同步写入瞬态跑腿账本 PocketLedger（兼容已有取件码展示并扩展取餐/取票/车次/航班）
+        if (ConfigManager.isPartEnabled(this, "dual-memory") && !capturedCards.isEmpty()) {
+            for (NotificationInfoExtractor.ExtractedCard card : capturedCards) {
+                if (card.cardType == NotificationInfoExtractor.CardType.BILL) {
+                    // 账单类留存于 NotificationVaultDb 账单表，不刷屏瞬态待办账本
+                    continue;
+                }
+                String topic = card.cardType == NotificationInfoExtractor.CardType.PICKUP
+                        ? ("取件码 " + card.primaryCode)
+                        : card.title;
+                String note = card.rawSnippet.length() > 100
+                        ? card.rawSnippet.substring(0, 100)
+                        : card.rawSnippet;
+                int ttlHours = card.cardType == NotificationInfoExtractor.CardType.PICKUP
+                        ? 36
+                        : card.cardType.defaultTtlHours;
+                DualMemoryVault.addPocketItem(this, card.cardType.pocketLens, topic, note, ttlHours);
+                SelfDiagnostics.log("NOTIF_CAPTURE",
+                        "auto captured type=" + card.cardType.key + " code=" + card.primaryCode + " from=" + pkg);
             }
         }
+    }
+
+    /**
+     * 提取折叠长通知与微信/QQ/钉钉/飞书 MessagingStyle 多条合并消息的完整文本。
+     */
+    static String extractRichTextFromExtras(Bundle extras) {
+        if (extras == null) return "";
+        String title = charSeqToString(extras.getCharSequence(Notification.EXTRA_TITLE));
+        String text = charSeqToString(extras.getCharSequence(Notification.EXTRA_TEXT));
+        String bigText = charSeqToString(extras.getCharSequence(Notification.EXTRA_BIG_TEXT));
+
+        List<String> messageLines = new ArrayList<>();
+        try {
+            Parcelable[] rawMsgs = extras.getParcelableArray(Notification.EXTRA_MESSAGES);
+            if (rawMsgs != null) {
+                for (Parcelable p : rawMsgs) {
+                    if (!(p instanceof Bundle)) continue;
+                    Bundle mb = (Bundle) p;
+                    String msgBody = charSeqToString(mb.getCharSequence("text"));
+                    if (msgBody.isEmpty()) continue;
+                    String sender = extractMessageSender(mb);
+                    if (!sender.isEmpty()) {
+                        messageLines.add(sender + ": " + msgBody);
+                    } else {
+                        messageLines.add(msgBody);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        List<String> textLines = new ArrayList<>();
+        try {
+            CharSequence[] rawLines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES);
+            if (rawLines != null) {
+                for (CharSequence cs : rawLines) {
+                    String line = charSeqToString(cs);
+                    if (!line.isEmpty()) textLines.add(line);
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        return NotificationInfoExtractor.assembleRichNotificationText(
+                title, text, bigText, messageLines, textLines);
+    }
+
+    private static String extractEffectiveTitle(Bundle extras) {
+        if (extras == null) return "";
+        String convTitle = charSeqToString(extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE));
+        if (!convTitle.isEmpty()) return convTitle;
+        return charSeqToString(extras.getCharSequence(Notification.EXTRA_TITLE));
+    }
+
+    private static String extractSenderFromExtras(Bundle extras, String fallback) {
+        if (extras == null) return fallback != null ? fallback : "";
+        String title = charSeqToString(extras.getCharSequence(Notification.EXTRA_TITLE));
+        if (!title.isEmpty()) return title;
+        return fallback != null ? fallback : "";
+    }
+
+    private static String extractMessageSender(Bundle msgBundle) {
+        if (msgBundle == null) return "";
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try {
+                Parcelable personObj = msgBundle.getParcelable("sender_person");
+                if (personObj instanceof Person) {
+                    CharSequence name = ((Person) personObj).getName();
+                    if (name != null && name.length() > 0) {
+                        return name.toString().trim();
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        return charSeqToString(msgBundle.getCharSequence("sender"));
+    }
+
+    private static String charSeqToString(CharSequence cs) {
+        return cs != null ? cs.toString().trim() : "";
     }
 
     private boolean extractReplyAction(String key, String pkg, String title, String text, Notification n) {
@@ -203,6 +333,57 @@ public class ShellMindNotificationService extends NotificationListenerService {
     }
 
     /**
+     * 获取指定可回复通知目标的 Smart Reply 3 选 1 快捷回复建议，可直接喂给 {@link #replyDirect}。
+     */
+    public static List<String> getSmartRepliesForTarget(String target) {
+        ReplyActionHolder holder = resolveReplyHolder(target);
+        if (holder == null) {
+            return NotificationInfoExtractor.suggestSmartReplies("", "", "");
+        }
+        return NotificationInfoExtractor.suggestSmartReplies(
+                holder.packageName, holder.senderTitle, holder.previewText);
+    }
+
+    /**
+     * 获取 7 天通知聚合库完整摘要 JSON（未读分组 + 6 类结构化卡片 + 消费统计 + Smart Reply）。
+     */
+    public static JSONObject getNotificationHubSummaryJson(android.content.Context ctx) {
+        long now = System.currentTimeMillis();
+        long since24h = now - 24L * 3600L * 1000L;
+        return NotificationVaultDb.getInstance(ctx).buildDigestJson(since24h, now);
+    }
+
+    /**
+     * 获取面向人类阅读的近期通知与结构化信息中文简报。
+     */
+    public static String getNotificationBriefText(android.content.Context ctx, long windowMs) {
+        if (ctx != null && !isNotificationAccessEnabled(ctx)) {
+            return NOTIF_ACCESS_MISSING_HINT;
+        }
+        long now = System.currentTimeMillis();
+        long span = windowMs > 0L ? windowMs : (24L * 3600L * 1000L);
+        return NotificationVaultDb.getInstance(ctx).buildHumanBriefText(now - span, now);
+    }
+
+    private static ReplyActionHolder resolveReplyHolder(String target) {
+        if (target != null && !target.trim().isEmpty()) {
+            String t = target.trim();
+            ReplyActionHolder holder = REPLY_MAP.get(t);
+            if (holder == null) holder = REPLY_MAP.get("SENDER:" + t);
+            if (holder == null) holder = REPLY_MAP.get("LAST:" + t);
+            if (holder == null) {
+                for (ReplyActionHolder h : REPLY_MAP.values()) {
+                    if (h.senderTitle.contains(t) || h.packageName.contains(t)) {
+                        return h;
+                    }
+                }
+            }
+            return holder;
+        }
+        return REPLY_MAP.get("LATEST_ANY");
+    }
+
+    /**
      * 免解锁后台直接通过 RemoteInput 回复通知（target 可传通知 key、发送人名称、包名或留空回复最新一条）
      */
     public static String replyDirect(android.content.Context ctx, String target, String message) {
@@ -212,27 +393,11 @@ public class ShellMindNotificationService extends NotificationListenerService {
         if (message == null || message.trim().isEmpty()) {
             return "回复内容不能为空";
         }
-        ReplyActionHolder holder = null;
-        if (target != null && !target.trim().isEmpty()) {
-            String t = target.trim();
-            holder = REPLY_MAP.get(t);
-            if (holder == null) holder = REPLY_MAP.get("SENDER:" + t);
-            if (holder == null) holder = REPLY_MAP.get("LAST:" + t);
-            if (holder == null) {
-                for (ReplyActionHolder h : REPLY_MAP.values()) {
-                    if (h.senderTitle.contains(t) || h.packageName.contains(t)) {
-                        holder = h;
-                        break;
-                    }
-                }
-            }
-            if (holder == null) {
+        ReplyActionHolder holder = resolveReplyHolder(target);
+        if (holder == null) {
+            if (target != null && !target.trim().isEmpty()) {
                 return "未找到联系人或应用「" + target.trim() + "」的近期可回复通知，为避免发错人已取消。";
             }
-        } else {
-            holder = REPLY_MAP.get("LATEST_ANY");
-        }
-        if (holder == null) {
             return "当前没有可直接回复的近期通知。";
         }
 
@@ -244,6 +409,11 @@ public class ShellMindNotificationService extends NotificationListenerService {
             }
             RemoteInput.addResultsToIntent(holder.remoteInputs, localIntent, bundle);
             holder.pendingIntent.send(ctx, 0, localIntent);
+            if (ctx != null) {
+                try {
+                    NotificationVaultDb.getInstance(ctx).markConversationRead(holder.packageName, holder.senderTitle);
+                } catch (Throwable ignored) {}
+            }
             return "已免切屏后台秒回「" + holder.senderTitle + "」：" + message;
         } catch (Throwable e) {
             return "免解锁回复失败: " + e.getMessage();

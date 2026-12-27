@@ -260,19 +260,102 @@ public class ConfigManager {
         return prefs(ctx).getString("api_protocol", "AUTO");
     }
 
+    public static final String DEFAULT_PRIVACY_BLACKLIST_CSV =
+            "com.unionpay,com.chinamworld.main,com.icbc,com.ccb.longjiLife";
+
     public static String getPrivacyBlacklist(Context ctx) {
-        return prefs(ctx).getString("privacy_blacklist",
-                "com.unionpay,com.chinamworld.main,com.icbc,com.ccb.longjiLife");
+        if (ctx == null) return DEFAULT_PRIVACY_BLACKLIST_CSV;
+        SharedPreferences sp = prefs(ctx);
+        if (sp == null) return DEFAULT_PRIVACY_BLACKLIST_CSV;
+        return sp.getString("privacy_blacklist", DEFAULT_PRIVACY_BLACKLIST_CSV);
+    }
+
+    /** 以结构化 Set<String> 读取持久化隐私黑名单，供设置弹窗一键勾选与自动隐身读取。 */
+    public static Set<String> getPrivacyBlacklistSet(Context ctx) {
+        return parsePrivacyBlacklistCsv(getPrivacyBlacklist(ctx));
+    }
+
+    /** 持久化用户勾选的隐私黑名单包名集合（传入 null 或空集合表示清空）。 */
+    public static void setPrivacyBlacklist(Context ctx, Set<String> packages) {
+        if (ctx == null) return;
+        SharedPreferences sp = prefs(ctx);
+        if (sp == null) return;
+        sp.edit().putString("privacy_blacklist", serializePrivacyBlacklist(packages)).apply();
+    }
+
+    /** 新增或移除单个黑名单包名，返回更新后的完整集合。 */
+    public static Set<String> togglePrivacyBlacklistPackage(Context ctx, String pkg, boolean blacklisted) {
+        Set<String> current = new LinkedHashSet<>(getPrivacyBlacklistSet(ctx));
+        String clean = pkg != null ? pkg.trim() : "";
+        if (!clean.isEmpty()) {
+            if (blacklisted) {
+                current.add(clean);
+            } else {
+                current.removeIf(item -> item.equalsIgnoreCase(clean));
+            }
+            setPrivacyBlacklist(ctx, current);
+        }
+        return current;
+    }
+
+    public static Set<String> parsePrivacyBlacklistCsv(String csv) {
+        Set<String> out = new LinkedHashSet<>();
+        if (csv == null || csv.trim().isEmpty()) return out;
+        for (String item : csv.split("[,;\\n]+")) {
+            String t = item != null ? item.trim() : "";
+            if (!t.isEmpty()) {
+                out.add(t);
+            }
+        }
+        return out;
+    }
+
+    public static String serializePrivacyBlacklist(Set<String> packages) {
+        if (packages == null || packages.isEmpty()) return "";
+        Set<String> dedup = new LinkedHashSet<>();
+        for (String item : packages) {
+            if (item == null) continue;
+            String clean = item.trim();
+            if (!clean.isEmpty()) {
+                dedup.add(clean);
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        for (String item : dedup) {
+            if (sb.length() > 0) sb.append(',');
+            sb.append(item);
+        }
+        return sb.toString();
     }
 
     public static boolean isPackageBlacklisted(Context ctx, String pkg) {
-        if (pkg == null || pkg.isEmpty()) return false;
-        String raw = getPrivacyBlacklist(ctx);
-        for (String item : raw.split(",")) {
-            String t = item.trim();
-            if (!t.isEmpty() && pkg.equalsIgnoreCase(t)) return true;
+        if (pkg == null || pkg.trim().isEmpty()) return false;
+        String cleanPkg = pkg.trim().toLowerCase(Locale.ROOT);
+        for (String item : getPrivacyBlacklistSet(ctx)) {
+            String rule = item.trim().toLowerCase(Locale.ROOT);
+            if (rule.isEmpty()) continue;
+            if (rule.endsWith(".*")) {
+                String prefix = rule.substring(0, rule.length() - 1);
+                if (cleanPkg.startsWith(prefix)) return true;
+            } else if (cleanPkg.equals(rule)) {
+                return true;
+            }
         }
         return false;
+    }
+
+    public static boolean isAutoStealthGamesEnabled(Context ctx) {
+        if (ctx == null) return true;
+        SharedPreferences sp = prefs(ctx);
+        return sp == null || sp.getBoolean("auto_stealth_games_enabled", true);
+    }
+
+    public static void setAutoStealthGamesEnabled(Context ctx, boolean enabled) {
+        if (ctx == null) return;
+        SharedPreferences sp = prefs(ctx);
+        if (sp != null) {
+            sp.edit().putBoolean("auto_stealth_games_enabled", enabled).apply();
+        }
     }
 
     public static void setEphemeralUsbHubUrl(String url) {
@@ -887,7 +970,23 @@ public class ConfigManager {
         if (patch.has("auto_stealth_guard_enabled")) {
             ed.putBoolean("auto_stealth_guard_enabled", patch.optBoolean("auto_stealth_guard_enabled", false));
         }
-        if (patch.has("privacy_blacklist")) ed.putString("privacy_blacklist", patch.optString("privacy_blacklist"));
+        if (patch.has("auto_stealth_games_enabled")) {
+            ed.putBoolean("auto_stealth_games_enabled", patch.optBoolean("auto_stealth_games_enabled", true));
+        }
+        if (patch.has("privacy_blacklist")) {
+            Object rawBl = patch.opt("privacy_blacklist");
+            if (rawBl instanceof JSONArray) {
+                JSONArray arr = (JSONArray) rawBl;
+                Set<String> set = new LinkedHashSet<>();
+                for (int i = 0; i < arr.length(); i++) {
+                    String s = arr.optString(i, "").trim();
+                    if (!s.isEmpty()) set.add(s);
+                }
+                ed.putString("privacy_blacklist", serializePrivacyBlacklist(set));
+            } else {
+                ed.putString("privacy_blacklist", patch.optString("privacy_blacklist", ""));
+            }
+        }
         if (patch.has("hub_url")) {
             String patchHub = patch.optString("hub_url", "").trim();
             if (!patchHub.isEmpty() && isUsbLoopbackUrl(patchHub)) {
@@ -938,6 +1037,7 @@ public class ConfigManager {
             out.put("base_url", sp.getString("base_url", "https://generativelanguage.googleapis.com/v1beta"));
             out.put("privacy_blacklist", getPrivacyBlacklist(ctx));
             out.put("auto_stealth_guard_enabled", isAutoStealthEnabled(ctx));
+            out.put("auto_stealth_games_enabled", isAutoStealthGamesEnabled(ctx));
             out.put("hub_url", getHubUrl(ctx));
             out.put("hub_workspace", getHubWorkspace(ctx));
             out.put("theme", ThemeManager.load(ctx).toJson());

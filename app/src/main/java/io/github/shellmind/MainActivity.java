@@ -104,6 +104,14 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
     private final PairConnectDialogController pairConnectDialogController = new PairConnectDialogController(this);
     private final MainDrawerController mainDrawerController = new MainDrawerController(this);
     private final PocketAndMemoryDialogController pocketAndMemoryDialogController = new PocketAndMemoryDialogController(this);
+    private final NotificationAndScheduleDialogController notificationAndScheduleDialogController =
+            new NotificationAndScheduleDialogController(this);
+    private final QuickScenesDialogController quickScenesDialogController =
+            new QuickScenesDialogController(this);
+    private final EnhancedShareAndVisualController enhancedShareAndVisualController =
+            new EnhancedShareAndVisualController(this);
+    private LinearLayout quickScenesStripHost;
+    private boolean quickScenesStripExpanded = false;
 
     static final String ACCESS_MODE_LABEL_STANDARD = "标准模式（高危先问我）";
     static final String ACCESS_MODE_LABEL_FULL = "完全访问（免逐条确认）";
@@ -160,6 +168,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
     static final int REQ_POST_NOTIFICATIONS = 2003;
     private static final int REQ_CAPTURE_CAMERA = 2004;
     static final int REQ_PICK_FILE = 2005;
+    static final int REQ_PICK_LOCAL_DOC = 2006;
     static final int CAMERA_MODE_CHAT = 1;
     static final int CAMERA_MODE_EXO = 2;
     static final int CAMERA_MODE_OFFLINE_OCR = 3;
@@ -234,10 +243,10 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
     volatile ExoStreamHub.MirrorSnapshot latestStreamMirror = null;
     TextView activePendingStatusView, drawerTempCount, drawerMemSyncLabel, tvDrawerRemoteLabel;
     private java.lang.ref.WeakReference<AlertDialog> activeSettingsDialogRef;
-    private String activeShareCardTitle = null;
-    private String activeShareCardPreview = null;
-    private String activeShareCardFullText = null;
-    private String activeShareCardImageB64 = null;
+    String activeShareCardTitle = null;
+    String activeShareCardPreview = null;
+    String activeShareCardFullText = null;
+    String activeShareCardImageB64 = null;
     EditText etInput, etDrawerSearch;
     private Button btnHandoffContinue;
     private final java.util.Map<String, View> activeApprovalInlineViews = new java.util.LinkedHashMap<>();
@@ -512,6 +521,13 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         bottomNavDivider = findViewById(R.id.bottomNavDivider);
         bottomNavBar = findViewById(R.id.bottomNavBar);
         composerWrap = findViewById(R.id.composerWrap);
+        if (composerWrap != null) {
+            quickScenesStripHost = new LinearLayout(this);
+            quickScenesStripHost.setOrientation(LinearLayout.VERTICAL);
+            quickScenesStripHost.setVisibility(View.GONE);
+            composerWrap.addView(quickScenesStripHost, 0, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        }
         composerDivider = findViewById(R.id.composerDivider);
         plusSheet = findViewById(R.id.plusSheet);
         pendingAttachmentPreviewScroll = findViewById(R.id.pendingAttachmentPreviewScroll);
@@ -570,7 +586,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             btnNewSession.setOnClickListener(v -> createAndSwitchNewSession());
         }
         if (btnCapsuleToggle != null) {
-            btnCapsuleToggle.setOnClickListener(v -> toggleFloatingCapsuleFromUi());
+            btnCapsuleToggle.setOnClickListener(v -> showPrivacyAndStealthDialog());
         }
         if (btnPreviewToggle != null) {
             btnPreviewToggle.setOnClickListener(v -> toggleRightPreviewPane());
@@ -628,6 +644,11 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         restoreOrSyncUnifiedShellSession();
         renderActiveHarnessTimeline();
         refreshDrawerData();
+        FeedbackController.setBargeInCallback(() -> runOnUiThread(() -> {
+            if (!isFinishing() && !isDestroyed() && !UniversalVoiceEngine.isListening()) {
+                startChatVoiceCapture(false);
+            }
+        }));
         handleIncomingTabIntent(getIntent());
 
         // 冷启动主线程减负：将非首帧必须的重磁盘/包扫描与远程探测错峰延后到首帧绘制之后执行
@@ -640,6 +661,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 PrivilegeExecutor.Mode bestMode = PrivilegeExecutor.detectBestMode();
                 currentMode = bestMode;
                 DeviceAssetCard.ensureLoaded(appCtx);
+                try {
+                    TaskSchedulerEngine.rescheduleAllActiveTasks(appCtx);
+                } catch (Throwable ignored) {}
             }, "sm-cold-warmup").start();
             syncRemoteMemoryCardsAsync();
         };
@@ -664,8 +688,48 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 importExoPairUriAndConnect(dataUri.toString(), true);
             }
         }
-        if (intent != null && Intent.ACTION_SEND.equals(intent.getAction())) {
-            handleShareSendIntent(intent);
+        if (intent != null && ShareIntakeHelper.isSupportedShareIntent(intent)) {
+            handleEnhancedShareIntent(intent);
+        }
+        if (intent != null && ProcessTextActivity.ACTION_CONTINUE_IN_CHAT.equals(intent.getAction())) {
+            String prefill = intent.getStringExtra(ProcessTextActivity.EXTRA_PREFILL_PROMPT);
+            if (prefill != null && !prefill.trim().isEmpty()) {
+                switchMainNavTab(MobileRedesignViews.TAB_ASSISTANT);
+                if (etInput != null) {
+                    etInput.setText(prefill.trim());
+                    etInput.setSelection(etInput.getText().length());
+                    etInput.requestFocus();
+                }
+                toast("已带入划词内容，点发送即可继续深聊");
+            }
+        }
+        if (intent != null && ShellMindQuickWidgetProvider.ACTION_WIDGET_QUICK.equals(intent.getAction())) {
+            String feat = intent.getStringExtra(ShellMindQuickWidgetProvider.EXTRA_WIDGET_FEATURE);
+            if (ShellMindQuickWidgetProvider.FEATURE_SCREEN_OCR.equals(feat)) {
+                ScreenCircleOverlayActivity.launchWithAutoCapture(this);
+            } else if (ShellMindQuickWidgetProvider.FEATURE_ASK_WITH_SCREEN.equals(feat)) {
+                LiveVisionCameraActivity.launch(this, LiveVisionCameraActivity.MODE_LOOK_AND_ASK);
+            } else if (ShellMindQuickWidgetProvider.FEATURE_QUICK_NOTE.equals(feat)) {
+                Runnable openMemo = () -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        showQuickTempMemoDialog();
+                    }
+                };
+                if (rootContainer != null) rootContainer.post(openMemo);
+                else openMemo.run();
+            }
+        }
+        if (intent != null && ScreenCircleOverlayActivity.ACTION_VISUAL_ASK_RESULT.equals(intent.getAction())) {
+            handleVisualAskResultIntent(intent);
+        }
+        if (intent != null && intent.hasExtra(TaskSchedulerEngine.EXTRA_TASK_ID)) {
+            Runnable openNotifHub = () -> {
+                if (!isFinishing() && !isDestroyed()) {
+                    showNotificationHubAndSchedulerDialog();
+                }
+            };
+            if (rootContainer != null) rootContainer.post(openNotifHub);
+            else openNotifHub.run();
         }
         if (intent != null && intent.hasExtra("tab")) {
             String tab = intent.getStringExtra("tab");
@@ -1167,6 +1231,8 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         }
         pendingLatches.clear();
         UiLayoutInspector.clearForeground(this);
+        FeedbackController.setBargeInCallback(null);
+        FeedbackController.stopSpeaking();
         DualMemoryVault.removeChangeListener(vaultChangeListener);
         CommandCoordinator.detachSink(this);
         try {
@@ -3991,6 +4057,69 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         }
     }
 
+    /**
+     * 相机二合一路由判定（纯静态可单测）：
+     * 优先拉起应用内 {@link LiveVisionCameraActivity}（顶栏自带「边看边问 / 实时离线提字」双模式切换），
+     * 仅在隐身态、无相机硬件、权限不可用或应用内相机组件被禁用时优雅降级到系统相机。
+     */
+    static boolean shouldUseLiveVisionCamera(
+            boolean stealthActive,
+            boolean hasCameraHardware,
+            boolean liveActivityAvailable,
+            boolean cameraPermissionBlocked
+    ) {
+        return !stealthActive && hasCameraHardware && liveActivityAvailable && !cameraPermissionBlocked;
+    }
+
+    /**
+     * 统一相机入口：优先拉起应用内 {@link LiveVisionCameraActivity}（兼顾单拍识图、边看边问与实时离线提字），
+     * 若无相机权限/组件被禁用/拉起失败则自动优雅降级旧系统相机，彻底消除“拍照识图 vs 边看边问”双钮纠结。
+     */
+    void launchUnifiedCameraEntry(boolean preferLiveOcr) {
+        int fallbackMode = preferLiveOcr ? CAMERA_MODE_OFFLINE_OCR : CAMERA_MODE_CHAT;
+        boolean stealthActive = AutoStealthGuard.isTrueStealthActive(this);
+        boolean hasCameraHardware = false;
+        boolean liveActivityAvailable = false;
+        boolean cameraPermissionBlocked = false;
+        try {
+            PackageManager pm = getPackageManager();
+            if (pm != null) {
+                hasCameraHardware = pm.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)
+                        || pm.hasSystemFeature(PackageManager.FEATURE_CAMERA);
+                Intent probe = LiveVisionCameraActivity.buildLaunchIntent(
+                        this,
+                        preferLiveOcr ? LiveVisionCameraActivity.MODE_LIVE_OCR
+                                : LiveVisionCameraActivity.MODE_LOOK_AND_ASK);
+                liveActivityAvailable = pm.resolveActivity(probe, PackageManager.MATCH_DEFAULT_ONLY) != null;
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                boolean granted = checkSelfPermission(android.Manifest.permission.CAMERA)
+                        == PackageManager.PERMISSION_GRANTED;
+                if (!granted) {
+                    boolean askedBefore = getSharedPreferences("sm_runtime_perms", MODE_PRIVATE)
+                            .getBoolean("camera_asked_once", false);
+                    if (askedBefore && !shouldShowRequestPermissionRationale(android.Manifest.permission.CAMERA)) {
+                        cameraPermissionBlocked = true;
+                    } else {
+                        getSharedPreferences("sm_runtime_perms", MODE_PRIVATE)
+                                .edit().putBoolean("camera_asked_once", true).apply();
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        if (shouldUseLiveVisionCamera(stealthActive, hasCameraHardware, liveActivityAvailable, cameraPermissionBlocked)) {
+            try {
+                String mode = preferLiveOcr
+                        ? LiveVisionCameraActivity.MODE_LIVE_OCR
+                        : LiveVisionCameraActivity.MODE_LOOK_AND_ASK;
+                startActivity(LiveVisionCameraActivity.buildLaunchIntent(this, mode));
+                return;
+            } catch (Throwable ignored) {}
+        }
+        launchCameraCapture(fallbackMode);
+    }
+
     void launchCameraCapture(int cameraMode) {
         Uri uri = CameraCaptureProvider.createCaptureUri(this);
         if (uri == null) {
@@ -4055,7 +4184,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         }).start();
     }
 
-    private void promptNoteAndSendToExo(final String imageB64, final String defaultLabel) {
+    void promptNoteAndSendToExo(final String imageB64, final String defaultLabel) {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(18), dp(12), dp(18), dp(6));
@@ -5001,7 +5130,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         }
     }
 
-    private void handlePickedOrCapturedImageForChat(
+    void handlePickedOrCapturedImageForChat(
             final VisionGateway.ImagePayload payload,
             final String sourceLabel
     ) {
@@ -5518,6 +5647,8 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         } else if (requestCode == REQ_PICK_IMAGE) {
             pendingSandboxUploadAfterPick = false;
         } else if (requestCode == REQ_PICK_FILE && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            handlePickedFileForShareOrSend(data.getData());
+        } else if (requestCode == REQ_PICK_LOCAL_DOC && resultCode == RESULT_OK && data != null && data.getData() != null) {
             handlePickedFileForShareOrSend(data.getData());
         } else if (requestCode == REQ_CAPTURE_CAMERA) {
             final Uri capUri = pendingCameraUri;
@@ -6129,7 +6260,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         }
         if (activeStreamingMdBox != null && !cleanFinal.isEmpty()) {
             activeStreamingMdBox.removeAllViews();
-            MarkdownRenderer.renderInto(this, activeStreamingMdBox, cleanFinal, theme, 13.4f, theme.textPrimary);
+            JSONArray webSources = CommandCoordinator.consumeLatestWebSources(
+                    HarnessSessionStore.getActiveSessionId(this));
+            MarkdownRenderer.renderInto(this, activeStreamingMdBox, cleanFinal, webSources, theme, 13.4f, theme.textPrimary);
         }
         if (activeStreamingFooterRow != null && !cleanFinal.isEmpty()) {
             activeStreamingFooterRow.removeAllViews();
@@ -7497,7 +7630,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         box.addView(tvTitle);
 
         TextView tvSub = new TextView(this);
-        tvSub.setText("管理侧边轻滑唤起与打开银行、游戏时的隐身保护。");
+        tvSub.setText("一站管理侧边悬浮球、银行与游戏自动隐身及自定义隐私黑名单。");
         tvSub.setTextColor(textSub);
         tvSub.setTextSize(12f);
         tvSub.setPadding(0, dp(4), 0, dp(12));
@@ -7530,6 +7663,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                         }
                         toast("已关闭侧边轻滑唤起");
                     }
+                    refreshRedesignChromeAndPages();
                 });
 
         addSettingsGatedSwitchRow(
@@ -7545,7 +7679,35 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                     ConfigManager.setAutoStealthEnabled(this, checked);
                     AutoStealthGuard.syncWatcherLifecycle(getApplicationContext());
                     toast(checked ? "已开启自动隐身" : "已关闭自动隐身");
+                    refreshRedesignChromeAndPages();
                 });
+
+        addSettingsGatedSwitchRow(
+                grp,
+                "自动识别常见游戏",
+                true,
+                "玩游戏切前台时自动收起悬浮球",
+                "",
+                null,
+                ConfigManager.isAutoStealthGamesEnabled(this),
+                true,
+                checked -> {
+                    ConfigManager.setAutoStealthGamesEnabled(this, checked);
+                    AutoStealthGuard.syncWatcherLifecycle(getApplicationContext());
+                    toast(checked ? "已开启游戏自动隐身" : "已关闭游戏自动隐身");
+                    refreshRedesignChromeAndPages();
+                });
+
+        int blacklistCount = ConfigManager.getPrivacyBlacklistSet(this).size();
+        addSettingsActionRow(
+                grp,
+                "自定义隐私黑名单",
+                "已选 " + blacklistCount + " 个应用 · 点击增删",
+                true,
+                v -> showPrivacyBlacklistPickerDialog(() -> {
+                    if (dlgRef[0] != null) dlgRef[0].dismiss();
+                    showPrivacyAndStealthDialog();
+                }));
 
         final boolean manualStealthNow = AutoStealthGuard.isLevel1ManualStealthActive(this);
         addSettingsActionRow(
@@ -7562,6 +7724,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                         runOnUiThread(() -> {
                             if (isFinishing() || isDestroyed()) return;
                             updateTopConnectionPill();
+                            refreshRedesignChromeAndPages();
                             toast(msg);
                         });
                     }, "sm-manual-stealth").start();
@@ -10023,7 +10186,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         return isRemoteDesktopMessageSource(sender) ? "电脑完成" : "本机完成";
     }
 
-    private void addBubble(String sender, String text, boolean isUser) {
+    void addBubble(String sender, String text, boolean isUser) {
         addBubble(sender, text, isUser, true, Collections.emptyList(), Collections.emptyList());
     }
 
@@ -10167,7 +10330,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             LinearLayout mdBox = new LinearLayout(this);
             mdBox.setOrientation(LinearLayout.VERTICAL);
             mdBox.setPadding(0, dp(7), 0, dp(10));
-            MarkdownRenderer.renderInto(this, mdBox, safeText, theme, 13.2f, theme.textSecondary);
+            JSONArray webSources = CommandCoordinator.consumeLatestWebSources(
+                    HarnessSessionStore.getActiveSessionId(this));
+            MarkdownRenderer.renderInto(this, mdBox, safeText, webSources, theme, 13.2f, theme.textSecondary);
             resultCard.addView(mdBox);
 
             final LinearLayout actionsRow = new LinearLayout(this);
@@ -10205,7 +10370,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
             LinearLayout mdBox = new LinearLayout(this);
             mdBox.setOrientation(LinearLayout.VERTICAL);
-            MarkdownRenderer.renderInto(this, mdBox, safeText, theme, 13.8f, theme.textPrimary);
+            JSONArray webSources = CommandCoordinator.consumeLatestWebSources(
+                    HarnessSessionStore.getActiveSessionId(this));
+            MarkdownRenderer.renderInto(this, mdBox, safeText, webSources, theme, 13.8f, theme.textPrimary);
             aiBlock.addView(mdBox);
 
             // 右下角极轻操作行（只保留真实可用操作，不展示未经模型实证的伪记忆引用脚印）
@@ -11261,6 +11428,41 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         plusSheet.addView(localRow, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         plusSheet.addView(pcRow);
+
+        // 方案 E+ 极简补充行：仅保留 1 行 2 枚等宽胶囊（零横滑、零杂烩）
+        LinearLayout extraRow = new LinearLayout(this);
+        extraRow.setOrientation(LinearLayout.HORIZONTAL);
+        extraRow.setBaselineAligned(false);
+        LinearLayout.LayoutParams extraLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        extraLp.topMargin = dp(8);
+        extraRow.setLayoutParams(extraLp);
+
+        LinearLayout docTile = buildPlusSheetTileView(
+                new PlusSheetTileSpec("local_doc", "手机 PDF/文档（免连电脑）", MonoIcons.Icon.DOC, 2),
+                surfaceColor, borderColor, textPrimary, true, true);
+        docTile.setOnClickListener(v -> {
+            setPlusSheetOpen(false);
+            Intent pickDoc = new Intent(Intent.ACTION_GET_CONTENT);
+            pickDoc.setType("*/*");
+            pickDoc.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
+                    "application/pdf", "text/plain", "text/markdown", "text/csv", "application/json"
+            });
+            pickDoc.addCategory(Intent.CATEGORY_OPENABLE);
+            startActivityForResult(Intent.createChooser(pickDoc, "选择手机上的 PDF 或文档"), REQ_PICK_LOCAL_DOC);
+        });
+        extraRow.addView(docTile);
+
+        LinearLayout quickTile = buildPlusSheetTileView(
+                new PlusSheetTileSpec("quick_scenes", "一键快捷语", MonoIcons.Icon.SPARK, 2),
+                accentSoft, borderColor, accentText, false, true);
+        quickTile.setOnClickListener(v -> {
+            setPlusSheetOpen(false);
+            toggleCollapsibleQuickScenesStrip();
+        });
+        extraRow.addView(quickTile);
+
+        plusSheet.addView(extraRow);
     }
 
     private LinearLayout buildPlusSheetTileView(
@@ -11320,9 +11522,8 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
     private void handlePlusSheetTileClick(String actionId, ConnectionStateEngine.Snapshot snap) {
         if ("camera_local".equals(actionId)) {
-            int mode = (snap != null && snap.localModelConfigured)
-                    ? CAMERA_MODE_CHAT : CAMERA_MODE_OFFLINE_OCR;
-            launchCameraCapture(mode);
+            boolean hasAiVision = snap != null && (snap.localModelConfigured || snap.isEngineConnected());
+            launchUnifiedCameraEntry(!hasAiVision);
         } else if ("gallery_local".equals(actionId)) {
             pendingSandboxUploadAfterPick = false;
             Intent pick = new Intent(Intent.ACTION_GET_CONTENT);
@@ -12050,9 +12251,77 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         parent.addView(row);
     }
 
-    // ==================== 系统分享直投承接 (ACTION_SEND) ====================
+    // ==================== 系统分享直投承接与独立弹窗委托 ====================
 
-    private void handleShareSendIntent(Intent intent) {
+    private void handleEnhancedShareIntent(Intent intent) {
+        enhancedShareAndVisualController.handleEnhancedShareIntent(intent);
+    }
+
+    private void handleVisualAskResultIntent(Intent intent) {
+        enhancedShareAndVisualController.handleVisualAskResultIntent(intent);
+    }
+
+    private void showPrivacyBlacklistPickerDialog(final Runnable onSaved) {
+        AppExecutors.runIo(() -> {
+            final List<AutoStealthGuard.SelectablePrivacyApp> apps =
+                    AutoStealthGuard.listSelectablePrivacyApps(getApplicationContext());
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (apps == null || apps.isEmpty()) {
+                    toast("未读取到可勾选的应用列表");
+                    return;
+                }
+                final CharSequence[] labels = new CharSequence[apps.size()];
+                final boolean[] checked = new boolean[apps.size()];
+                for (int i = 0; i < apps.size(); i++) {
+                    AutoStealthGuard.SelectablePrivacyApp item = apps.get(i);
+                    String tag = item.isGame ? " [游戏]" : "";
+                    labels[i] = item.label + tag;
+                    checked[i] = item.blacklisted;
+                }
+                showThemedDialog(createThemedDialogBuilder()
+                        .setTitle("自定义隐私隐身黑名单")
+                        .setMultiChoiceItems(labels, checked, (d, which, isChecked) -> checked[which] = isChecked)
+                        .setPositiveButton("保存名单", (d, w) -> {
+                            Set<String> selected = new LinkedHashSet<>();
+                            for (int i = 0; i < apps.size(); i++) {
+                                if (checked[i]) selected.add(apps.get(i).packageName);
+                            }
+                            ConfigManager.setPrivacyBlacklist(this, selected);
+                            AutoStealthGuard.syncWatcherLifecycle(getApplicationContext());
+                            toast("已更新隐私黑名单（共 " + selected.size() + " 个应用）");
+                            if (onSaved != null) onSaved.run();
+                        })
+                        .setNegativeButton("取消", null));
+            });
+        });
+    }
+
+    private void showNotificationHubAndSchedulerDialog() {
+        notificationAndScheduleDialogController.showNotificationHubAndSchedulerDialog();
+    }
+
+    private void showQuickScenesDialog() {
+        quickScenesDialogController.showQuickScenesDialog();
+    }
+
+    private void toggleCollapsibleQuickScenesStrip() {
+        quickScenesStripExpanded = !quickScenesStripExpanded;
+        if (quickScenesStripHost != null) {
+            quickScenesDialogController.renderCollapsibleQuickScenesStrip(
+                    quickScenesStripHost,
+                    quickScenesStripExpanded,
+                    () -> {
+                        quickScenesStripExpanded = false;
+                        quickScenesDialogController.renderCollapsibleQuickScenesStrip(
+                                quickScenesStripHost, false, null);
+                    });
+        } else {
+            showQuickScenesDialog();
+        }
+    }
+
+    void handleShareSendIntent(Intent intent) {
         if (intent == null) return;
         String type = intent.getType() != null ? intent.getType() : "";
         if (type.startsWith("text/")) {
@@ -12085,7 +12354,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         }
     }
 
-    private void clearShareIntakeCard() {
+    void clearShareIntakeCard() {
         activeShareCardTitle = null;
         activeShareCardPreview = null;
         activeShareCardFullText = null;
@@ -12364,7 +12633,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
     // ==================== ShellMind v4.3.0 底部 4-Tab 调度与快捷交互闭环 ====================
 
-    private void switchMainNavTab(String rawTabId) {
+    void switchMainNavTab(String rawTabId) {
         String next = MobileRedesignViews.normalizeNavTab(rawTabId);
         activeNavTab = next;
         if (plusSheetOpen && !MobileRedesignViews.TAB_ASSISTANT.equals(next)) {
@@ -12413,6 +12682,16 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         }
         if (quickActionChipsHost != null) {
             MobileRedesignViews.renderQuickActionChipsBar(this, quickActionChipsHost, st, cb);
+        }
+        if (quickScenesStripHost != null) {
+            quickScenesDialogController.renderCollapsibleQuickScenesStrip(
+                    quickScenesStripHost,
+                    quickScenesStripExpanded,
+                    () -> {
+                        quickScenesStripExpanded = false;
+                        quickScenesDialogController.renderCollapsibleQuickScenesStrip(
+                                quickScenesStripHost, false, null);
+                    });
         }
         if (MobileRedesignViews.TAB_ROOMS.equals(activeNavTab) && roomsPageContainer != null) {
             MobileRedesignViews.renderRoomsPage(this, roomsPageContainer, st, cb);
@@ -12476,6 +12755,8 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         st.pcChannelLabel = usbConnectedCached ? "有线直连"
                 : (remoteEngineOnlineCached ? "4G 加密直连" : (desktopConnectedCached ? "局域网直连" : ""));
         st.activePocketCount = countActivePocketItems();
+        st.activeScheduledTaskCount = TaskSchedulerEngine.listActiveTasks(this).size();
+        st.quickSceneCount = QuickSceneVault.listScenes(this).size();
         st.memoryCardCount = getEffectiveMemoryCardsSnapshot().size();
         st.auditLogCount = auditLogs.size();
         st.themeModeDesc = ThemeManager.describeThemeMode(this);
@@ -12527,7 +12808,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                     showWirelessPairingStepWizard();
                 }
             }
-            @Override public void onQuickChipOcr() { launchCameraCapture(CAMERA_MODE_OFFLINE_OCR); }
+            @Override public void onQuickChipOcr() { launchUnifiedCameraEntry(true); }
             @Override public void onQuickChipPocket() { showPocketManagerDialog(); }
             @Override public void onQuickChipPrivacy() { showPrivacyAndStealthDialog(); }
             @Override public void onQuickChipRepeatLast() { triggerRepeatLastHabitOrPrompt(); }
@@ -12577,7 +12858,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             @Override public void onOpenTurnReplyInbox() {
                 startActivity(TurnReplyAlerts.open(MainActivity.this, ""));
             }
-            @Override public void onToggleFloatingCapsule() { toggleFloatingCapsuleFromUi(); }
+            @Override public void onToggleFloatingCapsule() { showPrivacyAndStealthDialog(); }
+            @Override public void onOpenNotificationHubAndScheduler() { showNotificationHubAndSchedulerDialog(); }
+            @Override public void onOpenQuickScenes() { showQuickScenesDialog(); }
             @Override public void onOpenMemoryManager() { showMemoryManagerDialog(); }
             @Override public void onOpenDesktopFiles() { showDesktopFilesBrowserDialog(); }
             @Override public void onOpenDesktopReports() {

@@ -50,7 +50,11 @@ public class ProductTruthAntiDriftTest {
                 "app/src/main/java/io/github/shellmind/ModelApiSettingsDialog.java",
                 "app/src/main/java/io/github/shellmind/DesktopFilesBrowserDialog.java",
                 "app/src/main/java/io/github/shellmind/MainDrawerController.java",
-                "app/src/main/java/io/github/shellmind/PocketAndMemoryDialogController.java"
+                "app/src/main/java/io/github/shellmind/UnifiedSessionDrawerController.java",
+                "app/src/main/java/io/github/shellmind/PocketAndMemoryDialogController.java",
+                "app/src/main/java/io/github/shellmind/NotificationAndScheduleDialogController.java",
+                "app/src/main/java/io/github/shellmind/QuickScenesDialogController.java",
+                "app/src/main/java/io/github/shellmind/EnhancedShareAndVisualController.java"
         )) {
             mainUiCombined.append(readRepoFile(uiRel)).append('\n');
         }
@@ -140,7 +144,11 @@ public class ProductTruthAntiDriftTest {
                 "app/src/main/java/io/github/shellmind/ModelApiSettingsDialog.java",
                 "app/src/main/java/io/github/shellmind/DesktopFilesBrowserDialog.java",
                 "app/src/main/java/io/github/shellmind/MainDrawerController.java",
+                "app/src/main/java/io/github/shellmind/UnifiedSessionDrawerController.java",
                 "app/src/main/java/io/github/shellmind/PocketAndMemoryDialogController.java",
+                "app/src/main/java/io/github/shellmind/NotificationAndScheduleDialogController.java",
+                "app/src/main/java/io/github/shellmind/QuickScenesDialogController.java",
+                "app/src/main/java/io/github/shellmind/EnhancedShareAndVisualController.java",
                 "app/src/main/java/io/github/shellmind/CleanShieldTileService.java",
                 "app/src/main/java/io/github/shellmind/OverlayHudManager.java",
                 "app/src/main/java/io/github/shellmind/RemoteRelayCommandPoller.java",
