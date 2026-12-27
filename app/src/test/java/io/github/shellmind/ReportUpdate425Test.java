@@ -8,7 +8,7 @@ import static io.github.shellmind.DesktopReports.*;
 
 public class ReportUpdate425Test {
     private static JSONObject card() throws Exception {
-        return new JSONObject().put("packageName","io.github.shellmind").put("versionName","4.3.8")
+        return new JSONObject().put("packageName","io.github.shellmind").put("versionName","4.3.9")
                 .put("versionCode",98).put("size",19467361).put("sha256","a".repeat(64));
     }
     private static JSONObject frame(String id) throws Exception {

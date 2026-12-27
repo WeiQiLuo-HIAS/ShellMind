@@ -602,17 +602,18 @@ public class ShellMindV410FoundationTest {
         }
     }
 
-    // 13. 验证 BuildConfig.VERSION_NAME == "4.3.8" (versionCode 51) 与文档/Demo/远程剪贴板别名
+    // 13. 验证 BuildConfig.VERSION_NAME == "4.3.9" (versionCode 52) 与文档/Demo/远程剪贴板别名
     @Test
     public void v410VersionAndClipboardExtractorAligned() throws Exception {
-        assertEquals("4.3.8", BuildConfig.VERSION_NAME);
-        assertEquals(51, BuildConfig.VERSION_CODE);
+        assertEquals("4.3.9", BuildConfig.VERSION_NAME);
+        assertEquals(52, BuildConfig.VERSION_CODE);
         assertEquals("https://remote.example.org/desk",
                 RemoteWebChannelManager.extractUrlFromClipboardText("电脑远程链接：https://remote.example.org/desk，复制即用"));
         assertEquals("", RemoteWebChannelManager.extractUrlFromClipboardText("没有链接的普通消息"));
 
         String changelog = readRepoFile("CHANGELOG.md");
         String demoHtml = readRepoFile("docs/demo/index.html");
+        assertTrue(changelog.contains("## v4.3.9") || changelog.contains("## [4.3.9]"));
         assertTrue(changelog.contains("## v4.3.8") || changelog.contains("## [4.3.8]"));
         assertTrue(changelog.contains("## [4.3.7]"));
         assertTrue(changelog.contains("## [4.3.5]"));
