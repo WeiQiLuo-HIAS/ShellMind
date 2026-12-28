@@ -35,10 +35,16 @@ import org.json.JSONObject;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static io.github.shellmind.UnifiedHarnessShellController.Ui.*;
 import static io.github.shellmind.HarnessV2Contracts.*;
@@ -159,14 +165,212 @@ public final class UnifiedHarnessShellController {
     /**
      * 纯本端视图状态存储（仅写本地 SharedPreferences 或 JVM 内存后端，绝不跨端同步）：
      * 保存每个 spaceId 的滚动位置、未发草稿、版本锁死引用、已展开 threadId 集合及 lastActiveSpaceId。
+     * 写穿内存缓存 + 380ms 防抖合并批量落盘，彻底避免高频打字/滚动触发主线程 JSON 解析与 QueuedWork 堆积。
      */
     public static final class LocalViewStateStore {
         private static final String KEY_LAST_ACTIVE_SPACE = "last_active_space_id";
         private static final String KEY_RECENT_SPACES = "recent_space_ids_json";
         private static final String KEY_STATE_PREFIX = "space_view_state_";
+        static final long DEFAULT_WRITE_DEBOUNCE_MS = 380L;
 
-        private final SharedPreferences prefs;
-        private final Map<String, String> memoryFallback;
+        interface DebounceScheduler {
+            void schedule(long delayMs, Runnable task);
+            void cancel(Runnable task);
+        }
+
+        private static final class DefaultDebounceScheduler implements DebounceScheduler {
+            private static volatile ScheduledExecutorService fallbackExecutor;
+            private final Handler mainHandler;
+            private ScheduledFuture<?> pendingFuture;
+
+            DefaultDebounceScheduler() {
+                Handler h = null;
+                try {
+                    Looper looper = Looper.getMainLooper();
+                    if (looper != null) {
+                        h = new Handler(looper);
+                    }
+                } catch (Throwable ignored) {
+                }
+                this.mainHandler = h;
+            }
+
+            private static ScheduledExecutorService ensureFallbackExecutor() {
+                ScheduledExecutorService ex = fallbackExecutor;
+                if (ex == null) {
+                    synchronized (DefaultDebounceScheduler.class) {
+                        ex = fallbackExecutor;
+                        if (ex == null) {
+                            ex = Executors.newSingleThreadScheduledExecutor(r -> {
+                                Thread t = new Thread(r, "sm-view-state-flush");
+                                t.setDaemon(true);
+                                return t;
+                            });
+                            fallbackExecutor = ex;
+                        }
+                    }
+                }
+                return ex;
+            }
+
+            @Override
+            public synchronized void schedule(long delayMs, Runnable task) {
+                if (task == null) return;
+                long safeDelay = Math.max(0L, delayMs);
+                if (mainHandler != null) {
+                    try {
+                        mainHandler.removeCallbacks(task);
+                        if (mainHandler.postDelayed(task, safeDelay)) {
+                            return;
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (pendingFuture != null) {
+                    pendingFuture.cancel(false);
+                }
+                pendingFuture = ensureFallbackExecutor().schedule(task, safeDelay, TimeUnit.MILLISECONDS);
+            }
+
+            @Override
+            public synchronized void cancel(Runnable task) {
+                if (mainHandler != null && task != null) {
+                    try {
+                        mainHandler.removeCallbacks(task);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (pendingFuture != null) {
+                    pendingFuture.cancel(false);
+                    pendingFuture = null;
+                }
+            }
+        }
+
+        private static final class SharedWriteBuffer {
+            final SharedPreferences prefs;
+            final Map<String, String> memoryCache = new HashMap<>();
+            final Map<String, JSONObject> parsedExtraCache = new HashMap<>();
+            final Map<String, String> pendingWrites = new LinkedHashMap<>();
+            final long debounceMs;
+            final DebounceScheduler scheduler;
+            final AtomicInteger diskApplyCount = new AtomicInteger(0);
+            final Object lock = new Object();
+            final Runnable flushTask = this::flushNow;
+
+            SharedWriteBuffer(SharedPreferences prefs, long debounceMs, DebounceScheduler scheduler) {
+                this.prefs = prefs;
+                this.debounceMs = Math.max(0L, debounceMs);
+                this.scheduler = scheduler != null ? scheduler : new DefaultDebounceScheduler();
+            }
+
+            String getString(String key, String fallback) {
+                synchronized (lock) {
+                    if (memoryCache.containsKey(key)) {
+                        String cached = memoryCache.get(key);
+                        return cached != null ? cached : fallback;
+                    }
+                }
+                if (prefs != null) {
+                    try {
+                        String v = prefs.getString(key, null);
+                        if (v != null) {
+                            synchronized (lock) {
+                                if (!memoryCache.containsKey(key)) {
+                                    memoryCache.put(key, v);
+                                }
+                                String latest = memoryCache.get(key);
+                                return latest != null ? latest : v;
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+                return fallback;
+            }
+
+            JSONObject getExtraJson(String fullKey) {
+                synchronized (lock) {
+                    JSONObject cached = parsedExtraCache.get(fullKey);
+                    if (cached != null) {
+                        return cached;
+                    }
+                }
+                String raw = getString(fullKey, "");
+                JSONObject parsed;
+                try {
+                    parsed = raw.isEmpty() ? new JSONObject() : new JSONObject(raw);
+                } catch (Exception ignored) {
+                    parsed = new JSONObject();
+                }
+                synchronized (lock) {
+                    if (!parsedExtraCache.containsKey(fullKey)) {
+                        parsedExtraCache.put(fullKey, parsed);
+                    }
+                    return parsedExtraCache.get(fullKey);
+                }
+            }
+
+            void putJson(String fullKey, JSONObject obj, boolean immediate) {
+                if (obj == null) return;
+                String serialized = obj.toString();
+                synchronized (lock) {
+                    parsedExtraCache.put(fullKey, obj);
+                }
+                putString(fullKey, serialized, immediate);
+            }
+
+            void putString(String key, String value, boolean immediate) {
+                String safeVal = value == null ? "" : value;
+                boolean needSchedule = false;
+                synchronized (lock) {
+                    String prev = memoryCache.get(key);
+                    if (prev != null && prev.equals(safeVal) && !pendingWrites.containsKey(key)) {
+                        return;
+                    }
+                    memoryCache.put(key, safeVal);
+                    if (prefs == null) {
+                        return;
+                    }
+                    pendingWrites.put(key, safeVal);
+                    needSchedule = !immediate && debounceMs > 0L;
+                }
+                if (needSchedule) {
+                    scheduler.schedule(debounceMs, flushTask);
+                } else {
+                    flushNow();
+                }
+            }
+
+            void flushNow() {
+                scheduler.cancel(flushTask);
+                Map<String, String> batch;
+                synchronized (lock) {
+                    if (prefs == null || pendingWrites.isEmpty()) {
+                        return;
+                    }
+                    batch = new LinkedHashMap<>(pendingWrites);
+                    pendingWrites.clear();
+                }
+                try {
+                    SharedPreferences.Editor ed = prefs.edit();
+                    for (Map.Entry<String, String> e : batch.entrySet()) {
+                        ed.putString(e.getKey(), e.getValue());
+                    }
+                    ed.apply();
+                    diskApplyCount.incrementAndGet();
+                } catch (Throwable ignored) {
+                }
+            }
+
+            int pendingCount() {
+                synchronized (lock) {
+                    return pendingWrites.size();
+                }
+            }
+        }
+
+        private final SharedWriteBuffer buffer;
         private final String statePrefix;
 
         public LocalViewStateStore(Context ctx) {
@@ -174,22 +378,37 @@ public final class UnifiedHarnessShellController {
         }
 
         public LocalViewStateStore(SharedPreferences prefs) {
-            this(prefs, new HashMap<>(), KEY_STATE_PREFIX);
+            this(new SharedWriteBuffer(prefs, DEFAULT_WRITE_DEBOUNCE_MS, null), KEY_STATE_PREFIX);
         }
 
-        private LocalViewStateStore(SharedPreferences prefs, Map<String, String> memory, String prefix) {
-            this.prefs = prefs;
-            this.memoryFallback = memory;
+        LocalViewStateStore(SharedPreferences prefs, long debounceMs, DebounceScheduler scheduler) {
+            this(new SharedWriteBuffer(prefs, debounceMs, scheduler), KEY_STATE_PREFIX);
+        }
+
+        private LocalViewStateStore(SharedWriteBuffer buffer, String prefix) {
+            this.buffer = buffer;
             this.statePrefix = prefix;
         }
 
         // Keep public space ids stable for navigation. Private room data belongs to one pairing.
         private LocalViewStateStore paired(String pair) {
-            return new LocalViewStateStore(prefs, memoryFallback, "paired_room_v1_" + pair + "_");
+            return new LocalViewStateStore(buffer, "paired_room_v1_" + pair + "_");
         }
 
         public static LocalViewStateStore inMemory() {
             return new LocalViewStateStore((SharedPreferences) null);
+        }
+
+        public void flushPendingWritesNow() {
+            buffer.flushNow();
+        }
+
+        int getPendingWriteCountForTest() {
+            return buffer.pendingCount();
+        }
+
+        int getDiskApplyCountForTest() {
+            return buffer.diskApplyCount.get();
         }
 
         public void saveViewState(LocalViewState state) {
@@ -202,8 +421,9 @@ public final class UnifiedHarnessShellController {
         }
 
         private JSONObject extra(String spaceId) {
-            try { return new JSONObject(getString(statePrefix + spaceId, "{}")); }
-            catch (Exception ignored) { return new JSONObject(); }
+            String clean = safe(spaceId);
+            if (clean.isEmpty()) return new JSONObject();
+            return buffer.getExtraJson(statePrefix + clean);
         }
 
         private void save(LocalViewState state, String replyThreadId, boolean showAll,
@@ -227,7 +447,7 @@ public final class UnifiedHarnessShellController {
                     if (!clean.isEmpty()) threads.put(clean);
                 }
                 obj.put("expandedThreadIds", threads);
-                putString(statePrefix + state.spaceId, obj.toString());
+                buffer.putJson(statePrefix + state.spaceId, obj, false);
             } catch (Exception ignored) {
             }
         }
@@ -237,12 +457,11 @@ public final class UnifiedHarnessShellController {
             if (cleanId.isEmpty()) {
                 return emptyViewState("");
             }
-            String raw = getString(statePrefix + cleanId, "");
-            if (raw.isEmpty()) {
+            JSONObject obj = buffer.getExtraJson(statePrefix + cleanId);
+            if (obj == null || obj.length() == 0) {
                 return emptyViewState(cleanId);
             }
             try {
-                JSONObject obj = new JSONObject(raw);
                 List<String> expanded = new ArrayList<>();
                 JSONArray arr = obj.optJSONArray("expandedThreadIds");
                 if (arr != null) {
@@ -282,11 +501,11 @@ public final class UnifiedHarnessShellController {
         public void saveLastActiveSpaceId(String spaceId) {
             String cleanId = safe(spaceId);
             if (cleanId.isEmpty()) return;
-            putString(KEY_LAST_ACTIVE_SPACE, cleanId);
+            buffer.putString(KEY_LAST_ACTIVE_SPACE, cleanId, false);
         }
 
         public String loadLastActiveSpaceId() {
-            return safe(getString(KEY_LAST_ACTIVE_SPACE, ""));
+            return safe(buffer.getString(KEY_LAST_ACTIVE_SPACE, ""));
         }
 
         public void recordRecentSpaceId(String spaceId, int maxEntries) {
@@ -303,11 +522,11 @@ public final class UnifiedHarnessShellController {
             for (String id : list) {
                 arr.put(id);
             }
-            putString(KEY_RECENT_SPACES, arr.toString());
+            buffer.putString(KEY_RECENT_SPACES, arr.toString(), false);
         }
 
         public List<String> loadRecentSpaceIds() {
-            String raw = getString(KEY_RECENT_SPACES, "");
+            String raw = buffer.getString(KEY_RECENT_SPACES, "");
             if (raw.isEmpty()) return Collections.emptyList();
             List<String> out = new ArrayList<>();
             try {
@@ -321,28 +540,6 @@ public final class UnifiedHarnessShellController {
             } catch (Exception ignored) {
             }
             return Collections.unmodifiableList(out);
-        }
-
-        private String getString(String key, String fallback) {
-            if (prefs != null) {
-                try {
-                    String v = prefs.getString(key, null);
-                    if (v != null) return v;
-                } catch (Throwable ignored) {
-                }
-            }
-            String mem = memoryFallback.get(key);
-            return mem != null ? mem : fallback;
-        }
-
-        private void putString(String key, String value) {
-            memoryFallback.put(key, value == null ? "" : value);
-            if (prefs != null) {
-                try {
-                    prefs.edit().putString(key, value == null ? "" : value).apply();
-                } catch (Throwable ignored) {
-                }
-            }
         }
 
         private static HarnessV2Contracts.LocalViewState emptyViewState(String spaceId) {
@@ -476,6 +673,32 @@ public final class UnifiedHarnessShellController {
         return selectSpace(item, baseStore.paired(key));
     }
 
+    /** 歧义选群聊时将用户原话预填入目标群聊草稿，不覆盖已有未发草稿。 */
+    void seedPairedRoomDraftIfEmpty(String roomSpaceId, ExoHostProfileStore.HostProfile host, String draftText) {
+        String cleanSpace = safe(roomSpaceId);
+        String cleanDraft = draftText == null ? "" : draftText.trim();
+        if (cleanSpace.isEmpty() || cleanDraft.isEmpty()) return;
+        String key = host == null ? "unbound" : RemoteTurnStore.pairKey(host);
+        LocalViewStateStore pairedStore = baseStore.paired(key);
+        LocalViewState existing = pairedStore.loadViewState(cleanSpace);
+        if (!existing.draftText.trim().isEmpty()) return;
+        pairedStore.saveViewState(new LocalViewState(
+                cleanSpace,
+                existing.scrollOffsetPx,
+                cleanDraft,
+                existing.replyRefMessageId,
+                existing.replyRefVersionId,
+                existing.expandedThreadIds
+        ));
+        pairedStore.flushPendingWritesNow();
+    }
+
+    /** 页面退后台或切空间前立即将防抖队列合并刷盘。 */
+    public void flushLocalViewState() {
+        persistCurrentViewState();
+        viewStateStore.flushPendingWritesNow();
+    }
+
     private LocalViewState selectSpace(UnifiedSessionItem item, LocalViewStateStore nextStore) {
         if (item == null || item.id.isEmpty()) {
             return activeSession != null
@@ -483,11 +706,13 @@ public final class UnifiedHarnessShellController {
                     : new HarnessV2Contracts.LocalViewState("", 0, "", "", "", Collections.emptyList());
         }
         persistCurrentViewState();
+        viewStateStore.flushPendingWritesNow();
 
         this.viewStateStore = nextStore;
         this.activeSession = item;
         viewStateStore.saveLastActiveSpaceId(item.id);
         viewStateStore.recordRecentSpaceId(item.id, DEFAULT_RECENT_HISTORY_LIMIT);
+        viewStateStore.flushPendingWritesNow();
 
         HarnessV2Contracts.LocalViewState restored = viewStateStore.loadViewState(item.id);
         this.currentScrollOffsetPx = restored.scrollOffsetPx;
@@ -708,6 +933,7 @@ public final class UnifiedHarnessShellController {
         }
         // 不变量：此处严禁清空 activeSession，也严禁抹掉 lastActiveSpaceId
         persistCurrentViewState();
+        viewStateStore.flushPendingWritesNow();
         return BackResolution.KEEP_ACTIVE_SESSION_PASS_TO_SYSTEM;
     }
 
@@ -858,6 +1084,7 @@ public final class UnifiedHarnessShellController {
 
     public void release() {
         persistCurrentViewState();
+        viewStateStore.flushPendingWritesNow();
         clearToastStateInternal();
         if (canvas != null) canvas.dispose();
         canvas = null;
@@ -1077,7 +1304,11 @@ public final class UnifiedHarnessShellController {
         }
 
         @Override protected void onDetachedFromWindow() {
-            if (canvas == this) { persistCurrentViewState(); dispose(); }
+            if (canvas == this) {
+                persistCurrentViewState();
+                viewStateStore.flushPendingWritesNow();
+                dispose();
+            }
             super.onDetachedFromWindow();
         }
 

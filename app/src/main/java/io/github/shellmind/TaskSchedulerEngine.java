@@ -2,6 +2,9 @@ package io.github.shellmind;
 
 import android.Manifest;
 import android.app.AlarmManager;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.ContentResolver;
 import android.content.ContentValues;
@@ -16,6 +19,7 @@ import android.provider.CalendarContract;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -366,9 +370,12 @@ public final class TaskSchedulerEngine {
     private static final Pattern MONTHLY_REPEAT = Pattern.compile(
             "每月\\s*(\\d{1,2}|[一二三]?十[一二三四五六七八九]?|[一二三四五六七八九])\\s*[号日]");
     private static final Pattern DAILY_REPEAT = Pattern.compile("(?:每天|每日|天天)");
-    private static final Pattern WORKDAY_REPEAT = Pattern.compile("(?<!非)(?:每个?工作日|工作日|周一[到至]周五)");
+    private static final Pattern NEGATED_WORKDAY = Pattern.compile(
+            "(?:不是|并非|非|不算|除了?|不要在?|别在|不在)\\s*(?:每个?)?(?:工作日|周一[到至]周五)");
+    private static final Pattern WORKDAY_REPEAT = Pattern.compile(
+            "(?<!非|是|算|除|别|不)(?:每个?工作日|工作日|周一[到至]周五)");
     private static final Pattern EXPLICIT_REPEAT_CUE = Pattern.compile(
-            "(?:每天|每日|天天|每(?:周|星期|礼拜)\\s*[一二三四五六日天末]|(?<!非)(?:每个?工作日|工作日|周一[到至]周五)|每月\\s*(?:\\d{1,2}|[一二三]?十[一二三四五六七八九]?|[一二三四五六七八九])\\s*[号日]|每隔?\\s*(?:\\d+|[一二两三四五六七八九十半]+)\\s*(?:个)?\\s*(?:分钟|分|小时|钟头))");
+            "(?:每天|每日|天天|每(?:周|星期|礼拜)\\s*[一二三四五六日天末]|每月\\s*(?:\\d{1,2}|[一二三]?十[一二三四五六七八九]?|[一二三四五六七八九])\\s*[号日]|每隔?\\s*(?:\\d+|[一二两三四五六七八九十半]+)\\s*(?:个)?\\s*(?:分钟|分|小时|钟头))");
 
     private static final Pattern ABS_YMD = Pattern.compile(
             "(20\\d{2})\\s*[-/.年]\\s*(\\d{1,2})\\s*[-/.月]\\s*(\\d{1,2})\\s*[日号]?");
@@ -378,7 +385,7 @@ public final class TaskSchedulerEngine {
             "(下周|下星期|下礼拜|本周|这周|这星期|周|星期|礼拜)([一二三四五六日天])");
 
     private static final Pattern PERIOD_PATTERN = Pattern.compile(
-            "(凌晨|清晨|早晨|早上|明早|上午|中午|下午|午后|傍晚|晚上|今晚|明晚|夜里|早(?=\\s*(?:\\d|[一二两三四五六七八九十]))|晚(?=\\s*(?:\\d|[一二两三四五六七八九十])))");
+            "(凌晨|清晨|早晨|早上|明早|上午|中午|下午|午后|傍晚|晚上|今晚|明晚|夜里|午夜|半夜|早(?=\\s*(?:\\d|[一二两三四五六七八九十]))|晚(?=\\s*(?:\\d|[一二两三四五六七八九十])))");
     private static final Pattern CLOCK_COLON = Pattern.compile(
             "(?<![\\d:])(\\d{1,2})\\s*[:：]\\s*(\\d{2})(?!\\d)");
     private static final Pattern CLOCK_CN = Pattern.compile(
@@ -399,9 +406,16 @@ public final class TaskSchedulerEngine {
      * 才允许非 {@link RepeatRule#ONCE} 的循环规则；未带周期词的表达（如「早七点提醒我吃药」「明天早上7点叫我」）
      * 一律强制保持单次提醒，绝不静默升级为每日循环。
      */
+    static boolean isPositiveWorkdayRepeat(String userUtterance) {
+        if (userUtterance == null || userUtterance.trim().isEmpty()) return false;
+        String scrubbed = NEGATED_WORKDAY.matcher(userUtterance.trim()).replaceAll(" ");
+        return WORKDAY_REPEAT.matcher(scrubbed).find();
+    }
+
     public static boolean hasExplicitRepeatCue(String userUtterance) {
         if (userUtterance == null || userUtterance.trim().isEmpty()) return false;
-        return EXPLICIT_REPEAT_CUE.matcher(userUtterance.trim()).find();
+        String clean = userUtterance.trim();
+        return EXPLICIT_REPEAT_CUE.matcher(clean).find() || isPositiveWorkdayRepeat(clean);
     }
 
     /**
@@ -473,6 +487,9 @@ public final class TaskSchedulerEngine {
                     target.set(Calendar.MINUTE, hm[1]);
                     target.set(Calendar.SECOND, 0);
                     target.set(Calendar.MILLISECOND, 0);
+                    if (hm[2] > 0) {
+                        target.add(Calendar.DAY_OF_MONTH, hm[2]);
+                    }
                 }
                 triggerAt = target.getTimeInMillis();
             } else {
@@ -507,7 +524,7 @@ public final class TaskSchedulerEngine {
             dayOfMonth = Math.max(1, Math.min(31, parseChineseOrArabicInt(moM.group(1), 1)));
             working = working.replace(moM.group(0), " ");
             hasDateCue = true;
-        } else if (WORKDAY_REPEAT.matcher(raw).find()) {
+        } else if (isPositiveWorkdayRepeat(raw)) {
             repeatRule = RepeatRule.WORKDAYS;
             working = WORKDAY_REPEAT.matcher(working).replaceAll(" ");
             hasDateCue = true;
@@ -523,9 +540,11 @@ public final class TaskSchedulerEngine {
         boolean hasExplicitTime = hm != null;
         int hour;
         int minute;
+        int dayCarry = 0;
         if (hasExplicitTime) {
             hour = hm[0];
             minute = hm[1];
+            dayCarry = hm[2];
         } else {
             // 仅给时段未给几点时的合理默认值
             if (raw.contains("今晚") || raw.contains("明晚") || raw.contains("晚上")) {
@@ -562,10 +581,18 @@ public final class TaskSchedulerEngine {
             }
             target.set(Calendar.HOUR_OF_DAY, hour);
             target.set(Calendar.MINUTE, minute);
+            if (dayCarry > 0) {
+                target.add(Calendar.DAY_OF_MONTH, dayCarry);
+            }
 
-            // 未明确指定某一天且今天该时刻已过 -> 自动顺延到明天同一时刻
-            if (!dateRes.matched && target.getTimeInMillis() <= now) {
-                target.add(Calendar.DAY_OF_MONTH, 1);
+            // 未明确指定某一天且今天该时刻已过 -> 自动顺延到明天同一时刻；
+            // 已明确指定某一天但该时间已成为过去（如「今天早上8点」「2025年1月1日」）-> 拒收返回 null，防止注册过去时间戳瞬间误响！
+            if (target.getTimeInMillis() <= now) {
+                if (!dateRes.matched) {
+                    target.add(Calendar.DAY_OF_MONTH, 1);
+                } else {
+                    return null;
+                }
             }
             nextTriggerAt = target.getTimeInMillis();
             if (dateRes.matchedText != null && !dateRes.matchedText.isEmpty()) {
@@ -815,11 +842,20 @@ public final class TaskSchedulerEngine {
     public static synchronized List<ScheduledTask> loadAllTasks(File storeFile) {
         List<ScheduledTask> out = new ArrayList<>();
         if (storeFile == null || !storeFile.exists() || storeFile.length() <= 2) return out;
-        try (FileInputStream fis = new FileInputStream(storeFile)) {
-            byte[] buf = new byte[(int) Math.min(storeFile.length(), 512 * 1024)];
-            int n = fis.read(buf);
-            if (n > 0) {
-                JSONArray arr = new JSONArray(new String(buf, 0, n, StandardCharsets.UTF_8));
+        try (FileInputStream fis = new FileInputStream(storeFile);
+             ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
+            byte[] chunk = new byte[4096];
+            int total = 0;
+            final int maxBytes = 512 * 1024;
+            int n;
+            while (total < maxBytes && (n = fis.read(chunk, 0, Math.min(chunk.length, maxBytes - total))) != -1) {
+                if (n > 0) {
+                    bos.write(chunk, 0, n);
+                    total += n;
+                }
+            }
+            if (bos.size() > 0) {
+                JSONArray arr = new JSONArray(new String(bos.toByteArray(), StandardCharsets.UTF_8));
                 for (int i = 0; i < arr.length(); i++) {
                     ScheduledTask t = ScheduledTask.fromJson(arr.optJSONObject(i));
                     if (t != null) out.add(t);
@@ -947,6 +983,10 @@ public final class TaskSchedulerEngine {
         if (ctx == null || task == null || !task.enabled || task.nextTriggerAt <= 0L) {
             return new boolean[]{false, false};
         }
+        // 防过去时间瞬间误响守卫：单次任务若计划时间已过去，绝不向 AlarmManager 注册
+        if (task.repeatRule == RepeatRule.ONCE && task.nextTriggerAt <= System.currentTimeMillis()) {
+            return new boolean[]{false, false};
+        }
         try {
             Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
             AlarmManager am = (AlarmManager) app.getSystemService(Context.ALARM_SERVICE);
@@ -1011,6 +1051,10 @@ public final class TaskSchedulerEngine {
     public static synchronized ScheduleResult registerTask(Context ctx, ScheduledTask task) {
         if (task == null) {
             return new ScheduleResult(false, null, false, false, false, -1L, "任务为空");
+        }
+        if (task.repeatRule == RepeatRule.ONCE && task.nextTriggerAt <= System.currentTimeMillis()) {
+            return new ScheduleResult(false, null, false, false, false, -1L,
+                    "设定的提醒时间已经过去，请指定一个未来的时间再设提醒。");
         }
         boolean alarmOk = false;
         boolean exact = false;
@@ -1103,23 +1147,124 @@ public final class TaskSchedulerEngine {
         return result;
     }
 
+    interface MissedTaskDispatcher {
+        void dispatchMissed(ScheduledTask task, long nowMs, TimeZone tz);
+    }
+
+    static final class BootReloadExecutionResult {
+        final int rescheduledCount;
+        final int missedDispatchedCount;
+        final int expiredCount;
+
+        BootReloadExecutionResult(int rescheduledCount, int missedDispatchedCount, int expiredCount) {
+            this.rescheduledCount = rescheduledCount;
+            this.missedDispatchedCount = missedDispatchedCount;
+            this.expiredCount = expiredCount;
+        }
+    }
+
+    static synchronized BootReloadExecutionResult executeBootReload(
+            File storeFile,
+            long nowMs,
+            TimeZone tz,
+            java.util.function.Predicate<ScheduledTask> alarmScheduler,
+            MissedTaskDispatcher missedDispatcher
+    ) {
+        long now = nowMs > 0L ? nowMs : System.currentTimeMillis();
+        TimeZone zone = tz != null ? tz : TimeZone.getDefault();
+        BootReloadPlan plan = planReloadAfterBoot(loadAllTasks(storeFile), now, zone);
+        // 先持久化更新状态（宽限期内补发任务已标记 enabled=false, lastFiredAt=now 防重复补发）
+        saveAllTasks(storeFile, plan.updatedAllTasks);
+        int scheduledCount = 0;
+        for (ScheduledTask t : plan.toSchedule) {
+            if (alarmScheduler != null && alarmScheduler.test(t)) {
+                scheduledCount++;
+            }
+        }
+        int missedDispatched = 0;
+        for (ScheduledTask missed : plan.missedWithinGrace) {
+            if (missedDispatcher != null) {
+                try {
+                    missedDispatcher.dispatchMissed(missed, now, zone);
+                    missedDispatched++;
+                } catch (Throwable ignored) {}
+            }
+        }
+        return new BootReloadExecutionResult(scheduledCount, missedDispatched, plan.expiredCount);
+    }
+
+    private static void dispatchMissedGraceTaskNotification(
+            Context ctx, ScheduledTask task, long nowMs, TimeZone tz
+    ) {
+        if (ctx == null || task == null) return;
+        Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        try {
+            NotificationVaultDb vault = NotificationVaultDb.getInstance(app);
+            ScheduledTaskReceiver.FiredNotificationPayload payload =
+                    ScheduledTaskReceiver.buildFiredNotificationPayload(task, vault, nowMs, tz);
+            if (Build.VERSION.SDK_INT >= 33) {
+                if (app.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                        != PackageManager.PERMISSION_GRANTED) {
+                    return;
+                }
+            }
+            NotificationManager nm = (NotificationManager) app.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    NotificationChannel ch = new NotificationChannel(
+                            ScheduledTaskReceiver.CHANNEL_ID,
+                            ScheduledTaskReceiver.CHANNEL_NAME,
+                            NotificationManager.IMPORTANCE_HIGH);
+                    nm.createNotificationChannel(ch);
+                }
+                String title = payload.title.startsWith("[补发]") ? payload.title : ("[补发] " + payload.title);
+                String body = "设备重启期间刚错过此提醒，现已自动补发：\n" + payload.bigText;
+                Intent openIntent = new Intent(app, MainActivity.class);
+                openIntent.setAction("io.github.shellmind.ACTION_OPEN_TAB");
+                openIntent.putExtra("tab", "chat");
+                openIntent.putExtra("scheduled_task_id", task.id);
+                openIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                        | Intent.FLAG_ACTIVITY_SINGLE_TOP
+                        | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                int flags = PendingIntent.FLAG_UPDATE_CURRENT
+                        | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0);
+                PendingIntent pi = PendingIntent.getActivity(app, payload.notificationId, openIntent, flags);
+                Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                        ? new Notification.Builder(app, ScheduledTaskReceiver.CHANNEL_ID)
+                        : new Notification.Builder(app);
+                builder.setSmallIcon(android.R.drawable.ic_dialog_info)
+                        .setContentTitle(title)
+                        .setContentText(payload.shortText)
+                        .setStyle(new Notification.BigTextStyle().bigText(body))
+                        .setAutoCancel(true)
+                        .setContentIntent(pi);
+                nm.notify(payload.notificationId, builder.build());
+            }
+            if (ConfigManager.isPartEnabled(app, "dual-memory")) {
+                DualMemoryVault.enqueuePulse("定时任务已于重启宽限期内补发：" + task.title);
+            }
+        } catch (Throwable ignored) {}
+    }
+
     /**
-     * 开机或时区变更时自动重载所有活跃定时任务。
+     * 开机或时区变更时自动重载所有活跃定时任务，并真正补发宽限期内错过的单次提醒。
      */
     public static synchronized int rescheduleAllActiveTasks(Context ctx) {
         if (ctx == null) return 0;
         long now = System.currentTimeMillis();
+        TimeZone tz = TimeZone.getDefault();
         File store = resolveStoreFile(ctx);
-        BootReloadPlan plan = planReloadAfterBoot(loadAllTasks(store), now, TimeZone.getDefault());
-        saveAllTasks(store, plan.updatedAllTasks);
-        int count = 0;
-        for (ScheduledTask t : plan.toSchedule) {
-            if (scheduleAlarm(ctx, t)) count++;
-        }
-        SelfDiagnostics.log("SCHEDULER", "boot/reload rescheduled=" + count
-                + " missedGrace=" + plan.missedWithinGrace.size()
-                + " expired=" + plan.expiredCount);
-        return count;
+        BootReloadExecutionResult res = executeBootReload(
+                store,
+                now,
+                tz,
+                t -> scheduleAlarm(ctx, t),
+                (missed, ts, zone) -> dispatchMissedGraceTaskNotification(ctx, missed, ts, zone)
+        );
+        SelfDiagnostics.log("SCHEDULER", "boot/reload rescheduled=" + res.rescheduledCount
+                + " missedGraceDispatched=" + res.missedDispatchedCount
+                + " expired=" + res.expiredCount);
+        return res.rescheduledCount;
     }
 
     public static JSONArray listTasksJson(Context ctx, boolean onlyActive) {
@@ -1211,23 +1356,36 @@ public final class TaskSchedulerEngine {
             }
         }
 
-        if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
-        hour = applyDayPeriodAdjustment(hour, period);
-        return new int[]{hour, minute};
+        if (hour < 0 || hour > 24 || minute < 0 || minute > 59) return null;
+        if (hour == 24 && minute > 0) return null;
+        int dayCarry = 0;
+        if (hour == 24) {
+            hour = 0;
+            dayCarry = 1;
+        } else {
+            int[] adjusted = applyDayPeriodAdjustmentWithCarry(hour, period);
+            hour = adjusted[0];
+            dayCarry = adjusted[1];
+        }
+        return new int[]{hour, minute, dayCarry};
     }
 
-    private static int applyDayPeriodAdjustment(int hour, String period) {
-        if (period == null || period.isEmpty()) return hour;
-        if ("下午".equals(period) || "午后".equals(period) || "傍晚".equals(period)
-                || "晚上".equals(period) || "今晚".equals(period) || "明晚".equals(period)
-                || "夜里".equals(period) || "晚".equals(period)) {
-            if (hour >= 1 && hour <= 11) return hour + 12;
+    private static int[] applyDayPeriodAdjustmentWithCarry(int hour, String period) {
+        if (period == null || period.isEmpty()) return new int[]{hour, 0};
+        if ("晚上".equals(period) || "今晚".equals(period) || "明晚".equals(period)
+                || "夜里".equals(period) || "午夜".equals(period) || "半夜".equals(period)
+                || "晚".equals(period)) {
+            // 中文「晚上12点 / 今晚12点 / 午夜12点」指当晚结束的零点（次日 00:00），绝不是中午 12:00
+            if (hour == 12) return new int[]{0, 1};
+            if (hour >= 1 && hour <= 11) return new int[]{hour + 12, 0};
+        } else if ("下午".equals(period) || "午后".equals(period) || "傍晚".equals(period)) {
+            if (hour >= 1 && hour <= 11) return new int[]{hour + 12, 0};
         } else if ("中午".equals(period)) {
-            if (hour >= 1 && hour <= 3) return hour + 12;
+            if (hour >= 1 && hour <= 3) return new int[]{hour + 12, 0};
         } else if ("凌晨".equals(period)) {
-            if (hour == 12) return 0;
+            if (hour == 12) return new int[]{0, 0};
         }
-        return hour;
+        return new int[]{hour, 0};
     }
 
     private static final class DateParseResult {

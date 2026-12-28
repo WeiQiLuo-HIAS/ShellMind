@@ -7,10 +7,14 @@ import android.database.sqlite.SQLiteDatabase;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -128,6 +132,135 @@ public class DualMemoryVault {
     private static volatile String ftsEngineLabel = "FTS4 (unicode61)";
     private static final Deque<String> PENDING_PULSES = new ArrayDeque<>();
     private static final AtomicLong POCKET_SEQ = new AtomicLong(0L);
+    private static final AtomicLong JOURNAL_SEQ = new AtomicLong(0L);
+    private static final int JOURNAL_TAIL_READ_BYTES = 262144;
+
+    static byte[] readAllBytesBounded(File file, int maxBytes) throws IOException {
+        if (file == null || !file.exists()) return new byte[0];
+        int cap = Math.max(1, maxBytes);
+        try (FileInputStream fis = new FileInputStream(file);
+             ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
+            byte[] chunk = new byte[4096];
+            int total = 0;
+            int n;
+            while (total < cap && (n = fis.read(chunk, 0, Math.min(chunk.length, cap - total))) != -1) {
+                if (n > 0) {
+                    bos.write(chunk, 0, n);
+                    total += n;
+                }
+            }
+            return bos.toByteArray();
+        }
+    }
+
+    /**
+     * 从文件末尾读取最新 maxBytes 字节的 UTF-8 文本；若文件长度超出 maxBytes，
+     * 自动丢弃定位偏移处的首条残行，确保最新写入的 JSONL 记录完整可读。
+     */
+    static String readTailUtf8(File file, int maxBytes) throws IOException {
+        if (file == null || !file.exists()) return "";
+        long len = file.length();
+        if (len <= 0L) return "";
+        int cap = Math.max(1, maxBytes);
+        long start = Math.max(0L, len - cap);
+        int toRead = (int) (len - start);
+        byte[] buf = new byte[toRead];
+        int offset = 0;
+        try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
+            raf.seek(start);
+            while (offset < toRead) {
+                int n = raf.read(buf, offset, toRead - offset);
+                if (n == -1) break;
+                offset += n;
+            }
+        }
+        int validStart = 0;
+        if (start > 0L) {
+            int firstNl = -1;
+            for (int i = 0; i < offset; i++) {
+                if (buf[i] == '\n') {
+                    firstNl = i;
+                    break;
+                }
+            }
+            if (firstNl >= 0 && firstNl + 1 < offset) {
+                validStart = firstNl + 1;
+            } else if (firstNl >= 0) {
+                return "";
+            }
+        }
+        return new String(buf, validStart, Math.max(0, offset - validStart), StandardCharsets.UTF_8);
+    }
+
+    /**
+     * 基于规范化偏好内容生成稳定唯一 ID（前缀保留 local_pref_），避免行号变动造成过时标记错移。
+     */
+    static String computeStablePrefId(String content) {
+        String norm = content != null ? content.trim().toLowerCase(Locale.ROOT).replaceAll("\\s+", " ") : "";
+        if (norm.isEmpty()) return "local_pref_empty";
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest(norm.getBytes(StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder(16);
+            for (int i = 0; i < 6 && i < digest.length; i++) {
+                hex.append(String.format(Locale.ROOT, "%02x", digest[i] & 0xff));
+            }
+            return "local_pref_" + hex;
+        } catch (Throwable ignored) {
+            return "local_pref_" + Integer.toHexString(norm.hashCode());
+        }
+    }
+
+    static String appendUserMdBulletBounded(String currentMd, String bulletLine, int maxChars) {
+        int limit = Math.max(200, maxChars);
+        String base = currentMd != null ? currentMd.trim() : "";
+        String bullet = bulletLine != null ? bulletLine.trim() : "";
+        if (base.isEmpty()) base = "# 个人偏好与习惯";
+        if (bullet.isEmpty()) return base + "\n";
+        List<String> headers = new ArrayList<>();
+        List<String> items = new ArrayList<>();
+        for (String rawLine : base.split("\\r?\\n")) {
+            String t = rawLine != null ? rawLine.trim() : "";
+            if (t.isEmpty()) continue;
+            if (t.startsWith("- ") || t.startsWith("* ")) {
+                items.add(t);
+            } else if (items.isEmpty()) {
+                headers.add(t);
+            } else {
+                items.add(t);
+            }
+        }
+        if (headers.isEmpty()) {
+            headers.add("# 个人偏好与习惯");
+        }
+        items.add(bullet);
+        StringBuilder headerSb = new StringBuilder();
+        for (String h : headers) {
+            if (headerSb.length() > 0) headerSb.append('\n');
+            headerSb.append(h);
+        }
+        String headerBlock = headerSb.toString();
+        while (items.size() > 1) {
+            String candidate = joinHeaderAndItems(headerBlock, items);
+            if (candidate.length() <= limit) {
+                return candidate + "\n";
+            }
+            items.remove(0);
+        }
+        String finalText = joinHeaderAndItems(headerBlock, items);
+        if (finalText.length() > limit) {
+            finalText = finalText.substring(0, limit);
+        }
+        return finalText + "\n";
+    }
+
+    private static String joinHeaderAndItems(String headerBlock, List<String> items) {
+        StringBuilder sb = new StringBuilder(headerBlock);
+        for (String item : items) {
+            sb.append('\n').append(item);
+        }
+        return sb.toString();
+    }
 
     public interface VaultChangeListener {
         void onVaultChanged(String scope);
@@ -180,11 +313,10 @@ public class DualMemoryVault {
         File f = new File(ctx.getFilesDir(), POCKET_FILE);
         JSONArray all = new JSONArray();
         if (f.exists() && f.length() > 2) {
-            try (FileInputStream fis = new FileInputStream(f)) {
-                byte[] buf = new byte[(int) f.length()];
-                int n = fis.read(buf);
-                if (n > 0) {
-                    all = new JSONArray(new String(buf, 0, n, StandardCharsets.UTF_8));
+            try {
+                byte[] buf = readAllBytesBounded(f, 512 * 1024);
+                if (buf.length > 0) {
+                    all = new JSONArray(new String(buf, StandardCharsets.UTF_8));
                 }
             } catch (Throwable ignored) {}
         }
@@ -421,10 +553,9 @@ public class DualMemoryVault {
         if (!f.exists()) {
             return "";
         }
-        try (FileInputStream fis = new FileInputStream(f)) {
-            byte[] buf = new byte[(int) Math.min(f.length(), 8192)];
-            int n = fis.read(buf);
-            String cur = n > 0 ? new String(buf, 0, n, StandardCharsets.UTF_8) : "";
+        try {
+            byte[] buf = readAllBytesBounded(f, 8192);
+            String cur = buf.length > 0 ? new String(buf, StandardCharsets.UTF_8) : "";
             if (isLegacyPresetUserMd(cur)) {
                 writeUserMarkdown(ctx, "");
                 return "";
@@ -445,7 +576,12 @@ public class DualMemoryVault {
         if (bounded.trim().isEmpty()) {
             deleteFromFtsQuietly(ctx, "user_md");
         } else {
-            indexIntoFts(ctx, "user_md", "preference", "机主长期偏好 USER.md", bounded);
+            String activeForFts = getFilteredUserMarkdownFromDir(ensureMemDir(ctx), bounded);
+            if (activeForFts.trim().isEmpty()) {
+                deleteFromFtsQuietly(ctx, "user_md");
+            } else {
+                indexIntoFts(ctx, "user_md", "preference", "机主长期偏好 USER.md", activeForFts);
+            }
         }
         resetFrozenSessionCache();
         notifyVaultChanged("memory");
@@ -478,9 +614,12 @@ public class DualMemoryVault {
                     }
                     if (!pureContent.isEmpty()) {
                         hadAnyBullet = true;
-                        String id = "local_pref_" + idx++;
+                        String id = computeStablePrefId(pureContent);
+                        String legacyId = "local_pref_" + idx++;
                         String key = computeMemoryCardKey(id, pureContent);
-                        boolean stale = staleKeys.contains(key) || staleKeys.contains("id:" + id);
+                        boolean stale = staleKeys.contains(key)
+                                || staleKeys.contains("id:" + id)
+                                || staleKeys.contains("id:" + legacyId);
                         if (stale) {
                             continue;
                         }
@@ -532,7 +671,8 @@ public class DualMemoryVault {
             boolean alsoPinToUserMd
     ) {
         if (body == null || body.trim().isEmpty()) return "空记忆已跳过";
-        String docId = "mem_" + System.currentTimeMillis();
+        long seq = JOURNAL_SEQ.incrementAndGet();
+        String docId = "mem_" + System.currentTimeMillis() + "_" + seq;
         String ts = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.ROOT).format(new Date());
 
         try {
@@ -557,13 +697,10 @@ public class DualMemoryVault {
             if (cur.isEmpty()) {
                 cur = "# 个人偏好与习惯";
             }
-            String bullet = "\n- [" + (title != null && !title.isEmpty() ? title : "偏好") + "] " + body.trim();
+            String bullet = "- [" + (title != null && !title.isEmpty() ? title : "偏好") + "] " + body.trim();
             if (!cur.contains(body.trim())) {
-                String merged = cur + bullet;
-                if (merged.length() > 2000) {
-                    merged = merged.substring(merged.length() - 2000);
-                }
-                writeUserMarkdown(ctx, merged + "\n");
+                String merged = appendUserMdBulletBounded(cur, bullet, 2000);
+                writeUserMarkdown(ctx, merged);
             }
         }
         notifyVaultChanged("memory");
@@ -604,6 +741,46 @@ public class DualMemoryVault {
         } finally {
             if (db != null) try { db.close(); } catch (Throwable ignored) {}
         }
+    }
+
+    private static synchronized void deleteFromFtsByIdOrBodyQuietly(Context ctx, String docId, String bodyText) {
+        if (ctx == null) return;
+        String cleanId = docId != null ? docId.trim() : "";
+        String cleanBody = bodyText != null ? bodyText.trim() : "";
+        if (cleanId.isEmpty() && cleanBody.isEmpty()) return;
+        SQLiteDatabase db = null;
+        try {
+            db = openMemoryDb(ctx);
+            if (!cleanId.isEmpty()) {
+                db.execSQL("DELETE FROM " + ftsTableName + " WHERE doc_id = ?", new Object[]{cleanId});
+            }
+            if (!cleanBody.isEmpty()) {
+                db.execSQL("DELETE FROM " + ftsTableName + " WHERE body = ?", new Object[]{cleanBody});
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (db != null) try { db.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    static JSONArray filterStaleSearchHits(JSONArray rawHits, Set<String> staleKeys) {
+        JSONArray out = new JSONArray();
+        if (rawHits == null) return out;
+        for (int i = 0; i < rawHits.length(); i++) {
+            JSONObject hit = rawHits.optJSONObject(i);
+            if (hit == null) continue;
+            if (staleKeys != null && !staleKeys.isEmpty()) {
+                String id = hit.optString("id", "").trim();
+                String body = hit.optString("body", "").trim();
+                String txtKey = computeMemoryCardKey(id, body);
+                if ((!txtKey.isEmpty() && staleKeys.contains(txtKey))
+                        || (!id.isEmpty() && staleKeys.contains("id:" + id))) {
+                    continue;
+                }
+            }
+            out.put(hit);
+        }
+        return out;
     }
 
     private static synchronized void indexIntoFts(Context ctx, String docId, String kind, String title, String body) {
@@ -675,6 +852,9 @@ public class DualMemoryVault {
             if (c != null) try { c.close(); } catch (Throwable ignored) {}
             if (db != null) try { db.close(); } catch (Throwable ignored) {}
         }
+        if (ctx != null && results.length() > 0) {
+            return filterStaleSearchHits(results, loadStaleKeys(ensureMemDir(ctx)));
+        }
         return results;
     }
 
@@ -734,11 +914,10 @@ public class DualMemoryVault {
         if (memDir == null) return keys;
         File f = new File(memDir, STALE_CARDS_FILE);
         if (!f.exists() || f.length() <= 2) return keys;
-        try (FileInputStream fis = new FileInputStream(f)) {
-            byte[] buf = new byte[(int) Math.min(f.length(), 65536)];
-            int n = fis.read(buf);
-            if (n > 0) {
-                JSONArray arr = new JSONArray(new String(buf, 0, n, StandardCharsets.UTF_8));
+        try {
+            byte[] buf = readAllBytesBounded(f, 256 * 1024);
+            if (buf.length > 0) {
+                JSONArray arr = new JSONArray(new String(buf, StandardCharsets.UTF_8));
                 for (int i = 0; i < arr.length(); i++) {
                     String k = arr.optString(i, "").trim();
                     if (!k.isEmpty()) keys.add(k);
@@ -785,33 +964,37 @@ public class DualMemoryVault {
                     }
                 }
                 if (content.isEmpty()) continue;
-                String id = "local_pref_" + idx++;
+                String id = computeStablePrefId(content);
+                String legacyId = "local_pref_" + idx++;
                 String key = computeMemoryCardKey(id, content);
-                boolean stale = staleKeys.contains(key) || staleKeys.contains("id:" + id);
+                boolean stale = staleKeys.contains(key)
+                        || staleKeys.contains("id:" + id)
+                        || staleKeys.contains("id:" + legacyId);
                 map.put(key, new MemoryCard(id, content, category, "local", stale, now));
             }
         }
 
-        // 2. 解析 journal.jsonl 增量经验条目
+        // 2. 解析 journal.jsonl 增量经验条目（从文件末尾读取最新 256KB，防止超出 256KB 后新记忆不可见）
         if (memDir != null) {
             File jf = new File(memDir, JOURNAL_FILE);
             if (jf.exists() && jf.length() > 2) {
-                try (FileInputStream fis = new FileInputStream(jf)) {
-                    byte[] buf = new byte[(int) Math.min(jf.length(), 262144)];
-                    int n = fis.read(buf);
-                    if (n > 0) {
-                        String raw = new String(buf, 0, n, StandardCharsets.UTF_8);
+                try {
+                    String raw = readTailUtf8(jf, JOURNAL_TAIL_READ_BYTES);
+                    if (!raw.isEmpty()) {
                         String[] lines = raw.split("\\r?\\n");
                         for (int i = lines.length - 1; i >= 0 && map.size() < 40; i--) {
                             String l = lines[i] != null ? lines[i].trim() : "";
                             if (l.isEmpty()) continue;
                             try {
                                 JSONObject obj = new JSONObject(l);
-                                String id = obj.optString("id", "journal_" + i).trim();
                                 String body = obj.optString("body", "").trim();
                                 String title = obj.optString("title", "").trim();
                                 String kind = obj.optString("kind", "").trim();
                                 if (body.isEmpty()) continue;
+                                String id = obj.optString("id", "").trim();
+                                if (id.isEmpty()) {
+                                    id = "journal_" + computeStablePrefId(body);
+                                }
                                 String cat = !title.isEmpty() ? title : ("preference".equals(kind) ? "个人习惯" : "记下的事");
                                 String key = computeMemoryCardKey(id, body);
                                 if (!map.containsKey(key)) {
@@ -832,10 +1015,37 @@ public class DualMemoryVault {
             Context ctx, String cardId, String cardText, boolean stale
     ) {
         if (ctx == null) return false;
-        boolean changed = markMemoryCardStaleInDir(ensureMemDir(ctx), cardId, cardText, stale);
+        File memDir = ensureMemDir(ctx);
+        boolean changed = markMemoryCardStaleInDir(memDir, cardId, cardText, stale);
+        syncFtsAfterStaleChange(ctx, memDir, cardId, cardText, stale);
         resetFrozenSessionCache();
         if (changed) notifyVaultChanged("memory");
         return changed;
+    }
+
+    private static synchronized void syncFtsAfterStaleChange(
+            Context ctx, File memDir, String cardId, String cardText, boolean stale
+    ) {
+        if (ctx == null) return;
+        try {
+            if (stale) {
+                deleteFromFtsByIdOrBodyQuietly(ctx, cardId, cardText);
+            } else {
+                String cleanText = cardText != null ? cardText.trim() : "";
+                String cleanId = cardId != null ? cardId.trim() : "";
+                if (!cleanText.isEmpty() && !cleanId.startsWith("local_pref_")) {
+                    String docId = !cleanId.isEmpty() ? cleanId : ("mem_restored_" + computeStablePrefId(cleanText));
+                    indexIntoFts(ctx, docId, "experience", "长期记忆", cleanText);
+                }
+            }
+            String rawUserMd = readUserMarkdown(ctx);
+            String activeUserMd = getFilteredUserMarkdownFromDir(memDir, rawUserMd);
+            if (activeUserMd.trim().isEmpty()) {
+                deleteFromFtsQuietly(ctx, "user_md");
+            } else {
+                indexIntoFts(ctx, "user_md", "preference", "机主长期偏好 USER.md", activeUserMd);
+            }
+        } catch (Throwable ignored) {}
     }
 
     /**
@@ -846,11 +1056,10 @@ public class DualMemoryVault {
         if (ctx != null) {
             File jf = new File(ensureMemDir(ctx), JOURNAL_FILE);
             if (jf.exists() && jf.length() > 2) {
-                try (FileInputStream fis = new FileInputStream(jf)) {
-                    byte[] buf = new byte[(int) Math.min(jf.length(), 262144)];
-                    int n = fis.read(buf);
-                    if (n > 0) {
-                        String[] lines = new String(buf, 0, n, StandardCharsets.UTF_8).split("\\r?\\n");
+                try {
+                    String raw = readTailUtf8(jf, JOURNAL_TAIL_READ_BYTES);
+                    if (!raw.isEmpty()) {
+                        String[] lines = raw.split("\\r?\\n");
                         for (int i = lines.length - 1; i >= 0; i--) {
                             String l = lines[i] != null ? lines[i].trim() : "";
                             if (l.isEmpty()) continue;
@@ -1084,8 +1293,10 @@ public class DualMemoryVault {
         }
         String[] patterns;
         boolean hasOffset = false;
+        boolean isUtc = false;
         if (norm.endsWith("Z") || norm.endsWith("z")) {
             norm = norm.substring(0, norm.length() - 1) + "Z";
+            isUtc = true;
             patterns = new String[]{
                     "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
                     "yyyy-MM-dd'T'HH:mm:ss'Z'"
@@ -1114,8 +1325,10 @@ public class DualMemoryVault {
             try {
                 SimpleDateFormat sdf = new SimpleDateFormat(pat, Locale.ROOT);
                 sdf.setLenient(false);
-                if (!hasOffset) {
+                if (isUtc) {
                     sdf.setTimeZone(TimeZone.getTimeZone("UTC"));
+                } else if (!hasOffset) {
+                    sdf.setTimeZone(TimeZone.getDefault());
                 }
                 Date d = sdf.parse(norm);
                 if (d != null && d.getTime() > 0L) {
@@ -1192,11 +1405,10 @@ public class DualMemoryVault {
         File f = new File(memDir, REMOTE_CACHE_FILE);
         if (!f.exists() || f.length() <= 2) return out;
         Set<String> staleKeys = loadStaleKeys(memDir);
-        try (FileInputStream fis = new FileInputStream(f)) {
-            byte[] buf = new byte[(int) Math.min(f.length(), 262144)];
-            int n = fis.read(buf);
-            if (n > 0) {
-                JSONArray arr = new JSONArray(new String(buf, 0, n, StandardCharsets.UTF_8));
+        try {
+            byte[] buf = readAllBytesBounded(f, 512 * 1024);
+            if (buf.length > 0) {
+                JSONArray arr = new JSONArray(new String(buf, StandardCharsets.UTF_8));
                 for (int i = 0; i < arr.length(); i++) {
                     JSONObject o = arr.optJSONObject(i);
                     if (o == null) continue;

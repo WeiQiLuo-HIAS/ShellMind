@@ -369,10 +369,16 @@ final class DesktopFilesBrowserDialog {
             final ExoHostProfileStore.HostProfile activeHost,
             final ExoRemoteClient.DesktopFileEntry entry
     ) {
+        final ExoHostProfileStore.HostProfile freshHost = ExoHostProfileStore.resolveFreshSamePairHost(
+                host.getApplicationContext(), activeHost);
+        if (freshHost == null) {
+            host.toastLong("配对电脑已切换，请重新打开电脑文件列表");
+            return;
+        }
         host.toast("正在加密下载：" + entry.name);
         AppExecutors.runIo(() -> {
             ExoRemoteClient.DesktopFileDownloadResult dl =
-                    ExoRemoteClient.downloadDesktopFile(host.getApplicationContext(), activeHost, entry.fileId);
+                    ExoRemoteClient.downloadDesktopFile(host.getApplicationContext(), freshHost, entry.fileId);
             if (!dl.ok || dl.bytes.length == 0) {
                 host.runOnUiThread(() -> {
                     if (!host.isFinishing() && !host.isDestroyed()) {

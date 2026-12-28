@@ -419,9 +419,9 @@ public class VoiceStreamSearchAndDrawerTest {
         assertTrue(viewsSrc.contains("onOpenNotificationHubAndScheduler()"));
         assertTrue(viewsSrc.contains("onOpenQuickScenes()"));
 
-        // 4. 悬浮球相关入口统一收口至 showPrivacyAndStealthDialog()
-        assertTrue(mainSrc.contains("btnCapsuleToggle.setOnClickListener(v -> showPrivacyAndStealthDialog())"));
-        assertTrue(mainSrc.contains("public void onToggleFloatingCapsule() { showPrivacyAndStealthDialog(); }"));
+        // 4. 悬浮球相关入口接回真实一键切换（toggleFloatingCapsuleFromUi，不再错弹隐私设置页）
+        assertTrue(mainSrc.contains("btnCapsuleToggle.setOnClickListener(v -> toggleFloatingCapsuleFromUi())"));
+        assertTrue(mainSrc.contains("public void onToggleFloatingCapsule() { toggleFloatingCapsuleFromUi(); }"));
 
         // 5. 3 个独立控制器已成功拆出并由 MainActivity 委托调用
         assertTrue(mainSrc.contains("new NotificationAndScheduleDialogController(this)"));

@@ -8,7 +8,7 @@ Not sure how to configure it after installing? Just type your question straight 
 
 ---
 
-## What ShellMind Does (v4.4.0)
+## What ShellMind Does (v4.5.0)
 
 ShellMind uses a clean 4-tab bottom navigation: **Assistant** (`助理`), **Rooms & Chats** (`群聊`), **Toolbox** (`百宝箱`), and **Me** (`我的`).
 
@@ -30,7 +30,7 @@ ShellMind uses a clean 4-tab bottom navigation: **Assistant** (`助理`), **Room
 Pair with [dsh-exoskeleton](https://github.com/WeiQiLuo-HIAS/dsh-exoskeleton) under **Settings** -> **My Computer** (`我的电脑`) by pasting a pairing link or pairing over USB, Wi-Fi, personal hotspot, or end-to-end encrypted 4G/5G (no third-party server stores your chats):
 
 - **Control native desktop sessions from anywhere**: Jump into native `Antigravity`, `Codex`, and `DSH` conversations in the **Rooms & Chats** tab with real titles, running-first sorting, and timestamps. Attach up to 8 images, PDFs, or text files per message, see sent messages appear in 0 ms with live thinking feedback, and view original images inline.
-- **Project rooms, 3-line catchup, desktop reports & off-chat formal replies**: Join all-hands or project rooms (`项目群聊`) with collapsible discussion threads and one-tap 3-line catchup summaries that jump straight to and highlight the original message. Tap any member to open their original session without losing your room draft, quote, or reading position across switches or restarts. Leave long tasks running and check formal answers later in **Replies** (`原会话回信`) or follow progress cards in **Desktop Reports** (`电脑汇报`).
+- **Project rooms, 3-line catchup, desktop reports & off-chat formal replies**: Join all-hands or project rooms (`项目群聊`) with clean human-readable PC and member names (zero raw UUID/hex noise, collapsed transfer logs, and expandable technical details), collapsible discussion threads, seamless Wi-Fi/4G/5G encrypted reconnection, and one-tap 3-line catchup summaries that jump straight to and highlight the original message. Tap any member to open their original session without losing your room draft, quote, or reading position across switches or restarts. Leave long tasks running and check formal answers later in **Replies** (`原会话回信`) or follow progress cards in **Desktop Reports** (`电脑汇报`).
 - **Desktop files & shared memory**: Open `+` -> **Desktop Files** (`电脑文件`) to view recent PC images, PDFs (with built-in page viewer), and documents, with the latest 15 files cached offline. Shared memories show clickable source citations on replies so you can verify or mark outdated items anytime.
 
 ### 4. Clean Release Experience & Data-Safe Upgrades

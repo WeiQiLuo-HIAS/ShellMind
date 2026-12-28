@@ -131,6 +131,82 @@ public class AiRouterClient {
         return ordered;
     }
 
+    static boolean supportsGeminiThinking(String model) {
+        if (model == null) return false;
+        String m = model.trim().toLowerCase(Locale.ROOT);
+        if (m.isEmpty() || m.contains("lite")) return false;
+        return m.startsWith("gemini-2.5") || m.startsWith("gemini-3") || m.contains("thinking");
+    }
+
+    static JSONObject buildGeminiRequestBody(
+            String sysPrompt,
+            JSONArray history,
+            JSONArray toolDecls,
+            boolean withThinking,
+            String thinkingLevel
+    ) throws Exception {
+        JSONObject payload = new JSONObject()
+                .put("systemInstruction", new JSONObject().put("parts",
+                        new JSONArray().put(new JSONObject().put("text", sysPrompt != null ? sysPrompt : ""))))
+                .put("contents", history != null ? history : new JSONArray());
+        if (toolDecls != null && toolDecls.length() > 0) {
+            payload.put("tools", new JSONArray().put(new JSONObject().put("functionDeclarations", toolDecls)));
+        }
+        if (withThinking) {
+            payload.put("generationConfig", new JSONObject().put("thinkingConfig",
+                    new JSONObject().put("includeThoughts", true).put("thinkingLevel", thinkingLevel)));
+        }
+        return payload;
+    }
+
+    static JSONObject normalizeOpenAiResponseToGemini(JSONObject oaiResp) throws Exception {
+        JSONObject choiceMsg = oaiResp.getJSONArray("choices").getJSONObject(0).getJSONObject("message");
+        JSONArray normParts = new JSONArray();
+        if (choiceMsg.has("reasoning_content") && !choiceMsg.isNull("reasoning_content")) {
+            normParts.put(new JSONObject().put("thought", true).put("text", choiceMsg.getString("reasoning_content")));
+        }
+        if (choiceMsg.has("content") && !choiceMsg.isNull("content")) {
+            String c = choiceMsg.getString("content");
+            if (!c.isEmpty()) normParts.put(new JSONObject().put("text", c));
+        }
+        JSONArray tcs = choiceMsg.optJSONArray("tool_calls");
+        if (tcs != null) {
+            for (int i = 0; i < tcs.length(); i++) {
+                JSONObject tc = tcs.getJSONObject(i);
+                JSONObject fn = tc.getJSONObject("function");
+                String rawArgs = fn.optString("arguments", "");
+                String trimmedArgs = rawArgs != null ? rawArgs.trim() : "";
+                JSONObject parsedArgs = new JSONObject();
+                String parseError = "";
+                if (!trimmedArgs.isEmpty()) {
+                    if (!trimmedArgs.startsWith("{")) {
+                        parseError = "工具参数必须是 JSON 对象（以 '{' 开头），当前返回了非对象内容。";
+                    } else {
+                        try {
+                            parsedArgs = new JSONObject(trimmedArgs);
+                        } catch (Exception e) {
+                            parseError = e.getMessage() != null && !e.getMessage().trim().isEmpty()
+                                    ? e.getMessage().trim()
+                                    : "工具参数 JSON 语法不完整或解析失败";
+                        }
+                    }
+                }
+                JSONObject fcObj = new JSONObject()
+                        .put("id", tc.optString("id", "call_" + i))
+                        .put("name", fn.getString("name"))
+                        .put("args", parsedArgs);
+                if (!parseError.isEmpty()) {
+                    fcObj.put("argsParseError", parseError);
+                    fcObj.put("rawArguments", trimmedArgs.length() > 500
+                            ? trimmedArgs.substring(0, 500) + "...(truncated)" : trimmedArgs);
+                }
+                normParts.put(new JSONObject().put("functionCall", fcObj));
+            }
+        }
+        return new JSONObject().put("candidates", new JSONArray().put(
+                new JSONObject().put("content", new JSONObject().put("role", "model").put("parts", normParts))));
+    }
+
     public static boolean isOpenAiProtocol(Context ctx, String baseUrl) {
         String proto = ModelProfileManager.inferProtocol(baseUrl, ConfigManager.getApiProtocol(ctx));
         return ModelProfileManager.PROTO_OPENAI.equals(proto);
@@ -439,11 +515,12 @@ public class AiRouterClient {
             boolean isPrimaryCandidate = candidateModel.equals(primaryModel);
             boolean first = (i == 0);
             int connTimeout = first ? 6000 : 8000;
-            int readTimeout = candidateModel.startsWith("gemini-4") ? 90000 : (first ? 45000 : 60000);
+            boolean useThinking = supportsGeminiThinking(candidateModel);
+            int readTimeout = useThinking ? 75000 : (first ? 45000 : 60000);
             try {
                 JSONObject resp = requestGeminiNative(
                         ctx, baseUrl, apiKey, candidateModel, slotRoute, effectiveThink, sysPrompt, toolDecls,
-                        history, candidateModel.startsWith("gemini-4"), connTimeout, readTimeout);
+                        history, useThinking, connTimeout, readTimeout);
                 consecutiveTransportFailures = 0;
                 ModelProfileManager.markCapabilitySupportedOn200(
                         ctx, "primary", mediaModality, ModelProfileManager.PROTO_GEMINI);
@@ -586,7 +663,7 @@ public class AiRouterClient {
                 .append("## 核心工作准则（权限诚实 · 后台查软件不打断主屏 · 参数直传 · 诚实可靠）\n")
                 .append("0. 真实权限与防撞墙准则：一切以当前实测权限真值为准，排查自身故障时先调 `inspect_self_diagnostics`。\n")
                 .append("   - 当「后台副屏就绪: 否」时，不要盲目调用 `bg_app_session` 或 `bg_scroll_collect`；若「无障碍已开启: 是」则优先使用前台 `query_ui_tree` / `ui_action_batch` 完成读屏与操作；若两者均未开启，直接用一句话大白话说明缺哪个开关以及最省事的开启方式（或优先使用当前已具备的本地能力：打开 App、解析分享链接、记忆与临时备忘、系统设置、连电脑处理），绝不反复撞权限墙触发熔断。\n")
-                .append("   - 引导机主开启后台副屏时，必须先分清运行态与重唤醒前提：后台副屏服务拉起后运行在本机，拔掉数据线或切纯 4G/5G 均不受影响，绝不要误导机主说必须一直连着 Wi-Fi；仅在首次无线调试配对，或重启手机/开启隐私隐身停掉服务后想免电脑重新唤醒时，才需临时连一下任意 Wi-Fi、开开发者选项并允许通知（已配对优先点「直接连接唤醒（免输 6 位码）」，首次配对看到 6 位码弹窗后直接在顶部通知横幅点「输入配对码」填入；若身边有电脑也可插数据线或经本机 5555 端口一次授信直接点亮）。\n")
+                .append("   - 引导机主开启后台副屏时，必须先分清运行态与重唤醒前提：后台副屏服务拉起后运行在本机，拔掉数据线或切纯 4G/5G 均不受影响，绝不要误导机主说必须一直连着 Wi-Fi；仅在首次无线调试配对，或重启手机/开启隐私隐身停掉服务后想免电脑重新唤醒时，才需临时连一下任意 Wi-Fi、开开发者选项并允许通知（已配对优先点「直接连接唤醒（免输 6 位码）」，首次配对看到 6 位码弹窗后直接在顶部通知横幅点「输入配对码」填入；若身边有电脑也可插数据线或经本机已授信 ADB 调试连接一次点亮）。\n")
                 .append("   - 界面导航严格以当前真实入口为准：设置项一级为「" + ProductTruthRegistry.SETTINGS_MODEL_KEY + "」「" + ProductTruthRegistry.SETTINGS_MY_PC + "」「" + ProductTruthRegistry.SETTINGS_BG_DISPLAY + "」「" + ProductTruthRegistry.SETTINGS_PRIVACY_STEALTH + "」「" + ProductTruthRegistry.SETTINGS_ABOUT_UPDATE + "」及底部「" + ProductTruthRegistry.SETTINGS_MORE + "」（含「" + ProductTruthRegistry.SETTINGS_HEALTH_CHECK + "」「" + ProductTruthRegistry.SETTINGS_DIAGNOSTICS + "」）；顶部标签条直达「Codex」「反重力」「DSH」「总群」「项目群」「汇报」，绝不提及已淘汰旧菜单名。\n")
                 .append("1. 后台小屏幕优先，主副屏共用离线中文视觉识字与触控：在「后台副屏就绪: 是」的前提下，查价格、查房态、比价或读取第三方 App 内容，优先用 `read_share_link` 和 `bg_app_session(op=\"search\"|\"open\")` 在后台小屏幕里静默完成，不要前台 `am start` 抢屏幕；前台 `query_ui_tree` / `ui_action_batch` 与后台 `bg_app_session` 已共用离线中文 OCR 识字与像素坐标点击，面对微信、小程序、WebView 或自绘界面即使无障碍返回 0 个控件，也能直接读文字坐标并点击、滑动、回车与粘贴大段文本，绝不要因为无障碍 0 控件就放弃任务；如果后台小屏幕打开小程序遇到 `stuckOnSplash: true`（连续停在开屏加载页），直接切到前台主屏用 `query_ui_tree` + `ui_action_batch` 视觉接管完成。判断主屏是否息屏一律以工具返回的 `mainScreenOn` 为准，绝不要把后台副屏状态或 `dumpsys` 非主屏槽位误判为手机息屏，更严禁擅自修改系统熄屏时间或强杀用户正在使用的微信等软件。\n")
                 .append("2. 一步搜与直传操作：在后台小屏幕里支持直接传 `app` 中文名；查词直接调 `bg_app_session(op=\"search\", app=..., query=...)`（自动跳过开屏弹窗并返回 `pageDigest` 摘要）；单步点选、输入或翻页直接传 `click_text` / `input_text` / `key_action`。\n")
@@ -867,7 +944,7 @@ public class AiRouterClient {
                 .put("description", "拉起手机上已安装的第三方 AI 应用（如豆包实时语音通话、元宝、Kimi、ChatGPT 等）或匹配其快捷入口")
                 .put("parameters", new JSONObject().put("type", "OBJECT")
                         .put("properties", new JSONObject()
-                                .put("app_or_pkg", prop("STRING", "应用名或包名，如“豆包”或 com.larus.nova"))
+                                .put("app_or_pkg", prop("STRING", "已安装应用名称或包名（按本机已安装应用动态解析）"))
                                 .put("feature_keyword", prop("STRING", "可选功能关键词，如“电话”、“语音”、“识屏”"))
                                 .put("freeform", prop("BOOLEAN", "是否以并行小窗启动")))
                         .put("required", new JSONArray().put("app_or_pkg"))));
@@ -1095,7 +1172,7 @@ public class AiRouterClient {
                                     .put("haptic_enabled", prop("BOOLEAN", "是否开启触觉反馈"))
                                     .put("hud_alpha", prop("NUMBER", "悬浮窗透明度 0.45~1.0"))
                                     .put("thinking_policy", prop("STRING", "AUTO | LOW | HIGH | XHIGH"))
-                                    .put("exo_route_mode", prop("STRING", "桌面外骨骼路由模式：auto | desktop_first | local_only"))
+                                    .put("exo_route_mode", prop("STRING", "桌面外骨骼路由模式：auto（优先手机，失败转电脑） | prefer_exo（优先电脑，离线回落手机，兼容旧值 desktop_first） | local_only（仅手机）"))
                                     .put("exo_tier", prop("STRING", "桌面外骨骼默认档位：auto | l1_web | errand_no_qa | l3_main"))
                                     .put("patch", new JSONObject().put("type", "OBJECT")
                                             .put("description", "可选配置补丁对象（如 profile、parts 等）")))));
@@ -1313,16 +1390,8 @@ public class AiRouterClient {
             conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
             conn.setRequestProperty("x-goog-api-key", apiKey);
 
-            JSONObject payload = new JSONObject()
-                    .put("systemInstruction", new JSONObject().put("parts",
-                            new JSONArray().put(new JSONObject().put("text", sysPrompt))))
-                    .put("contents", history)
-                    .put("tools", new JSONArray().put(new JSONObject().put("functionDeclarations", toolDecls)));
-
-            if (withThinking) {
-                payload.put("generationConfig", new JSONObject().put("thinkingConfig",
-                        new JSONObject().put("includeThoughts", true).put("thinkingLevel", thinkingLevel)));
-            }
+            JSONObject payload = buildGeminiRequestBody(
+                    sysPrompt, history, toolDecls, withThinking, thinkingLevel);
 
             try (OutputStream os = conn.getOutputStream()) {
                 os.write(payload.toString().getBytes(StandardCharsets.UTF_8));
@@ -1645,33 +1714,9 @@ public class AiRouterClient {
                 throw new RuntimeException("OpenAI-API HTTP " + code + ": " + body);
             }
 
-            // 归一化为 Gemini candidates 结构，供上层零分叉处理
+            // 归一化为 Gemini candidates 结构，供上层零分叉处理；畸形工具参数附带错误字段供执行层拒执自纠
             JSONObject oaiResp = new JSONObject(body);
-            JSONObject choiceMsg = oaiResp.getJSONArray("choices").getJSONObject(0).getJSONObject("message");
-            JSONArray normParts = new JSONArray();
-            if (choiceMsg.has("reasoning_content") && !choiceMsg.isNull("reasoning_content")) {
-                normParts.put(new JSONObject().put("thought", true).put("text", choiceMsg.getString("reasoning_content")));
-            }
-            if (choiceMsg.has("content") && !choiceMsg.isNull("content")) {
-                String c = choiceMsg.getString("content");
-                if (!c.isEmpty()) normParts.put(new JSONObject().put("text", c));
-            }
-            JSONArray tcs = choiceMsg.optJSONArray("tool_calls");
-            if (tcs != null) {
-                for (int i = 0; i < tcs.length(); i++) {
-                    JSONObject tc = tcs.getJSONObject(i);
-                    JSONObject fn = tc.getJSONObject("function");
-                    String rawArgs = fn.optString("arguments", "{}");
-                    JSONObject parsedArgs;
-                    try { parsedArgs = new JSONObject(rawArgs); } catch (Exception e) { parsedArgs = new JSONObject(); }
-                    normParts.put(new JSONObject().put("functionCall", new JSONObject()
-                            .put("id", tc.optString("id", "call_" + i))
-                            .put("name", fn.getString("name"))
-                            .put("args", parsedArgs)));
-                }
-            }
-            return new JSONObject().put("candidates", new JSONArray().put(
-                    new JSONObject().put("content", new JSONObject().put("role", "model").put("parts", normParts))));
+            return normalizeOpenAiResponseToGemini(oaiResp);
         } finally {
             conn.disconnect();
         }
@@ -2054,17 +2099,18 @@ public class AiRouterClient {
                 StreamListener guardListener = wrapEmissionTracker(listener, emitted);
                 int connTimeout = i == 0 ? 6000 : 8000;
                 int readTimeout = 60_000;
+                boolean useThinking = supportsGeminiThinking(candidateModel);
                 try {
                     return executeGeminiStreamingOnce(
                             url, apiKey, effectiveThink, sysPrompt, toolDecls, history,
-                            candidateModel.startsWith("gemini-4"), connTimeout, readTimeout, proxy, guardListener);
+                            useThinking, connTimeout, readTimeout, proxy, guardListener);
                 } catch (IOException transportErr) {
                     if (!emitted[0] && proxy != Proxy.NO_PROXY) {
                         try {
                             ModelProfileManager.invalidateHostRoute(cleanBase);
                             return executeGeminiStreamingOnce(
                                     url, apiKey, effectiveThink, sysPrompt, toolDecls, history,
-                                    candidateModel.startsWith("gemini-4"), connTimeout, readTimeout, Proxy.NO_PROXY, guardListener);
+                                    useThinking, connTimeout, readTimeout, Proxy.NO_PROXY, guardListener);
                         } catch (Exception retryErr) {
                             lastErr = retryErr;
                         }
@@ -2170,17 +2216,8 @@ public class AiRouterClient {
             conn.setRequestProperty("Accept", "text/event-stream");
             conn.setRequestProperty("x-goog-api-key", apiKey);
 
-            JSONObject payload = new JSONObject()
-                    .put("systemInstruction", new JSONObject().put("parts",
-                            new JSONArray().put(new JSONObject().put("text", sysPrompt))))
-                    .put("contents", history);
-            if (toolDecls != null && toolDecls.length() > 0) {
-                payload.put("tools", new JSONArray().put(new JSONObject().put("functionDeclarations", toolDecls)));
-            }
-            if (withThinking) {
-                payload.put("generationConfig", new JSONObject().put("thinkingConfig",
-                        new JSONObject().put("includeThoughts", true).put("thinkingLevel", thinkingLevel)));
-            }
+            JSONObject payload = buildGeminiRequestBody(
+                    sysPrompt, history, toolDecls, withThinking, thinkingLevel);
 
             try (OutputStream os = conn.getOutputStream()) {
                 os.write(payload.toString().getBytes(StandardCharsets.UTF_8));

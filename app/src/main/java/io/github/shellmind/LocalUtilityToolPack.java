@@ -1623,7 +1623,11 @@ public final class LocalUtilityToolPack {
     private static final Pattern BRIEF_PLEASANTRY = Pattern.compile("^(?:好(?:的|呀|哒)?|那太好了|谢谢(?:大家)?|辛苦(?:大家|你们)?(?:啦|了)?|已?收到|明白(?:了)?|看到了|知道了|记下了|明天见|嗯+|ok|thanks?)$", Pattern.CASE_INSENSITIVE);
     private static final Pattern BRIEF_SPECULATION = Pattern.compile("[?？]|建议|提议|如果|考虑|能否|要不要|是否|打算|可能|希望|拟定|还没决定|未决定|没决定|暂未决定|未定稿|尚未定稿|未批准|未同意|不取消|不撤回|不会取消|没改|尚未改|未改|讨论中|原话|转述|引用|[「“]|\\b(?:maybe|suggest|if)\\b", Pattern.CASE_INSENSITIVE);
     private static final Pattern BRIEF_REVERSAL = Pattern.compile("撤回|撤销|取消|更正|作废|推翻|换成|改期|已改用|改为|改到|改在|改至|改成|改了|变更为|调到|调整为|reverted", Pattern.CASE_INSENSITIVE);
-    private static final Pattern BRIEF_CAUTION = Pattern.compile("暂不|先不|别再|先别|不要|不得|禁止|不能|不可|须等|尚未|未通过|没通过|未完成|未确认|待确认|待复核|待验收|不通过|未获|没获|没定|未定|另行通知|有误|暂停|延期|推迟|失败|无效|阻塞|受阻|卡住|无法|分歧|需要你确认|待你拍板|待复验|暂缓|还没回复|还没批准|不同意|还得|再问|blocked|failed", Pattern.CASE_INSENSITIVE);
+    private static final Pattern BRIEF_CAUTION = Pattern.compile("暂不|先不|别再|先别|不要|不得|禁止|不能|不可|不行|不可以|不能用|不好用|不合适|不妥|不建议|不赞成|反对|否决|走不通|行不通|不可行|没用|不成立|不对劲|有问题|别改|不要改|先别改|不改|须等|尚未|未通过|没通过|未完成|未确认|待确认|待复核|待验收|不通过|未获|没获|没定|未定|另行通知|有误|暂停|延期|推迟|失败|无效|阻塞|受阻|卡住|无法|分歧|需要你确认|待你拍板|待复验|暂缓|还没回复|还没批准|不同意|还得|再问|blocked|failed", Pattern.CASE_INSENSITIVE);
+    private static final Pattern BRIEF_NEGATED_CHANGE = Pattern.compile(
+            "(?:改[成用为到在至了]|换成|变更为|调[到整]为|决定|定在|定了|拍板)[^。！？!?]{0,18}(?:不行|不可以|不能用|不好用|不能|不可|不合适|不妥|不可行|走不通|行不通|没用|不同意|反对|否决|有问题|有误|失败|不通过)"
+            + "|(?:别|不要|先别|暂不|不|没|未|无法|不能|不可)(?:改[成用为到在至]|换成|变更为|决定|定稿|采用|拍板)",
+            Pattern.CASE_INSENSITIVE);
     private static final Pattern BRIEF_DECISION = Pattern.compile("已决定|决定(?:采用|改|选|取消|保留|暂停|今天|明天|今晚)|定在|定了|定的是|已定稿|确定采用|已拍板|确认由|以[^。！？]{1,32}为准|已签字|已经决定|decided", Pattern.CASE_INSENSITIVE);
     private static final Pattern BRIEF_DELIVERED = Pattern.compile("已交付|已提交|已发布|交付完成|提交完成|发布完成|已生成|可供体验|新版已就绪|已整理好|已经整理好|已上传|附件|delivered", Pattern.CASE_INSENSITIVE);
     private static final Pattern BRIEF_BREAKS = Pattern.compile("(?<=[。！？!?])");
@@ -1643,10 +1647,12 @@ public final class LocalUtilityToolPack {
         return found;
     }
 
-    private static int briefRank(String body, boolean file) {
+    static int briefRank(String body, boolean file) {
         if (!file && courtesy(body)) return -1;
         if (!file && (body.endsWith("?") || body.endsWith("？"))) return 4;
         boolean tentative = BRIEF_SPECULATION.matcher(body).find();
+        // 否定改动/反对方案（如「改成新的不行」「别改成方案B」）绝不能被 BRIEF_REVERSAL 倒判为已拍板决策
+        if (BRIEF_NEGATED_CHANGE.matcher(body).find()) return 1;
         if (!tentative && BRIEF_REVERSAL.matcher(body).find()) return 0;
         if (BRIEF_CAUTION.matcher(body).find()) return 1;
         if (file) return 2;
@@ -1925,10 +1931,71 @@ public final class LocalUtilityToolPack {
         default String secondOcr(int page, int timeoutMs) throws IOException { return ""; }
     }
 
+    private static final Pattern PDF_HEADER_FOOTER_LINE = Pattern.compile(
+            "^(?:page\\s*\\d+(?:\\s*(?:of|/)\\s*\\d+)?|p\\.?\\s*\\d+|\\d{1,4}\\s*/\\s*\\d{1,4}"
+            + "|[-—–·_=\\s]*\\d{1,4}[-—–·_=\\s]*"
+            + "|\\d{4}[-/.]\\d{1,2}[-/.]\\d{1,2}(?:\\s+\\d{1,2}:\\d{2}(?::\\d{2})?)?"
+            + "|https?://\\S+|www\\.\\S+"
+            + "|(?:confidential|internal\\s+use\\s+only|draft|header|footer|copyright\\b.*))$",
+            Pattern.CASE_INSENSITIVE);
+
+    /**
+     * 判定 PDF 页面原生抽取文本是否仅包含 ASCII 页眉/页脚/页码/日期/URL/乱码而缺失真正正文，
+     * 用于避免扫描版或中文嵌入字体 PDF 因页眉含少量 ASCII 文本就直接跳过 OCR 丢失整页中文正文。
+     */
+    static boolean isLikelyHeaderFooterOrGarbledPdfText(String rawText) {
+        String text = safe(rawText);
+        if (text.isEmpty()) return true;
+        int nonWs = 0;
+        int cjkCount = 0;
+        int garbledCount = 0;
+        int alnumCount = 0;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (Character.isWhitespace(c)) continue;
+            nonWs++;
+            if (c == '\uFFFD' || (c < 0x20 && c != '\n' && c != '\r' && c != '\t')) {
+                garbledCount++;
+            } else if (c >= '\u4e00' && c <= '\u9fff') {
+                cjkCount++;
+                alnumCount++;
+            } else if (Character.isLetterOrDigit(c)) {
+                alnumCount++;
+            }
+        }
+        if (nonWs == 0) return true;
+        if (garbledCount * 5 >= nonWs) return true; // >= 20% 乱码/替换符
+        if (cjkCount >= 2) return false; // 已有可读中文正文
+        if (alnumCount <= 4) return true; // 极短纯符号/单页码（如 "- 1 -", "P2"）
+
+        String[] lines = text.split("\\r?\\n");
+        int nonEmptyLines = 0;
+        int headerLikeLines = 0;
+        for (String rawLine : lines) {
+            String line = rawLine.trim();
+            if (line.isEmpty()) continue;
+            nonEmptyLines++;
+            if (PDF_HEADER_FOOTER_LINE.matcher(line).matches()) {
+                headerLikeLines++;
+            }
+        }
+        return nonEmptyLines > 0 && headerLikeLines == nonEmptyLines;
+    }
+
+    private static boolean allSimplePagesReadable(List<String> pages) {
+        if (pages == null || pages.isEmpty()) return false;
+        for (String page : pages) {
+            if (isLikelyHeaderFooterOrGarbledPdfText(page)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static DocumentReadResult readPdf(Context context, File file, int budget) {
         try {
             List<String> simple = Build.VERSION.SDK_INT < 35 ? simplePdfText(file) : Collections.emptyList();
-            if (!simple.isEmpty() && !simple.contains("")) {
+            if (allSimplePagesReadable(simple)) {
                 return readPdfPages(file, budget, new PdfPages() {
                     public int count() { return simple.size(); }
                     public String text(int i) { return simple.get(i); }
@@ -2042,13 +2109,19 @@ public final class LocalUtilityToolPack {
             long scanEnd = 0;
             boolean scanned = false;
             try { text = safe(pages.text(i)); } catch (RuntimeException | IOException ignored) { }
-            if (text.isEmpty() && scans < 12 && remaining(end) > 300) {
+            boolean needsOcrFallback = isLikelyHeaderFooterOrGarbledPdfText(text);
+            if (needsOcrFallback && scans < 12 && remaining(end) > 300) {
                 scans++;
                 int timeout = Math.min(6500, remaining(end));
                 scanEnd = deadline(timeout);
-                try { text = safe(pages.ocr(i, timeout)); }
+                String ocrText = "";
+                try { ocrText = safe(pages.ocr(i, timeout)); }
                 catch (RuntimeException | IOException ignored) { }
-                scanned = !text.isEmpty();
+                if (!ocrText.isEmpty() && (text.isEmpty() || !isLikelyHeaderFooterOrGarbledPdfText(ocrText)
+                        || ocrText.length() > text.length())) {
+                    text = ocrText;
+                    scanned = true;
+                }
             }
             if (text.isEmpty()) { skipped++; continue; }
             String header = (result.length() > 0 ? "\n\n" : "") + (count > 1 ? "第 " + (i+1) + " 页\n" : "");

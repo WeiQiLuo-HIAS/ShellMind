@@ -182,7 +182,7 @@ public class ShellMindV31Test {
                     .toString());
             assertEquals(202, notifResp.code);
 
-            // tools/list -> 9 flat-schema tools (including text-first mobile_scroll_collect)
+            // tools/list -> 10 flat-schema tools (9 mobile_* + mobile_status)
             HttpResp listResp = request("POST", base + "/mcp", bridge.token, null, new JSONObject()
                     .put("jsonrpc", "2.0")
                     .put("id", 2)
@@ -190,7 +190,8 @@ public class ShellMindV31Test {
                     .toString());
             assertEquals(200, listResp.code);
             JSONArray tools = new JSONObject(listResp.body).getJSONObject("result").getJSONArray("tools");
-            assertEquals(9, tools.length());
+            assertEquals(10, tools.length());
+            assertTrue("MCP tools/list must declare mobile_status", tools.toString().contains("\"mobile_status\""));
             assertZeroLeakText("MCP tools/list", tools.toString());
 
             // tools/call mobile_snapshot -> strips base64 from text JSON block & appends image block

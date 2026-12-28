@@ -22,6 +22,7 @@ import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.List;
@@ -50,6 +51,55 @@ public final class DualSpeedGroupTimelineView extends LinearLayout {
     public static final String APPROVAL_DENY_LABEL = "拒绝";
 
     private static final Pattern VERSION_DIGITS_PATTERN = Pattern.compile("[vV]?(\\d+)");
+    private static final Pattern HUMAN_SHORT_VERSION_PATTERN = Pattern.compile("^[vV]?(\\d{1,3})$");
+    private static final Pattern HEX_PREFIX_PATTERN = Pattern.compile("^\\s*#[0-9A-Fa-f]{6}\\s*[·•\\-|]\\s*");
+    private static final Pattern PARTICIPANT_ID_TAIL_PATTERN = Pattern.compile(
+            "(?i)(?:\\s*[·•|]\\s*|\\s+-\\s+|\\s*[（(]\\s*)(?:"
+                    + "[0-9a-f]{4,16}(?:…|\\.{2,3}|~)[0-9a-f]{3,12}"
+                    + "|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+                    + "|[0-9a-f]{16,64}"
+                    + "|(?=[0-9a-f]*\\d)(?=[0-9a-f]*[a-f])[0-9a-f]{6,15}"
+                    + "|#[0-9a-f]{4,8}"
+                    + "|(?:session|sess|room|group|conv|req|msg|delivery|strm|ws|participant|agent|host|pilot|preview|build)[-_:/][a-z0-9._:-]{2,}"
+                    + "|(?:SD|T)-\\d{2,}[a-z0-9-]*"
+                    + ")\\s*[）)]?$"
+    );
+    private static final Pattern SYSTEM_CODE_WHOLE_PATTERN = Pattern.compile(
+            "(?i)^(?:"
+                    + "#[0-9a-f]{4,8}"
+                    + "|[0-9a-f]{4,16}(?:…|\\.{2,3}|~)[0-9a-f]{3,12}"
+                    + "|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+                    + "|[0-9a-f]{16,64}"
+                    + "|(?=[0-9a-f]*\\d)(?=[0-9a-f]*[a-f])[0-9a-f]{8,15}"
+                    + "|(?:group|room|session|sess|conv|req|msg|delivery|pilot|preview|ver|build|ticket|task|strm|participant|host|agent)[-_:/][a-z0-9._:-]{2,}"
+                    + "|ws:[a-z0-9._:/-]{2,}"
+                    + "|(?:SD|T)-\\d{2,}[a-z0-9-]*"
+                    + ")$"
+    );
+    private static final Pattern PROCESS_LOG_PREFIX_PATTERN =
+            Pattern.compile("^\\s*(?:\\[系统]|【系统】|\\[自动]|【自动】|\\[流转]|【流转】|\\[状态]|【状态】|系统[:：]\\s*)\\s*");
+    private static final Pattern PROCESS_LOG_ZH_PATTERN = Pattern.compile(
+            "^(?:(?:[^\\s,，。！？?!:：]{1,16}\\s+)?(?:(?:已|自动)?(?:认领|领取|接手|交还|归还|释放|移交|接管|签收|分派|分配)(?:了)?(?:任务|工单|会话|控制权|锁|本轮|讨论)?"
+                    + "(?:\\s*[（(]?[#A-Za-z0-9_.:/-]{1,40}[）)]?)?"
+                    + "|(?:自动已读|已自动已读|已读回执|已自动签收|已签收|已送达|已投递|已同步上下文|已同步进度|已加入群聊|已离开群聊|等待唤醒|已唤醒会话|心跳正常|队列排队中)"
+                    + "(?:\\s*[（(]?[#A-Za-z0-9_.:/-]{1,40}[）)]?)?))$"
+    );
+    private static final Pattern PROCESS_LOG_EN_PATTERN = Pattern.compile(
+            "(?i)^(?:auto[_-]?read|read[_-]?receipt|ack|acked|claimed|claim|released|release|handoff|heartbeat|queued|delivered|synced|joined|left)"
+                    + "(?:\\s+[（(]?[#a-z0-9_.:/-]{1,40}[）)]?)?$"
+    );
+    private static final Pattern SUBSTANTIVE_HUMAN_SIGNAL_PATTERN = Pattern.compile(
+            "(?:结论|决定|拍板|建议|方案|反对|分歧|风险|报错|异常|修复|已完成|通过|失败|请看|请问|需要|确认|修改|截图|附件|对比)"
+    );
+    private static final Pattern STACK_OR_DIFF_LINE_PATTERN = Pattern.compile(
+            "^\\s*(?:at\\s+[A-Za-z0-9_.$]+\\(|File\\s+\"|Caused by:|Traceback|@@\\s+[-+]?\\d+|[-+]{3}\\s+|\\d+\\s*[|:]\\s+)"
+    );
+
+    static final int BODY_COLLAPSE_CHAR_THRESHOLD = 420;
+    static final int BODY_COLLAPSE_LINE_THRESHOLD = 9;
+    static final int BODY_COLLAPSE_TECH_CHAR_THRESHOLD = 240;
+    static final int BODY_PREVIEW_MAX_LINES = 5;
+    static final int BODY_PREVIEW_MAX_CHARS = 260;
 
     /** 时间线渲染块类型。 */
     public enum BlockKind {
@@ -57,7 +107,8 @@ public final class DualSpeedGroupTimelineView extends LinearLayout {
         COLLAPSED_THREAD,
         EXPANDED_THREAD_HEADER,
         EXPANDED_THREAD_MESSAGE,
-        EXPANDED_THREAD_INTERJECT
+        EXPANDED_THREAD_INTERJECT,
+        COLLAPSED_PROCESS_LOG
     }
 
     /** 单个不可变渲染投影块。 */
@@ -132,6 +183,276 @@ public final class DualSpeedGroupTimelineView extends LinearLayout {
                     refVersionId
             );
         }
+
+        public static RenderBlock collapsedProcessLog(
+                String groupKey,
+                HarnessV2Contracts.ThreadSummaryLine summary,
+                List<HarnessV2Contracts.DualSpeedMessage> run
+        ) {
+            return new RenderBlock(
+                    BlockKind.COLLAPSED_PROCESS_LOG,
+                    groupKey,
+                    null,
+                    summary,
+                    run,
+                    "",
+                    ""
+            );
+        }
+    }
+
+    /** 长技术报文或带 detail 技术细节消息的首屏展示折算计划（绝不篡改正文内容）。 */
+    public static final class BodyCollapsePlan {
+        public final boolean shouldCollapse;
+        public final String previewText;
+        public final String fullText;
+        public final String detailText;
+        public final String expandLabel;
+
+        BodyCollapsePlan(boolean shouldCollapse, String previewText, String fullText,
+                         String detailText, String expandLabel) {
+            this.shouldCollapse = shouldCollapse;
+            this.previewText = previewText == null ? "" : previewText;
+            this.fullText = fullText == null ? "" : fullText;
+            this.detailText = detailText == null ? "" : detailText;
+            this.expandLabel = expandLabel == null ? "" : expandLabel;
+        }
+    }
+
+    /** 判断字符串是否为系统生成的编码/哈希/工单号/长版本串（仅用于元数据标签清洗，严禁作用于消息正文）。 */
+    public static boolean isSystemGeneratedCode(String raw) {
+        String s = safe(raw);
+        if (s.isEmpty()) return false;
+        return SYSTEM_CODE_WHOLE_PATTERN.matcher(s).matches();
+    }
+
+    /** 仅将纯短数字版本号（如 v2 / v3 / 2）转为自然中文“第 2 版”，系统长版本串返回空串不裸露。 */
+    public static String formatHumanShortVersion(String rawVersionId) {
+        String ver = safe(rawVersionId);
+        if (ver.isEmpty()) return "";
+        Matcher m = HUMAN_SHORT_VERSION_PATTERN.matcher(ver);
+        if (m.matches()) {
+            return "第 " + m.group(1) + " 版";
+        }
+        return "";
+    }
+
+    /** 清洗成员展示名中残留的系统短 UUID / 十六进制尾巴 / 电脑指纹前缀（绝不触碰消息正文）。 */
+    public static String cleanHumanParticipantName(String rawName) {
+        String s = safe(rawName);
+        if (s.isEmpty()) return "";
+        s = HEX_PREFIX_PATTERN.matcher(s).replaceFirst("").trim();
+        for (int i = 0; i < 4; i++) {
+            String next = PARTICIPANT_ID_TAIL_PATTERN.matcher(s).replaceFirst("").trim();
+            if (next.equals(s)) break;
+            s = next;
+        }
+        if (s.isEmpty() || isSystemGeneratedCode(s)) {
+            return "";
+        }
+        return s;
+    }
+
+    /** 将系统原始英文状态词转为平实中文，已有可读中文原样保留，纯机器编号则隐藏。 */
+    public static String humanizeStatusText(String rawStatus) {
+        String s = safe(rawStatus);
+        if (s.isEmpty() || isSystemGeneratedCode(s)) return "";
+        String low = s.toLowerCase(Locale.ROOT);
+        switch (low) {
+            case "delivered":
+            case "sent":
+                return "已送达";
+            case "read":
+            case "read_confirmed":
+            case "acked":
+            case "ack":
+                return "已读";
+            case "queued":
+                return "排队中";
+            case "pending":
+            case "waiting":
+                return "等待确认";
+            case "working":
+            case "running":
+            case "busy":
+            case "in_progress":
+                return "处理中";
+            case "replied":
+            case "completed":
+            case "done":
+                return "已回复";
+            case "failed":
+            case "error":
+                return "发送失败";
+            case "timeout":
+                return "响应超时";
+            case "offline":
+                return "离线";
+            case "idle":
+                return "空闲";
+            case "claimed":
+                return "已认领";
+            case "released":
+                return "已交还";
+            case "handoff":
+                return "已交接";
+            case "skipped":
+            case "muted":
+                return "已静音跳过";
+            default:
+                return s;
+        }
+    }
+
+    /**
+     * 识别群聊正面应降噪收拢的纯机器过程日志（如纯“认领/交还/自动已读”系统小条）。
+     * 人类消息、带附件消息、待确认决策、多行内容以及含结论/方案/分歧/报错的人话汇报绝不会被折叠。
+     */
+    public static boolean isMachineProcessLog(HarnessV2Contracts.DualSpeedMessage msg) {
+        if (msg == null) return false;
+        if ("user".equals(msg.role) || "human".equals(msg.role)) return false;
+        if (!msg.attachments.isEmpty()) return false;
+        if (msg.liveState == HarnessV2Contracts.LiveState.WAITING) return false;
+        if (!msg.refMessageId.isEmpty() || !formatHumanShortVersion(msg.refVersionId).isEmpty()) return false;
+        String raw = msg.text == null ? "" : msg.text.trim();
+        if (raw.isEmpty()) {
+            return "system".equalsIgnoreCase(msg.role);
+        }
+        if (raw.length() > 90 || raw.indexOf('\n') >= 0 || raw.indexOf('\r') >= 0) {
+            return false;
+        }
+        if (SUBSTANTIVE_HUMAN_SIGNAL_PATTERN.matcher(raw).find()) {
+            return false;
+        }
+        String normalized = PROCESS_LOG_PREFIX_PATTERN.matcher(raw).replaceFirst("").trim();
+        normalized = normalized.replaceAll("[。.!！~～]+$", "").trim();
+        if (normalized.isEmpty()) return true;
+        if (PROCESS_LOG_ZH_PATTERN.matcher(normalized).matches()) return true;
+        if (PROCESS_LOG_EN_PATTERN.matcher(normalized).matches()) return true;
+        return "system".equalsIgnoreCase(msg.role)
+                && normalized.length() <= 48
+                && !normalized.contains("?")
+                && !normalized.contains("？");
+    }
+
+    /** 将折叠后的纯机器过程日志格式化为极轻单行提示（隐藏工单号与系统编号）。 */
+    public static String formatProcessLogSummary(List<HarnessV2Contracts.DualSpeedMessage> logs) {
+        if (logs == null || logs.isEmpty()) return "协作流转提示";
+        if (logs.size() == 1) {
+            HarnessV2Contracts.DualSpeedMessage only = logs.get(0);
+            String actor = cleanHumanParticipantName(only != null ? only.actor : "");
+            String action = summarizeSingleProcessLogAction(only != null ? only.text : "");
+            if (!actor.isEmpty() && !action.isEmpty()) {
+                return actor + " " + action;
+            }
+            if (!action.isEmpty()) return action;
+            return "1 条系统流转提示";
+        }
+        Set<String> actors = new LinkedHashSet<>();
+        for (HarnessV2Contracts.DualSpeedMessage m : logs) {
+            if (m == null) continue;
+            String a = cleanHumanParticipantName(m.actor);
+            if (!a.isEmpty()) actors.add(a);
+        }
+        String whoPrefix = actors.isEmpty() ? "" : (String.join("、", actors) + " · ");
+        return whoPrefix + logs.size() + " 条协作流转提示";
+    }
+
+    private static String summarizeSingleProcessLogAction(String rawText) {
+        String s = safe(rawText);
+        s = PROCESS_LOG_PREFIX_PATTERN.matcher(s).replaceFirst("").trim();
+        s = s.replaceAll("[。.!！~～]+$", "").trim();
+        String low = s.toLowerCase(Locale.ROOT);
+        if (s.contains("自动已读") || low.startsWith("auto_read") || low.startsWith("auto-read") || low.startsWith("read_receipt")) {
+            return "自动已读";
+        }
+        if (s.contains("认领") || s.contains("领取") || s.contains("接手") || low.startsWith("claim")) {
+            return "已认领任务";
+        }
+        if (s.contains("交还") || s.contains("归还") || s.contains("释放") || low.startsWith("release")) {
+            return "已交还任务";
+        }
+        if (s.contains("移交") || s.contains("交接") || low.startsWith("handoff")) {
+            return "已交接任务";
+        }
+        if (s.contains("签收") || low.startsWith("ack")) {
+            return "已签收";
+        }
+        if (s.contains("送达") || s.contains("投递") || low.startsWith("deliver")) {
+            return "已送达";
+        }
+        if (s.contains("同步") || low.startsWith("sync")) {
+            return "已同步进度";
+        }
+        if (s.contains("加入")) return "已加入群聊";
+        if (s.contains("离开")) return "已离开群聊";
+        if (s.contains("心跳") || low.startsWith("heartbeat")) return "心跳正常";
+        if (s.contains("排队") || low.startsWith("queued")) return "排队等待中";
+        return "状态更新";
+    }
+
+    /**
+     * 为超长技术报文或含 detail 字段的消息生成首屏核心摘要与展开计划。
+     * 严禁修改、替换或清洗正文中的样品编号、代码、报错堆栈和版本号：展开后 100% 原样呈现。
+     */
+    public static BodyCollapsePlan planBodyDisplay(String rawText, String rawDetail) {
+        String text = rawText == null ? "" : rawText;
+        String detail = rawDetail == null ? "" : rawDetail.trim();
+        String[] lines = text.isEmpty() ? new String[0] : text.split("\\r?\\n", -1);
+        int lineCount = lines.length;
+        int charCount = text.codePointCount(0, text.length());
+        boolean hasCodeFence = text.contains("```");
+        int stackOrDiffLines = 0;
+        for (String ln : lines) {
+            if (STACK_OR_DIFF_LINE_PATTERN.matcher(ln).find()) stackOrDiffLines++;
+        }
+        boolean isLongTechBody = charCount > BODY_COLLAPSE_CHAR_THRESHOLD
+                || lineCount > BODY_COLLAPSE_LINE_THRESHOLD
+                || ((hasCodeFence || stackOrDiffLines >= 4) && charCount > BODY_COLLAPSE_TECH_CHAR_THRESHOLD);
+
+        if (!isLongTechBody) {
+            if (!detail.isEmpty()) {
+                return new BodyCollapsePlan(true, text, text, detail, "查看技术细节");
+            }
+            return new BodyCollapsePlan(false, text, text, "", "");
+        }
+
+        StringBuilder preview = new StringBuilder();
+        int keptLines = 0;
+        int keptChars = 0;
+        for (int i = 0; i < lines.length && keptLines < BODY_PREVIEW_MAX_LINES; i++) {
+            String ln = lines[i];
+            if (keptLines == 0 && ln.trim().isEmpty()) continue;
+            if (keptLines > 0 && ln.trim().startsWith("```")) break;
+            if (preview.length() > 0) preview.append('\n');
+            int linePoints = ln.codePointCount(0, ln.length());
+            int remaining = BODY_PREVIEW_MAX_CHARS - keptChars;
+            if (remaining <= 0) break;
+            if (linePoints > remaining) {
+                int cutOffset = ln.offsetByCodePoints(0, Math.max(1, remaining - 1));
+                preview.append(ln, 0, cutOffset).append("…");
+                keptChars = BODY_PREVIEW_MAX_CHARS;
+                keptLines++;
+                break;
+            }
+            preview.append(ln);
+            keptChars += linePoints;
+            keptLines++;
+        }
+        String previewStr = preview.toString().trim();
+        if (previewStr.isEmpty()) {
+            previewStr = clipPreservingOriginal(text, BODY_PREVIEW_MAX_CHARS);
+        } else if (!previewStr.endsWith("…") && previewStr.length() < text.trim().length()) {
+            previewStr = previewStr + "\n…";
+        }
+        String labelText = detail.isEmpty() ? "展开完整内容" : "展开完整内容与技术细节";
+        return new BodyCollapsePlan(true, previewStr, text, detail, labelText);
+    }
+
+    private static String clipPreservingOriginal(String raw, int maxCodePoints) {
+        if (raw == null || raw.isEmpty()) return "";
+        if (raw.codePointCount(0, raw.length()) <= maxCodePoints) return raw;
+        return raw.substring(0, raw.offsetByCodePoints(0, Math.max(1, maxCodePoints - 1))) + "…";
     }
 
     /** 版本锁死引用条模型（显示“正在回复第 X 版”并附带取消动作）。 */
@@ -155,6 +476,18 @@ public final class DualSpeedGroupTimelineView extends LinearLayout {
 
         public boolean isActive() {
             return !bannerText.isEmpty();
+        }
+
+        /** 面向人类界面的回复横幅文案：纯数字版号显示「正在回复第 X 版」，系统长版本串自动隐去。 */
+        public String humanBannerText() {
+            String shortVer = formatHumanShortVersion(refVersionId);
+            if (!shortVer.isEmpty()) {
+                return "正在回复" + shortVer;
+            }
+            if (!refMessageId.isEmpty()) {
+                return "正在回复指定消息";
+            }
+            return "";
         }
 
         public static String formatReplyVersionLabel(String refVersionId, String refMessageId) {
@@ -251,6 +584,37 @@ public final class DualSpeedGroupTimelineView extends LinearLayout {
             }
             boolean isThreadMsg = collapsible(current);
             if (!isThreadMsg) {
+                if (isMachineProcessLog(current)) {
+                    List<HarnessV2Contracts.DualSpeedMessage> logRun = new ArrayList<>();
+                    int k = i;
+                    while (k < n) {
+                        HarnessV2Contracts.DualSpeedMessage nextLog = rawMessages.get(k);
+                        if (nextLog == null) {
+                            k++;
+                            continue;
+                        }
+                        if (collapsible(nextLog) || !isMachineProcessLog(nextLog)
+                                || !current.roomId.equals(nextLog.roomId)
+                                || current.spaceKind != nextLog.spaceKind) {
+                            break;
+                        }
+                        logRun.add(nextLog);
+                        k++;
+                    }
+                    String procKey = "__proc__:" + current.id;
+                    if (expanded.contains(procKey)) {
+                        HarnessV2Contracts.ThreadSummaryLine summary = buildProcessLogSummaryLine(procKey, logRun);
+                        blocks.add(RenderBlock.collapsedProcessLog(procKey, summary, logRun));
+                        for (HarnessV2Contracts.DualSpeedMessage item : logRun) {
+                            blocks.add(RenderBlock.mainMessage(item));
+                        }
+                    } else {
+                        HarnessV2Contracts.ThreadSummaryLine summary = buildProcessLogSummaryLine(procKey, logRun);
+                        blocks.add(RenderBlock.collapsedProcessLog(procKey, summary, logRun));
+                    }
+                    i = k;
+                    continue;
+                }
                 blocks.add(RenderBlock.mainMessage(current));
                 i++;
                 continue;
@@ -295,6 +659,27 @@ public final class DualSpeedGroupTimelineView extends LinearLayout {
                 && m.liveState != LiveState.WAITING;
     }
 
+    private static HarnessV2Contracts.ThreadSummaryLine buildProcessLogSummaryLine(
+            String procKey,
+            List<HarnessV2Contracts.DualSpeedMessage> run
+    ) {
+        Set<String> participants = new LinkedHashSet<>();
+        for (HarnessV2Contracts.DualSpeedMessage msg : run) {
+            if (msg == null) continue;
+            String cleaned = cleanHumanParticipantName(msg.actor);
+            if (!cleaned.isEmpty()) participants.add(cleaned);
+        }
+        String summaryText = formatProcessLogSummary(run);
+        return new HarnessV2Contracts.ThreadSummaryLine(
+                procKey,
+                new ArrayList<>(participants),
+                summaryText,
+                run.size(),
+                summaryText,
+                false
+        );
+    }
+
     private static HarnessV2Contracts.ThreadSummaryLine buildThreadSummary(
             String threadId,
             List<HarnessV2Contracts.DualSpeedMessage> run
@@ -304,7 +689,11 @@ public final class DualSpeedGroupTimelineView extends LinearLayout {
         String firstNonEmptyText = "";
         String lastNonEmptyText = "";
         for (HarnessV2Contracts.DualSpeedMessage msg : run) {
-            String who = !msg.actor.isEmpty() ? msg.actor : msg.role;
+            String rawWho = !msg.actor.isEmpty() ? msg.actor : msg.role;
+            String who = cleanHumanParticipantName(rawWho);
+            if (who.isEmpty() && !rawWho.isEmpty() && !isSystemGeneratedCode(rawWho)) {
+                who = rawWho;
+            }
             if (!who.isEmpty()) {
                 participants.add(who);
             }
@@ -464,17 +853,24 @@ public final class DualSpeedGroupTimelineView extends LinearLayout {
         final RenderBlock block;
         final View view;
         final ContextualActionCard card;
-
         final MessageReceipts receipts;
+        final String detail;
+        final boolean procExpanded;
 
-        BoundRow(RenderBlock block, View view, ContextualActionCard card, MessageReceipts receipts) {
+        BoundRow(RenderBlock block, View view, ContextualActionCard card,
+                 MessageReceipts receipts, String detail, boolean procExpanded) {
             this.receipts = receipts;
             this.block = block;
             this.view = view;
             this.card = card;
+            this.detail = safe(detail);
+            this.procExpanded = procExpanded;
         }
 
-        boolean matches(RenderBlock next, ContextualActionCard nextCard, MessageReceipts nextReceipts) {
+        boolean matches(RenderBlock next, ContextualActionCard nextCard,
+                        MessageReceipts nextReceipts, String nextDetail, boolean nextProcExpanded) {
+            if (procExpanded != nextProcExpanded) return false;
+            if (!detail.equals(safe(nextDetail))) return false;
             if (receipts != nextReceipts && (nextReceipts == null || receipts == null
                     || !receipts.people.equals(nextReceipts.people))) return false;
             if (card != nextCard || block.kind != next.kind || !block.threadId.equals(next.threadId)) return false;
@@ -501,8 +897,10 @@ public final class DualSpeedGroupTimelineView extends LinearLayout {
         for (int i = 0; i < a.attachments.size(); i++) {
             RemoteCodexChat.Attachment x = a.attachments.get(i), y = b.attachments.get(i);
             if (x == y) continue;
-            if (x == null || y == null || !x.name.equals(y.name) || !x.localPath.equals(y.localPath)
-                    || !x.mediaToken.equals(y.mediaToken) || !x.sha256.equals(y.sha256) || !x.kind.equals(y.kind)
+            if (x == null || y == null || !x.attachmentId.equals(y.attachmentId)
+                    || !x.name.equals(y.name) || !x.localPath.equals(y.localPath)
+                    || !x.mediaToken.equals(y.mediaToken) || !x.remoteUrl.equals(y.remoteUrl)
+                    || !x.sha256.equals(y.sha256) || !x.kind.equals(y.kind)
                     || !x.mimeType.equals(y.mimeType) || x.sizeBytes != y.sizeBytes) return false;
         }
         return true;
@@ -512,6 +910,7 @@ public final class DualSpeedGroupTimelineView extends LinearLayout {
     private final Map<String, View> targets = new HashMap<>();
     // Cleared when a row leaves the authorized snapshot. Keys are scoped to a single room.
     private final Set<String> expandedRecipients = new LinkedHashSet<>();
+    private final Set<String> expandedMessageBodies = new LinkedHashSet<>();
     private String receiptRoomId = "";
     private SpaceKind receiptRoomKind;
     private ThemeManager boundTheme;
@@ -573,18 +972,29 @@ public final class DualSpeedGroupTimelineView extends LinearLayout {
     void renderTimeline(List<DualSpeedMessage> messages, Set<String> expanded, boolean all,
                         ThemeManager theme, TimelineCallbacks listener, CatchupBrief brief,
                         Map<String, ContextualActionCard> actions, Map<String, MessageReceipts> receiptLines) {
+        renderTimeline(messages, expanded, all, theme, listener, brief, actions, receiptLines, Collections.emptyMap());
+    }
+
+    void renderTimeline(List<DualSpeedMessage> messages, Set<String> expanded, boolean all,
+                        ThemeManager theme, TimelineCallbacks listener, CatchupBrief brief,
+                        Map<String, ContextualActionCard> actions, Map<String, MessageReceipts> receiptLines,
+                        Map<String, String> messageDetails) {
         Context c = getContext();
         DualSpeedMessage firstMessage = messages == null || messages.isEmpty() ? null : messages.get(0);
         if (firstMessage == null || !receiptRoomId.equals(firstMessage.roomId)
                 || receiptRoomKind != firstMessage.spaceKind) {
             clearLocation();
             expandedRecipients.clear();
+            expandedMessageBodies.clear();
             receiptRoomId = firstMessage == null ? "" : firstMessage.roomId;
             receiptRoomKind = firstMessage == null ? null : firstMessage.spaceKind;
         }
-        expandedRecipients.retainAll(receiptLines.keySet());
+        Map<String, MessageReceipts> safeReceipts = receiptLines == null ? Collections.emptyMap() : receiptLines;
+        Map<String, String> safeDetails = messageDetails == null ? Collections.emptyMap() : messageDetails;
+        Set<String> safeExpanded = expanded == null ? Collections.emptySet() : expanded;
+        expandedRecipients.retainAll(safeReceipts.keySet());
         ThemeManager t = theme != null ? theme : ThemeManager.load(c);
-        List<RenderBlock> blocks = buildRenderBlocks(messages, expanded, all);
+        List<RenderBlock> blocks = buildRenderBlocks(messages, safeExpanded, all);
         boolean reuse = t == boundTheme && listener == boundCallbacks;
         Map<String, BoundRow> next = new HashMap<>();
         targets.clear();
@@ -623,17 +1033,20 @@ public final class DualSpeedGroupTimelineView extends LinearLayout {
             if (next.containsKey(key)) key += "/" + ordered.size();
             ContextualActionCard card = actions == null || block.message == null ? null : actions.get(block.message.id);
             BoundRow prev = rows.get(key);
-            MessageReceipts receipts = block.message == null ? null : receiptLines.get(block.message.id);
-            View v = reuse && prev != null && prev.matches(block, card, receipts) ? prev.view
-                    : buildRow(c, block, t, listener, card, receipts);
-            next.put(key, new BoundRow(block, v, card, receipts));
+            MessageReceipts receipts = block.message == null ? null : safeReceipts.get(block.message.id);
+            String msgDetail = block.message == null ? "" : safe(safeDetails.get(block.message.id));
+            boolean procExpanded = block.kind == BlockKind.COLLAPSED_PROCESS_LOG
+                    && safeExpanded.contains(block.threadId);
+            View v = reuse && prev != null && prev.matches(block, card, receipts, msgDetail, procExpanded) ? prev.view
+                    : buildRow(c, block, t, listener, card, receipts, msgDetail, procExpanded);
+            next.put(key, new BoundRow(block, v, card, receipts, msgDetail, procExpanded));
             ordered.add(v);
             if (first != null) {
                 v.setTag(first.id);
                 targets.put(first.id, v);
                 if (brief != null && first.id.equals(brief.sinceMessageId)) after = ordered.size();
             }
-            if (block.kind == BlockKind.COLLAPSED_THREAD) {
+            if (block.kind == BlockKind.COLLAPSED_THREAD || block.kind == BlockKind.COLLAPSED_PROCESS_LOG) {
                 for (DualSpeedMessage m : block.threadMessages) {
                     targets.put(m.id, v);
                     if (brief != null && m.id.equals(brief.sinceMessageId)) after = ordered.size();
@@ -728,11 +1141,14 @@ public final class DualSpeedGroupTimelineView extends LinearLayout {
     }
 
     private View buildRow(Context ctx, RenderBlock block, ThemeManager t,
-                          TimelineCallbacks cb, ContextualActionCard card, MessageReceipts receipts) {
+                          TimelineCallbacks cb, ContextualActionCard card, MessageReceipts receipts,
+                          String detail, boolean procExpanded) {
         switch (block.kind) {
             case MAIN_MESSAGE:
             case EXPANDED_THREAD_MESSAGE:
-                LinearLayout message = messageView(ctx, block.message, block.kind == BlockKind.EXPANDED_THREAD_MESSAGE, t, cb);
+                LinearLayout message = messageView(
+                        ctx, block.message, block.kind == BlockKind.EXPANDED_THREAD_MESSAGE,
+                        t, cb, detail, expandedMessageBodies);
                 if (receipts != null) message.addView(receiptPanel(ctx, block.message.id, receipts, t));
                 if (card != null) message.addView(renderContextualActionCard(ctx, card, t, cb));
                 return message;
@@ -743,6 +1159,22 @@ public final class DualSpeedGroupTimelineView extends LinearLayout {
                     if (cb != null) cb.onInterjectThread(block.threadId, block.interjectRefMessageId, block.interjectRefVersionId);
                 }), WRAP, WRAP);
                 return footer;
+            case COLLAPSED_PROCESS_LOG: {
+                ThreadSummaryLine s = block.threadSummary;
+                LinearLayout strip = row(ctx);
+                LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(MATCH, WRAP);
+                slp.setMargins(dp(ctx, 16), dp(ctx, 2), dp(ctx, 16), dp(ctx, 2));
+                strip.setLayoutParams(slp);
+                strip.setPadding(dp(ctx, 10), dp(ctx, 5), dp(ctx, 10), dp(ctx, 5));
+                strip.setBackground(rounded(ctx, t.inputBg, 10));
+                String summaryText = s != null && !s.topicLabel.isEmpty()
+                        ? s.topicLabel : formatProcessLogSummary(block.threadMessages);
+                strip.addView(single(label(ctx, summaryText, 12, t.textSecondary, t)), weight());
+                strip.addView(label(ctx, procExpanded ? "收起" : "展开", 12, t.accentTextHex(), t), WRAP, WRAP);
+                strip.setContentDescription(summaryText + (procExpanded ? "，收起流转记录" : "，展开流转记录"));
+                clickable(strip, v -> { if (cb != null) cb.onToggleThread(block.threadId, !procExpanded); });
+                return strip;
+            }
             default:
                 boolean collapsed = block.kind == BlockKind.COLLAPSED_THREAD;
                 ThreadSummaryLine s = block.threadSummary;
@@ -791,18 +1223,21 @@ public final class DualSpeedGroupTimelineView extends LinearLayout {
                 entry.setPadding(dp(c, 10), dp(c, 9), dp(c, 10), dp(c, 9));
                 entry.setBackground(rounded(c, t.surface, 10));
                 String marker = target.confirmed ? "已读" : "未确认已读";
-                TextView who = label(c, target.identity() + " · " + marker, 14,
+                String cleanWho = cleanHumanParticipantName(target.identity());
+                if (cleanWho.isEmpty()) cleanWho = "群成员";
+                TextView who = label(c, cleanWho + " · " + marker, 14,
                         target.confirmed ? t.accentTextHex() : t.textPrimary, t);
                 who.setTypeface(Typeface.DEFAULT_BOLD);
                 entry.addView(who);
-                if (!target.status.isEmpty()) {
-                    entry.addView(label(c, "宿主状态  " + target.status, 13, t.textSecondary, t));
+                String humanStatus = humanizeStatusText(target.status);
+                if (!humanStatus.isEmpty()) {
+                    entry.addView(label(c, "处理状态  " + humanStatus, 13, t.textSecondary, t));
                 }
                 String timeText = localTime(target.at);
                 if (!timeText.isEmpty()) {
                     entry.addView(label(c, "更新时间  " + timeText, 12, t.textSecondary, t));
                 }
-                if (!target.ackSummary.isEmpty()) {
+                if (!target.ackSummary.isEmpty() && !isSystemGeneratedCode(target.ackSummary)) {
                     entry.addView(label(c, "回执摘要  " + target.ackSummary, 13, t.textSecondary, t));
                 }
                 if (!target.reply.isEmpty()) {
@@ -840,7 +1275,18 @@ public final class DualSpeedGroupTimelineView extends LinearLayout {
         return "回复" + version + " 消息 " + ref;
     }
 
-    private static LinearLayout messageView(Context c, DualSpeedMessage m, boolean nested, ThemeManager t, TimelineCallbacks cb) {
+    /** 面向人类群聊卡片的引用提示文案：隐藏系统生成的 versionId / room-xxxx / pilot-xxxx 编号。 */
+    public static String humanReferenceCaption(DualSpeedMessage message) {
+        if (message == null) return "";
+        String shortVer = formatHumanShortVersion(message.refVersionId);
+        if (!message.refMessageId.isEmpty()) {
+            return shortVer.isEmpty() ? "引用了较早消息 · 查看原话" : ("回复" + shortVer + " · 查看原话");
+        }
+        return shortVer;
+    }
+
+    private static LinearLayout messageView(Context c, DualSpeedMessage m, boolean nested, ThemeManager t,
+                                            TimelineCallbacks cb, String detail, Set<String> expandedBodies) {
         boolean own = "user".equals(m.role) || "human".equals(m.role);
         LinearLayout box = column(c);
         LinearLayout.LayoutParams margin = new LinearLayout.LayoutParams(MATCH, WRAP);
@@ -848,7 +1294,9 @@ public final class DualSpeedGroupTimelineView extends LinearLayout {
         box.setLayoutParams(margin);
         box.setPaddingRelative(dp(c, 12), 0, dp(c, 10), dp(c, 12));
         if (own || nested) box.setBackground(rounded(c, own ? t.userCard : t.surface, t.cornerRadiusDp));
-        String who = m.actor.isEmpty() ? (own ? "我" : m.role) : m.actor;
+        String cleanedActor = cleanHumanParticipantName(m.actor);
+        String who = !cleanedActor.isEmpty() ? cleanedActor
+                : (own ? "我" : (!m.actor.isEmpty() && !isSystemGeneratedCode(m.actor) ? m.actor : "群成员"));
         LinearLayout meta = row(c);
         TextView sender = single(label(c, who, 13, t.accentTextHex(), t));
         sender.setTag(SENDER_LABEL);
@@ -862,7 +1310,7 @@ public final class DualSpeedGroupTimelineView extends LinearLayout {
         TextView when = single(label(c, state.isEmpty() ? time : state + " · " + time, 12,
                 m.liveState == LiveState.WAITING ? t.amberTextHex() : t.textSecondary, t));
         when.setMaxWidth(dp(c, 116));
-        when.setContentDescription(state + " " + m.createdAt);
+        when.setContentDescription((state.isEmpty() ? "" : state + " ") + time);
         meta.addView(when, WRAP, WRAP);
         View.OnClickListener replyToThis = v -> {
             if (cb != null) cb.onInterjectThread(m.threadId, m.id, m.refVersionId);
@@ -872,26 +1320,74 @@ public final class DualSpeedGroupTimelineView extends LinearLayout {
             reply.setGravity(Gravity.CENTER);
             reply.setMinimumWidth(dp(c, 48));
             reply.setPaddingRelative(dp(c, 8), 0, 0, 0);
-            reply.setContentDescription(replyActionLabel(m) + "，" + who + " " + m.refVersionId);
+            String shortVerDesc = formatHumanShortVersion(m.refVersionId);
+            reply.setContentDescription(replyActionLabel(m) + "，" + who + (shortVerDesc.isEmpty() ? "" : " " + shortVerDesc));
             clickable(reply, replyToThis);
             meta.addView(reply, WRAP, WRAP);
         }
         box.addView(meta);
-        if (!m.refMessageId.isEmpty() || !m.refVersionId.isEmpty()) {
-            TextView link = single(label(c, referenceCaption(m), 13, t.accentTextHex(), t));
+        String refCaption = humanReferenceCaption(m);
+        if (!refCaption.isEmpty()) {
+            TextView link = single(label(c, refCaption, 13, t.accentTextHex(), t));
             if (!m.refMessageId.isEmpty()) {
-                link.setContentDescription(referenceCaption(m) + "，查看原文");
+                link.setContentDescription(refCaption);
                 clickable(link, v -> { if (cb != null) cb.onOriginalRequested(m.refMessageId, m.refVersionId); });
             } else if (!m.id.isEmpty()) {
-                link.setContentDescription("回复此版 " + m.refVersionId);
+                link.setContentDescription("回复" + refCaption);
                 clickable(link, replyToThis);
             }
             box.addView(link);
         }
-        if (!m.text.isEmpty()) {
-            LinearLayout body = column(c);
-            MarkdownRenderer.renderInto(c, body, m.text, t, nested ? 14f : 16f, t.textPrimary);
-            box.addView(body);
+        String cleanDetail = detail == null ? "" : detail.trim();
+        if (!m.text.isEmpty() || !cleanDetail.isEmpty()) {
+            BodyCollapsePlan bodyPlan = planBodyDisplay(m.text, cleanDetail);
+            LinearLayout bodyContainer = column(c);
+            box.addView(bodyContainer);
+            float bodySize = nested ? 14f : 16f;
+            if (!bodyPlan.shouldCollapse) {
+                if (!bodyPlan.fullText.isEmpty()) {
+                    MarkdownRenderer.renderInto(c, bodyContainer, bodyPlan.fullText, t, bodySize, t.textPrimary);
+                }
+            } else {
+                TextView toggleBtn = label(c, "", 13, t.accentTextHex(), t);
+                toggleBtn.setTypeface(Typeface.DEFAULT_BOLD);
+                toggleBtn.setPadding(0, dp(c, 4), 0, dp(c, 2));
+                Runnable renderBodyState = () -> {
+                    boolean isExpanded = expandedBodies != null && !m.id.isEmpty() && expandedBodies.contains(m.id);
+                    bodyContainer.removeAllViews();
+                    String toShow = isExpanded ? bodyPlan.fullText : bodyPlan.previewText;
+                    if (!toShow.isEmpty()) {
+                        LinearLayout mainPart = column(c);
+                        MarkdownRenderer.renderInto(c, mainPart, toShow, t, bodySize, t.textPrimary);
+                        bodyContainer.addView(mainPart);
+                    }
+                    if (isExpanded && !bodyPlan.detailText.isEmpty()) {
+                        LinearLayout detailBox = column(c);
+                        detailBox.setBackground(rounded(c, t.inputBg, 10));
+                        detailBox.setPadding(dp(c, 10), dp(c, 8), dp(c, 10), dp(c, 8));
+                        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(MATCH, WRAP);
+                        dlp.topMargin = dp(c, 6);
+                        detailBox.setLayoutParams(dlp);
+                        TextView detailTitle = label(c, "技术细节", 12, t.textSecondary, t);
+                        detailTitle.setTypeface(Typeface.DEFAULT_BOLD);
+                        detailBox.addView(detailTitle);
+                        LinearLayout detailContent = column(c);
+                        MarkdownRenderer.renderInto(c, detailContent, bodyPlan.detailText, t, 13.5f, t.textPrimary);
+                        detailBox.addView(detailContent);
+                        bodyContainer.addView(detailBox);
+                    }
+                    toggleBtn.setText(isExpanded ? "收起" : bodyPlan.expandLabel);
+                    toggleBtn.setContentDescription(isExpanded ? "收起完整内容" : bodyPlan.expandLabel);
+                };
+                clickable(toggleBtn, v -> {
+                    if (expandedBodies != null && !m.id.isEmpty()) {
+                        if (!expandedBodies.remove(m.id)) expandedBodies.add(m.id);
+                    }
+                    renderBodyState.run();
+                });
+                renderBodyState.run();
+                box.addView(toggleBtn, WRAP, WRAP);
+            }
         } else if (m.attachments.isEmpty() && state.isEmpty()) {
             box.addView(label(c, "原文暂不可用", 14, t.textSecondary, t));
         }
@@ -928,8 +1424,20 @@ public final class DualSpeedGroupTimelineView extends LinearLayout {
             panel.addView(preview, MATCH, height);
             AppExecutors.runIo(() -> {
                 File source = localMedia(c.getFilesDir(), file.localPath);
-                if (source == null && !file.mediaToken.isEmpty()) {
-                    source = new RemoteAttachmentStore(c).getCachedMediaFile(file.mediaToken);
+                if (source == null) {
+                    RemoteAttachmentStore store = new RemoteAttachmentStore(c);
+                    if (!file.mediaToken.isEmpty()) {
+                        source = store.getCachedMediaFile(file.mediaToken);
+                    }
+                    if (source == null && !file.attachmentId.isEmpty()) {
+                        source = store.getCachedMediaFile("room-att:" + file.attachmentId);
+                    }
+                    if (source == null && !file.remoteUrl.isEmpty()) {
+                        source = store.getCachedMediaFile("room-url:" + file.remoteUrl);
+                    }
+                    if (source == null && !file.sha256.isEmpty()) {
+                        source = store.getCachedMediaFile("room-sha:" + file.sha256);
+                    }
                 }
                 if (source != null) {
                     String path = source.getAbsolutePath();
@@ -1016,8 +1524,12 @@ public final class DualSpeedGroupTimelineView extends LinearLayout {
 
     private static String speakerName(DualSpeedMessage source) {
         if (source == null) return "";
-        String name = clipText(source.actor, 64);
-        if (name.isEmpty() || source.actor.equals(source.sessionId) || source.actor.equals(source.id)
+        if (source.actor.isEmpty() || source.actor.equals(source.sessionId) || source.actor.equals(source.id)) {
+            return "";
+        }
+        String cleaned = cleanHumanParticipantName(source.actor);
+        String name = clipText(cleaned, 64);
+        if (name.isEmpty()
                 || name.matches("(?i)(?:[a-f0-9]{8}-[a-f0-9-]{27}|session-[a-f0-9-]{12,})")) return "";
         return name;
     }
@@ -1214,7 +1726,8 @@ public final class DualSpeedGroupTimelineView extends LinearLayout {
         header.addView(title, weight());
         box.addView(header);
         if (!model.summary.isEmpty()) box.addView(label(c, model.summary, 14, t.textSecondary, t));
-        if (!model.refVersionId.isEmpty()) box.addView(label(c, "版本 " + model.refVersionId, 13, t.accentTextHex(), t));
+        String shortCardVer = formatHumanShortVersion(model.refVersionId);
+        if (!shortCardVer.isEmpty()) box.addView(label(c, shortCardVer, 13, t.accentTextHex(), t));
         LinearLayout actions = row(c);
         if (!model.primaryLabel.isEmpty()) {
             actions.addView(button(c, model.primaryLabel, t.primaryBtnFg, t.primaryBtnBg, t, v -> {
@@ -1240,7 +1753,9 @@ public final class DualSpeedGroupTimelineView extends LinearLayout {
         LinearLayout bar = row(c);
         bar.setBackground(rounded(c, t.accentSoftHex(), 12));
         if (banner == null || !banner.isActive()) { bar.setVisibility(GONE); return bar; }
-        String caption = banner.bannerText + (banner.previewSnippet.isEmpty() ? "" : " · " + banner.previewSnippet);
+        String humanText = banner.humanBannerText();
+        if (humanText.isEmpty()) { bar.setVisibility(GONE); return bar; }
+        String caption = humanText + (banner.previewSnippet.isEmpty() ? "" : " · " + banner.previewSnippet);
         TextView anchor = single(label(c, caption, 13, t.accentTextHex(), t));
         anchor.setPaddingRelative(dp(c, 12), 0, 0, 0);
         anchor.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);

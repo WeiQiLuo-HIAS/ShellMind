@@ -30,6 +30,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Pattern;
 
 /**
  * 统一视觉识字与触控底座 (UnifiedScreenEngine)：
@@ -53,6 +54,9 @@ public final class UnifiedScreenEngine {
 
     public static final String PAYMENT_BLOCKED_MSG =
             "已拦截最终付款扣款点击（价格与页面信息可正常读取），如需付款请交由机主本人确认";
+
+    private static final Pattern NON_ZERO_EXIT_CODE_PATTERN =
+            Pattern.compile("(?:退出码\\s*[1-9]\\d*|exit\\s*code\\s*[:=]?\\s*[1-9]\\d*)", Pattern.CASE_INSENSITIVE);
 
     public interface OptionalA11yTask<T> {
         T run(ShellMindAccessibilityService svc) throws Exception;
@@ -754,7 +758,8 @@ public final class UnifiedScreenEngine {
     }
 
     /**
-     * 统一坐标点击：支付红线检查 -> 无障碍手势优先 -> 自动回退 Shizuku/Shell input [-d id] tap x y。
+     * 统一坐标点击：支付红线检查（无障碍关闭且 OCR 缓存过期时强制刷新检测，检测不可用则拒绝高危盲点）
+     * -> 无障碍手势优先 -> 自动回退 Shizuku/Shell input [-d id] tap x y。
      */
     public static ActionOutcome tapXy(
             Context app,
@@ -777,8 +782,15 @@ public final class UnifiedScreenEngine {
         if (svc != null && bridge.isPointPaymentConfirmByA11y(svc, displayId, x, y)) {
             return ActionOutcome.blocked(PAYMENT_BLOCKED_MSG);
         }
-        if (isPointOnCachedOcrPaymentConfirm(displayId, x, y, bridge.nowMs())) {
-            return ActionOutcome.blocked(PAYMENT_BLOCKED_MSG);
+        if (svc != null) {
+            if (isPointOnCachedOcrPaymentConfirm(displayId, x, y, bridge.nowMs())) {
+                return ActionOutcome.blocked(PAYMENT_BLOCKED_MSG);
+            }
+        } else {
+            String blindGuardReason = verifyPointSafetyWhenAccessibilityUnavailable(app, displayId, x, y);
+            if (blindGuardReason != null) {
+                return ActionOutcome.blocked(blindGuardReason);
+            }
         }
 
         if (svc != null && bridge.tapByA11y(svc, displayId, x, y, title, stepTag)) {
@@ -1203,8 +1215,29 @@ public final class UnifiedScreenEngine {
 
     static boolean isShellInputSuccess(String r) {
         if (r == null) return false;
-        return !r.contains("失败") && !r.contains("Error")
-                && !r.contains("Exception") && !r.contains("SecurityException");
+        String trimmed = r.trim();
+        if (trimmed.isEmpty()) return false;
+        if (NON_ZERO_EXIT_CODE_PATTERN.matcher(trimmed).find()) {
+            return false;
+        }
+        String low = trimmed.toLowerCase(Locale.ROOT);
+        if (trimmed.contains("失败")
+                || trimmed.contains("已拦截")
+                || trimmed.contains("已跳过")
+                || trimmed.contains("已自动终止")
+                || low.contains("error")
+                || low.contains("exception")
+                || low.contains("permission denied")
+                || low.contains("not found")
+                || low.contains("unable to")
+                || low.contains("failed")
+                || low.contains("killed")
+                || low.contains("aborted")
+                || low.contains("unknown command")
+                || low.contains("invalid argument")) {
+            return false;
+        }
+        return true;
     }
 
     private static String buildInputPrefix(int displayId) {
@@ -1259,19 +1292,85 @@ public final class UnifiedScreenEngine {
         return "检测到支付或密码敏感界面";
     }
 
-    private static boolean isPointOnCachedOcrPaymentConfirm(int displayId, int x, int y, long nowMs) {
-        CachedOcrEntry entry = OCR_CACHE.get(displayId);
-        if (entry == null || entry.result == null || (nowMs - entry.capturedAtMs) > OCR_CACHE_TTL_MS) {
+    private static boolean isOcrResultPointPaymentConfirm(LocalOcrEngine.OcrResult ocrResult, int x, int y) {
+        if (ocrResult == null || !ocrResult.ok || ocrResult.lines == null) {
             return false;
         }
-        for (LocalOcrEngine.OcrLine line : entry.result.lines) {
-            if (line == null || !line.hasValidBounds()) continue;
-            if (!ShellMindAccessibilityService.isPaymentConfirmText(line.text)) continue;
+        boolean hasActiveNoPin = false;
+        for (LocalOcrEngine.OcrLine line : ocrResult.lines) {
+            if (line == null || line.text == null) continue;
+            if (line.text.contains("免密") && !ShellMindAccessibilityService.isBenignNoPinMention(line.text)) {
+                hasActiveNoPin = true;
+                break;
+            }
+        }
+        for (LocalOcrEngine.OcrLine line : ocrResult.lines) {
+            if (line == null || !line.hasValidBounds() || line.text == null) continue;
+            boolean lineIsPayBtn = ShellMindAccessibilityService.isPaymentConfirmText(line.text)
+                    || (hasActiveNoPin && line.text.contains("提交订单"));
+            if (!lineIsPayBtn) continue;
             if (x >= line.left - 8 && x <= line.right + 8 && y >= line.top - 8 && y <= line.bottom + 8) {
                 return true;
             }
         }
         return false;
+    }
+
+    private static boolean isPointOnCachedOcrPaymentConfirm(int displayId, int x, int y, long nowMs) {
+        CachedOcrEntry entry = OCR_CACHE.get(displayId);
+        if (entry == null || entry.result == null || (nowMs - entry.capturedAtMs) > OCR_CACHE_TTL_MS) {
+            return false;
+        }
+        return isOcrResultPointPaymentConfirm(entry.result, x, y);
+    }
+
+    /**
+     * 无障碍关闭时的坐标点击红线守卫：
+     * 1. 若 3 秒内存在有效 OCR 缓存，直接用缓存复核整屏敏感态及目标点是否落在支付确认按钮；
+     * 2. 若缓存不存在或已超过 3 秒过期，强制现截现识刷新检测；
+     * 3. 若离线 OCR 不可用、截屏为空或识别失败，一律拒绝高危盲点，彻底堵死缓存过期裸点绕过。
+     */
+    private static String verifyPointSafetyWhenAccessibilityUnavailable(
+            Context app, int displayId, int x, int y) {
+        Bridge bridge = activeBridge;
+        long now = bridge.nowMs();
+        CachedOcrEntry entry = OCR_CACHE.get(displayId);
+        if (entry != null && entry.result != null && (now - entry.capturedAtMs) <= OCR_CACHE_TTL_MS) {
+            if (isOcrResultSensitive(entry.result)) {
+                invalidateOcrCache(displayId);
+                return "离线识字检测到支付/密码敏感画面，已安全中止点击";
+            }
+            if (isOcrResultPointPaymentConfirm(entry.result, x, y)) {
+                return PAYMENT_BLOCKED_MSG;
+            }
+            return null;
+        }
+
+        // 缓存缺失或已过 3 秒：必须先刷新视觉检测，绝不允许盲点绕过支付红线
+        invalidateOcrCache(displayId);
+        if (!bridge.isOcrAvailable(app)) {
+            return "无障碍未开启且离线识字不可用，为保障支付安全已拒绝高危盲点坐标";
+        }
+        String b64 = captureDisplayJpegBase64(app, displayId, LocalOcrEngine.DEFAULT_MAX_LONG_SIDE_PX, 82);
+        if (b64.isEmpty()) {
+            return "无障碍未开启且刷新截屏失败，为保障支付安全已拒绝高危盲点坐标";
+        }
+        int[] dims = getDisplaySize(app, displayId);
+        LocalOcrEngine.OcrResult fresh = bridge.recognizeJpegBase64(
+                app, b64, dims[0], dims[1], LocalOcrEngine.recommendedFallbackTimeoutMs());
+        if (fresh == null || !fresh.ok) {
+            return "无障碍未开启且刷新视觉检测失败，为保障支付安全已拒绝高危盲点坐标";
+        }
+        if (isOcrResultSensitive(fresh)) {
+            invalidateOcrCache(displayId);
+            return "刷新离线识字检测到支付/密码敏感画面，已拦截坐标点击";
+        }
+        String fgPkg = bridge.resolveForegroundPackage(app, displayId, null);
+        OCR_CACHE.put(displayId, new CachedOcrEntry(fresh, bridge.nowMs(), dims[0], dims[1], fgPkg));
+        if (isOcrResultPointPaymentConfirm(fresh, x, y)) {
+            return PAYMENT_BLOCKED_MSG;
+        }
+        return null;
     }
 
     private static boolean updateSplashStuckState(int displayId, boolean splashLike, String splashText, long nowMs) {

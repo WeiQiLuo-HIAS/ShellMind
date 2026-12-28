@@ -416,16 +416,17 @@ final class PairedUpdate {
         return true;
     }
 
-    private void checkComputer() {
-        ExoHostProfileStore.HostProfile current = ExoHostProfileStore.getActiveHost(app);
-        if (host == null || !host.samePair(current) || !hasEncryptedUpdateChannel(host))
+    private ExoHostProfileStore.HostProfile checkComputer() {
+        ExoHostProfileStore.HostProfile fresh = ExoHostProfileStore.resolveFreshSamePairHost(app, host);
+        if (fresh == null || !hasEncryptedUpdateChannel(fresh))
             throw new IllegalStateException("原电脑或配对已变化，已停止更新。请核对当前电脑。");
+        return fresh;
     }
     private JSONObject call(JSONObject body) {
         if (cancelled) throw new IllegalStateException("已暂停。");
-        checkComputer();
+        ExoHostProfileStore.HostProfile freshHost = checkComputer();
         ExoRemoteClient.EngineJsonResponse r = ExoRemoteClient.requestEngineJsonOverPairedE2ee(
-                app, host, "POST", PATH, body, 35_000, true);
+                app, freshHost, "POST", PATH, body, 35_000, true);
         checkComputer();
         if (r == null || !r.ok || !r.encrypted || r.data == null || !Boolean.TRUE.equals(r.data.opt("ok"))) {
             if (r != null && r.status == 409) throw new IllegalStateException("电脑版已换包，请查看最新汇报。");

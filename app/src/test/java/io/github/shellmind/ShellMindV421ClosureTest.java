@@ -666,9 +666,11 @@ public class ShellMindV421ClosureTest {
             assertEquals(1, slowPrimaryHits.get());
             assertEquals(1, fastBackupHits.get());
 
-            // 8b. 有副作用 POST：主路已收到请求后读超时 -> 严禁自动切备路重放！
+            // 8b. 有副作用 POST：清理 8a 探活首跳缓存后直击主路，主路收到请求后读超时 -> 严禁自动切备路重放！
             slowPrimaryHits.set(0);
             fastBackupHits.set(0);
+            ExoConnectionResilienceEngine.global().clearForStealthOrUnpaired();
+            ExoRemoteClient.clearUsbDirectCache();
             ConfigManager.setEphemeralUsbHubUrl("http://127.0.0.1:" + backupPort + "/api/workbench-v2");
             ExoRemoteClient.EngineJsonResponse postRes = ExoRemoteClient.requestEngineJson(
                     ctx, host, "POST", "/api/exoskeleton/mobile/chat",

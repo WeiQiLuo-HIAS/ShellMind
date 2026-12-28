@@ -80,6 +80,7 @@ public class MobileCompanionServer {
         public final JSONObject bootstrapPayload;
         public final String remoteWebUrl;
         volatile String status; // "pending", "approved", "rejected", "expired"
+        volatile String issuedToken;
         volatile boolean approvedPayloadConsumed;
 
         public IncomingPairRequest(
@@ -127,6 +128,7 @@ public class MobileCompanionServer {
             this.bootstrapPayload = bootstrapPayload;
             this.remoteWebUrl = extractRemoteWebUrlFromPayload(bootstrapPayload);
             this.status = "pending";
+            this.issuedToken = "";
             this.approvedPayloadConsumed = false;
         }
     }
@@ -238,6 +240,7 @@ public class MobileCompanionServer {
     private static final SecureRandom TOKEN_RNG = new SecureRandom();
 
     private final int requestedPort;
+    private final int requestedDiscoveryPort;
     private final boolean enableDiscovery;
     private final ConfigBridge bridge;
     private final Context appContext;
@@ -253,26 +256,37 @@ public class MobileCompanionServer {
     private volatile ServerSocket serverSocket;
     private volatile DatagramSocket udpSocket;
     private volatile int actualPort = -1;
+    private volatile int actualDiscoveryPort = -1;
     private volatile ExecutorService workerPool;
     private volatile Thread acceptThread;
     private volatile Thread udpThread;
     private volatile NsdManager.RegistrationListener nsdListener;
 
     public MobileCompanionServer(Context ctx) {
-        this(ctx, DEFAULT_HTTP_PORT, true);
+        this(ctx, DEFAULT_HTTP_PORT, true, DEFAULT_DISCOVERY_PORT);
     }
 
     public MobileCompanionServer(Context ctx, int port, boolean enableDiscovery) {
+        this(ctx, port, enableDiscovery, DEFAULT_DISCOVERY_PORT);
+    }
+
+    public MobileCompanionServer(Context ctx, int port, boolean enableDiscovery, int discoveryPort) {
         this.appContext = ctx != null ? ctx.getApplicationContext() : null;
-        this.requestedPort = port;
+        this.requestedPort = Math.max(0, port);
+        this.requestedDiscoveryPort = Math.max(0, discoveryPort);
         this.enableDiscovery = enableDiscovery;
         this.bridge = new AndroidConfigBridge(this.appContext);
     }
 
     public MobileCompanionServer(int port, boolean enableDiscovery, ConfigBridge bridge) {
+        this(port, enableDiscovery, DEFAULT_DISCOVERY_PORT, bridge);
+    }
+
+    public MobileCompanionServer(int port, boolean enableDiscovery, int discoveryPort, ConfigBridge bridge) {
         if (bridge == null) throw new IllegalArgumentException("bridge must not be null");
         this.appContext = null;
-        this.requestedPort = port;
+        this.requestedPort = Math.max(0, port);
+        this.requestedDiscoveryPort = Math.max(0, discoveryPort);
         this.enableDiscovery = enableDiscovery;
         this.bridge = bridge;
     }
@@ -401,6 +415,7 @@ public class MobileCompanionServer {
                     bridge.applyBootstrapPayload(req.bootstrapPayload);
                 } catch (Throwable ignored) {}
             }
+            req.issuedToken = effectiveToken;
             req.status = "approved";
         }
         try {
@@ -574,6 +589,7 @@ public class MobileCompanionServer {
         serverSocket = null;
         udpSocket = null;
         actualPort = -1;
+        actualDiscoveryPort = -1;
 
         for (Map.Entry<String, PendingRequest> entry : pendingAwaiters.entrySet()) {
             entry.getValue().latch.countDown();
@@ -598,18 +614,31 @@ public class MobileCompanionServer {
         return actualPort;
     }
 
+    public int getDiscoveryPort() {
+        return actualDiscoveryPort;
+    }
+
+    int getPendingOutboxSizeForTest() {
+        return pendingOutbox.size();
+    }
+
     public JSONObject enqueueAndAwaitReverse(JSONObject payload, long timeoutMs) {
         if (!isAlive() || payload == null) return null;
         String reqId = "rev_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+        long effectiveTimeoutMs = Math.max(100L, timeoutMs);
+        long expiresAtMs = clock.getAsLong() + effectiveTimeoutMs;
         PendingRequest pending = new PendingRequest();
         pendingAwaiters.put(reqId, pending);
+        JSONObject item = null;
+        boolean done = false;
         try {
-            JSONObject item = new JSONObject();
+            item = new JSONObject();
             item.put("reqId", reqId);
             item.put("payload", payload);
+            item.put("_expiresAtMs", expiresAtMs);
             pendingOutbox.offer(item);
 
-            boolean done = pending.latch.await(Math.max(100L, timeoutMs), TimeUnit.MILLISECONDS);
+            done = pending.latch.await(effectiveTimeoutMs, TimeUnit.MILLISECONDS);
             return done ? pending.response : null;
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
@@ -617,7 +646,11 @@ public class MobileCompanionServer {
         } catch (Throwable ignored) {
             return null;
         } finally {
-            pendingAwaiters.remove(reqId);
+            pendingAwaiters.remove(reqId, pending);
+            // 超时或中断退出时彻底清除 pendingOutbox 中的未取走命令，杜绝电脑重连后幽灵重放
+            if (!done && item != null) {
+                pendingOutbox.remove(item);
+            }
         }
     }
 
@@ -729,6 +762,9 @@ public class MobileCompanionServer {
                 resp.put("version", BuildConfig.VERSION_NAME);
                 resp.put("contractVersion", 2);
                 resp.put("port", port);
+                if (actualDiscoveryPort > 0) {
+                    resp.put("discoveryPort", actualDiscoveryPort);
+                }
                 resp.put("mcpPath", "/mcp");
                 resp.put("skillPath", "/companion/skill.md");
                 resp.put("companionUrls", urls);
@@ -929,11 +965,21 @@ public class MobileCompanionServer {
                             } else {
                                 pairReq.approvedPayloadConsumed = true;
                                 int activePort = getPort();
+                                String issuedTok = !safeTrim(pairReq.issuedToken).isEmpty()
+                                        ? safeTrim(pairReq.issuedToken)
+                                        : safeTrim(bridge.getHubToken());
                                 resp.put("status", "approved");
+                                if (!issuedTok.isEmpty()) {
+                                    resp.put("token", issuedTok);
+                                    resp.put("hubToken", issuedTok);
+                                }
                                 resp.put("deviceId", safeTrim(bridge.getDeviceId()));
                                 resp.put("deviceName", safeTrim(bridge.getDeviceName()));
                                 resp.put("companionPort", activePort);
                                 resp.put("port", activePort);
+                                resp.put("mcpPath", "/mcp");
+                                resp.put("skillPath", "/companion/skill.md");
+                                resp.put("companionUrls", bridge.getCompanionUrls(activePort));
                             }
                         } else if ("rejected".equals(pairReq.status)) {
                             resp.put("status", "rejected");
@@ -1046,19 +1092,12 @@ public class MobileCompanionServer {
             if (params == null) params = req.optJSONObject("args");
             if (params == null) params = new JSONObject();
 
-            JSONObject res = bridge.executeMobileOp(op, params);
-            if (res == null) res = errorJson("exec_returned_null");
+            JSONObject rawRes = executeUnifiedMobileOp(op, params);
+            JSONObject res = normalizeCompanionExecResult(rawRes, actionId, ticketId);
             boolean ok = res.optBoolean("ok", !res.has("error"));
             SelfDiagnostics.log("COMPANION", "exec op=" + (op.isEmpty() ? "-" : op)
                     + " ticketId=" + (ticketId.isEmpty() ? "-" : ticketId)
                     + " ok=" + ok);
-            try {
-                if (!actionId.isEmpty()) res.put("actionId", actionId);
-                if (!ticketId.isEmpty()) res.put("ticketId", ticketId);
-                String currentApp = res.optString("currentApp",
-                        res.optString("packageName", res.optString("pkg", "")));
-                if (!currentApp.isEmpty()) res.put("currentApp", currentApp);
-            } catch (Throwable ignored) {}
             writeJsonResponse(out, 200, res);
             return;
         }
@@ -1069,11 +1108,24 @@ public class MobileCompanionServer {
                 return;
             }
             markDesktopContact();
+            long now = clock.getAsLong();
             JSONArray requests = new JSONArray();
-            for (int i = 0; i < 32; i++) {
+            int scanned = 0;
+            while (requests.length() < 32 && scanned < 256) {
                 JSONObject next = pendingOutbox.poll();
                 if (next == null) break;
-                requests.put(next);
+                scanned++;
+                String reqId = safeTrim(next.optString("reqId", ""));
+                long expAt = next.optLong("_expiresAtMs", 0L);
+                if (reqId.isEmpty() || !pendingAwaiters.containsKey(reqId) || (expAt > 0L && now >= expAt)) {
+                    continue;
+                }
+                JSONObject cleanItem = new JSONObject();
+                try {
+                    cleanItem.put("reqId", reqId);
+                    cleanItem.put("payload", next.opt("payload"));
+                } catch (Throwable ignored) {}
+                requests.put(cleanItem);
             }
             JSONObject resp = new JSONObject();
             try {
@@ -1278,26 +1330,10 @@ public class MobileCompanionServer {
             JSONObject args = params.optJSONObject("arguments");
             if (args == null) args = new JSONObject();
 
-            JSONObject rawRes = "mobile_status".equals(mappedOp)
-                    ? buildMobileStatusJson()
-                    : bridge.executeMobileOp(mappedOp, args);
-            if (rawRes == null) rawRes = errorJson("exec_returned_null");
-
-            String imageB64 = safeTrim(rawRes.optString("imageJpegB64", ""));
-            if (imageB64.isEmpty()) imageB64 = safeTrim(rawRes.optString("screenshotJpegB64", ""));
-            if (imageB64.isEmpty()) imageB64 = safeTrim(rawRes.optString("jpegBase64", ""));
-
-            JSONObject textPayload = new JSONObject();
-            try {
-                java.util.Iterator<String> keys = rawRes.keys();
-                while (keys.hasNext()) {
-                    String k = keys.next();
-                    if ("imageJpegB64".equals(k) || "screenshotJpegB64".equals(k) || "jpegBase64".equals(k)) {
-                        continue;
-                    }
-                    textPayload.put(k, rawRes.opt(k));
-                }
-            } catch (Throwable ignored) {}
+            JSONObject rawRes = executeUnifiedMobileOp(mappedOp, args);
+            String imageB64 = extractSingleScreenshotB64(rawRes);
+            JSONObject normalized = normalizeCompanionExecResult(rawRes, "", "");
+            JSONObject textPayload = stripScreenshotFieldsForMcpText(normalized);
 
             JSONArray content = new JSONArray();
             try {
@@ -1312,7 +1348,7 @@ public class MobileCompanionServer {
                 }
             } catch (Throwable ignored) {}
 
-            boolean isErr = !rawRes.optBoolean("ok", !rawRes.has("error"));
+            boolean isErr = !normalized.optBoolean("ok", !normalized.has("error"));
             JSONObject toolResult = new JSONObject();
             try {
                 toolResult.put("content", content);
@@ -1323,6 +1359,80 @@ public class MobileCompanionServer {
         }
 
         writeJsonResponse(out, 200, mcpErrorJson(id, -32601, "Method not found: " + method));
+    }
+
+    private JSONObject executeUnifiedMobileOp(String rawOpOrToolName, JSONObject params) {
+        String cleanOp = safeTrim(rawOpOrToolName);
+        String mapped = mapMcpToolToMobileOp(cleanOp);
+        String effectiveOp = !mapped.isEmpty() ? mapped : cleanOp;
+        JSONObject safeParams = params != null ? params : new JSONObject();
+        JSONObject res = "mobile_status".equals(effectiveOp)
+                ? buildMobileStatusJson()
+                : bridge.executeMobileOp(effectiveOp, safeParams);
+        return res != null ? res : errorJson("exec_returned_null");
+    }
+
+    static String extractSingleScreenshotB64(JSONObject rawRes) {
+        if (rawRes == null) return "";
+        String imageB64 = safeTrim(rawRes.optString("imageJpegB64", ""));
+        if (imageB64.isEmpty()) imageB64 = safeTrim(rawRes.optString("screenshotJpegB64", ""));
+        if (imageB64.isEmpty()) imageB64 = safeTrim(rawRes.optString("jpegBase64", ""));
+        return imageB64;
+    }
+
+    /**
+     * 统一规范化 /companion/exec 与 /mcp 返回体：
+     * 消除同一张截图 Base64 在 imageJpegB64 / screenshotJpegB64 / jpegBase64 重复塞 3 份造成的 3 倍体积膨胀，
+     * 只保留唯一规范字段 imageJpegB64，并统一 ok / currentApp / actionId / ticketId 结构。
+     */
+    static JSONObject normalizeCompanionExecResult(JSONObject rawRes, String actionId, String ticketId) {
+        JSONObject src = rawRes != null ? rawRes : errorJson("exec_returned_null");
+        JSONObject out = new JSONObject();
+        try {
+            java.util.Iterator<String> keys = src.keys();
+            while (keys.hasNext()) {
+                String k = keys.next();
+                if ("imageJpegB64".equals(k) || "screenshotJpegB64".equals(k) || "jpegBase64".equals(k)) {
+                    continue;
+                }
+                out.put(k, src.opt(k));
+            }
+            if (!out.has("ok")) {
+                out.put("ok", !out.has("error"));
+            }
+            String imageB64 = extractSingleScreenshotB64(src);
+            if (!imageB64.isEmpty()) {
+                out.put("imageJpegB64", imageB64);
+            }
+            if (actionId != null && !actionId.trim().isEmpty()) {
+                out.put("actionId", actionId.trim());
+            }
+            if (ticketId != null && !ticketId.trim().isEmpty()) {
+                out.put("ticketId", ticketId.trim());
+            }
+            String currentApp = out.optString("currentApp",
+                    out.optString("packageName", out.optString("pkg", "")));
+            if (!currentApp.isEmpty()) {
+                out.put("currentApp", currentApp);
+            }
+        } catch (Throwable ignored) {}
+        return out;
+    }
+
+    private static JSONObject stripScreenshotFieldsForMcpText(JSONObject normalized) {
+        JSONObject textPayload = new JSONObject();
+        if (normalized == null) return textPayload;
+        try {
+            java.util.Iterator<String> keys = normalized.keys();
+            while (keys.hasNext()) {
+                String k = keys.next();
+                if ("imageJpegB64".equals(k) || "screenshotJpegB64".equals(k) || "jpegBase64".equals(k)) {
+                    continue;
+                }
+                textPayload.put(k, normalized.opt(k));
+            }
+        } catch (Throwable ignored) {}
+        return textPayload;
     }
 
     private JSONObject buildMobileStatusJson() {
@@ -1510,6 +1620,11 @@ public class MobileCompanionServer {
                     "mobile_close",
                     "Close and release the offscreen virtual display session.",
                     new JSONObject()));
+
+            tools.put(makeMcpTool(
+                    "mobile_status",
+                    "Inspect paired phone companion status, current dynamically bound port, capabilities, virtual display readiness, and saved recipe count.",
+                    new JSONObject()));
         } catch (Throwable ignored) {}
         return tools;
     }
@@ -1583,7 +1698,8 @@ public class MobileCompanionServer {
                 + "- `mobile_recipe(action, app?, packageName?, recipeId?, recipe?)`: Manage device-local navigation recipes (`list` / `get` / `save` / `delete`; currently `" + recipeCount + "` saved on device).\n"
                 + "- `mobile_handoff(app?, packageName?, reason?)`: Hand off login, verification, or manual confirmation safely to the user.\n"
                 + "- `mobile_catalog(query?, limit?)`: On-demand discovery of saved recipes and installed launchable apps.\n"
-                + "- `mobile_close()`: Release the offscreen virtual display.\n\n"
+                + "- `mobile_close()`: Release the offscreen virtual display.\n"
+                + "- `mobile_status()`: Inspect paired phone companion status, active bound port, capabilities, and virtual display readiness.\n\n"
                 + "## Context Hygiene & Safety Rules\n"
                 + "1. Single quick checks can run directly with `mobile_search` or `mobile_snapshot`.\n"
                 + "2. Multi-step UI exploration generates large accessibility trees and screenshots; if your host supports isolated lightweight workers or subagents, delegate multi-step phone navigation there and return only compact summaries and key screenshots to the main context.\n"
@@ -1660,6 +1776,9 @@ public class MobileCompanionServer {
             reply.put("version", BuildConfig.VERSION_NAME);
             reply.put("contractVersion", 2);
             reply.put("port", port);
+            if (actualDiscoveryPort > 0) {
+                reply.put("discoveryPort", actualDiscoveryPort);
+            }
             reply.put("mcpPath", "/mcp");
             reply.put("skillPath", "/companion/skill.md");
             reply.put("urls", bridge.getCompanionUrls(port));
@@ -1673,21 +1792,34 @@ public class MobileCompanionServer {
         try {
             DatagramSocket ds = new DatagramSocket(null);
             ds.setReuseAddress(true);
-            ds.bind(new InetSocketAddress(DEFAULT_DISCOVERY_PORT));
+            try {
+                ds.bind(new InetSocketAddress(requestedDiscoveryPort));
+            } catch (IOException bindErr) {
+                if (requestedDiscoveryPort == 0) {
+                    try { ds.close(); } catch (Throwable ignored) {}
+                    throw bindErr;
+                }
+                try { ds.close(); } catch (Throwable ignored) {}
+                ds = new DatagramSocket(null);
+                ds.setReuseAddress(true);
+                ds.bind(new InetSocketAddress(0));
+            }
             this.udpSocket = ds;
+            this.actualDiscoveryPort = ds.getLocalPort();
+            final DatagramSocket activeDs = ds;
             Thread ut = new Thread(() -> {
                 byte[] buf = new byte[512];
-                while (running.get() && !ds.isClosed()) {
+                while (running.get() && !activeDs.isClosed()) {
                     try {
                         DatagramPacket pkt = new DatagramPacket(buf, buf.length);
-                        ds.receive(pkt);
+                        activeDs.receive(pkt);
                         String msg = new String(pkt.getData(), pkt.getOffset(), pkt.getLength(), StandardCharsets.UTF_8).trim();
                         if (shouldRespondToUdpDiscovery(msg)) {
                             JSONObject reply = buildUdpDiscoveryReplyJson();
                             byte[] outBytes = reply.toString().getBytes(StandardCharsets.UTF_8);
                             DatagramPacket respPkt = new DatagramPacket(
                                     outBytes, outBytes.length, pkt.getAddress(), pkt.getPort());
-                            ds.send(respPkt);
+                            activeDs.send(respPkt);
                         }
                     } catch (Throwable ignored) {
                         if (!running.get()) break;

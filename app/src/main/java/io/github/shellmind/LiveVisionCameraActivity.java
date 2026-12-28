@@ -69,6 +69,7 @@ import java.util.Locale;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * 纯原生 Camera2 + TextureView + ImageReader 应用内实时相机 (LiveVisionCameraActivity)：
@@ -252,10 +253,123 @@ public class LiveVisionCameraActivity extends Activity {
         return smallestOver != null ? smallestOver : new int[]{1280, 720};
     }
 
+    // ==================== 资源安全封装（可纯 JVM 单元测试） ====================
+
+    static final long CAMERA_CLOSE_LOCK_TIMEOUT_MS = 1500L;
+
+    /**
+     * 相机开闭互斥锁护卫：严格匹配 acquire/release 配对，杜绝异常分支未 acquire 却 release 把 permits 击穿成 >1，
+     * 且支持有限超时避免 onPause 无限阻塞引发 ANR。
+     */
+    static final class CameraLockGuard {
+        private final Semaphore semaphore = new Semaphore(1);
+        private final AtomicBoolean held = new AtomicBoolean(false);
+
+        boolean tryAcquire(long timeoutMs) throws InterruptedException {
+            boolean ok = semaphore.tryAcquire(Math.max(0L, timeoutMs), TimeUnit.MILLISECONDS);
+            if (ok) {
+                held.set(true);
+            }
+            return ok;
+        }
+
+        void releaseIfHeld() {
+            if (held.compareAndSet(true, false)) {
+                semaphore.release();
+            }
+        }
+
+        int availablePermits() {
+            return semaphore.availablePermits();
+        }
+    }
+
+    /**
+     * 跨线程 Bitmap 引用计数封装：保证 UI 缩略图与后台 OCR 线程共享或替换帧时绝不提前 recycle 引发 UAF 崩溃。
+     */
+    static final class SafeBitmapRef {
+        interface Recycler {
+            void recycle(Bitmap bmp);
+        }
+
+        private final Bitmap bitmap;
+        private final Recycler recycler;
+        private final AtomicInteger refCount = new AtomicInteger(1);
+        private final AtomicBoolean recycled = new AtomicBoolean(false);
+
+        SafeBitmapRef(Bitmap bitmap) {
+            this(bitmap, LiveVisionCameraActivity::recycleQuietly);
+        }
+
+        SafeBitmapRef(Bitmap bitmap, Recycler recycler) {
+            this.bitmap = bitmap;
+            this.recycler = recycler != null ? recycler : LiveVisionCameraActivity::recycleQuietly;
+        }
+
+        boolean retain() {
+            while (true) {
+                int cur = refCount.get();
+                if (cur <= 0 || recycled.get()) {
+                    return false;
+                }
+                if (refCount.compareAndSet(cur, cur + 1)) {
+                    return true;
+                }
+            }
+        }
+
+        void release() {
+            while (true) {
+                int cur = refCount.get();
+                if (cur <= 0) {
+                    return;
+                }
+                if (refCount.compareAndSet(cur, cur - 1)) {
+                    if (cur == 1 && recycled.compareAndSet(false, true)) {
+                        if (bitmap != null) {
+                            recycler.recycle(bitmap);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+
+        Bitmap getBitmapIfAlive() {
+            if (refCount.get() <= 0 || recycled.get() || bitmap == null) {
+                return null;
+            }
+            try {
+                return bitmap.isRecycled() ? null : bitmap;
+            } catch (Throwable ignored) {
+                return bitmap;
+            }
+        }
+
+        int getRefCount() {
+            return refCount.get();
+        }
+
+        boolean isRecycledFlag() {
+            return recycled.get();
+        }
+    }
+
+    static boolean shouldOpenCameraNow(
+            boolean hasPermission,
+            boolean resumed,
+            boolean surfaceAvailable,
+            boolean alreadyOpened,
+            boolean openingInProgress
+    ) {
+        return hasPermission && resumed && surfaceAvailable && !alreadyOpened && !openingInProgress;
+    }
+
     // ==================== 运行时成员 ====================
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private final Semaphore cameraOpenCloseLock = new Semaphore(1);
+    private final CameraLockGuard cameraLockGuard = new CameraLockGuard();
+    private final Object lockedFrameLock = new Object();
 
     private String currentMode = MODE_LOOK_AND_ASK;
     private boolean autoSpeakEnabled = true;
@@ -273,9 +387,13 @@ public class LiveVisionCameraActivity extends Activity {
     private CameraDevice cameraDevice;
     private CameraCaptureSession captureSession;
     private CaptureRequest.Builder previewRequestBuilder;
+    private Surface previewSurface;
     private ImageReader imageReader;
     private Size previewSize = new Size(1280, 720);
 
+    private volatile boolean activityResumed = false;
+    private volatile boolean cameraOpenInProgress = false;
+    private boolean cameraPermissionRequestPending = false;
     private volatile FrameReadyCallback pendingFrameCallback;
     private final Object captureLock = new Object();
 
@@ -317,8 +435,8 @@ public class LiveVisionCameraActivity extends Activity {
     private volatile boolean visionBusy = false;
     private volatile boolean holdingTalkButton = false;
     private long talkPressDownMs = 0L;
-    private Bitmap lockedFrameBitmap;
-    private byte[] lockedFrameJpegBytes;
+    private SafeBitmapRef lockedFrameRef;
+    private volatile byte[] lockedFrameJpegBytes;
     private String lastSavedFramePath = "";
     private String lastQuestionText = "";
     private String lastResultText = "";
@@ -365,22 +483,25 @@ public class LiveVisionCameraActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        activityResumed = true;
         startCameraBackgroundThread();
         if (hasCameraPermission()) {
+            cameraPermissionRequestPending = false;
             permissionPanel.setVisibility(View.GONE);
-            if (textureView.isAvailable()) {
-                openCamera(textureView.getWidth(), textureView.getHeight());
-            } else {
-                textureView.setSurfaceTextureListener(surfaceTextureListener);
-            }
+            textureView.setSurfaceTextureListener(surfaceTextureListener);
+            tryOpenCameraIfReady();
         } else {
             showPermissionGuide();
-            requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA_PERMISSION);
+            if (!cameraPermissionRequestPending) {
+                cameraPermissionRequestPending = true;
+                requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA_PERMISSION);
+            }
         }
     }
 
     @Override
     protected void onPause() {
+        activityResumed = false;
         UniversalVoiceEngine.stopListening(getApplicationContext());
         stopSpeakingNow();
         closeCamera();
@@ -408,10 +529,13 @@ public class LiveVisionCameraActivity extends Activity {
         boolean granted = grantResults != null && grantResults.length > 0
                 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
         if (requestCode == REQ_CAMERA_PERMISSION) {
+            cameraPermissionRequestPending = false;
             if (granted) {
                 permissionPanel.setVisibility(View.GONE);
-                if (textureView.isAvailable()) {
-                    openCamera(textureView.getWidth(), textureView.getHeight());
+                // 避免与紧随其后的 onResume 二次并发开相机：仅当已处于 resumed 状态且尚未打开时才触发
+                if (activityResumed) {
+                    startCameraBackgroundThread();
+                    tryOpenCameraIfReady();
                 }
             } else {
                 showPermissionGuide();
@@ -424,6 +548,18 @@ public class LiveVisionCameraActivity extends Activity {
                         "尚未授予麦克风权限，可点右侧「打字问」直接边看边问", Toast.LENGTH_LONG).show();
                 setTextInputVisible(true);
             }
+        }
+    }
+
+    private void tryOpenCameraIfReady() {
+        boolean surfaceReady = textureView != null && textureView.isAvailable();
+        if (shouldOpenCameraNow(
+                hasCameraPermission(),
+                activityResumed,
+                surfaceReady,
+                cameraDevice != null,
+                cameraOpenInProgress)) {
+            openCamera(textureView.getWidth(), textureView.getHeight());
         }
     }
 
@@ -1216,18 +1352,25 @@ public class LiveVisionCameraActivity extends Activity {
                 return;
             }
             storeLockedFrame(bmp, jpegBytes);
-            final Bitmap targetBmp = lockedFrameBitmap;
+            final SafeBitmapRef retainedRef = retainLockedFrameRef();
             final byte[] targetBytes = jpegBytes;
 
             AppExecutors.runBackground(() -> {
                 LocalOcrEngine.OcrResult res = null;
-                if (targetBmp != null && !targetBmp.isRecycled()) {
-                    res = LocalOcrEngine.recognizeBitmapSync(
-                            getApplicationContext(), targetBmp, LocalOcrEngine.recommendedFallbackTimeoutMs());
-                } else if (targetBytes != null && targetBytes.length > 0) {
-                    String b64 = Base64.encodeToString(targetBytes, Base64.NO_WRAP);
-                    res = LocalOcrEngine.recognizeJpegBase64Sync(
-                            getApplicationContext(), b64, 0, 0, LocalOcrEngine.recommendedFallbackTimeoutMs());
+                try {
+                    Bitmap targetBmp = retainedRef != null ? retainedRef.getBitmapIfAlive() : null;
+                    if (targetBmp != null && !targetBmp.isRecycled()) {
+                        res = LocalOcrEngine.recognizeBitmapSync(
+                                getApplicationContext(), targetBmp, LocalOcrEngine.recommendedFallbackTimeoutMs());
+                    } else if (targetBytes != null && targetBytes.length > 0) {
+                        String b64 = Base64.encodeToString(targetBytes, Base64.NO_WRAP);
+                        res = LocalOcrEngine.recognizeJpegBase64Sync(
+                                getApplicationContext(), b64, 0, 0, LocalOcrEngine.recommendedFallbackTimeoutMs());
+                    }
+                } finally {
+                    if (retainedRef != null) {
+                        retainedRef.release();
+                    }
                 }
                 if (targetBytes != null && targetBytes.length > 0) {
                     HarnessSessionStore.Attachment att = ChatAttachmentMedia.saveJpegBytesToDir(
@@ -1341,9 +1484,7 @@ public class LiveVisionCameraActivity extends Activity {
     private final TextureView.SurfaceTextureListener surfaceTextureListener = new TextureView.SurfaceTextureListener() {
         @Override
         public void onSurfaceTextureAvailable(SurfaceTexture surface, int width, int height) {
-            if (hasCameraPermission()) {
-                openCamera(width, height);
-            }
+            tryOpenCameraIfReady();
         }
 
         @Override
@@ -1353,6 +1494,7 @@ public class LiveVisionCameraActivity extends Activity {
 
         @Override
         public boolean onSurfaceTextureDestroyed(SurfaceTexture surface) {
+            releasePreviewSurfaceQuietly();
             return true;
         }
 
@@ -1382,7 +1524,7 @@ public class LiveVisionCameraActivity extends Activity {
     }
 
     private void openCamera(int viewWidth, int viewHeight) {
-        if (!hasCameraPermission()) return;
+        if (!hasCameraPermission() || !activityResumed || cameraDevice != null || cameraOpenInProgress) return;
         CameraManager mgr = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
         if (mgr == null) return;
 
@@ -1394,6 +1536,9 @@ public class LiveVisionCameraActivity extends Activity {
             return;
         }
 
+        startCameraBackgroundThread();
+        boolean lockAcquired = false;
+        cameraOpenInProgress = true;
         try {
             CameraCharacteristics chars = mgr.getCameraCharacteristics(activeCameraId);
             Integer orient = chars.get(CameraCharacteristics.SENSOR_ORIENTATION);
@@ -1420,15 +1565,23 @@ public class LiveVisionCameraActivity extends Activity {
             }
 
             configureTransform(viewWidth, viewHeight);
-            if (!cameraOpenCloseLock.tryAcquire(1800, TimeUnit.MILLISECONDS)) {
+            if (!cameraLockGuard.tryAcquire(1800L)) {
+                cameraOpenInProgress = false;
                 return;
             }
+            lockAcquired = true;
             mgr.openCamera(activeCameraId, cameraStateCallback, cameraBgHandler);
         } catch (SecurityException se) {
-            cameraOpenCloseLock.release();
+            cameraOpenInProgress = false;
+            if (lockAcquired) {
+                cameraLockGuard.releaseIfHeld();
+            }
             showPermissionGuide();
         } catch (Throwable err) {
-            cameraOpenCloseLock.release();
+            cameraOpenInProgress = false;
+            if (lockAcquired) {
+                cameraLockGuard.releaseIfHeld();
+            }
             SelfDiagnostics.log("LIVE_CAM", "openCamera err: " + err.getMessage());
             mainHandler.post(() -> showLiveStatus("打开相机失败，请稍后重试"));
         }
@@ -1437,40 +1590,58 @@ public class LiveVisionCameraActivity extends Activity {
     private final CameraDevice.StateCallback cameraStateCallback = new CameraDevice.StateCallback() {
         @Override
         public void onOpened(CameraDevice camera) {
-            cameraOpenCloseLock.release();
+            cameraOpenInProgress = false;
+            cameraLockGuard.releaseIfHeld();
+            if (!activityResumed || isFinishing() || isDestroyed()) {
+                try { camera.close(); } catch (Throwable ignored) {}
+                return;
+            }
             cameraDevice = camera;
             createCameraPreviewSession();
         }
 
         @Override
         public void onDisconnected(CameraDevice camera) {
-            cameraOpenCloseLock.release();
-            camera.close();
+            cameraOpenInProgress = false;
+            cameraLockGuard.releaseIfHeld();
+            try { camera.close(); } catch (Throwable ignored) {}
             cameraDevice = null;
         }
 
         @Override
         public void onError(CameraDevice camera, int error) {
-            cameraOpenCloseLock.release();
-            camera.close();
+            cameraOpenInProgress = false;
+            cameraLockGuard.releaseIfHeld();
+            try { camera.close(); } catch (Throwable ignored) {}
             cameraDevice = null;
             mainHandler.post(() -> showLiveStatus("相机服务暂时不可用（错误码 " + error + "）"));
         }
     };
 
+    private void releasePreviewSurfaceQuietly() {
+        Surface s = previewSurface;
+        previewSurface = null;
+        if (s != null) {
+            try { s.release(); } catch (Throwable ignored) {}
+        }
+    }
+
     private void createCameraPreviewSession() {
+        Surface createdSurface = null;
         try {
             SurfaceTexture texture = textureView.getSurfaceTexture();
             if (texture == null || cameraDevice == null) return;
             texture.setDefaultBufferSize(previewSize.getWidth(), previewSize.getHeight());
-            Surface previewSurface = new Surface(texture);
+            releasePreviewSurfaceQuietly();
+            createdSurface = new Surface(texture);
+            previewSurface = createdSurface;
 
             previewRequestBuilder = cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
-            previewRequestBuilder.addTarget(previewSurface);
+            previewRequestBuilder.addTarget(createdSurface);
             applyPreviewDefaults(previewRequestBuilder);
 
             List<Surface> outputs = new ArrayList<>();
-            outputs.add(previewSurface);
+            outputs.add(createdSurface);
             if (imageReader != null) {
                 outputs.add(imageReader.getSurface());
             }
@@ -1478,7 +1649,10 @@ public class LiveVisionCameraActivity extends Activity {
             cameraDevice.createCaptureSession(outputs, new CameraCaptureSession.StateCallback() {
                 @Override
                 public void onConfigured(CameraCaptureSession session) {
-                    if (cameraDevice == null) return;
+                    if (cameraDevice == null) {
+                        try { session.close(); } catch (Throwable ignored) {}
+                        return;
+                    }
                     captureSession = session;
                     try {
                         session.setRepeatingRequest(previewRequestBuilder.build(), null, cameraBgHandler);
@@ -1493,6 +1667,11 @@ public class LiveVisionCameraActivity extends Activity {
                 }
             }, cameraBgHandler);
         } catch (Throwable err) {
+            if (createdSurface != null && createdSurface == previewSurface) {
+                releasePreviewSurfaceQuietly();
+            } else if (createdSurface != null) {
+                try { createdSurface.release(); } catch (Throwable ignored) {}
+            }
             SelfDiagnostics.log("LIVE_CAM", "createPreviewSession err: " + err.getMessage());
         }
     }
@@ -1647,8 +1826,13 @@ public class LiveVisionCameraActivity extends Activity {
     };
 
     private void closeCamera() {
+        boolean acquired = false;
         try {
-            cameraOpenCloseLock.acquire();
+            acquired = cameraLockGuard.tryAcquire(CAMERA_CLOSE_LOCK_TIMEOUT_MS);
+            if (!acquired) {
+                SelfDiagnostics.log("LIVE_CAM", "closeCamera lock timed out after " + CAMERA_CLOSE_LOCK_TIMEOUT_MS + "ms, forcing cleanup");
+            }
+            cameraOpenInProgress = false;
             if (captureSession != null) {
                 try { captureSession.close(); } catch (Throwable ignored) {}
                 captureSession = null;
@@ -1657,6 +1841,7 @@ public class LiveVisionCameraActivity extends Activity {
                 try { cameraDevice.close(); } catch (Throwable ignored) {}
                 cameraDevice = null;
             }
+            releasePreviewSurfaceQuietly();
             if (imageReader != null) {
                 try { imageReader.close(); } catch (Throwable ignored) {}
                 imageReader = null;
@@ -1664,7 +1849,9 @@ public class LiveVisionCameraActivity extends Activity {
         } catch (InterruptedException ignored) {
             Thread.currentThread().interrupt();
         } finally {
-            cameraOpenCloseLock.release();
+            if (acquired) {
+                cameraLockGuard.releaseIfHeld();
+            }
         }
     }
 
@@ -1774,22 +1961,56 @@ public class LiveVisionCameraActivity extends Activity {
         FeedbackController.stopSpeaking();
     }
 
-    private void storeLockedFrame(Bitmap bmp, byte[] jpegBytes) {
-        if (bmp != null && bmp != lockedFrameBitmap) {
-            recycleQuietly(lockedFrameBitmap);
-            lockedFrameBitmap = bmp;
+    private SafeBitmapRef retainLockedFrameRef() {
+        synchronized (lockedFrameLock) {
+            if (lockedFrameRef != null && lockedFrameRef.retain()) {
+                return lockedFrameRef;
+            }
+            return null;
         }
-        lockedFrameJpegBytes = jpegBytes;
-        if (lockedFrameBitmap != null && !lockedFrameBitmap.isRecycled()) {
-            ivLockedFrameThumb.setImageBitmap(lockedFrameBitmap);
-            lockedFrameThumbWrap.setVisibility(View.VISIBLE);
+    }
+
+    private void storeLockedFrame(Bitmap bmp, byte[] jpegBytes) {
+        SafeBitmapRef oldRef = null;
+        SafeBitmapRef newRef = null;
+        synchronized (lockedFrameLock) {
+            Bitmap currentBmp = lockedFrameRef != null ? lockedFrameRef.getBitmapIfAlive() : null;
+            if (bmp != null && bmp != currentBmp) {
+                oldRef = lockedFrameRef;
+                newRef = new SafeBitmapRef(bmp);
+                lockedFrameRef = newRef;
+            } else {
+                newRef = lockedFrameRef;
+            }
+            lockedFrameJpegBytes = jpegBytes;
+        }
+        Bitmap aliveBmp = newRef != null ? newRef.getBitmapIfAlive() : null;
+        if (ivLockedFrameThumb != null) {
+            if (aliveBmp != null) {
+                ivLockedFrameThumb.setImageBitmap(aliveBmp);
+                lockedFrameThumbWrap.setVisibility(View.VISIBLE);
+            } else {
+                ivLockedFrameThumb.setImageDrawable(null);
+            }
+        }
+        if (oldRef != null) {
+            oldRef.release();
         }
     }
 
     private void clearLockedFrame() {
-        recycleQuietly(lockedFrameBitmap);
-        lockedFrameBitmap = null;
-        lockedFrameJpegBytes = null;
+        SafeBitmapRef oldRef;
+        synchronized (lockedFrameLock) {
+            oldRef = lockedFrameRef;
+            lockedFrameRef = null;
+            lockedFrameJpegBytes = null;
+        }
+        if (ivLockedFrameThumb != null && Looper.myLooper() == Looper.getMainLooper()) {
+            try { ivLockedFrameThumb.setImageDrawable(null); } catch (Throwable ignored) {}
+        }
+        if (oldRef != null) {
+            oldRef.release();
+        }
     }
 
     private static Bitmap decodeAndScaleJpegBytes(byte[] jpegBytes, int maxLongSide) {

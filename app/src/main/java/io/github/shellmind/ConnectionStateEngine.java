@@ -107,6 +107,10 @@ public final class ConnectionStateEngine {
         // v4.4.0 全双工 E2EE 实时流与降级加密轮询诚实链路真值字段（默认 false，完全兼容既有构造器）
         public final boolean fullDuplexStreamActive;
         public final boolean relayPollingActive;
+        // v4.4.1 诚实三段状态时间戳与 4 跳精准诊断报告（完全兼容既有构造器）
+        public final long lastRecentlyReachableAtMs;
+        public final long verifiedOnlineAtMs;
+        public final ExoConnectionResilienceEngine.DiagnosticReport diagnosticReport;
 
         public RawInputs(
                 boolean wifiConnected,
@@ -281,6 +285,75 @@ public final class ConnectionStateEngine {
             this.remoteTransportLabel = cleanText(remoteTransportLabel);
             this.fullDuplexStreamActive = fullDuplexStreamActive;
             this.relayPollingActive = relayPollingActive;
+            this.lastRecentlyReachableAtMs = 0L;
+            this.verifiedOnlineAtMs = 0L;
+            this.diagnosticReport = ExoConnectionResilienceEngine.DiagnosticReport.none();
+        }
+
+        public RawInputs(
+                boolean wifiConnected,
+                boolean hotspotActive,
+                boolean usbTunnelReady,
+                boolean desktopPaired,
+                boolean desktopOnline,
+                String desktopName,
+                String discoveredLanUrl,
+                boolean remoteChannelConfigured,
+                String remoteChannelLabel,
+                boolean localModelConfigured,
+                boolean bgDisplayReady,
+                boolean overlayPermGranted,
+                boolean notifPermGranted,
+                boolean devOptionsEnabled,
+                boolean usageStatsPermGranted,
+                String precomputedPairCode,
+                boolean remoteEngineConfigured,
+                boolean remoteEngineOnline,
+                String activeHostName,
+                String selectedAgentHostId,
+                String selectedAgentHostLabel,
+                int savedHostCount,
+                String remoteEndpointUrl,
+                String remoteTransportLabel,
+                boolean fullDuplexStreamActive,
+                boolean relayPollingActive,
+                long lastRecentlyReachableAtMs,
+                long verifiedOnlineAtMs,
+                ExoConnectionResilienceEngine.DiagnosticReport diagnosticReport
+        ) {
+            this.wifiConnected = wifiConnected;
+            this.hotspotActive = hotspotActive;
+            this.usbTunnelReady = usbTunnelReady;
+            this.desktopPaired = desktopPaired;
+            this.desktopOnline = desktopOnline;
+            this.desktopName = cleanText(desktopName);
+            this.discoveredLanUrl = cleanText(discoveredLanUrl);
+            this.remoteChannelConfigured = remoteChannelConfigured;
+            String cleanRemoteLabel = cleanText(remoteChannelLabel);
+            this.remoteChannelLabel = cleanRemoteLabel.isEmpty()
+                    ? RemoteWebChannelManager.DEFAULT_LABEL
+                    : cleanRemoteLabel;
+            this.localModelConfigured = localModelConfigured;
+            this.bgDisplayReady = bgDisplayReady;
+            this.overlayPermGranted = overlayPermGranted;
+            this.notifPermGranted = notifPermGranted;
+            this.devOptionsEnabled = devOptionsEnabled;
+            this.usageStatsPermGranted = usageStatsPermGranted;
+            this.precomputedPairCode = ensureNonEmptyPairCode(precomputedPairCode);
+            this.remoteEngineConfigured = remoteEngineConfigured;
+            this.remoteEngineOnline = remoteEngineOnline;
+            this.activeHostName = cleanText(activeHostName);
+            this.selectedAgentHostId = cleanText(selectedAgentHostId);
+            this.selectedAgentHostLabel = cleanText(selectedAgentHostLabel);
+            this.savedHostCount = Math.max(0, savedHostCount);
+            this.remoteEndpointUrl = cleanText(remoteEndpointUrl);
+            this.remoteTransportLabel = cleanText(remoteTransportLabel);
+            this.fullDuplexStreamActive = fullDuplexStreamActive;
+            this.relayPollingActive = relayPollingActive;
+            this.lastRecentlyReachableAtMs = Math.max(0L, lastRecentlyReachableAtMs);
+            this.verifiedOnlineAtMs = Math.max(0L, verifiedOnlineAtMs);
+            this.diagnosticReport = diagnosticReport != null
+                    ? diagnosticReport : ExoConnectionResilienceEngine.DiagnosticReport.none();
         }
 
         public static Builder builder() {
@@ -314,6 +387,10 @@ public final class ConnectionStateEngine {
             private String remoteTransportLabel = "";
             private boolean fullDuplexStreamActive;
             private boolean relayPollingActive;
+            private long lastRecentlyReachableAtMs;
+            private long verifiedOnlineAtMs;
+            private ExoConnectionResilienceEngine.DiagnosticReport diagnosticReport =
+                    ExoConnectionResilienceEngine.DiagnosticReport.none();
 
             public Builder wifiConnected(boolean val) { this.wifiConnected = val; return this; }
             public Builder hotspotActive(boolean val) { this.hotspotActive = val; return this; }
@@ -341,8 +418,15 @@ public final class ConnectionStateEngine {
             public Builder remoteTransportLabel(String val) { this.remoteTransportLabel = val; return this; }
             public Builder fullDuplexStreamActive(boolean val) { this.fullDuplexStreamActive = val; return this; }
             public Builder relayPollingActive(boolean val) { this.relayPollingActive = val; return this; }
+            public Builder lastRecentlyReachableAtMs(long val) { this.lastRecentlyReachableAtMs = Math.max(0L, val); return this; }
+            public Builder verifiedOnlineAtMs(long val) { this.verifiedOnlineAtMs = Math.max(0L, val); return this; }
+            public Builder diagnosticReport(ExoConnectionResilienceEngine.DiagnosticReport val) {
+                this.diagnosticReport = val != null ? val : ExoConnectionResilienceEngine.DiagnosticReport.none();
+                return this;
+            }
 
             public RawInputs build() {
+                long effVerifiedMs = verifiedOnlineAtMs;
                 return new RawInputs(
                         wifiConnected,
                         hotspotActive,
@@ -369,7 +453,10 @@ public final class ConnectionStateEngine {
                         remoteEndpointUrl,
                         remoteTransportLabel,
                         fullDuplexStreamActive,
-                        relayPollingActive
+                        relayPollingActive,
+                        lastRecentlyReachableAtMs,
+                        effVerifiedMs,
+                        diagnosticReport
                 );
             }
         }
@@ -426,6 +513,11 @@ public final class ConnectionStateEngine {
         public final String topPillDotColorHex;
         public final boolean showTopPillBorder;
         public final String inputHintText;
+        // ---- 诚实三段连接状态与 4 跳精准诊断真值 ----
+        public final ExoConnectionResilienceEngine.ConnectionStage connectionStage;
+        public final long lastRecentlyReachableAtMs;
+        public final long verifiedOnlineAtMs;
+        public final ExoConnectionResilienceEngine.DiagnosticReport diagnosticReport;
 
         public Snapshot(
                 RawInputs raw,
@@ -500,6 +592,23 @@ public final class ConnectionStateEngine {
             this.topPillDotColorHex = topPillDotColorHex != null ? topPillDotColorHex : "";
             this.showTopPillBorder = showTopPillBorder;
             this.inputHintText = inputHintText;
+
+            boolean hasConfigured = raw.desktopPaired || raw.remoteEngineConfigured || raw.savedHostCount > 0;
+            long verifiedAt = connectedNow ? raw.verifiedOnlineAtMs : 0L;
+            long recentAt = Math.max(raw.lastRecentlyReachableAtMs, verifiedAt);
+            this.lastRecentlyReachableAtMs = recentAt;
+            this.verifiedOnlineAtMs = verifiedAt;
+            if (!hasConfigured) {
+                this.connectionStage = ExoConnectionResilienceEngine.ConnectionStage.UNCONFIGURED;
+            } else if (connectedNow && verifiedAt > 0L) {
+                this.connectionStage = ExoConnectionResilienceEngine.ConnectionStage.VERIFIED_PAIRED_ONLINE;
+            } else if (recentAt > 0L) {
+                this.connectionStage = ExoConnectionResilienceEngine.ConnectionStage.RECENTLY_REACHABLE;
+            } else {
+                this.connectionStage = ExoConnectionResilienceEngine.ConnectionStage.CONFIGURED;
+            }
+            this.diagnosticReport = raw.diagnosticReport != null
+                    ? raw.diagnosticReport : ExoConnectionResilienceEngine.DiagnosticReport.none();
         }
 
         public boolean isEngineConnected() {
@@ -933,6 +1042,33 @@ public final class ConnectionStateEngine {
         boolean fullDuplexActive = ExoStreamHub.isStreamConnected();
         boolean relayPollingNow = !fullDuplexActive && RemoteRelayCommandPoller.isActiveRunning();
 
+        long lastRecentMs = 0L;
+        long verifiedNowMs = 0L;
+        long engineVerifiedAt = ExoRemoteClient.getLastVerifiedEngineOnlineAtMs();
+        ExoConnectionResilienceEngine.DiagnosticReport latestDiag =
+                ExoConnectionResilienceEngine.global().getLatestDiagnostic();
+        if (ctx != null) {
+            Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+            ExoHostProfileStore.HostProfile ah = ExoHostProfileStore.getActiveHost(app);
+            if (ah != null) {
+                lastRecentMs = Math.max(
+                        ah.lastOnlineAtMs,
+                        ExoConnectionResilienceEngine.global().getLastVerifiedAtMsForHost(ah.hostId));
+                String verifiedHostId = ExoRemoteClient.getLastActiveEngineHostId();
+                if (!verifiedHostId.isEmpty() && !ah.hostId.equals(verifiedHostId)) {
+                    engineVerifiedAt = 0L;
+                }
+            } else {
+                lastRecentMs = ConfigManager.getHubLastOnlineAt(app);
+            }
+        }
+        lastRecentMs = Math.max(lastRecentMs, engineVerifiedAt);
+        if (desktopOnline || remoteEngineOnline) {
+            // 诚实使用真实已验证时间戳，绝不用 System.currentTimeMillis() 伪造刚验活时间
+            verifiedNowMs = engineVerifiedAt > 0L ? engineVerifiedAt : lastRecentMs;
+            lastRecentMs = Math.max(lastRecentMs, verifiedNowMs);
+        }
+
         RawInputs raw = new RawInputs(
                 wifiConnected,
                 hotspotActive,
@@ -959,7 +1095,10 @@ public final class ConnectionStateEngine {
                 remoteEndpointUrl,
                 remoteTransportLabel,
                 fullDuplexActive,
-                relayPollingNow
+                relayPollingNow,
+                lastRecentMs,
+                verifiedNowMs,
+                latestDiag
         );
         return evaluate(raw);
     }

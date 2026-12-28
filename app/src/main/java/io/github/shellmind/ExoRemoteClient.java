@@ -60,9 +60,9 @@ import java.util.regex.Pattern;
  */
 public class ExoRemoteClient {
 
-    static final int DEFAULT_PORT = 8952;
+    static final int DEFAULT_PORT = 18956;
     static final int[] FALLBACK_EXO_PORTS = {
-            8952, 8955, 8956, 8957, 8958, 8959, 8960, 8961, 8962
+            18956, 8955, 8956, 8957, 8958, 8959, 8960, 8961, 8962, 8952
     };
     static final int HUB_UDP_DISCOVERY_PORT = 8954;
     static final String HUB_NSD_SERVICE_TYPE = "_dsh-exoskeleton._tcp.";
@@ -805,9 +805,14 @@ public class ExoRemoteClient {
     static final class HttpWireResponse {
         final int code;
         final String body;
+        final String contentType;
         HttpWireResponse(int code, String body) {
+            this(code, body, "");
+        }
+        HttpWireResponse(int code, String body, String contentType) {
             this.code = code;
             this.body = body != null ? body : "";
+            this.contentType = contentType != null ? contentType : "";
         }
     }
 
@@ -864,13 +869,15 @@ public class ExoRemoteClient {
             }
             req.append("\r\n");
 
+            byte[] headerBytes = req.toString().getBytes(StandardCharsets.US_ASCII);
             OutputStream os = sock.getOutputStream();
-            os.write(req.toString().getBytes(StandardCharsets.US_ASCII));
+            // 写入首字节前即标记 requestSent=true，防止半发断链触发非幂等 POST 重发
+            requestSent = true;
+            os.write(headerBytes);
             if (body != null && body.length > 0) {
                 os.write(body);
             }
             os.flush();
-            requestSent = true;
 
             BufferedInputStream bis = new BufferedInputStream(sock.getInputStream());
             String statusLine = readHttpLine(bis);
@@ -892,6 +899,7 @@ public class ExoRemoteClient {
 
             int contentLength = -1;
             boolean chunked = false;
+            String contentType = "";
             String headerLine;
             while ((headerLine = readHttpLine(bis)) != null && !headerLine.isEmpty()) {
                 int colon = headerLine.indexOf(':');
@@ -906,6 +914,8 @@ public class ExoRemoteClient {
                     }
                 } else if ("transfer-encoding".equals(name) && val.toLowerCase(java.util.Locale.ROOT).contains("chunked")) {
                     chunked = true;
+                } else if ("content-type".equals(name)) {
+                    contentType = val;
                 }
             }
 
@@ -917,7 +927,7 @@ public class ExoRemoteClient {
             } else {
                 respBytes = readAllBytes(bis);
             }
-            return new HttpWireResponse(code, new String(respBytes, StandardCharsets.UTF_8));
+            return new HttpWireResponse(code, new String(respBytes, StandardCharsets.UTF_8), contentType);
         } catch (Throwable t) {
             if (t instanceof HttpDispatchException) throw (HttpDispatchException) t;
             throw new HttpDispatchException(requestSent, t);
@@ -945,7 +955,10 @@ public class ExoRemoteClient {
         boolean requestSent = false;
         try {
             conn = openLanAwareConnection(u);
-            if (ConfigManager.isUsbLoopbackUrl(urlStr) || !isIdempotentReadMethod(method)) {
+            if (ConfigManager.isUsbLoopbackUrl(urlStr)
+                    || !isIdempotentReadMethod(method)
+                    || (urlStr != null && (urlStr.contains("/api/exoskeleton/mobile/status")
+                            || urlStr.contains(ExoE2eeCrypto.E2EE_ENDPOINT_PATH)))) {
                 conn.setInstanceFollowRedirects(false);
             }
             conn.setRequestMethod(method);
@@ -960,6 +973,13 @@ public class ExoRemoteClient {
             }
             if (body != null) {
                 conn.setDoOutput(true);
+                if (!isIdempotentReadMethod(method)) {
+                    // 禁用 JDK HttpURLConnection 在服务端读完 POST 后断链时的底层静默自动重发！
+                    conn.setFixedLengthStreamingMode(body.length);
+                    if (headers == null || !headers.containsKey("Connection")) {
+                        conn.setRequestProperty("Connection", "close");
+                    }
+                }
                 conn.connect();
                 try (OutputStream os = conn.getOutputStream()) {
                     // A partial write or a close failure can still reach the other end.
@@ -974,8 +994,9 @@ public class ExoRemoteClient {
                 }
             }
             int code = conn.getResponseCode();
+            String contentType = conn.getContentType();
             String respBody = readStream(code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream());
-            return new HttpWireResponse(code, respBody);
+            return new HttpWireResponse(code, respBody, contentType);
         } catch (Throwable t) {
             if (t instanceof HttpDispatchException) throw (HttpDispatchException) t;
             throw new HttpDispatchException(requestSent, t);
@@ -1044,42 +1065,266 @@ public class ExoRemoteClient {
         return out.toByteArray();
     }
 
+    /**
+     * 物理网络候选描述（纯 JVM 可单测）：用于在不依赖 Android ConnectivityManager 的情况下，
+     * 验证对局域网目标严格跳过 TRANSPORT_VPN 并命中同网段物理网卡。
+     */
+    static final class PhysicalLanNetworkDesc {
+        final String id;
+        final boolean isVpn;
+        final boolean isPhysicalLan;
+        final List<String> ipv4Cidrs; // e.g. "192.168.1.25/24"
+        final javax.net.SocketFactory socketFactory;
+
+        PhysicalLanNetworkDesc(
+                String id,
+                boolean isVpn,
+                boolean isPhysicalLan,
+                List<String> ipv4Cidrs,
+                javax.net.SocketFactory socketFactory
+        ) {
+            this.id = id != null ? id : "";
+            this.isVpn = isVpn;
+            this.isPhysicalLan = isPhysicalLan;
+            this.ipv4Cidrs = ipv4Cidrs != null ? ipv4Cidrs : Collections.emptyList();
+            this.socketFactory = socketFactory;
+        }
+    }
+
+    /**
+     * 纯算法选择绕过 TRANSPORT_VPN 的物理局域网 SocketFactory 候选：
+     * 1. 仅对 RFC1918 私网局域网 IPv4（排除 127.x 回环与公网/中转目标）执行绕过；
+     * 2. 严格跳过所有 TRANSPORT_VPN 网络；
+     * 3. 优先匹配同 CIDR 网段的物理局域网（Wi-Fi / 以太网 / USB），无匹配返回 null 安全回退。
+     */
+    static PhysicalLanNetworkDesc selectPhysicalLanNetworkDesc(
+            String host,
+            List<PhysicalLanNetworkDesc> candidates
+    ) {
+        if (host == null || host.startsWith("127.") || parseIpv4Int(host) == null
+                || !isRfc1918PrivateLanHost(host) || candidates == null || candidates.isEmpty()) {
+            return null;
+        }
+        PhysicalLanNetworkDesc fallbackPhysical = null;
+        for (PhysicalLanNetworkDesc desc : candidates) {
+            if (desc == null || desc.isVpn || !desc.isPhysicalLan) continue;
+            if (fallbackPhysical == null && desc.socketFactory != null) {
+                fallbackPhysical = desc;
+            }
+            for (String cidr : desc.ipv4Cidrs) {
+                if (cidr == null) continue;
+                int slash = cidr.indexOf('/');
+                if (slash <= 0 || slash + 1 >= cidr.length()) continue;
+                String ifaceIp = cidr.substring(0, slash).trim();
+                int prefixLen;
+                try {
+                    prefixLen = Integer.parseInt(cidr.substring(slash + 1).trim());
+                } catch (NumberFormatException ignored) {
+                    continue;
+                }
+                if (ipv4InCidr(host, ifaceIp, prefixLen)) {
+                    return desc;
+                }
+            }
+        }
+        return fallbackPhysical;
+    }
+
+    enum LanSocketRouteKind {
+        EXACT_PHYSICAL_NET,
+        SOFT_AP_INTERFACE,
+        FALLBACK_WIFI_NET,
+        DEFAULT_SOCKET
+    }
+
+    /**
+     * 纯算法决策局域网 Raw Socket 选路优先级（纯 JVM 可单测）：
+     * 1. ConnectivityManager 中非 VPN 且精确 CIDR 匹配的物理局域网；
+     * 2. SoftAP / 手机热点网段 CIDR 匹配的本地接口（必须排在家用 Wi-Fi 兜底之前，防止 Wi-Fi+热点混开时 WS 掉进黑洞）；
+     * 3. 家用 Wi-Fi 兜底网络；
+     * 4. 默认 Socket。
+     */
+    static LanSocketRouteKind decideLanRawSocketRoute(
+            String host,
+            List<PhysicalLanNetworkDesc> cmNetworks,
+            List<LocalLanInterface> localIfaces
+    ) {
+        if (host == null || host.startsWith("127.") || parseIpv4Int(host) == null
+                || !isRfc1918PrivateLanHost(host)) {
+            return LanSocketRouteKind.DEFAULT_SOCKET;
+        }
+        boolean hasFallbackWifi = false;
+        if (cmNetworks != null) {
+            for (PhysicalLanNetworkDesc desc : cmNetworks) {
+                if (desc == null || desc.isVpn || !desc.isPhysicalLan) continue;
+                if (desc.socketFactory != null) {
+                    hasFallbackWifi = true;
+                }
+                for (String cidr : desc.ipv4Cidrs) {
+                    if (cidr == null) continue;
+                    int slash = cidr.indexOf('/');
+                    if (slash <= 0 || slash + 1 >= cidr.length()) continue;
+                    String ifaceIp = cidr.substring(0, slash).trim();
+                    int prefixLen;
+                    try {
+                        prefixLen = Integer.parseInt(cidr.substring(slash + 1).trim());
+                    } catch (NumberFormatException ignored) {
+                        continue;
+                    }
+                    if (ipv4InCidr(host, ifaceIp, prefixLen)) {
+                        return LanSocketRouteKind.EXACT_PHYSICAL_NET;
+                    }
+                }
+            }
+        }
+        if (localIfaces != null) {
+            for (LocalLanInterface iface : localIfaces) {
+                if (iface != null && iface.inet4 != null
+                        && ipv4InCidr(host, iface.inet4.getHostAddress(), iface.prefixLen)) {
+                    return LanSocketRouteKind.SOFT_AP_INTERFACE;
+                }
+            }
+        }
+        return hasFallbackWifi ? LanSocketRouteKind.FALLBACK_WIFI_NET : LanSocketRouteKind.DEFAULT_SOCKET;
+    }
+
+    private static Network findMatchingPhysicalLanNetwork(Context ctx, String host) {
+        return findMatchingPhysicalLanNetwork(ctx, host, true);
+    }
+
+    private static Network findMatchingPhysicalLanNetwork(Context ctx, String host, boolean allowWifiFallback) {
+        if (ctx == null || host == null || host.startsWith("127.")
+                || parseIpv4Int(host) == null || !isRfc1918PrivateLanHost(host)) {
+            return null;
+        }
+        try {
+            ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return null;
+            Network[] networks = cm.getAllNetworks();
+            if (networks == null) return null;
+            Network fallbackWifiNet = null;
+            for (Network net : networks) {
+                if (net == null) continue;
+                NetworkCapabilities nc = cm.getNetworkCapabilities(net);
+                if (nc == null || nc.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                    continue;
+                }
+                boolean isPhysicalLan = nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                        || nc.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                        || nc.hasTransport(NetworkCapabilities.TRANSPORT_USB);
+                if (!isPhysicalLan) continue;
+                if (fallbackWifiNet == null && nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                    fallbackWifiNet = net;
+                }
+
+                LinkProperties lp = cm.getLinkProperties(net);
+                if (lp == null) continue;
+                List<LinkAddress> linkAddrs = lp.getLinkAddresses();
+                if (linkAddrs == null) continue;
+                for (LinkAddress la : linkAddrs) {
+                    if (la == null || !(la.getAddress() instanceof Inet4Address)) continue;
+                    String ifaceIp = la.getAddress().getHostAddress();
+                    if (ipv4InCidr(host, ifaceIp, la.getPrefixLength())) {
+                        return net;
+                    }
+                }
+            }
+            return allowWifiFallback ? fallbackWifiNet : null;
+        } catch (Throwable err) {
+            logWarn("CoreNet", "findMatchingPhysicalLanNetwork", err);
+            return null;
+        }
+    }
+
+    /**
+     * 对齐 openLanAwareConnection 的局域网绕过 TRANSPORT_VPN 底层 TCP Socket 工厂（供 ExoE2eeStreamClient 复用）：
+     * 1. 目标为局域网私网 IP 时，优先通过精确 CIDR 匹配的非 VPN 物理 Network.getSocketFactory() 建连；
+     * 2. Wi-Fi 与手机热点混开时，将 SoftAP 热点网段接口排在家用 Wi-Fi 兜底之前，防止 WS 掉进黑洞；
+     * 3. 其次尝试家用 Wi-Fi 兜底物理网络；
+     * 4. 非局域网目标、低版本系统、无权限或物理工厂异常时，安全无缝回退至标准 Socket。
+     */
+    static Socket openLanAwareRawSocket(Context ctx, String host, int port, int connectTimeoutMs) throws IOException {
+        Context effectiveCtx = ctx != null ? ctx : sAppContext;
+        if (host != null && !host.startsWith("127.") && parseIpv4Int(host) != null && isRfc1918PrivateLanHost(host)) {
+            Network exactPhysicalNet = findMatchingPhysicalLanNetwork(effectiveCtx, host, false);
+            if (exactPhysicalNet != null) {
+                Socket netSock = null;
+                try {
+                    javax.net.SocketFactory sf = exactPhysicalNet.getSocketFactory();
+                    if (sf != null) {
+                        netSock = sf.createSocket();
+                        netSock.setTcpNoDelay(true);
+                        netSock.connect(new InetSocketAddress(host, port), connectTimeoutMs);
+                        return netSock;
+                    }
+                } catch (Throwable err) {
+                    if (netSock != null) {
+                        try { netSock.close(); } catch (Throwable ignored) {}
+                    }
+                    logWarn("CoreNet", "openLanAwareRawSocket:exactPhysicalFallback", err);
+                }
+            }
+            // SoftAP 热点网段接口排在家用 Wi-Fi 兜底之前，防止 Wi-Fi+热点混开时误绑家用 Wi-Fi 掉进黑洞
+            LocalLanInterface softAp = findUnregisteredSoftApInterface(effectiveCtx, host);
+            if (softAp != null && softAp.inet4 != null) {
+                Socket apSock = new Socket();
+                try {
+                    apSock.setTcpNoDelay(true);
+                    apSock.bind(new InetSocketAddress(softAp.inet4, 0));
+                    apSock.connect(new InetSocketAddress(host, port), connectTimeoutMs);
+                    return apSock;
+                } catch (Throwable err) {
+                    try { apSock.close(); } catch (Throwable ignored) {}
+                    if (err instanceof IOException) throw (IOException) err;
+                    throw new IOException(err);
+                }
+            }
+            Network fallbackWifiNet = findMatchingPhysicalLanNetwork(effectiveCtx, host, true);
+            if (fallbackWifiNet != null) {
+                Socket wifiSock = null;
+                try {
+                    javax.net.SocketFactory sf = fallbackWifiNet.getSocketFactory();
+                    if (sf != null) {
+                        wifiSock = sf.createSocket();
+                        wifiSock.setTcpNoDelay(true);
+                        wifiSock.connect(new InetSocketAddress(host, port), connectTimeoutMs);
+                        return wifiSock;
+                    }
+                } catch (Throwable err) {
+                    if (wifiSock != null) {
+                        try { wifiSock.close(); } catch (Throwable ignored) {}
+                    }
+                    logWarn("CoreNet", "openLanAwareRawSocket:wifiFallback", err);
+                }
+            }
+        }
+        Socket raw = new Socket();
+        try {
+            raw.setTcpNoDelay(true);
+            raw.connect(new InetSocketAddress(host, port), connectTimeoutMs);
+            return raw;
+        } catch (Throwable err) {
+            try { raw.close(); } catch (Throwable ignored) {}
+            if (err instanceof IOException) throw (IOException) err;
+            throw new IOException(err);
+        }
+    }
+
     private static HttpURLConnection openLanAwareConnection(URL url) throws Exception {
         String host = url != null ? url.getHost() : null;
         Context app = sAppContext;
         if (app != null && host != null && !host.startsWith("127.") && parseIpv4Int(host) != null) {
-            try {
-                ConnectivityManager cm = (ConnectivityManager) app.getSystemService(Context.CONNECTIVITY_SERVICE);
-                if (cm != null) {
-                    Network[] networks = cm.getAllNetworks();
-                    if (networks != null) {
-                        for (Network net : networks) {
-                            if (net == null) continue;
-                            NetworkCapabilities nc = cm.getNetworkCapabilities(net);
-                            if (nc == null || nc.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                                continue;
-                            }
-                            boolean isPhysicalLan = nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-                                    || nc.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
-                                    || nc.hasTransport(NetworkCapabilities.TRANSPORT_USB);
-                            if (!isPhysicalLan) continue;
-
-                            LinkProperties lp = cm.getLinkProperties(net);
-                            if (lp == null) continue;
-                            List<LinkAddress> linkAddrs = lp.getLinkAddresses();
-                            if (linkAddrs == null) continue;
-                            for (LinkAddress la : linkAddrs) {
-                                if (la == null || !(la.getAddress() instanceof Inet4Address)) continue;
-                                String ifaceIp = la.getAddress().getHostAddress();
-                                if (ipv4InCidr(host, ifaceIp, la.getPrefixLength())) {
-                                    return (HttpURLConnection) net.openConnection(url, Proxy.NO_PROXY);
-                                }
-                            }
-                        }
-                    }
+            Network exactNet = findMatchingPhysicalLanNetwork(app, host, false);
+            Network chosen = exactNet;
+            if (chosen == null && findUnregisteredSoftApInterface(app, host) == null) {
+                chosen = findMatchingPhysicalLanNetwork(app, host, true);
+            }
+            if (chosen != null) {
+                try {
+                    return (HttpURLConnection) chosen.openConnection(url, Proxy.NO_PROXY);
+                } catch (Throwable err) {
+                    logWarn("CoreNet", "openLanAwareConnection", err);
                 }
-            } catch (Throwable err) {
-                logWarn("CoreNet", "openLanAwareConnection", err);
             }
         }
         return (HttpURLConnection) url.openConnection(Proxy.NO_PROXY);
@@ -3221,11 +3466,12 @@ public class ExoRemoteClient {
 
     // ==================== v4.2.0 外骨骼引擎原生多宿主 API、E2EE 透明传输、USB 独立探活与 UDP 8956 自动发现 ====================
 
-    public static final int DEFAULT_ENGINE_PORT = 8955;
+    public static final int DEFAULT_ENGINE_PORT = 18956;
     public static final int EXO_UDP_DISCOVERY_PORT = 8956;
     private static final long USB_DETECT_TTL_MS = 45_000L;
 
     private static volatile String lastDetectedUsbOrigin = "";
+    private static volatile String lastDetectedUsbHostId = "";
     private static volatile long lastUsbDetectedAtMs = 0L;
     private static volatile Boolean testUsbDirectOverride = null;
     static volatile int testEngineReadTimeoutMsOverride = 0;
@@ -3325,6 +3571,11 @@ public class ExoRemoteClient {
         public final String artifactVersion;
         public final String sourceHostId;
         public final String workspaceDir;
+        public final String topic;
+        public final String projectName;
+        public final String goal;
+        public final String changeSummary;
+        public final String waitingImpact;
 
         public EngineQuestion(String questionId, String title, String detail, String hostName, List<String> options) {
             this(questionId, title, detail, hostName, options, "", "");
@@ -3355,6 +3606,25 @@ public class ExoRemoteClient {
 
         public EngineQuestion(String questionId, String title, String detail, String hostName, List<String> options,
                               String artifactVersion, String sourceHostId, String workspaceDir) {
+            this(questionId, title, detail, hostName, options, artifactVersion, sourceHostId, workspaceDir,
+                    "", "", "", "", "");
+        }
+
+        public EngineQuestion(
+                String questionId,
+                String title,
+                String detail,
+                String hostName,
+                List<String> options,
+                String artifactVersion,
+                String sourceHostId,
+                String workspaceDir,
+                String topic,
+                String projectName,
+                String goal,
+                String changeSummary,
+                String waitingImpact
+        ) {
             this.workspaceDir = workspaceDir == null ? "" : workspaceDir.trim();
             this.questionId = questionId != null ? questionId.trim() : "";
             this.title = title != null ? MonoIcons.stripColorEmoji(title).trim() : "";
@@ -3365,6 +3635,11 @@ public class ExoRemoteClient {
                     : Collections.emptyList();
             this.artifactVersion = artifactVersion != null ? artifactVersion.trim() : "";
             this.sourceHostId = sourceHostId != null ? sourceHostId.trim() : "";
+            this.topic = topic != null ? MonoIcons.stripColorEmoji(topic).trim() : "";
+            this.projectName = projectName != null ? MonoIcons.stripColorEmoji(projectName).trim() : "";
+            this.goal = goal != null ? MonoIcons.stripColorEmoji(goal).trim() : "";
+            this.changeSummary = changeSummary != null ? MonoIcons.stripColorEmoji(changeSummary).trim() : "";
+            this.waitingImpact = waitingImpact != null ? MonoIcons.stripColorEmoji(waitingImpact).trim() : "";
         }
 
         public EngineQuestion withSourceHost(String hostId, String fallbackHostName) {
@@ -3372,7 +3647,8 @@ public class ExoRemoteClient {
             String nextName = !this.hostName.isEmpty()
                     ? this.hostName
                     : (fallbackHostName != null ? MonoIcons.stripColorEmoji(fallbackHostName).trim() : "");
-            return new EngineQuestion(questionId, title, detail, nextName, options, artifactVersion, nextId, workspaceDir);
+            return new EngineQuestion(questionId, title, detail, nextName, options, artifactVersion, nextId, workspaceDir,
+                    topic, projectName, goal, changeSummary, waitingImpact);
         }
     }
 
@@ -3710,6 +3986,8 @@ public class ExoRemoteClient {
 
     private static volatile String lastActiveEngineChannel = ExoHostProfileStore.CHANNEL_OFFLINE;
     private static volatile String lastActiveEngineEndpoint = "";
+    private static volatile String lastActiveEngineHostId = "";
+    private static volatile long lastVerifiedEngineOnlineAtMs = 0L;
 
     public static String getLastActiveEngineChannel() {
         return lastActiveEngineChannel != null ? lastActiveEngineChannel : ExoHostProfileStore.CHANNEL_OFFLINE;
@@ -3719,9 +3997,25 @@ public class ExoRemoteClient {
         return lastActiveEngineEndpoint != null ? lastActiveEngineEndpoint : "";
     }
 
+    public static String getLastActiveEngineHostId() {
+        return lastActiveEngineHostId != null ? lastActiveEngineHostId : "";
+    }
+
+    public static long getLastVerifiedEngineOnlineAtMs() {
+        return lastVerifiedEngineOnlineAtMs;
+    }
+
+    /** 仅标记当前连接暂未确认在线，但保留仍属于当前电脑的 lastActiveEngineEndpoint（防回前台被重置回死链 LAN）。 */
+    public static void markEngineTemporarilyOfflineKeepEndpoint() {
+        lastActiveEngineChannel = ExoHostProfileStore.CHANNEL_OFFLINE;
+        markDesktopOffline();
+    }
+
     public static void clearActiveEngineChannelCache() {
         lastActiveEngineChannel = ExoHostProfileStore.CHANNEL_OFFLINE;
         lastActiveEngineEndpoint = "";
+        lastActiveEngineHostId = "";
+        lastVerifiedEngineOnlineAtMs = 0L;
     }
 
     public static final class FrpProbeResult {
@@ -3756,8 +4050,17 @@ public class ExoRemoteClient {
         testUsbDirectOverride = override;
     }
 
+    static void recordDetectedUsbOrigin(String hostId, String origin) {
+        String normOrigin = ExoE2eeCrypto.normalizeEngineOriginOrBase(origin);
+        if (normOrigin.isEmpty() || !ConfigManager.isUsbLoopbackUrl(normOrigin)) return;
+        lastDetectedUsbOrigin = normOrigin;
+        lastDetectedUsbHostId = hostId != null ? hostId.trim() : "";
+        lastUsbDetectedAtMs = System.currentTimeMillis();
+    }
+
     public static void clearUsbDirectCache() {
         lastDetectedUsbOrigin = "";
+        lastDetectedUsbHostId = "";
         lastUsbDetectedAtMs = 0L;
         ConfigManager.clearEphemeralUsbHubUrl();
         if (ConfigManager.isUsbLoopbackUrl(lastDiscoveredHubUrl)) {
@@ -3773,7 +4076,38 @@ public class ExoRemoteClient {
                 && (System.currentTimeMillis() - lastUsbDetectedAtMs) <= USB_DETECT_TTL_MS;
     }
 
+    /**
+     * 按 hostId 校验 USB 缓存是否归属于当前目标电脑，彻底杜绝 A 电脑 USB 缓存污染 B 电脑。
+     */
+    public static boolean isUsbDirectDetectedForHost(String hostId) {
+        Boolean ov = testUsbDirectOverride;
+        if (ov != null) return ov;
+        String cleanTarget = hostId != null ? hostId.trim() : "";
+        String boundHostId = lastDetectedUsbHostId != null ? lastDetectedUsbHostId.trim() : "";
+        if (!boundHostId.isEmpty() && !cleanTarget.isEmpty() && !boundHostId.equals(cleanTarget)) {
+            return false;
+        }
+        return !getLastDetectedUsbOriginForHost(cleanTarget).isEmpty();
+    }
+
+    public static String getLastDetectedUsbHostId() {
+        return lastDetectedUsbHostId != null ? lastDetectedUsbHostId : "";
+    }
+
     public static String getLastDetectedUsbOrigin() {
+        return getLastDetectedUsbOriginForHost("");
+    }
+
+    /**
+     * 获取绑定到指定 hostId 的已检测 USB 源地址：
+     * 若全局缓存已绑定到另一台电脑，返回空字符串绝不串台！
+     */
+    public static String getLastDetectedUsbOriginForHost(String hostId) {
+        String cleanTarget = hostId != null ? hostId.trim() : "";
+        String boundHostId = lastDetectedUsbHostId != null ? lastDetectedUsbHostId.trim() : "";
+        if (!boundHostId.isEmpty() && !cleanTarget.isEmpty() && !boundHostId.equals(cleanTarget)) {
+            return "";
+        }
         if (!lastDetectedUsbOrigin.isEmpty()
                 && (System.currentTimeMillis() - lastUsbDetectedAtMs) <= USB_DETECT_TTL_MS) {
             return lastDetectedUsbOrigin;
@@ -3787,8 +4121,8 @@ public class ExoRemoteClient {
     }
 
     /**
-     * 独立短超时探测 USB 有线回环端点（127.0.0.1:8955 / 8952 或主机 usbUrl），
-     * 绝不检查或依赖 Wi-Fi 状态，插 USB 线即自动亮起。
+     * 独立短超时探测 USB 有线回环端点（优先 127.0.0.1:18956，兼容旧 8955/8952 或主机 usbUrl），
+     * 绝不检查或依赖 Wi-Fi 状态，插 USB 线即自动亮起并严格绑定 hostId。
      */
     public static String probeUsbDirectEndpoint(Context ctx, ExoHostProfileStore.HostProfile host) {
         if (ctx != null && ConfigManager.isCleanShieldStealthActive(ctx)) {
@@ -3798,13 +4132,15 @@ public class ExoRemoteClient {
         if (host != null && !host.usbUrl.isEmpty()) {
             usbCandidates.add(ExoE2eeCrypto.normalizeEngineOriginOrBase(host.usbUrl));
         }
-        String eph = ConfigManager.getEphemeralUsbHubUrl();
+        String boundHostId = host != null ? host.hostId : "";
+        String eph = getLastDetectedUsbOriginForHost(boundHostId);
         if (!eph.isEmpty()) {
             usbCandidates.add(ExoE2eeCrypto.normalizeEngineOriginOrBase(eph));
         }
         if (!testDisableLocalhostDefaultPortsDiscovery) {
             usbCandidates.add("http://127.0.0.1:" + DEFAULT_ENGINE_PORT);
-            usbCandidates.add("http://127.0.0.1:" + DEFAULT_PORT);
+            usbCandidates.add("http://127.0.0.1:8955");
+            usbCandidates.add("http://127.0.0.1:8952");
         }
 
         String token = host != null && !host.token.isEmpty()
@@ -3821,7 +4157,7 @@ public class ExoRemoteClient {
             // For a paired computer only a matching identity can mark it ready.
             boolean paired = host != null && !host.hostId.isEmpty() && !token.isEmpty();
             String[] probePaths = paired ? new String[]{"/api/exoskeleton/mobile/status"}
-                    : new String[]{"/api/exoskeleton/mobile/status", "/api/exoskeleton/health", "/api/workbench-v2/state"};
+                    : new String[]{"/health", "/api/exoskeleton/mobile/status", "/api/exoskeleton/health", "/api/workbench-v2/state"};
             for (String p : probePaths) {
                 try {
                     HttpWireResponse r = executeHttpRequest(ctx, origin + p, "GET", headers, null, 350, 700);
@@ -3830,9 +4166,11 @@ public class ExoRemoteClient {
                             JSONObject status = parseJsonSafe(r.body);
                             if (status == null || !status.optBoolean("ok", false)
                                     || !host.hostId.equals(status.optString("hostId", ""))) break;
+                        } else if ("/health".equals(p)) {
+                            JSONObject health = parseJsonSafe(r.body);
+                            if (health == null || !health.optBoolean("ok", false)) continue;
                         }
-                        lastDetectedUsbOrigin = origin;
-                        lastUsbDetectedAtMs = System.currentTimeMillis();
+                        recordDetectedUsbOrigin(boundHostId, origin);
                         ConfigManager.setEphemeralUsbHubUrl(normalizeExoBaseUrl(origin));
                         return origin;
                     }
@@ -3896,11 +4234,11 @@ public class ExoRemoteClient {
     }
 
     /**
-     * 已配对电脑全通道端到端加密请求（绝不发明文，绝不降安全）：
-     * 1. 强制校验 host 具备有效 token 与 32B E2EE 密钥/keyId，全程只发 exo-e2ee-v1 AES-256-GCM 密文；
-     * 2. 场景 A（出门纯 5G）：优先直连公网中转（如阿里云 frp）经 E2EE 传输，快跳过不可达私网 IP；
-     * 3. 场景 B（室内 Wi-Fi / 热点 / USB）：公网优先；若公网未配置或短暂波动（未产生写状态未知），
-     *    平滑回退到同一已配对电脑的局域网或 USB 的同密钥 E2EE 接口（/api/exoskeleton/v1/e2ee）。
+     * 已配对电脑全通道端到端加密请求（与统一选路策略保持唯一一致，绝不发明文，绝不降安全）：
+     * 1. 强制校验 host 具备有效 32B E2EE 密钥/keyId，全程只发 exo-e2ee-v1 AES-256-GCM 密文；
+     * 2. 先复用当前网络下已验通的同配对获胜通道作为首跳（不再每次群聊先撞公网 32 秒超时）；
+     * 3. 无有效首跳缓存时，统一按 USB -> LAN（仅非纯蜂窝且当前 Wi-Fi 未熔断）-> REMOTE(E2EE) 顺序；
+     * 4. 业务请求撞死链 LAN 失败反哺 LanCircuitBreaker 并淘汰僵尸 IP；USB 401 不阻断后续 LAN/REMOTE 通道。
      */
     public static EngineJsonResponse requestEngineJsonOverPairedE2ee(
             Context ctx,
@@ -3926,10 +4264,73 @@ public class ExoRemoteClient {
         }
         String normMethod = (method != null && !method.trim().isEmpty())
                 ? method.trim().toUpperCase(java.util.Locale.ROOT) : "GET";
-        boolean safeFallback = idempotentRetryable || isIdempotentReadMethod(normMethod);
         String normPath = (path != null && path.startsWith("/")) ? path : ("/" + (path != null ? path : ""));
-        String token = !host.token.isEmpty() ? host.token : (ctx != null ? ConfigManager.getHubToken(ctx) : "");
         boolean cellularOnly = isCellularOnlyWithoutLanOrHotspot(ctx);
+        String curNetKey = ExoConnectionResilienceEngine.resolveCurrentNetworkKey(ctx);
+        boolean usbDetectedForHost = isUsbDirectDetectedForHost(host.hostId);
+        String usbOriginForHost = getLastDetectedUsbOriginForHost(host.hostId);
+
+        List<ExoConnectionResilienceEngine.CandidateEndpoint> unifiedPlan =
+                ExoConnectionResilienceEngine.global().buildUnifiedChannelPlan(
+                        host, cellularOnly, usbDetectedForHost, usbOriginForHost, curNetKey, false);
+
+        List<PairedE2eeCandidate> ordered = new ArrayList<>(unifiedPlan.size());
+        for (ExoConnectionResilienceEngine.CandidateEndpoint cand : unifiedPlan) {
+            int connMs = ExoHostProfileStore.CHANNEL_USB.equals(cand.channel)
+                    ? 600
+                    : (ExoHostProfileStore.CHANNEL_LAN.equals(cand.channel) ? 1200 : 3000);
+            ordered.add(new PairedE2eeCandidate(cand.url, cand.channel, connMs));
+        }
+        return requestEngineJsonOverPairedE2eeCandidates(
+                ctx, host, ordered, curNetKey, normMethod, normPath, bodyJson, customReadTimeoutMs, idempotentRetryable);
+    }
+
+    static final class PairedE2eeCandidate {
+        final String baseUrl;
+        final String channel;
+        final int connectTimeoutMs;
+
+        PairedE2eeCandidate(String baseUrl, String channel, int connectTimeoutMs) {
+            this.baseUrl = baseUrl != null ? baseUrl.trim() : "";
+            this.channel = channel != null ? channel : ExoHostProfileStore.CHANNEL_REMOTE;
+            this.connectTimeoutMs = connectTimeoutMs > 0 ? connectTimeoutMs : 2500;
+        }
+    }
+
+    private static boolean hasNonUsbCandidateAfter(List<PairedE2eeCandidate> candidates, int index) {
+        if (candidates == null) return false;
+        for (int i = index + 1; i < candidates.size(); i++) {
+            PairedE2eeCandidate next = candidates.get(i);
+            if (next != null && !next.baseUrl.isEmpty() && !ExoHostProfileStore.CHANNEL_USB.equals(next.channel)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isLanConnectivityFailure(EngineJsonResponse r) {
+        if (r == null || r.ok) return false;
+        if (r.status == 0) return true;
+        String err = r.error != null ? r.error.toLowerCase(java.util.Locale.ROOT) : "";
+        return err.contains("captive_portal") || err.contains("non_json");
+    }
+
+    static EngineJsonResponse requestEngineJsonOverPairedE2eeCandidates(
+            Context ctx,
+            ExoHostProfileStore.HostProfile host,
+            List<PairedE2eeCandidate> candidates,
+            String curNetKey,
+            String normMethod,
+            String normPath,
+            JSONObject bodyJson,
+            int customReadTimeoutMs,
+            boolean idempotentRetryable
+    ) {
+        if (host == null || !host.hasE2ee()) {
+            return new EngineJsonResponse(false, 0, new JSONObject(), "NONE", "", false, "e2ee_required");
+        }
+        boolean safeFallback = idempotentRetryable || isIdempotentReadMethod(normMethod);
+        String token = !host.token.isEmpty() ? host.token : (ctx != null ? ConfigManager.getHubToken(ctx) : "");
         int overrideReadMs = testEngineReadTimeoutMsOverride > 0 ? testEngineReadTimeoutMsOverride : customReadTimeoutMs;
         int remReadMs = overrideReadMs > 0 ? overrideReadMs : 32_000;
         int localReadMs = overrideReadMs > 0 ? overrideReadMs : 25_000;
@@ -3937,66 +4338,210 @@ public class ExoRemoteClient {
         String lastErr = "unreachable";
         int lastStatus = 0;
 
-        // 1. 优先走公网 E2EE 中转（5G / 跨网开箱即用）
-        for (String remoteBase : host.remoteUrls) {
-            EngineJsonResponse r = executeE2eeEngineRequestOnChannel(
-                    ctx, remoteBase, host.e2eeKey, host.keyId, token,
-                    normMethod, normPath, bodyJson, ExoHostProfileStore.CHANNEL_REMOTE, 3000, remReadMs);
-            if (r.ok || r.status == 401 || r.status == 403 || r.status == 404 || r.status == 409) {
-                if (r.ok) {
-                    clearUsbDirectCache();
-                    markEngineHostOnline(ctx, host.hostId, ExoHostProfileStore.CHANNEL_REMOTE, remoteBase);
+        if (candidates != null) {
+            for (int i = 0; i < candidates.size(); i++) {
+                PairedE2eeCandidate cand = candidates.get(i);
+                if (cand == null || cand.baseUrl.isEmpty()) continue;
+                int readMs = ExoHostProfileStore.CHANNEL_REMOTE.equals(cand.channel) ? remReadMs : localReadMs;
+                EngineJsonResponse r = executeE2eeEngineRequestOnChannel(
+                        ctx, cand.baseUrl, host.e2eeKey, host.keyId, token,
+                        normMethod, normPath, bodyJson, cand.channel, cand.connectTimeoutMs, readMs);
+                boolean usbAuthMismatchWithFallback = ExoHostProfileStore.CHANNEL_USB.equals(cand.channel)
+                        && (r.status == 401 || r.status == 403)
+                        && hasNonUsbCandidateAfter(candidates, i);
+                if (usbAuthMismatchWithFallback) {
+                    // 数据线可能插在另一台电脑（A 电脑 USB 401），绝不阻断当前 B 电脑的 LAN/REMOTE 通道！
+                    if (host.hostId.equals(lastDetectedUsbHostId)) {
+                        clearUsbDirectCache();
+                    }
+                    lastStatus = r.status;
+                    if (!r.error.isEmpty()) lastErr = r.error;
+                    continue;
                 }
-                return r;
-            }
-            if (!safeFallback && r.outcomeUnknown) {
-                return r;
-            }
-            if (r.status > 0) lastStatus = r.status;
-            if (!r.error.isEmpty()) lastErr = r.error;
-        }
-
-        // 2. 公网暂波动或未配置时，平滑回退已配对电脑的局域网加密通道（仍强制 E2EE）
-        for (String lanBase : host.lanUrls) {
-            if (shouldFastSkipLanProbe(cellularOnly, lanBase)) continue;
-            EngineJsonResponse r = executeE2eeEngineRequestOnChannel(
-                    ctx, lanBase, host.e2eeKey, host.keyId, token,
-                    normMethod, normPath, bodyJson, ExoHostProfileStore.CHANNEL_LAN, 1200, localReadMs);
-            if (r.ok || r.status == 401 || r.status == 403 || r.status == 404 || r.status == 409) {
-                if (r.ok) {
-                    clearUsbDirectCache();
-                    markEngineHostOnline(ctx, host.hostId, ExoHostProfileStore.CHANNEL_LAN, lanBase);
+                if (r.ok || r.status == 401 || r.status == 403 || r.status == 404 || r.status == 409) {
+                    if (r.ok) {
+                        if (ExoHostProfileStore.CHANNEL_USB.equals(cand.channel)) {
+                            recordDetectedUsbOrigin(host.hostId, cand.baseUrl);
+                        } else if (host.hostId.equals(lastDetectedUsbHostId) || lastDetectedUsbHostId.isEmpty()) {
+                            clearUsbDirectCache();
+                        }
+                        if (ExoHostProfileStore.CHANNEL_LAN.equals(cand.channel)) {
+                            ExoConnectionResilienceEngine.global().getLanBreaker().recordLanSuccess(curNetKey);
+                            ExoHostProfileStore.promoteLanUrl(ctx, host.hostId, cand.baseUrl);
+                        }
+                        markEngineHostOnline(ctx, host.hostId, cand.channel, cand.baseUrl, curNetKey);
+                    }
+                    return r;
                 }
-                return r;
-            }
-            if (!safeFallback && r.outcomeUnknown) {
-                return r;
-            }
-            if (r.status > 0) lastStatus = r.status;
-            if (!r.error.isEmpty()) lastErr = r.error;
-        }
-
-        // 3. 若插着已配对 USB 隧道，也可走同密钥 E2EE 通道
-        if (host.hasUsb()) {
-            EngineJsonResponse r = executeE2eeEngineRequestOnChannel(
-                    ctx, host.usbUrl, host.e2eeKey, host.keyId, token,
-                    normMethod, normPath, bodyJson, ExoHostProfileStore.CHANNEL_USB, 600, localReadMs);
-            if (r.ok || r.status == 401 || r.status == 403 || r.status == 404 || r.status == 409) {
-                if (r.ok) {
-                    lastDetectedUsbOrigin = host.usbUrl;
-                    lastUsbDetectedAtMs = System.currentTimeMillis();
-                    markEngineHostOnline(ctx, host.hostId, ExoHostProfileStore.CHANNEL_USB, host.usbUrl);
+                if (ExoHostProfileStore.CHANNEL_LAN.equals(cand.channel) && isLanConnectivityFailure(r)) {
+                    // 业务请求撞死链 LAN 失败必须反哺熔断器并触发僵尸 LAN IP 淘汰
+                    ExoConnectionResilienceEngine.global().getLanBreaker().recordLanFailure(
+                            curNetKey, System.currentTimeMillis(), "paired_e2ee_lan_failed:" + r.error);
+                    if (r.status == 0 && !r.outcomeUnknown) {
+                        ExoHostProfileStore.recordLanUrlFailureAndPrune(ctx, host.hostId, cand.baseUrl);
+                    }
                 }
-                return r;
+                if (!safeFallback && (r.outcomeUnknown || isDefiniteClientRejectionStatus(r.status))) {
+                    return r;
+                }
+                if (r.status > 0) lastStatus = r.status;
+                if (!r.error.isEmpty()) lastErr = r.error;
             }
-            if (!safeFallback && r.outcomeUnknown) {
-                return r;
-            }
-            if (r.status > 0) lastStatus = r.status;
-            if (!r.error.isEmpty()) lastErr = r.error;
         }
 
         return new EngineJsonResponse(false, lastStatus, new JSONObject(), "NONE", "", true, lastErr);
+    }
+
+    /**
+     * 服务端明确拒绝（400/401/403/404/409/413/422/426）：不应切路盲目重复 POST。
+     */
+    static boolean isDefiniteClientRejectionStatus(int httpStatus) {
+        return httpStatus == 400
+                || httpStatus == 401
+                || httpStatus == 403
+                || httpStatus == 404
+                || httpStatus == 409
+                || httpStatus == 413
+                || httpStatus == 422
+                || httpStatus == 426;
+    }
+
+    /**
+     * 非幂等写请求（如群聊 POST）已出站后收到不确定的外层网关错误或不可确认回包，必须标为 outcomeUnknown=true，
+     * 严禁切到下一条候选路重复 POST 造成重复落单！
+     */
+    static boolean isAmbiguousPostOutcomeHttpStatus(int httpStatus) {
+        return httpStatus == 500
+                || httpStatus == 502
+                || httpStatus == 503
+                || httpStatus == 504
+                || httpStatus == 408;
+    }
+
+    /**
+     * 受控 Happy Eyeballs 配对验签级多路径并发只读状态探活：
+     * 1. LAN 未熔断时给 LAN 极短领先窗口（300ms），未通立即并发远程/公网中转；
+     * 2. 当前 Wi-Fi 已熔断 LAN 时 0ms 直接走已验证远程/公网中转；
+     * 3. 配置了 E2EE 的主机全程走 E2EE 加密探活 + hostId/keyId 严格验签，彻底拒绝 Captive Portal 200 HTML / 通用 200 JSON / 同 IP 错电脑；
+     * 4. 过期代次迟到回包由 Coordinator 自动丢弃，绝不覆写新连接状态。
+     */
+    public static ExoConnectionResilienceEngine.RaceResult probePairedHostWithHappyEyeballs(
+            Context ctx,
+            ExoHostProfileStore.HostProfile hostProfile
+    ) {
+        captureAppContext(ctx);
+        ExoHostProfileStore.HostProfile host = hostProfile != null
+                ? hostProfile
+                : (ctx != null ? ExoHostProfileStore.getActiveHost(ctx) : null);
+        boolean netAvailable = ctx == null || RemoteRelayCommandPoller.isAnyNetworkAvailable(ctx);
+        boolean wifiOrHotspot = ctx == null
+                || WirelessAdbPairer.isWifiConnected(ctx)
+                || isMobileHotspotActive(ctx);
+        boolean usbDetected = host != null
+                ? isUsbDirectDetectedForHost(host.hostId)
+                : (isUsbDirectDetected() || !ConfigManager.getEphemeralUsbHubUrl().isEmpty());
+        String usbOrigin = host != null
+                ? getLastDetectedUsbOriginForHost(host.hostId)
+                : getLastDetectedUsbOrigin();
+        String netKey = ExoConnectionResilienceEngine.resolveCurrentNetworkKey(ctx);
+        String token = host != null && !host.token.isEmpty()
+                ? host.token
+                : (ctx != null ? ConfigManager.getHubToken(ctx) : "");
+
+        ExoConnectionResilienceEngine.RaceResult race = ExoConnectionResilienceEngine.global().raceConnect(
+                host,
+                netAvailable,
+                wifiOrHotspot,
+                usbDetected,
+                usbOrigin,
+                netKey,
+                (h, cand, cancelled) -> executeVerifiedStatusProbeOnce(ctx, h, cand, token, cancelled));
+
+        if (host != null && race.connected && race.winner != null) {
+            String ch = race.winner.candidate.channel;
+            String ep = race.winner.candidate.url;
+            if (ExoHostProfileStore.CHANNEL_USB.equals(ch)) {
+                recordDetectedUsbOrigin(host.hostId, ep);
+            } else if (host.hostId.equals(lastDetectedUsbHostId) || lastDetectedUsbHostId.isEmpty()) {
+                clearUsbDirectCache();
+            }
+            if (ExoHostProfileStore.CHANNEL_LAN.equals(ch)) {
+                ExoHostProfileStore.promoteLanUrl(ctx, host.hostId, ep);
+            } else if (ExoHostProfileStore.CHANNEL_REMOTE.equals(ch)) {
+                for (ExoConnectionResilienceEngine.ProbeOutcome att : race.attempts) {
+                    if (att != null && att.candidate != null
+                            && ExoHostProfileStore.CHANNEL_LAN.equals(att.candidate.channel)
+                            && !att.verifiedOnline
+                            && att.failureKind == ExoConnectionResilienceEngine.ProbeFailureKind.LAN_TIMEOUT_OR_REFUSED) {
+                        ExoHostProfileStore.recordLanUrlFailureAndPrune(ctx, host.hostId, att.candidate.url);
+                    }
+                }
+            }
+            markEngineHostOnline(ctx, host.hostId, ch, ep, netKey);
+        } else if (host != null) {
+            boolean authMismatch = race.diagnostic != null
+                    && race.diagnostic.hop == ExoConnectionResilienceEngine.DiagnosticHop.HOP_4_AUTH_OR_CLOCK_SKEW;
+            clearUsbDirectCache();
+            if (authMismatch) {
+                clearActiveEngineChannelCache();
+            } else {
+                markEngineTemporarilyOfflineKeepEndpoint();
+            }
+            if (ctx != null) {
+                ExoHostProfileStore.updateLastChannelStatus(
+                        ctx, host.hostId, ExoHostProfileStore.CHANNEL_OFFLINE, 0L);
+            }
+        }
+        return race;
+    }
+
+    static ExoConnectionResilienceEngine.ProbeOutcome executeVerifiedStatusProbeOnce(
+            Context ctx,
+            ExoHostProfileStore.HostProfile host,
+            ExoConnectionResilienceEngine.CandidateEndpoint cand,
+            String token,
+            AtomicBoolean cancelled
+    ) {
+        if (cancelled != null && cancelled.get()) {
+            return ExoConnectionResilienceEngine.ProbeOutcome.failed(
+                    cand, 0, host != null && host.hasE2ee(),
+                    ExoConnectionResilienceEngine.ProbeFailureKind.CANCELLED, "cancelled", 0L);
+        }
+        long startNs = System.nanoTime();
+        int connMs = ExoHostProfileStore.CHANNEL_USB.equals(cand.channel)
+                ? 450
+                : (ExoHostProfileStore.CHANNEL_LAN.equals(cand.channel) ? 900 : 2500);
+        int readMs = ExoHostProfileStore.CHANNEL_USB.equals(cand.channel)
+                ? 1200
+                : (ExoHostProfileStore.CHANNEL_LAN.equals(cand.channel) ? 1800 : 4500);
+
+        String rawBody = "";
+        String rawContentType = "";
+        EngineJsonResponse resp;
+        if (host != null && host.hasE2ee()) {
+            ProbeWireCapture capture = new ProbeWireCapture();
+            resp = executeE2eeEngineRequestOnChannel(
+                    ctx, cand.url, host.e2eeKey, host.keyId, token,
+                    "GET", "/api/exoskeleton/mobile/status", null,
+                    cand.channel, connMs, readMs, capture);
+            rawBody = capture.body;
+            rawContentType = capture.contentType;
+        } else {
+            ProbeWireCapture capture = new ProbeWireCapture();
+            resp = executePlainEngineRequest(
+                    ctx, cand.url, "GET", "/api/exoskeleton/mobile/status", null, token,
+                    cand.channel, connMs, readMs, capture);
+            rawBody = capture.body;
+            rawContentType = capture.contentType;
+        }
+        long elapsedMs = Math.max(1L, (System.nanoTime() - startNs) / 1_000_000L);
+        return ExoConnectionResilienceEngine.verifyStatusResponse(
+                host, cand, resp, rawBody, rawContentType, elapsedMs);
+    }
+
+    static final class ProbeWireCapture {
+        String body = "";
+        String contentType = "";
     }
 
     /**
@@ -4053,6 +4598,18 @@ public class ExoRemoteClient {
         return new FrpProbeResult(false, r.status, elapsedMs, safeBase, host.hostName, true, friendlyErr);
     }
 
+    private static boolean hasNonUsbEngineCandidateAfter(
+            List<ExoConnectionResilienceEngine.CandidateEndpoint> plan, int index) {
+        if (plan == null) return false;
+        for (int i = index + 1; i < plan.size(); i++) {
+            ExoConnectionResilienceEngine.CandidateEndpoint next = plan.get(i);
+            if (next != null && !next.url.isEmpty() && !ExoHostProfileStore.CHANNEL_USB.equals(next.channel)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static EngineJsonResponse requestEngineJsonInternal(
             Context ctx,
             ExoHostProfileStore.HostProfile hostProfile,
@@ -4083,96 +4640,120 @@ public class ExoRemoteClient {
         String normPath = (path != null && path.startsWith("/")) ? path : ("/" + (path != null ? path : ""));
         String token = !host.token.isEmpty() ? host.token : (ctx != null ? ConfigManager.getHubToken(ctx) : "");
         boolean cellularOnly = isCellularOnlyWithoutLanOrHotspot(ctx);
+        String curNetKey = ExoConnectionResilienceEngine.resolveCurrentNetworkKey(ctx);
+        boolean usbDetectedForHost = isUsbDirectDetectedForHost(host.hostId);
+        String usbOriginForHost = pinnedPost ? "" : getLastDetectedUsbOriginForHost(host.hostId);
+        int overrideReadMs = testEngineReadTimeoutMsOverride > 0 ? testEngineReadTimeoutMsOverride : customReadTimeoutMs;
+
+        // 统一选路规划：同网络获胜首跳优先 -> USB -> LAN（非纯蜂窝且未熔断）-> REMOTE(E2EE)
+        List<ExoConnectionResilienceEngine.CandidateEndpoint> plan =
+                ExoConnectionResilienceEngine.global().buildUnifiedChannelPlan(
+                        host, cellularOnly, usbDetectedForHost, usbOriginForHost, curNetKey, remoteE2eeOnly);
+
         String lastErr = "unreachable";
         int lastStatus = 0;
         boolean usbAttemptedAndFailed = false;
-        int overrideReadMs = testEngineReadTimeoutMsOverride > 0 ? testEngineReadTimeoutMsOverride : customReadTimeoutMs;
 
-        if (!remoteE2eeOnly) {
-            // 通道 1：USB 有线直连（最高优先级，绝不因未连 Wi-Fi 跳过）
-            List<String> usbTargets = new ArrayList<>();
-            if (host.hasUsb()) usbTargets.add(host.usbUrl);
-            String detectedUsb = getLastDetectedUsbOrigin();
-            if (!pinnedPost && !detectedUsb.isEmpty() && !usbTargets.contains(detectedUsb)) {
-                usbTargets.add(detectedUsb);
-            }
-            for (String usbBase : usbTargets) {
+        for (int i = 0; i < plan.size(); i++) {
+            ExoConnectionResilienceEngine.CandidateEndpoint cand = plan.get(i);
+            if (cand == null || cand.url.isEmpty()) continue;
+
+            EngineJsonResponse r;
+            if (ExoHostProfileStore.CHANNEL_USB.equals(cand.channel)) {
                 int usbReadMs = overrideReadMs > 0 ? overrideReadMs : 12_000;
-                EngineJsonResponse r = executePlainEngineRequest(
-                        ctx, usbBase, normMethod, normPath, bodyJson, token,
-                        ExoHostProfileStore.CHANNEL_USB, 450, usbReadMs);
-                if (r.ok || r.status == 401 || r.status == 403) {
-                    if (r.ok) {
-                        lastDetectedUsbOrigin = usbBase;
-                        lastUsbDetectedAtMs = System.currentTimeMillis();
-                        markEngineHostOnline(ctx, host.hostId, ExoHostProfileStore.CHANNEL_USB, usbBase);
+                if (host.hasE2ee()) {
+                    r = executeE2eeEngineRequestOnChannel(
+                            ctx, cand.url, host.e2eeKey, host.keyId, token,
+                            normMethod, normPath, bodyJson, ExoHostProfileStore.CHANNEL_USB, 450, usbReadMs);
+                    // 兼容旧版仅开放 USB 明文路由且尚未启用 USB E2EE 网关的中枢（仅 404/405 未执行回退）
+                    if (!r.ok && (r.status == 404 || r.status == 405) && !r.outcomeUnknown) {
+                        r = executePlainEngineRequest(
+                                ctx, cand.url, normMethod, normPath, bodyJson, token,
+                                ExoHostProfileStore.CHANNEL_USB, 450, usbReadMs);
                     }
-                    return r;
+                } else {
+                    r = executePlainEngineRequest(
+                            ctx, cand.url, normMethod, normPath, bodyJson, token,
+                            ExoHostProfileStore.CHANNEL_USB, 450, usbReadMs);
                 }
-                if ((!idempotentRead && r.outcomeUnknown) || (pinnedPost && r.status > 0)) {
-                    return r;
-                }
-                usbAttemptedAndFailed = true;
-                if (r.status > 0) lastStatus = r.status;
-                if (!r.error.isEmpty()) lastErr = r.error;
-            }
-            if (usbAttemptedAndFailed) {
-                clearUsbDirectCache();
-            }
-
-            // 通道 2：局域网 Wi-Fi / 个人热点直连（纯蜂窝无热点时快跳过私网 IP 省时，热点下正常直连）
-            for (String lanBase : host.lanUrls) {
-                if (shouldFastSkipLanProbe(cellularOnly, lanBase)) continue;
+            } else if (ExoHostProfileStore.CHANNEL_LAN.equals(cand.channel)) {
                 int lanReadMs = overrideReadMs > 0 ? overrideReadMs : 15_000;
-                EngineJsonResponse r = executePlainEngineRequest(
-                        ctx, lanBase, normMethod, normPath, bodyJson, token,
-                        ExoHostProfileStore.CHANNEL_LAN, 700, lanReadMs);
-                if (r.ok || r.status == 401 || r.status == 403) {
-                    if (r.ok) {
-                        clearUsbDirectCache();
-                        markEngineHostOnline(ctx, host.hostId, ExoHostProfileStore.CHANNEL_LAN, lanBase);
-                    }
-                    return r;
+                r = host.hasE2ee()
+                        ? executeE2eeEngineRequestOnChannel(
+                                ctx, cand.url, host.e2eeKey, host.keyId, token,
+                                normMethod, normPath, bodyJson, ExoHostProfileStore.CHANNEL_LAN, 700, lanReadMs)
+                        : executePlainEngineRequest(
+                                ctx, cand.url, normMethod, normPath, bodyJson, token,
+                                ExoHostProfileStore.CHANNEL_LAN, 700, lanReadMs);
+            } else {
+                int remReadMs = overrideReadMs > 0 ? overrideReadMs : 22_000;
+                boolean isPublicPlainHttp = ExoE2eeCrypto.isPublicPlainHttpUrl(cand.url);
+                if (!host.hasE2ee() && (isPublicPlainHttp || remoteE2eeOnly)) {
+                    lastErr = "e2ee_required_for_public_frp";
+                    continue;
                 }
-                if ((!idempotentRead && r.outcomeUnknown) || (pinnedPost && r.status > 0)) {
-                    return r;
-                }
-                if (r.status > 0) lastStatus = r.status;
-                if (!r.error.isEmpty()) lastErr = r.error;
+                r = host.hasE2ee()
+                        ? executeE2eeEngineRequest(ctx, cand.url, host.e2eeKey, host.keyId, token,
+                                normMethod, normPath, bodyJson, remReadMs)
+                        : executePlainEngineRequest(ctx, cand.url, normMethod, normPath, bodyJson, token,
+                                ExoHostProfileStore.CHANNEL_REMOTE, 2500, remReadMs);
             }
-        }
 
-        // 通道 3：公网 frp / 远程加密直连引擎（所有公网请求强制走 exo-e2ee-v1 AES-256-GCM 加密，绝不发公网明文！）
-        for (String remoteBase : host.remoteUrls) {
-            int remReadMs = overrideReadMs > 0 ? overrideReadMs : 22_000;
-            boolean isPublicPlainHttp = ExoE2eeCrypto.isPublicPlainHttpUrl(remoteBase);
-            if (!host.hasE2ee() && (isPublicPlainHttp || remoteE2eeOnly)) {
-                lastErr = "e2ee_required_for_public_frp";
+            boolean usbAuthMismatchWithFallback = ExoHostProfileStore.CHANNEL_USB.equals(cand.channel)
+                    && (r.status == 401 || r.status == 403)
+                    && hasNonUsbEngineCandidateAfter(plan, i);
+            if (usbAuthMismatchWithFallback) {
+                // 数据线连接着另一台电脑（A 电脑 USB 401）时，绝不阻断当前电脑的 LAN/REMOTE 通道
+                usbAttemptedAndFailed = true;
+                lastStatus = r.status;
+                if (!r.error.isEmpty()) lastErr = r.error;
                 continue;
             }
-            EngineJsonResponse r = host.hasE2ee()
-                    ? executeE2eeEngineRequest(ctx, remoteBase, host.e2eeKey, host.keyId, token,
-                            normMethod, normPath, bodyJson, remReadMs)
-                    : executePlainEngineRequest(ctx, remoteBase, normMethod, normPath, bodyJson, token,
-                            ExoHostProfileStore.CHANNEL_REMOTE, 2500, remReadMs);
+
             if (r.ok || r.status == 401 || r.status == 403) {
                 if (r.ok) {
-                    clearUsbDirectCache();
-                    markEngineHostOnline(ctx, host.hostId, ExoHostProfileStore.CHANNEL_REMOTE, remoteBase);
+                    if (ExoHostProfileStore.CHANNEL_USB.equals(cand.channel)) {
+                        recordDetectedUsbOrigin(host.hostId, cand.url);
+                    } else if (host.hostId.equals(lastDetectedUsbHostId) || lastDetectedUsbHostId.isEmpty()) {
+                        clearUsbDirectCache();
+                    }
+                    if (ExoHostProfileStore.CHANNEL_LAN.equals(cand.channel)) {
+                        ExoConnectionResilienceEngine.global().getLanBreaker().recordLanSuccess(curNetKey);
+                        ExoHostProfileStore.promoteLanUrl(ctx, host.hostId, cand.url);
+                    }
+                    markEngineHostOnline(ctx, host.hostId, cand.channel, cand.url, curNetKey);
                 }
                 return r;
             }
-            if ((!idempotentRead && r.outcomeUnknown) || (pinnedPost && r.status > 0)) {
+
+            if (ExoHostProfileStore.CHANNEL_USB.equals(cand.channel)) {
+                usbAttemptedAndFailed = true;
+            } else if (ExoHostProfileStore.CHANNEL_LAN.equals(cand.channel) && isLanConnectivityFailure(r)) {
+                // 业务请求撞死链 LAN 失败必须反哺 LanCircuitBreaker 并触发僵尸 LAN IP 淘汰
+                ExoConnectionResilienceEngine.global().getLanBreaker().recordLanFailure(
+                        curNetKey, System.currentTimeMillis(), "engine_lan_failed:" + r.error);
+                if (r.status == 0 && !r.outcomeUnknown) {
+                    ExoHostProfileStore.recordLanUrlFailureAndPrune(ctx, host.hostId, cand.url);
+                }
+            }
+
+            if ((!idempotentRead && (r.outcomeUnknown || isDefiniteClientRejectionStatus(r.status)))
+                    || (pinnedPost && r.status > 0)) {
                 return r;
             }
             if (r.status > 0) lastStatus = r.status;
             if (!r.error.isEmpty()) lastErr = r.error;
         }
 
-        if (lastStatus != 401 && lastStatus != 403) {
+        if (usbAttemptedAndFailed && (host.hostId.equals(lastDetectedUsbHostId) || lastDetectedUsbHostId.isEmpty())) {
             clearUsbDirectCache();
-            clearActiveEngineChannelCache();
-            markDesktopOffline();
+        }
+
+        if (lastStatus != 401 && lastStatus != 403) {
+            if (host.hostId.equals(lastDetectedUsbHostId) || lastDetectedUsbHostId.isEmpty()) {
+                clearUsbDirectCache();
+            }
+            markEngineTemporarilyOfflineKeepEndpoint();
             if (ctx != null) {
                 ExoHostProfileStore.updateLastChannelStatus(
                         ctx, host.hostId, ExoHostProfileStore.CHANNEL_OFFLINE, 0L);
@@ -4192,6 +4773,21 @@ public class ExoRemoteClient {
             int connectMs,
             int readMs
     ) {
+        return executePlainEngineRequest(ctx, baseOrigin, method, path, bodyJson, token, channelTag, connectMs, readMs, null);
+    }
+
+    static EngineJsonResponse executePlainEngineRequest(
+            Context ctx,
+            String baseOrigin,
+            String method,
+            String path,
+            JSONObject bodyJson,
+            String token,
+            String channelTag,
+            int connectMs,
+            int readMs,
+            ProbeWireCapture wireCapture
+    ) {
         String safeBase = ExoE2eeCrypto.normalizeEngineOriginOrBase(baseOrigin);
         if (safeBase.isEmpty()) {
             return new EngineJsonResponse(false, 0, new JSONObject(), channelTag, "", false, "invalid_endpoint");
@@ -4207,9 +4803,19 @@ public class ExoRemoteClient {
             headers.put("Content-Type", "application/json; charset=utf-8");
             payload = (bodyJson != null ? bodyJson.toString() : "{}").getBytes(StandardCharsets.UTF_8);
         }
+        boolean isWrite = !isIdempotentReadMethod(method);
         try {
             HttpWireResponse resp = executeHttpRequest(ctx, endpoint, method, headers, payload, connectMs, readMs);
+            if (wireCapture != null) {
+                wireCapture.body = resp.body;
+                wireCapture.contentType = resp.contentType;
+            }
+            if (ExoConnectionResilienceEngine.looksLikeCaptivePortal(resp.code, resp.contentType, resp.body)) {
+                return new EngineJsonResponse(false, resp.code, new JSONObject(), channelTag, safeBase,
+                        false, "captive_portal_detected", isWrite);
+            }
             JSONObject parsed = parseJsonSafe(resp.body);
+            boolean nonJsonBody = false;
             if (parsed == null) {
                 parsed = new JSONObject();
                 if (resp.body != null && resp.body.trim().startsWith("[")) {
@@ -4217,14 +4823,22 @@ public class ExoRemoteClient {
                         parsed.put("value", new JSONArray(resp.body.trim()));
                     } catch (Throwable err) {
                         logWarn("CoreNet", "parsePlainJsonArrayBody", err);
+                        nonJsonBody = true;
                     }
+                } else if (resp.body != null && !resp.body.trim().isEmpty()) {
+                    nonJsonBody = true;
                 }
             }
+            if (resp.code >= 200 && resp.code < 300 && nonJsonBody) {
+                return new EngineJsonResponse(false, resp.code, parsed, channelTag, safeBase,
+                        false, "non_json_200_response", isWrite);
+            }
             boolean ok = resp.code >= 200 && resp.code < 300;
+            boolean ambiguousWrite = isWrite && !ok && isAmbiguousPostOutcomeHttpStatus(resp.code);
             String err = ok ? "" : parsed.optString("error", "http_" + resp.code);
-            return new EngineJsonResponse(ok, resp.code, parsed, channelTag, safeBase, false, err, false);
+            return new EngineJsonResponse(ok, resp.code, parsed, channelTag, safeBase, false, err, ambiguousWrite);
         } catch (HttpDispatchException hde) {
-            boolean unknown = hde.requestSent && !isIdempotentReadMethod(method);
+            boolean unknown = hde.requestSent && isWrite;
             String msg = hde.getMessage() != null ? hde.getMessage() : "io_error";
             String err = unknown ? ("post_outcome_unknown: " + msg) : msg;
             return new EngineJsonResponse(false, 0, new JSONObject(), channelTag, safeBase, false, err, unknown);
@@ -4262,7 +4876,7 @@ public class ExoRemoteClient {
     ) {
         return executeE2eeEngineRequestOnChannel(
                 ctx, remoteBase, e2eeKeyB64, keyId, token, method, path, bodyJson,
-                ExoHostProfileStore.CHANNEL_REMOTE, 2500, readTimeoutMs);
+                ExoHostProfileStore.CHANNEL_REMOTE, 2500, readTimeoutMs, null);
     }
 
     static EngineJsonResponse executeE2eeEngineRequestOnChannel(
@@ -4278,12 +4892,33 @@ public class ExoRemoteClient {
             int connectTimeoutMs,
             int readTimeoutMs
     ) {
+        return executeE2eeEngineRequestOnChannel(
+                ctx, originBase, e2eeKeyB64, keyId, token, method, path, bodyJson,
+                channelTag, connectTimeoutMs, readTimeoutMs, null);
+    }
+
+    static EngineJsonResponse executeE2eeEngineRequestOnChannel(
+            Context ctx,
+            String originBase,
+            String e2eeKeyB64,
+            String keyId,
+            String token,
+            String method,
+            String path,
+            JSONObject bodyJson,
+            String channelTag,
+            int connectTimeoutMs,
+            int readTimeoutMs,
+            ProbeWireCapture wireCapture
+    ) {
         String safeChannel = (channelTag != null && !channelTag.isEmpty())
                 ? channelTag : ExoHostProfileStore.CHANNEL_REMOTE;
         String safeBase = ExoE2eeCrypto.normalizeFrpRemoteOriginOrBase(originBase);
         if (safeBase.isEmpty()) {
             return new EngineJsonResponse(false, 0, new JSONObject(), safeChannel, "", true, "invalid_remote_url");
         }
+        boolean isWrite = !isIdempotentReadMethod(method);
+        boolean wireSent = false;
         try {
             ExoE2eeCrypto.EncryptedEnvelope env = ExoE2eeCrypto.encryptRequestEnvelope(
                     e2eeKeyB64, keyId, token, method, path, bodyJson);
@@ -4294,28 +4929,55 @@ public class ExoRemoteClient {
                     : (testEngineReadTimeoutMsOverride > 0 ? testEngineReadTimeoutMsOverride : 22_000);
             int effectiveConnectMs = connectTimeoutMs > 0 ? connectTimeoutMs : 2500;
             HttpWireResponse resp = executeHttpRequest(ctx, endpoint, "POST", env.headers, wireBytes, effectiveConnectMs, effectiveReadMs);
+            wireSent = true;
+            if (wireCapture != null) {
+                wireCapture.body = resp.body;
+                wireCapture.contentType = resp.contentType;
+            }
+            if (ExoConnectionResilienceEngine.looksLikeCaptivePortal(resp.code, resp.contentType, resp.body)) {
+                return new EngineJsonResponse(false, resp.code, new JSONObject(),
+                        safeChannel, safeBase, true, "captive_portal_detected", isWrite);
+            }
             JSONObject wireJson = parseJsonSafe(resp.body);
             if (resp.code == 401 || resp.code == 403) {
                 return new EngineJsonResponse(false, resp.code, wireJson != null ? wireJson : new JSONObject(),
                         safeChannel, safeBase, true,
-                        wireJson != null ? wireJson.optString("error", "unauthorized") : "unauthorized");
+                        wireJson != null ? wireJson.optString("error", "unauthorized") : "unauthorized", false);
+            }
+            if (resp.code == 400) {
+                String err400 = wireJson != null ? wireJson.optString("error", "http_400") : "http_400";
+                return new EngineJsonResponse(false, resp.code, wireJson != null ? wireJson : new JSONObject(),
+                        safeChannel, safeBase, true, err400, false);
             }
             if (resp.code < 200 || resp.code >= 300 || wireJson == null) {
+                // 外层 502/503/504/500 或 200 非 JSON（回包丢失/截断/网关页）：
+                // 对于已出站的非幂等写操作必须强制 outcomeUnknown=true，严禁在下一条候选路盲目再 POST！
+                boolean ambiguousWrite = isWrite
+                        && (wireJson == null || isAmbiguousPostOutcomeHttpStatus(resp.code));
+                String errMsg = wireJson == null && resp.code >= 200 && resp.code < 300
+                        ? "non_json_e2ee_response"
+                        : (wireJson != null && !wireJson.optString("error", "").isEmpty()
+                                ? wireJson.optString("error", "http_" + resp.code)
+                                : ("http_" + resp.code));
                 return new EngineJsonResponse(false, resp.code, wireJson != null ? wireJson : new JSONObject(),
-                        safeChannel, safeBase, true, "http_" + resp.code);
+                        safeChannel, safeBase, true, errMsg, ambiguousWrite);
             }
             ExoE2eeCrypto.DecryptedResponse dec = ExoE2eeCrypto.decryptResponseEnvelope(
                     e2eeKeyB64, keyId, env.nonce, wireJson);
             boolean ok = dec.status >= 200 && dec.status < 300;
+            boolean ambiguousInnerWrite = isWrite && !ok && isAmbiguousPostOutcomeHttpStatus(dec.status);
             String err = ok ? "" : dec.data.optString("error", "engine_status_" + dec.status);
             return new EngineJsonResponse(ok, dec.status, dec.data,
-                    safeChannel, safeBase, true, err);
+                    safeChannel, safeBase, true, err, ambiguousInnerWrite);
         } catch (SecurityException se) {
+            String msg = se.getMessage() != null ? se.getMessage() : "e2ee_security_error";
+            boolean definiteSecurityReject = msg.contains("timestamp_out_of_window")
+                    || msg.contains("invalid_key");
+            boolean unknown = isWrite && wireSent && !definiteSecurityReject;
             return new EngineJsonResponse(false, 0, new JSONObject(),
-                    safeChannel, safeBase, true,
-                    se.getMessage() != null ? se.getMessage() : "e2ee_security_error");
+                    safeChannel, safeBase, true, msg, unknown);
         } catch (HttpDispatchException hde) {
-            boolean unknown = hde.requestSent && !isIdempotentReadMethod(method);
+            boolean unknown = hde.requestSent && isWrite;
             String msg = hde.getMessage() != null ? hde.getMessage() : "io_error";
             String err = unknown ? ("post_outcome_unknown: " + msg) : msg;
             return new EngineJsonResponse(false, 0, new JSONObject(),
@@ -4323,15 +4985,26 @@ public class ExoRemoteClient {
         } catch (Throwable t) {
             return new EngineJsonResponse(false, 0, new JSONObject(),
                     safeChannel, safeBase, true,
-                    t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
+                    t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName(),
+                    isWrite && wireSent);
         }
     }
 
     private static void markEngineHostOnline(Context ctx, String hostId, String channel, String endpointUsed) {
+        markEngineHostOnline(ctx, hostId, channel, endpointUsed,
+                ExoConnectionResilienceEngine.resolveCurrentNetworkKey(ctx));
+    }
+
+    private static void markEngineHostOnline(
+            Context ctx, String hostId, String channel, String endpointUsed, String networkKey) {
         markDesktopOnline();
         lastActiveEngineChannel = channel != null ? channel : ExoHostProfileStore.CHANNEL_OFFLINE;
         lastActiveEngineEndpoint = endpointUsed != null ? endpointUsed.trim() : "";
+        lastActiveEngineHostId = hostId != null ? hostId.trim() : "";
         long now = System.currentTimeMillis();
+        lastVerifiedEngineOnlineAtMs = now;
+        ExoConnectionResilienceEngine.global().recordVerifiedWinningChannel(
+                lastActiveEngineHostId, lastActiveEngineChannel, lastActiveEngineEndpoint, networkKey);
         if (ctx != null) {
             ConfigManager.setHubLastOnlineAt(ctx, now);
             ExoHostProfileStore.updateLastChannelStatus(ctx, hostId, channel, now);
@@ -4368,9 +5041,110 @@ public class ExoRemoteClient {
         return ExoApprovalAndStatusClient.engineChatBody(host, sid, workspace, text, requestId);
     }
 
+    static JSONObject engineChatBody(
+            String host,
+            String sid,
+            String workspace,
+            String text,
+            String requestId,
+            JSONArray attachments
+    ) {
+        JSONObject body = ExoApprovalAndStatusClient.engineChatBody(host, sid, workspace, text, requestId);
+        if (attachments != null && attachments.length() > 0) {
+            try {
+                body.put("attachments", attachments);
+                JSONObject first = attachments.optJSONObject(0);
+                if (first != null && "image".equalsIgnoreCase(first.optString("type", ""))) {
+                    String b64 = first.optString("dataB64", "").trim();
+                    if (!b64.isEmpty()) {
+                        body.put("imageJpegB64", b64);
+                    }
+                }
+            } catch (Throwable err) {
+                logWarn("CoreNet", "attachChatMediaBody", err);
+            }
+        }
+        return body;
+    }
+
     public static EngineChatResult sendEngineChat(Context ctx, ExoHostProfileStore.HostProfile hostProfile,
             String targetHostId, String sessionId, String workspaceDir, String text, String requestId) {
         return ExoApprovalAndStatusClient.sendEngineChat(ctx, hostProfile, targetHostId, sessionId, workspaceDir, text, requestId);
+    }
+
+    /**
+     * 带可选图片 Base64 的引擎原生对话重载（供 WS 降级 HTTP 时完整保留原图不丢失）。
+     */
+    public static EngineChatResult sendEngineChat(
+            Context ctx,
+            ExoHostProfileStore.HostProfile hostProfile,
+            String targetHostId,
+            String sessionId,
+            String workspaceDir,
+            String text,
+            String requestId,
+            String imageJpegB64
+    ) {
+        JSONArray attachments = ExoStreamHub.buildImageAttachmentsJson(imageJpegB64);
+        return sendEngineChat(ctx, hostProfile, targetHostId, sessionId, workspaceDir, text, requestId, attachments);
+    }
+
+    /**
+     * 带可选结构化附件数组的引擎原生对话重载（供 WS 降级 HTTP 时透传附件数组不丢原图）。
+     */
+    public static EngineChatResult sendEngineChat(
+            Context ctx,
+            ExoHostProfileStore.HostProfile hostProfile,
+            String targetHostId,
+            String sessionId,
+            String workspaceDir,
+            String text,
+            String requestId,
+            JSONArray attachments
+    ) {
+        if (attachments == null || attachments.length() == 0) {
+            return ExoApprovalAndStatusClient.sendEngineChat(
+                    ctx, hostProfile, targetHostId, sessionId, workspaceDir, text, requestId);
+        }
+        String cleanTarget = (targetHostId != null && !targetHostId.trim().isEmpty())
+                ? targetHostId.trim() : ExoHostProfileStore.DEFAULT_AGENT_HOST_ID;
+        String cleanSid = sessionId != null ? sessionId.trim() : "";
+        String cleanReqId = (requestId != null && !requestId.trim().isEmpty())
+                ? requestId.trim() : UUID.randomUUID().toString();
+        JSONObject body = engineChatBody(cleanTarget, cleanSid, workspaceDir, text, cleanReqId, attachments);
+        EngineJsonResponse r = requestEngineJson(
+                ctx, hostProfile, "POST", "/api/exoskeleton/mobile/chat", body);
+        if (!r.ok) {
+            return new EngineChatResult(false, r.status, "", "", "", false, "",
+                    r.channelUsed, r.encrypted, Collections.emptyList(), Collections.emptyList(),
+                    r.outcomeUnknown, r.error);
+        }
+        if (ctx != null && ExoHostProfileStore.CHANNEL_REMOTE.equals(r.channelUsed)) {
+            try {
+                ExoStreamHub.ensureSyncedWithHostState(ctx);
+            } catch (Throwable syncErr) {
+                logWarn("CoreNet", "ensureStreamSyncedAfterMediaChat", syncErr);
+            }
+        }
+        JSONObject d = r.data;
+        MobileDeliveryReceipt receipt = new MobileDeliveryReceipt(d, cleanTarget, cleanSid);
+        boolean ok = d.optBoolean("ok", cleanSid.isEmpty()) && receipt.validationError.isEmpty();
+        String respHostId = d.optString("hostId", cleanTarget);
+        String respHostName = resolveFriendlyAgentHostName(d, respHostId);
+        if (respHostName.isEmpty()) {
+            respHostName = ExoHostProfileStore.resolveDefaultAgentLabel(respHostId);
+        }
+        String reply = receipt.displayText(d.optString("reply", d.optString("message", "")));
+        boolean queued = receipt.queued;
+        String taskId = d.optString("taskId", d.optString("requestId", ""));
+        List<EngineQuestion> questions = ExoStreamHub.parseDecisionSyncQuestions(d);
+        JSONArray memRefArr = d.optJSONArray("memoryRefs");
+        if (memRefArr == null) memRefArr = d.optJSONArray("memory_refs");
+        List<MemoryRef> memoryRefs = parseMemoryRefs(memRefArr);
+        String err = ok ? "" : (!receipt.validationError.isEmpty() ? receipt.validationError : d.optString("error", "chat_rejected"));
+        return new EngineChatResult(ok, r.status, respHostId, respHostName, reply, queued,
+                receipt.deliveryId.isEmpty() ? taskId : receipt.deliveryId,
+                r.channelUsed, r.encrypted, questions, memoryRefs, false, err, receipt);
     }
 
     public static EngineApprovalResult submitEngineApproval(

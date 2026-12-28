@@ -875,6 +875,42 @@ final class ExoApprovalAndStatusClient {
     }
 
     static ExoRemoteClient.EngineStatusResult fetchEngineStatus(Context ctx, ExoHostProfileStore.HostProfile hostProfile) {
+        ExoHostProfileStore.HostProfile target = hostProfile != null
+                ? hostProfile
+                : (ctx != null ? ExoHostProfileStore.getActiveHost(ctx) : null);
+        if (target != null && target.hasE2ee()) {
+            ExoConnectionResilienceEngine.RaceResult race =
+                    ExoRemoteClient.probePairedHostWithHappyEyeballs(ctx, target);
+            if (!race.connected || race.winner == null) {
+                int status = 0;
+                String err = race.diagnostic != null && !race.diagnostic.detail.isEmpty()
+                        ? race.diagnostic.detail : "unreachable";
+                for (ExoConnectionResilienceEngine.ProbeOutcome att : race.attempts) {
+                    if (att != null && att.httpStatus > 0) {
+                        status = att.httpStatus;
+                        if (status == 401 || status == 403 || status == 400) break;
+                    }
+                }
+                return new ExoRemoteClient.EngineStatusResult(false, status, "", "", "NONE", true,
+                        Collections.emptyList(), null, Collections.emptyList(), Collections.emptyList(), err);
+            }
+            ExoConnectionResilienceEngine.ProbeOutcome w = race.winner;
+            JSONObject d = w.payload;
+            String hostId = d.optString("hostId", target.hostId);
+            String hostName = d.optString("hostName", d.optString("desktopName", target.hostName));
+            if (ctx != null && !hostName.trim().isEmpty()) {
+                ConfigManager.saveDesktopName(ctx, hostName.trim());
+            }
+            List<ExoRemoteClient.AgentHostInfo> hosts = parseAgentHostsArray(d.optJSONArray("hosts"));
+            ExoRemoteClient.TaskGlassInfo glass = parseTaskGlass(d.optJSONObject("taskGlass"));
+            List<ExoRemoteClient.EngineQuestion> questions = parseEngineQuestions(d.optJSONArray("questions"));
+            JSONArray resolvedArr = d.optJSONArray("recentlyResolvedApprovals");
+            if (resolvedArr == null) resolvedArr = d.optJSONArray("resolvedApprovals");
+            if (resolvedArr == null) resolvedArr = d.optJSONArray("resolvedQuestionIds");
+            List<String> resolvedIds = parseResolvedApprovalIds(resolvedArr);
+            return new ExoRemoteClient.EngineStatusResult(true, w.httpStatus, hostId, hostName,
+                    w.candidate.channel, w.encrypted, hosts, glass, questions, resolvedIds, "");
+        }
         ExoRemoteClient.EngineJsonResponse r = ExoRemoteClient.requestEngineJson(
                 ctx, hostProfile, "GET", "/api/exoskeleton/mobile/status", null);
         if (!r.ok) {
@@ -882,6 +918,16 @@ final class ExoApprovalAndStatusClient {
                     Collections.emptyList(), null, Collections.emptyList(), Collections.emptyList(), r.error);
         }
         JSONObject d = r.data;
+        if (target != null && !target.hostId.isEmpty()
+                && !"legacy-default".equalsIgnoreCase(target.hostId)
+                && !"usb-direct".equalsIgnoreCase(target.hostId)) {
+            String respHostId = d.optString("hostId", "").trim();
+            if (!d.optBoolean("ok", false) || (!respHostId.isEmpty() && !target.hostId.equals(respHostId))) {
+                return new ExoRemoteClient.EngineStatusResult(false, r.status, "", "", "NONE", r.encrypted,
+                        Collections.emptyList(), null, Collections.emptyList(), Collections.emptyList(),
+                        "host_identity_mismatch");
+            }
+        }
         String hostId = d.optString("hostId", hostProfile != null ? hostProfile.hostId : "");
         String hostName = d.optString("hostName", d.optString("desktopName",
                 hostProfile != null ? hostProfile.hostName : ""));

@@ -598,7 +598,7 @@ final class ExoPairingDiscoveryClient {
         ProbeHit hit = probeFirstReachableHit(
                 ctx, new ArrayList<>(fastCandidates), token, explicitSavedBases, cellularOnly ? 900L : 1800L);
 
-        // 3. 优先对所有活跃 LAN / SoftAP /24 子网扫描主端口 8952
+        // 3. 优先对所有活跃 LAN / SoftAP /24 子网扫描默认主端口 18956
         if (hit == null && !cellularOnly) {
             List<String> allSubnetIps = enumerateLocalSubnetCandidates(600);
             List<String> primaryPortBases = new ArrayList<>(allSubnetIps.size());
@@ -608,7 +608,7 @@ final class ExoPairingDiscoveryClient {
             hit = probeFirstReachableHit(ctx, primaryPortBases, token, explicitSavedBases, 3800L);
         }
 
-        // 4. 若主端口 8952 全部 /24 子网均未命中，再扫描备用端口 8955..8962
+        // 4. 若主端口 18956 全部 /24 子网均未命中，再扫描兼容备用端口 8955..8962, 8952
         if (hit == null && !cellularOnly) {
             Set<String> fallbackBases = new LinkedHashSet<>();
             List<String> priorityIps = enumerateLocalSubnetCandidates(180);
@@ -692,6 +692,30 @@ final class ExoPairingDiscoveryClient {
     }
 
     private static ProbeHit probeBaseStatus(Context ctx, String base, String token, boolean allowAnyExplicitUrl) {
+        // 优先探测统一健康路径 /health，兼容旧版 /remote/ping 与 /remote/state 兜底
+        String origin = ExoMemorySyncClient.resolveExoskeletonOriginUrl(base);
+        int healthCode = !origin.isEmpty()
+                ? probeSingleEndpoint(ctx, origin + "/health", token, allowAnyExplicitUrl)
+                : -1;
+        if (healthCode == 200) {
+            int stateCode = probeSingleEndpoint(ctx, base + "/remote/state?sinceSeq=0", token, allowAnyExplicitUrl);
+            if (stateCode == 200) {
+                return new ProbeHit(base, 200);
+            }
+            if (stateCode == 401 || stateCode == 403) {
+                return new ProbeHit(base, stateCode);
+            }
+            int mobileStatusCode = probeSingleEndpoint(
+                    ctx, origin + "/api/exoskeleton/mobile/status", token, allowAnyExplicitUrl);
+            if (mobileStatusCode == 200 || mobileStatusCode == 401 || mobileStatusCode == 403) {
+                return new ProbeHit(base, mobileStatusCode);
+            }
+            return new ProbeHit(base, 401);
+        }
+        if (healthCode == 401 || healthCode == 403) {
+            return new ProbeHit(base, healthCode);
+        }
+
         int pingCode = probeSingleEndpoint(ctx, base + "/remote/ping", token, allowAnyExplicitUrl);
         if (pingCode == 200) {
             int stateCode = probeSingleEndpoint(ctx, base + "/remote/state?sinceSeq=0", token, allowAnyExplicitUrl);
@@ -706,13 +730,25 @@ final class ExoPairingDiscoveryClient {
         if (pingCode == 401 || pingCode == 403) {
             return new ProbeHit(base, pingCode);
         }
-        if (pingCode == 404) {
+        if (pingCode == 404 || healthCode == 404) {
             int stateCode = probeSingleEndpoint(ctx, base + "/remote/state?sinceSeq=0", token, allowAnyExplicitUrl);
             if (stateCode == 200 || stateCode == 401 || stateCode == 403) {
                 return new ProbeHit(base, stateCode);
             }
         }
         return null;
+    }
+
+    static boolean isValidHealthBody(String body) {
+        if (body == null || body.trim().isEmpty()) return false;
+        JSONObject j = ExoRemoteClient.parseJsonSafe(body);
+        if (j == null || !j.optBoolean("ok", false)) return false;
+        return j.has("apiBase")
+                || j.has("uiBuildId")
+                || j.has("standalone")
+                || j.has("port")
+                || "exoskeleton-e2ee".equalsIgnoreCase(j.optString("service", ""))
+                || isValidPingBody(body);
     }
 
     static boolean isValidPingBody(String body) {
@@ -738,6 +774,9 @@ final class ExoPairingDiscoveryClient {
             ExoRemoteClient.HttpWireResponse resp = ExoRemoteClient.executeHttpRequest(
                     ctx, urlStr, "GET", headers, null, 450, 500);
             if (resp.code == 200) {
+                if (urlStr.endsWith("/health")) {
+                    return isValidHealthBody(resp.body) ? 200 : -1;
+                }
                 if (urlStr.contains("/remote/ping")) {
                     return isValidPingBody(resp.body) ? 200 : -1;
                 }
@@ -1833,7 +1872,8 @@ final class ExoPairingDiscoveryClient {
                 matched.lastActiveChannel,
                 matched.lastOnlineAtMs
         );
-        return ExoHostProfileStore.upsertHost(ctx, patch, true);
+        // 局域网自动发现仅更新匹配主机的候选地址，严禁擅自 makeActive=true 强切用户当前选定的电脑！
+        return ExoHostProfileStore.upsertHost(ctx, patch, false);
     }
 
     static ExoRemoteClient.AutoReconnectResult discoverAndAutoReconnectEngines(Context ctx) {
@@ -1841,13 +1881,32 @@ final class ExoPairingDiscoveryClient {
             return new ExoRemoteClient.AutoReconnectResult(false, null, null, Collections.emptyList());
         }
         List<ExoRemoteClient.DiscoveredEngineHost> discovered = discoverEnginesViaUdp8956(ctx, 1200);
+        ExoHostProfileStore.HostProfile activeHost = ExoHostProfileStore.getActiveHost(ctx);
+        String activeId = activeHost != null ? activeHost.hostId : "";
+        String activeKeyId = activeHost != null ? activeHost.keyId : "";
+
+        // 优先合并全部发现到的已配对主机的最新 LAN 地址（不强切活跃电脑），并仅对用户当前选定的电脑执行重连探活
+        ExoHostProfileStore.HostProfile activeUpdated = null;
+        ExoHostProfileStore.HostProfile firstUpdated = null;
         for (ExoRemoteClient.DiscoveredEngineHost d : discovered) {
             ExoHostProfileStore.HostProfile updated = matchAndMergeDiscoveredHost(ctx, d);
-            if (updated != null) {
-                ExoRemoteClient.EngineStatusResult st = ExoRemoteClient.fetchEngineStatus(ctx, updated);
-                if (st.ok) {
-                    return new ExoRemoteClient.AutoReconnectResult(true, updated, st, discovered);
-                }
+            if (updated == null) continue;
+            if (firstUpdated == null) firstUpdated = updated;
+            boolean matchesActive = !activeId.isEmpty() && activeId.equals(updated.hostId);
+            if (!matchesActive && !activeKeyId.isEmpty() && activeKeyId.equalsIgnoreCase(updated.keyId)) {
+                matchesActive = true;
+            }
+            if (matchesActive) {
+                activeUpdated = updated;
+            }
+        }
+        ExoHostProfileStore.HostProfile targetToProbe = activeUpdated != null
+                ? activeUpdated
+                : (activeId.isEmpty() ? firstUpdated : null);
+        if (targetToProbe != null) {
+            ExoRemoteClient.EngineStatusResult st = ExoRemoteClient.fetchEngineStatus(ctx, targetToProbe);
+            if (st.ok) {
+                return new ExoRemoteClient.AutoReconnectResult(true, targetToProbe, st, discovered);
             }
         }
         return new ExoRemoteClient.AutoReconnectResult(false, null, null, discovered);

@@ -931,10 +931,10 @@ public class ShellMindV42FixAuditTest {
             assertTrue("evaluateDisplayGuardDetails must scan own window for password fields",
                     guardBody.contains("scanSelfWindowForPassword("));
             int scanAllIdx = a11ySrc.indexOf("public String scanSensitiveAcrossAllWindows()");
-            int scanAllEnd = a11ySrc.indexOf("private String scanNodeForSensitive(", scanAllIdx);
+            int scanAllEnd = a11ySrc.indexOf("public SemanticDump dumpSemanticTree(", scanAllIdx);
             String scanAllBody = a11ySrc.substring(scanAllIdx, scanAllEnd);
-            assertTrue("scanSensitiveAcrossAllWindows must scan own window for password fields",
-                    scanAllBody.contains("scanSelfWindowForPassword("));
+            assertTrue("scanSensitiveAcrossAllWindows must reuse unified evaluateDisplayGuardDetails (which includes scanSelfWindowForPassword)",
+                    scanAllBody.contains("evaluateDisplayGuardDetails("));
 
             // (6) DualMemoryVault 写入触发实时刷新监听 + pickMostRecentActiveCard 展示最新记忆
             DualMemoryVault.addPocketItem(ctx, "pickup", "取件码 88-2-9012", "菜鸟驿站 88-2-9012", 36);
@@ -1197,16 +1197,16 @@ public class ShellMindV42FixAuditTest {
         assertTrue(coordSrc.contains("formatDesktopEngineActorTag(ecr.hostName, targetAgentName, ecr.encrypted)"));
     }
 
-    // 19. 修复 3 (S4-05)：默认 auto 路由在电脑在线时优先走电脑、断线瞬间降级本机模型、后续离线直走本机不卡顿
+    // 19. 修复 3 (S4-05 + 新架构宪法 1)：auto 模式（界面标“优先手机”）在有本地 Key 时优先手机；无本地 Key / 强制升维 / prefer_exo 时走电脑
     @Test
     public void battlefield4Fix3AutoRoutePrefersOnlineDesktopAndFastSkipsConfirmedOffline() throws Exception {
-        // 1) auto + 配了本机 Key + 电脑在线信号活跃 -> 优先走电脑
-        assertTrue("auto mode with active desktop signal must prefer desktop even when local apiKey is set",
+        // 1) auto + 配了本机 Key + 电脑在线信号活跃 -> 对齐界面“优先手机”，默认走手机本机
+        assertFalse("auto mode labeled 优先手机 with local apiKey must prefer phone first",
                 CommandCoordinator.shouldTryDesktopRoute(
                         false, false, true, true, "auto", false, true, true, false));
 
-        // 2) auto + 配了本机 Key + 尚未确认离线 -> 允许首次快速探测走电脑
-        assertTrue("auto mode with unconfirmed desktop state may try desktop first",
+        // 2) auto + 配了本机 Key + 尚未确认离线 -> 同样优先走手机本机，不再暗中先发电脑
+        assertFalse("auto mode labeled 优先手机 with unconfirmed desktop state must still prefer phone first",
                 CommandCoordinator.shouldTryDesktopRoute(
                         false, false, true, true, "auto", false, true, false, false));
 

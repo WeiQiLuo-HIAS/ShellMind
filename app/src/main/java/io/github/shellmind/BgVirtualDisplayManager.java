@@ -55,8 +55,32 @@ public class BgVirtualDisplayManager {
         return PrivilegeExecutor.detectBestMode();
     }
 
-    private static boolean isShellInputSuccess(String r) {
+    static boolean isShellInputSuccess(String r) {
         return UnifiedScreenEngine.isShellInputSuccess(r);
+    }
+
+    /**
+     * 校验 am start 等后台启动 Shell 输出是否真正成功：空输出、非 0 退出码及典型启动报错均判失败，绝不假报 ok: true。
+     */
+    static boolean isShellLaunchSuccess(String launchOut) {
+        if (!UnifiedScreenEngine.isShellInputSuccess(launchOut)) {
+            return false;
+        }
+        String low = launchOut.trim().toLowerCase(Locale.ROOT);
+        return !low.contains("does not exist")
+                && !low.contains("unable to resolve")
+                && !low.contains("not exported")
+                && !low.contains("error type");
+    }
+
+    /**
+     * 批处理动作结果诚实判据：空步骤列表或全部步骤均 MISS（0 步成功）不再假报 ok: true。
+     */
+    static boolean evaluateBatchActionOk(int totalSteps, int succeededSteps, int missedSteps) {
+        if (totalSteps <= 0) {
+            return false;
+        }
+        return succeededSteps > 0;
     }
 
     private static int ensureBgDisplayWithAutoRevive(Context app, int w, int h, int dpi) {
@@ -92,7 +116,7 @@ public class BgVirtualDisplayManager {
         if (PrivilegeSeedManager.hasWriteSecureSettings(app)) {
             PrivilegeSeedManager.withAccessibilityPulse(app, 2500, svc -> {
                 String lOut = launchOnBgDisplay(app, mode, displayId, pkg, uri, svc);
-                if (lOut != null && !lOut.contains("Error") && !lOut.contains("Exception")) {
+                if (isShellLaunchSuccess(lOut)) {
                     waitAndAutoCleanBgPage(svc, displayId, pkg, recipe, mode, 700);
                 }
                 return null;
@@ -147,9 +171,13 @@ public class BgVirtualDisplayManager {
                     if (win == null) continue;
                     AccessibilityNodeInfo root = win.getRoot();
                     if (root == null) continue;
-                    CharSequence wp = root.getPackageName();
-                    if (wp != null && pkg.equals(wp.toString())) {
-                        return true;
+                    try {
+                        CharSequence wp = root.getPackageName();
+                        if (wp != null && pkg.equals(wp.toString())) {
+                            return true;
+                        }
+                    } finally {
+                        ShellMindAccessibilityService.recycleNodeQuietly(root);
                     }
                 }
             }
@@ -175,16 +203,27 @@ public class BgVirtualDisplayManager {
                         if (win == null || win.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) continue;
                         if (!win.isActive() && !win.isFocused()) continue;
                         AccessibilityNodeInfo root = win.getRoot();
-                        if (root != null && root.getPackageName() != null
-                                && pkg.equals(root.getPackageName().toString())) {
-                            return true;
+                        if (root == null) continue;
+                        try {
+                            if (root.getPackageName() != null
+                                    && pkg.equals(root.getPackageName().toString())) {
+                                return true;
+                            }
+                        } finally {
+                            ShellMindAccessibilityService.recycleNodeQuietly(root);
                         }
                     }
                 }
                 AccessibilityNodeInfo activeRoot = svc.getRootInActiveWindow();
-                if (activeRoot != null && activeRoot.getPackageName() != null
-                        && pkg.equals(activeRoot.getPackageName().toString())) {
-                    return true;
+                if (activeRoot != null) {
+                    try {
+                        if (activeRoot.getPackageName() != null
+                                && pkg.equals(activeRoot.getPackageName().toString())) {
+                            return true;
+                        }
+                    } finally {
+                        ShellMindAccessibilityService.recycleNodeQuietly(activeRoot);
+                    }
                 }
             } catch (Throwable ignored) {}
         }
@@ -775,7 +814,6 @@ public class BgVirtualDisplayManager {
                 String clean = capturedB64.trim();
                 target.put("imageJpegB64", clean);
                 target.put("screenshotJpegB64", clean);
-                target.put("jpegBase64", clean);
             }
         } catch (Throwable ignored) {}
     }
@@ -808,8 +846,6 @@ public class BgVirtualDisplayManager {
             try {
                 String clean = capturedB64.trim();
                 target.put("imageJpegB64", clean);
-                target.put("screenshotJpegB64", clean);
-                target.put("jpegBase64", clean);
                 target.put("screenshotAttached", true);
             } catch (Throwable ignored) {}
         }
@@ -1224,7 +1260,7 @@ public class BgVirtualDisplayManager {
                     snap = PrivilegeSeedManager.withAccessibilityPulse(app, 2500, svc -> {
                         String lOut = launchOnBgDisplay(app, mode, displayId, finalPkg, finalUri, svc);
                         launchOutHolder[0] = lOut;
-                        boolean lOk = lOut != null && !lOut.contains("Error") && !lOut.contains("Exception");
+                        boolean lOk = isShellLaunchSuccess(lOut);
                         if (!lOk) {
                             return null;
                         }
@@ -1302,7 +1338,7 @@ public class BgVirtualDisplayManager {
                 }
 
                 String launchOut = launchOutHolder[0] != null ? launchOutHolder[0] : "";
-                boolean launchOk = !launchOut.contains("Error") && !launchOut.contains("Exception");
+                boolean launchOk = isShellLaunchSuccess(launchOut);
                 if (launchOk && !pkg.isEmpty()) {
                     recordRecentTouchedApp(app, pkg, rawApp.equals(pkg) ? "" : rawApp);
                 }
@@ -1406,8 +1442,6 @@ public class BgVirtualDisplayManager {
                             : UnifiedScreenEngine.captureDisplayJpegBase64(app, displayId, 1024, 76);
                     if (b64 != null && !b64.isEmpty()) {
                         out.put("imageJpegB64", b64);
-                        out.put("screenshotJpegB64", b64);
-                        out.put("jpegBase64", b64);
                         if (uploadToExo) {
                             String label = firstNonEmptyArg(safeArgs, "label", "previewLabel", "app", "prefer_pkg");
                             String ticketId = firstNonEmptyArg(safeArgs, "ticket_id", "ticketId");
@@ -1448,6 +1482,9 @@ public class BgVirtualDisplayManager {
                     JSONObject res = new JSONObject();
                     StringBuilder log = new StringBuilder();
                     int limit = Math.min(8, finalSteps.length());
+                    int totalSteps = 0;
+                    int succeededSteps = 0;
+                    int missedSteps = 0;
                     int[] dims = UnifiedScreenEngine.getDisplaySize(app, displayId);
                     int defX = Math.max(100, dims[0] / 2);
                     int lowY = (int) Math.round(dims[1] * 0.75);
@@ -1456,6 +1493,7 @@ public class BgVirtualDisplayManager {
                     for (int i = 0; i < limit; i++) {
                         JSONObject rawSt = finalSteps.optJSONObject(i);
                         if (rawSt == null) continue;
+                        totalSteps++;
                         JSONObject st = normalizeActionStep(rawSt);
                         String actOp = st.optString("op", "");
                         String textOrTarget = st.optString("target", st.optString("text", ""));
@@ -1509,6 +1547,11 @@ public class BgVirtualDisplayManager {
                             res.put("log", log.toString());
                             return res;
                         }
+                        if (outcome.ok) {
+                            succeededSteps++;
+                        } else {
+                            missedSteps++;
+                        }
                         log.append("Step ").append(i + 1).append(" [").append(actOp).append("]: ")
                                 .append(outcome.formatStepLog()).append('\n');
                         Thread.sleep(240);
@@ -1527,7 +1570,19 @@ public class BgVirtualDisplayManager {
                         postSnap = unifiedPost.treeJson;
                     }
 
-                    res.put("ok", true);
+                    boolean batchOk = evaluateBatchActionOk(totalSteps, succeededSteps, missedSteps);
+                    res.put("ok", batchOk);
+                    res.put("totalSteps", totalSteps);
+                    res.put("succeededSteps", succeededSteps);
+                    res.put("missedSteps", missedSteps);
+                    if (!batchOk) {
+                        res.put("error", totalSteps == 0 ? "empty_steps" : "all_steps_missed");
+                        res.put("message", totalSteps == 0
+                                ? "未提供可执行动作步骤"
+                                : "批处理全部 " + missedSteps + " 步均未命中目标，操作未生效");
+                    } else if (missedSteps > 0) {
+                        res.put("partialSuccess", true);
+                    }
                     res.put("displayId", displayId);
                     res.put("log", log.toString());
                     attachSnapshotSummary(res, postSnap, preferPkg);
@@ -1651,11 +1706,19 @@ public class BgVirtualDisplayManager {
 
             if ("bg_close".equals(op)) {
                 int activeDid = PrivilegeExecutor.getActiveBgDisplayId();
-                if (activeDid > 0) {
-                    UnifiedScreenEngine.clearDisplayState(activeDid);
+                try {
+                    PrivilegeExecutor.releaseBgDisplay();
+                } finally {
+                    if (activeDid > 0) {
+                        UnifiedScreenEngine.clearDisplayState(activeDid);
+                    }
                 }
-                PrivilegeExecutor.releaseBgDisplay();
-                out.put("ok", true).put("displayId", -1).put("guardState", "normal");
+                int remainingDid = PrivilegeExecutor.getActiveBgDisplayId();
+                boolean released = remainingDid <= 0;
+                out.put("ok", released).put("displayId", released ? -1 : remainingDid).put("guardState", "normal");
+                if (!released) {
+                    out.put("error", "bg_display_release_incomplete");
+                }
                 return out;
             }
 
@@ -1709,11 +1772,16 @@ public class BgVirtualDisplayManager {
                         for (AccessibilityWindowInfo win : windows) {
                             if (win == null || win.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) continue;
                             AccessibilityNodeInfo root = win.getRoot();
-                            if (root != null && root.getPackageName() != null) {
-                                String p = root.getPackageName().toString().trim();
-                                if (!p.isEmpty() && !shouldSkipRecentApp(p)) {
-                                    return p;
+                            if (root == null) continue;
+                            try {
+                                if (root.getPackageName() != null) {
+                                    String p = root.getPackageName().toString().trim();
+                                    if (!p.isEmpty() && !shouldSkipRecentApp(p)) {
+                                        return p;
+                                    }
                                 }
+                            } finally {
+                                ShellMindAccessibilityService.recycleNodeQuietly(root);
                             }
                         }
                     }
@@ -2326,8 +2394,6 @@ public class BgVirtualDisplayManager {
                 if (b64 != null && !b64.trim().isEmpty()) {
                     String clean = b64.trim();
                     out.put("imageJpegB64", clean);
-                    out.put("screenshotJpegB64", clean);
-                    out.put("jpegBase64", clean);
                     out.put("screenshotAttached", true);
                 }
             } catch (Throwable ignored) {}

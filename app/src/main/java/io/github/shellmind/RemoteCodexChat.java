@@ -468,6 +468,7 @@ final class RemoteCodexChat {
     }
 
     static final class Attachment {
+        final String attachmentId;
         final String name;
         final String kind;
         final String mimeType;
@@ -475,9 +476,16 @@ final class RemoteCodexChat {
         final String mediaToken;
         final String sha256;
         final String localPath;
+        final String remoteUrl;
 
         Attachment(String name, String kind, String mimeType, long sizeBytes,
                    String mediaToken, String sha256, String localPath) {
+            this("", name, kind, mimeType, sizeBytes, mediaToken, sha256, localPath, "");
+        }
+
+        Attachment(String attachmentId, String name, String kind, String mimeType, long sizeBytes,
+                   String mediaToken, String sha256, String localPath, String remoteUrl) {
+            this.attachmentId = cleanText(attachmentId);
             this.name = cleanText(name);
             this.mimeType = inferMimeType(mimeType, kind, this.name);
             this.kind = inferKind(kind, this.mimeType, this.name);
@@ -485,6 +493,7 @@ final class RemoteCodexChat {
             this.mediaToken = cleanText(mediaToken);
             this.sha256 = cleanText(sha256);
             this.localPath = cleanText(localPath);
+            this.remoteUrl = cleanText(remoteUrl);
         }
 
         boolean isImage() {
@@ -498,11 +507,49 @@ final class RemoteCodexChat {
         Attachment withLocalPath(String path) {
             String p = cleanText(path);
             if (p.isEmpty() || p.equals(localPath)) return this;
-            return new Attachment(name, kind, mimeType, sizeBytes, mediaToken, sha256, p);
+            return new Attachment(attachmentId, name, kind, mimeType, sizeBytes, mediaToken, sha256, p, remoteUrl);
+        }
+
+        String dedupKey() {
+            if (!sha256.isEmpty()) return "sha:" + sha256.toLowerCase(Locale.ROOT);
+            if (!attachmentId.isEmpty()) return "id:" + attachmentId;
+            if (!mediaToken.isEmpty()) return "tok:" + mediaToken;
+            if (!remoteUrl.isEmpty()) return "url:" + remoteUrl;
+            if (!name.isEmpty()) return "name:" + name.toLowerCase(Locale.ROOT) + ":" + sizeBytes;
+            if (!localPath.isEmpty()) return "path:" + localPath;
+            return "";
+        }
+
+        boolean sameLogicalAttachment(Attachment other) {
+            if (other == null) return false;
+            if (!sha256.isEmpty() && !other.sha256.isEmpty()) {
+                return sha256.equalsIgnoreCase(other.sha256);
+            }
+            if (!attachmentId.isEmpty() && !other.attachmentId.isEmpty()) {
+                return attachmentId.equals(other.attachmentId);
+            }
+            if (!mediaToken.isEmpty() && !other.mediaToken.isEmpty()) {
+                return mediaToken.equals(other.mediaToken);
+            }
+            if (!remoteUrl.isEmpty() && !other.remoteUrl.isEmpty()) {
+                return remoteUrl.equals(other.remoteUrl);
+            }
+            // 若两者分别携带不同的显式远程身份（例如同名两张图但 id/url 不同），绝不能误合并
+            if ((!attachmentId.isEmpty() && !other.attachmentId.isEmpty() && !attachmentId.equals(other.attachmentId))
+                    || (!remoteUrl.isEmpty() && !other.remoteUrl.isEmpty() && !remoteUrl.equals(other.remoteUrl))) {
+                return false;
+            }
+            if (!name.isEmpty() && name.equalsIgnoreCase(other.name)) {
+                if (sizeBytes <= 0L || other.sizeBytes <= 0L || sizeBytes == other.sizeBytes) {
+                    return true;
+                }
+            }
+            return !localPath.isEmpty() && localPath.equals(other.localPath);
         }
 
         Attachment mergeWith(Attachment fallback) {
             if (fallback == null) return this;
+            String mergedId = !attachmentId.isEmpty() ? attachmentId : fallback.attachmentId;
             String mergedName = !name.isEmpty() ? name : fallback.name;
             String mergedMime = !mimeType.isEmpty() ? mimeType : fallback.mimeType;
             String mergedKind = !kind.isEmpty() ? kind : fallback.kind;
@@ -510,7 +557,9 @@ final class RemoteCodexChat {
             String mergedToken = !mediaToken.isEmpty() ? mediaToken : fallback.mediaToken;
             String mergedSha = !sha256.isEmpty() ? sha256 : fallback.sha256;
             String mergedLocal = !localPath.isEmpty() ? localPath : fallback.localPath;
-            return new Attachment(mergedName, mergedKind, mergedMime, mergedSize, mergedToken, mergedSha, mergedLocal);
+            String mergedUrl = !remoteUrl.isEmpty() ? remoteUrl : fallback.remoteUrl;
+            return new Attachment(mergedId, mergedName, mergedKind, mergedMime, mergedSize,
+                    mergedToken, mergedSha, mergedLocal, mergedUrl);
         }
 
         static String inferKind(String rawKind, String mimeType, String name) {
@@ -566,6 +615,7 @@ final class RemoteCodexChat {
 
         static Attachment fromJson(JSONObject obj) {
             if (obj == null) return null;
+            String attId = cleanText(obj.optString("attachmentId", obj.optString("id", "")));
             String name = cleanText(obj.optString("name", obj.optString("fileName", "")));
             String kind = cleanText(obj.optString("kind", obj.optString("type", "")));
             String mime = cleanText(obj.optString("mimeType", obj.optString("mime", obj.optString("contentType", ""))));
@@ -573,11 +623,12 @@ final class RemoteCodexChat {
             String token = cleanText(obj.optString("mediaToken", obj.optString("token", "")));
             String sha = cleanText(obj.optString("sha256", ""));
             String local = cleanText(obj.optString("localPath", ""));
-            if (name.isEmpty() && token.isEmpty() && local.isEmpty()) return null;
+            String url = cleanText(obj.optString("url", obj.optString("remoteUrl", "")));
+            if (name.isEmpty() && token.isEmpty() && local.isEmpty() && url.isEmpty() && attId.isEmpty()) return null;
             if (name.isEmpty()) {
                 name = "image".equals(inferKind(kind, mime, "")) ? "图片" : "附件";
             }
-            return new Attachment(name, kind, mime, size, token, sha, local);
+            return new Attachment(attId, name, kind, mime, size, token, sha, local, url);
         }
     }
 
@@ -689,36 +740,65 @@ final class RemoteCodexChat {
         return leaf.replaceAll("[\"'<>]", "").trim();
     }
 
+    /**
+     * 按 sha256 > mediaToken > name+sizeBytes 幂等去重附件列表，合并同图元数据（localPath / mediaToken / sha256），
+     * 确保切网续拉或多次刷新时同一张图片/附件只落地一次、不重复渲染、不丢本地副本或云端令牌。
+     */
+    static List<Attachment> dedupeAttachments(List<Attachment> raw) {
+        if (raw == null || raw.isEmpty()) return java.util.Collections.emptyList();
+        List<Attachment> out = new ArrayList<>(raw.size());
+        for (Attachment att : raw) {
+            if (att == null) continue;
+            int matchedIdx = -1;
+            for (int i = 0; i < out.size(); i++) {
+                if (out.get(i).sameLogicalAttachment(att)) {
+                    matchedIdx = i;
+                    break;
+                }
+            }
+            if (matchedIdx >= 0) {
+                out.set(matchedIdx, out.get(matchedIdx).mergeWith(att));
+            } else {
+                out.add(att);
+            }
+        }
+        return java.util.Collections.unmodifiableList(out);
+    }
+
     static List<Attachment> mergeAttachmentLists(List<Attachment> primary, List<Attachment> secondary) {
         if ((primary == null || primary.isEmpty()) && (secondary == null || secondary.isEmpty())) {
             return java.util.Collections.emptyList();
         }
         if (primary == null || primary.isEmpty()) {
-            return java.util.Collections.unmodifiableList(new ArrayList<>(secondary));
+            return dedupeAttachments(secondary);
         }
         if (secondary == null || secondary.isEmpty()) {
-            return java.util.Collections.unmodifiableList(new ArrayList<>(primary));
+            return dedupeAttachments(primary);
         }
-        List<Attachment> out = new ArrayList<>(primary.size());
-        boolean[] used = new boolean[secondary.size()];
-        for (int i = 0; i < primary.size(); i++) {
-            Attachment base = primary.get(i);
+        List<Attachment> cleanPrimary = dedupeAttachments(primary);
+        List<Attachment> cleanSecondary = dedupeAttachments(secondary);
+        List<Attachment> out = new ArrayList<>(cleanPrimary.size() + cleanSecondary.size());
+        boolean[] used = new boolean[cleanSecondary.size()];
+        for (int i = 0; i < cleanPrimary.size(); i++) {
+            Attachment base = cleanPrimary.get(i);
             Attachment matched = null;
             int matchedIdx = -1;
-            for (int j = 0; j < secondary.size(); j++) {
+            for (int j = 0; j < cleanSecondary.size(); j++) {
                 if (used[j]) continue;
-                Attachment cand = secondary.get(j);
-                boolean sameSha = !base.sha256.isEmpty() && base.sha256.equals(cand.sha256);
-                boolean sameName = !base.name.isEmpty() && base.name.equalsIgnoreCase(cand.name);
-                if (sameSha || sameName) {
+                Attachment cand = cleanSecondary.get(j);
+                if (base.sameLogicalAttachment(cand)) {
                     matched = cand;
                     matchedIdx = j;
                     break;
                 }
             }
-            if (matched == null && i < secondary.size() && !used[i]
-                    && base.kind.equals(secondary.get(i).kind)) {
-                matched = secondary.get(i);
+            if (matched == null && i < cleanSecondary.size() && !used[i]
+                    && base.kind.equals(cleanSecondary.get(i).kind)
+                    && (base.sha256.isEmpty() || cleanSecondary.get(i).sha256.isEmpty())
+                    && (base.attachmentId.isEmpty() || cleanSecondary.get(i).attachmentId.isEmpty())
+                    && (base.mediaToken.isEmpty() || cleanSecondary.get(i).mediaToken.isEmpty())
+                    && (base.remoteUrl.isEmpty() || cleanSecondary.get(i).remoteUrl.isEmpty())) {
+                matched = cleanSecondary.get(i);
                 matchedIdx = i;
             }
             if (matched != null) {
@@ -728,7 +808,13 @@ final class RemoteCodexChat {
                 out.add(base);
             }
         }
-        return java.util.Collections.unmodifiableList(out);
+        // 保留 secondary 中未重复的附件，避免局部修正回包漏带旧附件导致丢图
+        for (int j = 0; j < cleanSecondary.size(); j++) {
+            if (!used[j]) {
+                out.add(cleanSecondary.get(j));
+            }
+        }
+        return dedupeAttachments(out);
     }
 
     static final class Message {
@@ -749,16 +835,34 @@ final class RemoteCodexChat {
             this.role = role;
             this.phase = phase;
             this.text = text;
-            this.attachments = attachments == null || attachments.isEmpty()
-                    ? java.util.Collections.emptyList()
-                    : java.util.Collections.unmodifiableList(new ArrayList<>(attachments));
+            this.attachments = dedupeAttachments(attachments);
         }
         Message withAttachments(List<Attachment> extra) {
             if (extra == null || extra.isEmpty()) return this;
             List<Attachment> merged = this.attachments.isEmpty()
-                    ? java.util.Collections.unmodifiableList(new ArrayList<>(extra))
+                    ? dedupeAttachments(extra)
                     : mergeAttachmentLists(this.attachments, extra);
             return new Message(id, role, phase, text, hostName, requestId, deliveryId, merged);
+        }
+        /**
+         * 切网续拉/刷新收到同一 messageId 的修订版时原地合并：
+         * 采用最新修正正文与非空回执标识，同时按 sha256/mediaToken 合并保留全部附件、不丢图不重复。
+         */
+        Message mergeRevision(Message incoming, boolean incomingIsOlderPage) {
+            if (incoming == null) return this;
+            if (incomingIsOlderPage) {
+                List<Attachment> mergedAtt = mergeAttachmentLists(this.attachments, incoming.attachments);
+                String req = !this.requestId.isEmpty() ? this.requestId : incoming.requestId;
+                String del = !this.deliveryId.isEmpty() ? this.deliveryId : incoming.deliveryId;
+                return new Message(this.id, this.role, this.phase, this.text, this.hostName, req, del, mergedAtt);
+            }
+            String nextText = !incoming.text.isEmpty() ? incoming.text : this.text;
+            String nextPhase = !incoming.phase.isEmpty() ? incoming.phase : this.phase;
+            String nextHost = !incoming.hostName.isEmpty() ? incoming.hostName : this.hostName;
+            String nextReq = !incoming.requestId.isEmpty() ? incoming.requestId : this.requestId;
+            String nextDel = !incoming.deliveryId.isEmpty() ? incoming.deliveryId : this.deliveryId;
+            List<Attachment> mergedAtt = mergeAttachmentLists(incoming.attachments, this.attachments);
+            return new Message(incoming.id, incoming.role, nextPhase, nextText, nextHost, nextReq, nextDel, mergedAtt);
         }
         Message retainVerified(Message previous) {
             // A quiet refresh intentionally omits receipt metadata. Keep it only for
@@ -912,6 +1016,7 @@ final class RemoteCodexChat {
 
     private final Context app;
     private final ExoHostProfileStore.HostProfile host;
+    private final java.util.function.Supplier<ExoHostProfileStore.HostProfile> activeHostSupplier;
     private final RemoteTurnStore receipts;
     // Capabilities are local to the current pane and its authenticated computer.
     private final ConcurrentHashMap<String,String> scopes=new ConcurrentHashMap<>();
@@ -926,27 +1031,46 @@ final class RemoteCodexChat {
     }
 
     RemoteCodexChat(Context context, ExoHostProfileStore.HostProfile host) {
-        this.app = context.getApplicationContext();
-        this.host = host;
-        receipts = new RemoteTurnStore(app.getSharedPreferences("remote_codex_receipts", Context.MODE_PRIVATE),host);
+        this(context, host, null, null);
+    }
+
+    RemoteCodexChat(
+            Context context,
+            ExoHostProfileStore.HostProfile pinnedHost,
+            java.util.function.Supplier<ExoHostProfileStore.HostProfile> activeHostSupplier,
+            RemoteTurnStore turnStore
+    ) {
+        this.app = context != null ? context.getApplicationContext() : null;
+        this.host = pinnedHost;
+        this.activeHostSupplier = activeHostSupplier != null
+                ? activeHostSupplier
+                : () -> ExoHostProfileStore.getActiveHost(this.app);
+        this.receipts = turnStore != null
+                ? turnStore
+                : (this.app != null
+                        ? new RemoteTurnStore(this.app.getSharedPreferences("remote_codex_receipts", Context.MODE_PRIVATE), pinnedHost)
+                        : null);
     }
 
     private JSONObject call(JSONObject body) { return call(body, CHAT); }
 
     private JSONObject call(JSONObject body, String path) {
-        if (!PairedUpdate.hasEncryptedUpdateChannel(host)) {
+        ExoHostProfileStore.HostProfile freshHost = pairedComputer();
+        if (!PairedUpdate.hasEncryptedUpdateChannel(freshHost)) {
             throw new IllegalStateException("这台电脑还没有可用的已配对加密通道。请先检查我的电脑。");
         }
-        pairedComputer();
         boolean idempotent = body == null
                 || SESSION_MEDIA.equals(path)
                 || "history".equals(body.optString("action"))
                 || "receipt".equals(body.optString("action"));
         ExoRemoteClient.EngineJsonResponse response = ExoRemoteClient.requestEngineJsonOverPairedE2ee(
-                app, host, body == null ? "GET" : "POST", path, body, 24000, idempotent);
+                app, freshHost, body == null ? "GET" : "POST", path, body, 24000, idempotent);
         if (!response.ok || !response.encrypted || response.data == null || !response.data.optBoolean("ok", false)) {
             int status = response.status;
             if ("stealth_active".equals(response.error)) throw new IllegalStateException("隐身期间不会连接电脑。");
+            if (!idempotent && response.outcomeUnknown) {
+                throw new IllegalStateException("本次消息已发出但回包未能确认，未自动重发。请刷新核对原会话。");
+            }
             if (status == 401 || status == 403) throw new IllegalStateException("电脑未确认现有配对。请核对所选电脑。");
             if (SESSION_MEDIA.equals(path)) {
                 if (status == 404) throw new IllegalStateException("电脑尚未支持原图回看或该媒体已过期。");
@@ -961,6 +1085,10 @@ final class RemoteCodexChat {
             throw new IllegalStateException("暂时没收到电脑回包。请检查电脑中转与手机网络。");
         }
         pairedComputer();
+        String respKeyId = cleanText(response.data.optString("keyId", ""));
+        if (!respKeyId.isEmpty() && !freshHost.keyId.equalsIgnoreCase(respKeyId)) {
+            throw new IllegalStateException("回包电脑身份与当前配对不一致，已拦截。");
+        }
         return response.data;
     }
 
@@ -995,29 +1123,36 @@ final class RemoteCodexChat {
         return relayReceipt(target,request,call(body(target,request,text)))+"\n旧版电脑仅支持查看原会话记录。";
     }
 
-    private void pairedComputer() {
-        ExoHostProfileStore.HostProfile active=ExoHostProfileStore.getActiveHost(app);
-        ConversationMaterials.check(host.samePair(active),
+    private ExoHostProfileStore.HostProfile pairedComputer() {
+        ExoHostProfileStore.HostProfile active = activeHostSupplier.get();
+        ExoHostProfileStore.HostProfile fresh = ExoHostProfileStore.resolveFreshSamePairHost(host, active);
+        ConversationMaterials.check(fresh != null,
                 "所选电脑已变化，本次传送已停止。");
+        return fresh;
     }
 
-    private void sameScope(Target t,String binding) {
-        pairedComputer();
+    ExoHostProfileStore.HostProfile resolveFreshPairedHost() {
+        return pairedComputer();
+    }
+
+    private ExoHostProfileStore.HostProfile sameScope(Target t,String binding) {
+        ExoHostProfileStore.HostProfile fresh = pairedComputer();
         if(!binding.equals(scope(t)))throw new IllegalStateException("这条会话的查收方式已变化，已保留资料。");
+        return fresh;
     }
     String materials(Target target,ConversationMaterials.Attempt attempt,java.util.function.Consumer<String> progress) throws Exception {
         attempt.upload(target,chunk->{
             sameScope(target,attempt.scope);
             return call(scoped(target,chunk,attempt.scope),ConversationMaterials.PATH);
         },progress);
-        sameScope(target,attempt.scope);
+        ExoHostProfileStore.HostProfile freshHost = sameScope(target,attempt.scope);
         JSONObject message=scoped(target,attempt.message(target),attempt.scope);
         boolean tracked=canLookup(target);
         Receipt route=tracked ? receipts.reserve(target,attempt.requestId,attempt.text,attempt.count()) : null;
         if(route!=null && !route.deliveryId.isEmpty())
             throw new IllegalStateException("这批资料已有投递号，请在回执里查收。");
         attempt.posted=true;
-        if(tracked)TurnReplyAlerts.track(app,host,target,route,attempt.scope);
+        if(tracked)TurnReplyAlerts.track(app,freshHost,target,route,attempt.scope);
         JSONObject data=call(message);
         String result=attempt.delivery(target,data);
         if(tracked) {
@@ -1031,14 +1166,16 @@ final class RemoteCodexChat {
     // A background or notification lookup can only use the matching saved route.
     // Never call scope() here: a missing scope after re-pairing must not be minted again.
     Receipt lookupAnswer(TurnReplyIndex.Ref ref) throws Exception {
-        if(!TurnReplyAlerts.allowed(app,host))throw new IllegalStateException("当前不可查收。");
+        ExoHostProfileStore.HostProfile freshHost = pairedComputer();
+        if(!TurnReplyAlerts.allowed(app,freshHost))throw new IllegalStateException("当前不可查收。");
         Target target=ref.target;
         String binding="codex".equals(target.hostId)?"":receipts.existingScope();
-        ref.verify(target,binding,RemoteTurnStore.pairKey(host));
+        ref.verify(target,binding,RemoteTurnStore.pairKey(freshHost));
         Receipt route=ref.original(entries(target)).route;
         JSONObject request=body(target,route,null,binding);
         JSONObject data=call(request);
-        if(!TurnReplyAlerts.allowed(app,host))throw new IllegalStateException("已退出原配对。");
+        ExoHostProfileStore.HostProfile afterHost = pairedComputer();
+        if(!TurnReplyAlerts.allowed(app,afterHost))throw new IllegalStateException("已退出原配对。");
         Receipt result=read(target,route,data);
         if(!proof(target,route,data,result))throw new IllegalStateException("原请求尚未核实，未记录结果。");
         return receipts.update(target,result);
@@ -1058,12 +1195,13 @@ final class RemoteCodexChat {
                     && data.opt("reply") instanceof String && !r.reply.trim().isEmpty()));
     }
     private Receipt storeAnswer(Target t,Receipt route,JSONObject data) {
+        ExoHostProfileStore.HostProfile freshHost = pairedComputer();
         Receipt r=read(t,route,data);
         boolean verified=proof(t,route,data,r);
         if(r.terminal && !verified)
             throw new IllegalStateException("原请求尚未核实，已保留原编号，请查回执，不要重发。");
         Receipt result=receipts.update(t,r);
-        if(result==r && verified)TurnReplyAlerts.record(app,host,t,r,false);
+        if(result==r && verified)TurnReplyAlerts.record(app,freshHost,t,r,false);
         return result;
     }
 
@@ -1102,9 +1240,9 @@ final class RemoteCodexChat {
                 if(row.route.requestId.equals(route.requestId)){route=row.route;break;}
         }
         String binding=scope(target);
-        sameScope(target,binding);
+        ExoHostProfileStore.HostProfile freshHost = sameScope(target,binding);
         JSONObject message=body(target,route,text,binding);
-        if(text!=null)TurnReplyAlerts.track(app,host,target,route,binding);
+        if(text!=null)TurnReplyAlerts.track(app,freshHost,target,route,binding);
         return storeAnswer(target,route,call(message));
     }
 }

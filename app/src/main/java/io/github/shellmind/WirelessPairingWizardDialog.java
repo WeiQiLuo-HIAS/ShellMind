@@ -256,7 +256,6 @@ final class WirelessPairingWizardDialog {
         final TextView[] livePortBannerRef = {null};
         final int[] latestDetectedPort = {0};
         final AtomicBoolean autoDirectWakeStarted = new AtomicBoolean(false);
-        final AtomicBoolean autoUsbIgniteStarted = new AtomicBoolean(false);
         final AtomicBoolean directWakeRunning = new AtomicBoolean(false);
         final boolean[] usbIgniteActive = {false};
         final String[] usbIgniteStatusText = {""};
@@ -265,6 +264,14 @@ final class WirelessPairingWizardDialog {
         final boolean[] directWakeSucceeded = {false};
         final boolean[] manualConnectPortExpanded = {false};
         final String[] manualConnectPortDraft = {""};
+        final EditText[] activeManualPortEditRef = {null};
+        final LinearLayout[] activeManualPortPanelRef = {null};
+        final TextView[] activeManualPortToggleRef = {null};
+        final TextView[] activeDirectWakeMsgRef = {null};
+        final Button[] activeDirectWakeBtnRef = {null};
+        final Button[] activeConnectByPortBtnRef = {null};
+        final Button[] activeUsbIgniteBtnRef = {null};
+        final TextView[] activeUsbStatusRef = {null};
 
         ScrollView scroll = new ScrollView(host);
         scroll.setBackgroundColor(Color.TRANSPARENT);
@@ -352,26 +359,39 @@ final class WirelessPairingWizardDialog {
             usbIgniteSucceeded[0] = false;
             if (renderStepHolder[0] != null) renderStepHolder[0].run();
             AppExecutors.runIo(() -> {
-                ExoRemoteClient.UsbIgniteResult uRes = invokeDesktopUsbIgniteSync.get();
-                boolean aliveNow = uRes.ok && waitForLocalHubAliveSync.getAsBoolean();
-                if (!aliveNow && uRes.hubAlive) {
-                    aliveNow = waitForLocalHubAliveSync.getAsBoolean();
-                }
-                final boolean finalAlive = aliveNow;
-                host.runOnUiThread(() -> {
+                ExoRemoteClient.UsbIgniteResult uRes = null;
+                boolean aliveNow = false;
+                Throwable ioErr = null;
+                try {
+                    uRes = invokeDesktopUsbIgniteSync.get();
+                    aliveNow = uRes != null && uRes.ok && waitForLocalHubAliveSync.getAsBoolean();
+                    if (!aliveNow && uRes != null && uRes.hubAlive) {
+                        aliveNow = waitForLocalHubAliveSync.getAsBoolean();
+                    }
+                } catch (Throwable err) {
+                    ioErr = err;
+                    ExoRemoteClient.logWarn("WirelessWizard", "usbIgniteIo", err);
+                } finally {
                     directWakeRunning.set(false);
+                }
+                final ExoRemoteClient.UsbIgniteResult finalURes = uRes;
+                final boolean finalAlive = aliveNow;
+                final Throwable finalErr = ioErr;
+                host.runOnUiThread(() -> {
                     if (host.isFinishing() || host.isDestroyed()) return;
                     if (finalAlive) {
                         onBgDisplayIgnitedSuccessUi.run();
-                    } else if (uRes.ok) {
+                    } else if (finalURes != null && finalURes.ok) {
                         usbIgniteSucceeded[0] = false;
                         usbIgniteStatusText[0] = "电脑已通过数据线启动后台服务，但手机暂时还没连上；请点上方按钮再刷新一次。";
                         if (renderStepHolder[0] != null) renderStepHolder[0].run();
                     } else {
                         usbIgniteSucceeded[0] = false;
-                        usbIgniteStatusText[0] = !uRes.error.isEmpty()
-                                ? uRes.error
-                                : "电脑端暂未检测到已授权的 USB 手机，请插稳数据线并确认「允许 USB 调试」后重试。";
+                        usbIgniteStatusText[0] = (finalURes != null && finalURes.error != null && !finalURes.error.isEmpty())
+                                ? finalURes.error
+                                : (finalErr != null
+                                        ? "通过电脑 USB 激活时发生异常，请确认数据线稳定后重试。"
+                                        : "电脑端暂未检测到已授权的 USB 手机，请插稳数据线并确认「允许 USB 调试」后重试。");
                         if (renderStepHolder[0] != null) renderStepHolder[0].run();
                     }
                 });
@@ -401,32 +421,43 @@ final class WirelessPairingWizardDialog {
             directWakeSucceeded[0] = false;
             if (renderStepHolder[0] != null) renderStepHolder[0].run();
             AppExecutors.runIo(() -> {
-                SelfAdbReviver.ReviveResult r = explicitPort > 0
-                        ? SelfAdbReviver.autoEnsureShizukuHubOnPort(
-                                host.getApplicationContext(), explicitPort, null, interactiveKeyBind)
-                        : SelfAdbReviver.autoEnsureShizukuHub(
-                                host.getApplicationContext(), interactiveKeyBind);
-                boolean hubReady = r != null && r.hubAlive;
+                SelfAdbReviver.ReviveResult r = null;
+                boolean hubReady = false;
                 ExoRemoteClient.UsbIgniteResult usbFallbackRes = null;
-                if (!hubReady && explicitPort <= 0 && canTryDesktopUsb && usbPluggedNow
-                        && (r == null || !r.portFound)) {
-                    usbFallbackRes = invokeDesktopUsbIgniteSync.get();
-                    if (usbFallbackRes.ok || usbFallbackRes.hubAlive) {
-                        hubReady = waitForLocalHubAliveSync.getAsBoolean();
+                Throwable ioErr = null;
+                try {
+                    r = explicitPort > 0
+                            ? SelfAdbReviver.autoEnsureShizukuHubOnPort(
+                                    host.getApplicationContext(), explicitPort, null, interactiveKeyBind)
+                            : SelfAdbReviver.autoEnsureShizukuHub(
+                                    host.getApplicationContext(), interactiveKeyBind);
+                    hubReady = r != null && r.hubAlive;
+                    if (!hubReady && explicitPort <= 0 && canTryDesktopUsb && usbPluggedNow
+                            && (r == null || !r.portFound)) {
+                        usbFallbackRes = invokeDesktopUsbIgniteSync.get();
+                        if (usbFallbackRes != null && (usbFallbackRes.ok || usbFallbackRes.hubAlive)) {
+                            hubReady = waitForLocalHubAliveSync.getAsBoolean();
+                        }
                     }
+                } catch (Throwable err) {
+                    ioErr = err;
+                    ExoRemoteClient.logWarn("WirelessWizard", "directConnectWakeIo", err);
+                } finally {
+                    directWakeRunning.set(false);
                 }
+                final SelfAdbReviver.ReviveResult finalR = r;
                 final boolean finalHubReady = hubReady;
                 final ExoRemoteClient.UsbIgniteResult finalUsbRes = usbFallbackRes;
+                final Throwable finalErr = ioErr;
                 host.runOnUiThread(() -> {
-                    directWakeRunning.set(false);
                     if (host.isFinishing() || host.isDestroyed()) return;
                     if (finalHubReady) {
                         onBgDisplayIgnitedSuccessUi.run();
                     } else {
                         directWakeSucceeded[0] = false;
                         String raw;
-                        if (r != null && r.detail != null && !r.detail.trim().isEmpty()) {
-                            raw = r.detail.trim();
+                        if (finalR != null && finalR.detail != null && !finalR.detail.trim().isEmpty()) {
+                            raw = finalR.detail.trim();
                             if (finalUsbRes != null && !finalUsbRes.error.isEmpty()
                                     && !"no_usb_device".equals(finalUsbRes.status)) {
                                 raw += "\n（USB 备用通道：" + finalUsbRes.error + "）";
@@ -434,10 +465,12 @@ final class WirelessPairingWizardDialog {
                         } else if (finalUsbRes != null && !finalUsbRes.error.isEmpty()
                                 && !"no_usb_device".equals(finalUsbRes.status)) {
                             raw = finalUsbRes.error;
+                        } else if (finalErr != null) {
+                            raw = "直连调试端口时发生异常，请确认已开启系统无线调试后重试。";
                         } else {
                             raw = "暂未连上调试端口：请确认已连接 Wi-Fi 并开启系统无线调试，或在下方手动填 5 位连接端口重试。";
                         }
-                        if (explicitPort <= 0 && (r == null || !r.portFound)) {
+                        if (explicitPort <= 0 && (finalR == null || !finalR.portFound)) {
                             manualConnectPortExpanded[0] = true;
                         }
                         directWakeStatusText[0] = raw;
@@ -472,6 +505,66 @@ final class WirelessPairingWizardDialog {
                     }
                     return;
                 }
+                // 若用户正在输入手动 5 位连接端口，就地更新按钮/状态文案，绝不 removeAllViews() 打断焦点与软键盘
+                if (activeManualPortEditRef[0] != null
+                        && activeManualPortEditRef[0].isAttachedToWindow()
+                        && activeManualPortEditRef[0].hasFocus()) {
+                    ThemeManager curTheme = host.currentTheme();
+                    int curSub = ThemeManager.parseColorSafe(curTheme.textSecondary, Color.GRAY);
+                    int curGreen = ThemeManager.parseColorSafe(curTheme.greenTextHex(), Color.DKGRAY);
+                    int curAmber = ThemeManager.parseColorSafe(ThemeManager.SEMANTIC_AMBER, 0xFFD97706);
+                    boolean runningNow = directWakeRunning.get();
+                    if (activeManualPortPanelRef[0] != null) {
+                        activeManualPortPanelRef[0].setVisibility(manualConnectPortExpanded[0] ? View.VISIBLE : View.GONE);
+                    }
+                    if (activeManualPortToggleRef[0] != null) {
+                        activeManualPortToggleRef[0].setText(manualConnectPortExpanded[0]
+                                ? "收起手动填 5 位连接端口 ▴"
+                                : "自动扫不到？手动填 5 位连接端口 ▾");
+                    }
+                    if (activeDirectWakeBtnRef[0] != null) {
+                        activeDirectWakeBtnRef[0].setEnabled(!runningNow);
+                        activeDirectWakeBtnRef[0].setAlpha(runningNow ? 0.6f : 1.0f);
+                        activeDirectWakeBtnRef[0].setText((runningNow && !usbIgniteActive[0])
+                                ? "正在直接连接唤醒后台副屏…"
+                                : "已开启无线调试？直接连接唤醒（免输 6 位码）");
+                    }
+                    if (activeConnectByPortBtnRef[0] != null) {
+                        activeConnectByPortBtnRef[0].setEnabled(!runningNow);
+                        activeConnectByPortBtnRef[0].setAlpha(runningNow ? 0.6f : 1.0f);
+                    }
+                    if (activeUsbIgniteBtnRef[0] != null) {
+                        activeUsbIgniteBtnRef[0].setEnabled(!runningNow);
+                        activeUsbIgniteBtnRef[0].setAlpha(runningNow ? 0.6f : 1.0f);
+                    }
+                    if (activeDirectWakeMsgRef[0] != null) {
+                        boolean hasMsg = directWakeStatusText[0] != null && !directWakeStatusText[0].isEmpty();
+                        activeDirectWakeMsgRef[0].setVisibility(hasMsg ? View.VISIBLE : View.GONE);
+                        if (hasMsg) {
+                            activeDirectWakeMsgRef[0].setText(directWakeStatusText[0]);
+                            activeDirectWakeMsgRef[0].setTextColor(directWakeSucceeded[0] ? curGreen
+                                    : ((runningNow && !usbIgniteActive[0]) ? curSub : curAmber));
+                        }
+                    }
+                    if (activeUsbStatusRef[0] != null) {
+                        boolean hasUsbMsg = usbIgniteStatusText[0] != null && !usbIgniteStatusText[0].isEmpty();
+                        activeUsbStatusRef[0].setVisibility(hasUsbMsg ? View.VISIBLE : View.GONE);
+                        if (hasUsbMsg) {
+                            activeUsbStatusRef[0].setText(usbIgniteStatusText[0]);
+                            activeUsbStatusRef[0].setTextColor(usbIgniteSucceeded[0] ? curGreen
+                                    : ((runningNow && usbIgniteActive[0]) ? curSub : curAmber));
+                        }
+                    }
+                    return;
+                }
+                activeManualPortEditRef[0] = null;
+                activeManualPortPanelRef[0] = null;
+                activeManualPortToggleRef[0] = null;
+                activeDirectWakeMsgRef[0] = null;
+                activeDirectWakeBtnRef[0] = null;
+                activeConnectByPortBtnRef[0] = null;
+                activeUsbIgniteBtnRef[0] = null;
+                activeUsbStatusRef[0] = null;
                 container.removeAllViews();
 
                 ThemeManager t = host.currentTheme();
@@ -535,6 +628,7 @@ final class WirelessPairingWizardDialog {
                     btnUsbIgnite.setEnabled(!directWakeRunning.get());
                     btnUsbIgnite.setAlpha(directWakeRunning.get() ? 0.6f : 1.0f);
                     btnUsbIgnite.setOnClickListener(v -> triggerDesktopUsbIgnite.run());
+                    activeUsbIgniteBtnRef[0] = btnUsbIgnite;
                     usbIgniteCard.addView(btnUsbIgnite);
 
                     TextView tvUsbHint = new TextView(host);
@@ -544,22 +638,23 @@ final class WirelessPairingWizardDialog {
                     tvUsbHint.setPadding(0, host.dp(6), 0, 0);
                     usbIgniteCard.addView(tvUsbHint);
 
+                    TextView tvUsbStatus = new TextView(host);
+                    tvUsbStatus.setTextSize(11.8f);
+                    tvUsbStatus.setLineSpacing(host.dp(2), 1.0f);
+                    tvUsbStatus.setPadding(0, host.dp(7), 0, 0);
+                    tvUsbStatus.setTextIsSelectable(true);
                     if (usbIgniteStatusText[0] != null && !usbIgniteStatusText[0].isEmpty()) {
-                        TextView tvUsbStatus = new TextView(host);
                         tvUsbStatus.setText(usbIgniteStatusText[0]);
                         tvUsbStatus.setTextColor(usbIgniteSucceeded[0] ? greenText
                                 : ((directWakeRunning.get() && usbIgniteActive[0]) ? textSub : amberText));
-                        tvUsbStatus.setTextSize(11.8f);
-                        tvUsbStatus.setLineSpacing(host.dp(2), 1.0f);
-                        tvUsbStatus.setPadding(0, host.dp(7), 0, 0);
-                        tvUsbStatus.setTextIsSelectable(true);
-                        usbIgniteCard.addView(tvUsbStatus);
+                        tvUsbStatus.setVisibility(View.VISIBLE);
+                    } else {
+                        tvUsbStatus.setVisibility(View.GONE);
                     }
+                    activeUsbStatusRef[0] = tvUsbStatus;
+                    usbIgniteCard.addView(tvUsbStatus);
                     container.addView(usbIgniteCard);
-
-                    if (usbCablePlugged && !wifiOk && autoUsbIgniteStarted.compareAndSet(false, true)) {
-                        container.post(triggerDesktopUsbIgnite);
-                    }
+                    // 打开向导绝不未经点击擅自触发 triggerDesktopUsbIgnite，由用户主动点击按钮确认触发
                 }
 
                 // 常驻免输 6 位码直连唤醒区
@@ -599,10 +694,11 @@ final class WirelessPairingWizardDialog {
                 btnDirectWake.setEnabled(!directWakeRunning.get());
                 btnDirectWake.setAlpha(directWakeRunning.get() ? 0.6f : 1.0f);
                 btnDirectWake.setOnClickListener(v -> submitManualOrAutoConnect.run());
+                activeDirectWakeBtnRef[0] = btnDirectWake;
                 quickWakeCard.addView(btnDirectWake);
 
-                // 可选折叠/紧凑的「手动填 5 位连接端口」操作区
-                TextView tvManualPortToggle = new TextView(host);
+                // 可选折叠/紧凑的「手动填 5 位连接端口」操作区：局部切换 visibility，不 removeAllViews() 丢焦点
+                final TextView tvManualPortToggle = new TextView(host);
                 tvManualPortToggle.setText(manualConnectPortExpanded[0]
                         ? "收起手动填 5 位连接端口 ▴"
                         : "自动扫不到？手动填 5 位连接端口 ▾");
@@ -611,71 +707,90 @@ final class WirelessPairingWizardDialog {
                 tvManualPortToggle.setGravity(Gravity.CENTER_HORIZONTAL);
                 tvManualPortToggle.setClickable(true);
                 tvManualPortToggle.setPadding(host.dp(6), host.dp(8), host.dp(6), host.dp(2));
-                tvManualPortToggle.setOnClickListener(v -> {
-                    manualConnectPortExpanded[0] = !manualConnectPortExpanded[0];
-                    run();
-                });
+                activeManualPortToggleRef[0] = tvManualPortToggle;
                 quickWakeCard.addView(tvManualPortToggle);
 
-                if (manualConnectPortExpanded[0]) {
-                    int rememberedPort = ConfigManager.getLastWirelessAdbPort(host);
-                    String portHint = rememberedPort > 0
-                            ? ("5 位连接端口（上次 " + rememberedPort + "，留空自动探测）")
-                            : "5 位连接端口（留空自动探测）";
+                final LinearLayout manualPortPanel = new LinearLayout(host);
+                manualPortPanel.setOrientation(LinearLayout.VERTICAL);
+                manualPortPanel.setVisibility(manualConnectPortExpanded[0] ? View.VISIBLE : View.GONE);
+                activeManualPortPanelRef[0] = manualPortPanel;
 
-                    TextView tvManualHint = new TextView(host);
-                    tvManualHint.setText("在系统「无线调试」主页的「IP 地址和端口」冒号后查看 5 位数字；留空将自动探测。");
-                    tvManualHint.setTextColor(textMuted);
-                    tvManualHint.setTextSize(11.2f);
-                    tvManualHint.setPadding(0, host.dp(4), 0, host.dp(6));
-                    quickWakeCard.addView(tvManualHint);
+                int rememberedPort = ConfigManager.getLastWirelessAdbPort(host);
+                String portHint = rememberedPort > 0
+                        ? ("5 位连接端口（上次 " + rememberedPort + "，留空自动探测）")
+                        : "5 位连接端口（留空自动探测）";
 
-                    LinearLayout manualPortRow = new LinearLayout(host);
-                    manualPortRow.setOrientation(LinearLayout.HORIZONTAL);
-                    manualPortRow.setGravity(Gravity.CENTER_VERTICAL);
-                    manualPortRow.setLayoutParams(new LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+                TextView tvManualHint = new TextView(host);
+                tvManualHint.setText("在系统「无线调试」主页的「IP 地址和端口」冒号后查看 5 位数字；留空将自动探测。");
+                tvManualHint.setTextColor(textMuted);
+                tvManualHint.setTextSize(11.2f);
+                tvManualHint.setPadding(0, host.dp(4), 0, host.dp(6));
+                manualPortPanel.addView(tvManualHint);
 
-                    final EditText etManualConnectPort = host.makeStyledEdit(manualConnectPortDraft[0], portHint, false);
-                    etManualConnectPort.setSingleLine(true);
-                    etManualConnectPort.setInputType(InputType.TYPE_CLASS_NUMBER);
-                    etManualConnectPort.setFilters(new android.text.InputFilter[]{
-                            new android.text.InputFilter.LengthFilter(5)
-                    });
-                    LinearLayout.LayoutParams eplp = new LinearLayout.LayoutParams(
-                            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
-                    eplp.rightMargin = host.dp(8);
-                    etManualConnectPort.setLayoutParams(eplp);
-                    etManualConnectPort.addTextChangedListener(new TextWatcher() {
-                        @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-                        @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
-                        @Override
-                        public void afterTextChanged(Editable s) {
-                            manualConnectPortDraft[0] = s != null ? s.toString().trim() : "";
-                        }
-                    });
-                    manualPortRow.addView(etManualConnectPort);
+                LinearLayout manualPortRow = new LinearLayout(host);
+                manualPortRow.setOrientation(LinearLayout.HORIZONTAL);
+                manualPortRow.setGravity(Gravity.CENTER_VERTICAL);
+                manualPortRow.setLayoutParams(new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-                    Button btnConnectByPort = host.makeActionBtn("按端口连接唤醒", t.surface, t.textPrimary);
-                    host.applyBtnHeightSpec(btnConnectByPort, 40, 12, 8);
-                    btnConnectByPort.setEnabled(!directWakeRunning.get());
-                    btnConnectByPort.setAlpha(directWakeRunning.get() ? 0.6f : 1.0f);
-                    btnConnectByPort.setOnClickListener(v -> submitManualOrAutoConnect.run());
-                    manualPortRow.addView(btnConnectByPort);
-                    quickWakeCard.addView(manualPortRow);
-                }
+                final EditText etManualConnectPort = host.makeStyledEdit(manualConnectPortDraft[0], portHint, false);
+                etManualConnectPort.setSingleLine(true);
+                etManualConnectPort.setInputType(InputType.TYPE_CLASS_NUMBER);
+                etManualConnectPort.setFilters(new android.text.InputFilter[]{
+                        new android.text.InputFilter.LengthFilter(5)
+                });
+                LinearLayout.LayoutParams eplp = new LinearLayout.LayoutParams(
+                        0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
+                eplp.rightMargin = host.dp(8);
+                etManualConnectPort.setLayoutParams(eplp);
+                etManualConnectPort.addTextChangedListener(new TextWatcher() {
+                    @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+                    @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+                    @Override
+                    public void afterTextChanged(Editable s) {
+                        manualConnectPortDraft[0] = s != null ? s.toString().trim() : "";
+                    }
+                });
+                activeManualPortEditRef[0] = etManualConnectPort;
+                manualPortRow.addView(etManualConnectPort);
 
+                Button btnConnectByPort = host.makeActionBtn("按端口连接唤醒", t.surface, t.textPrimary);
+                host.applyBtnHeightSpec(btnConnectByPort, 40, 12, 8);
+                btnConnectByPort.setEnabled(!directWakeRunning.get());
+                btnConnectByPort.setAlpha(directWakeRunning.get() ? 0.6f : 1.0f);
+                btnConnectByPort.setOnClickListener(v -> submitManualOrAutoConnect.run());
+                activeConnectByPortBtnRef[0] = btnConnectByPort;
+                manualPortRow.addView(btnConnectByPort);
+                manualPortPanel.addView(manualPortRow);
+                quickWakeCard.addView(manualPortPanel);
+
+                tvManualPortToggle.setOnClickListener(v -> {
+                    manualConnectPortExpanded[0] = !manualConnectPortExpanded[0];
+                    tvManualPortToggle.setText(manualConnectPortExpanded[0]
+                            ? "收起手动填 5 位连接端口 ▴"
+                            : "自动扫不到？手动填 5 位连接端口 ▾");
+                    manualPortPanel.setVisibility(manualConnectPortExpanded[0] ? View.VISIBLE : View.GONE);
+                    if (manualConnectPortExpanded[0]) {
+                        etManualConnectPort.requestFocus();
+                        etManualConnectPort.setSelection(etManualConnectPort.getText().length());
+                    }
+                });
+
+                TextView tvWakeMsg = new TextView(host);
+                tvWakeMsg.setTextSize(11.8f);
+                tvWakeMsg.setLineSpacing(host.dp(2), 1.0f);
+                tvWakeMsg.setPadding(0, host.dp(7), 0, 0);
+                tvWakeMsg.setTextIsSelectable(true);
                 if (directWakeStatusText[0] != null && !directWakeStatusText[0].isEmpty()) {
-                    TextView tvWakeMsg = new TextView(host);
                     tvWakeMsg.setText(directWakeStatusText[0]);
                     tvWakeMsg.setTextColor(directWakeSucceeded[0] ? greenText
                             : ((directWakeRunning.get() && !usbIgniteActive[0]) ? textSub : amberText));
-                    tvWakeMsg.setTextSize(11.8f);
-                    tvWakeMsg.setLineSpacing(host.dp(2), 1.0f);
-                    tvWakeMsg.setPadding(0, host.dp(7), 0, 0);
-                    tvWakeMsg.setTextIsSelectable(true);
-                    quickWakeCard.addView(tvWakeMsg);
+                    tvWakeMsg.setVisibility(View.VISIBLE);
+                } else {
+                    tvWakeMsg.setVisibility(View.GONE);
                 }
+                activeDirectWakeMsgRef[0] = tvWakeMsg;
+                quickWakeCard.addView(tvWakeMsg);
                 container.addView(quickWakeCard);
 
                 if ((pairedBefore || wifiAdbOn) && wifiOk && autoDirectWakeStarted.compareAndSet(false, true)) {
@@ -1026,14 +1141,21 @@ final class WirelessPairingWizardDialog {
                                         tvPairFeedback.setText("正在直连无线调试端口唤醒后台副屏…");
                                         tvPairFeedback.setTextColor(textSub);
                                         AppExecutors.runIo(() -> {
-                                            SelfAdbReviver.ReviveResult retryRes = connectPort > 0
-                                                    ? SelfAdbReviver.autoEnsureShizukuHubOnPort(host.getApplicationContext(), connectPort, null, true)
-                                                    : SelfAdbReviver.autoEnsureShizukuHub(host.getApplicationContext(), true);
-                                            host.runOnUiThread(() -> {
+                                            SelfAdbReviver.ReviveResult retryRes = null;
+                                            try {
+                                                retryRes = connectPort > 0
+                                                        ? SelfAdbReviver.autoEnsureShizukuHubOnPort(host.getApplicationContext(), connectPort, null, true)
+                                                        : SelfAdbReviver.autoEnsureShizukuHub(host.getApplicationContext(), true);
+                                            } catch (Throwable err) {
+                                                ExoRemoteClient.logWarn("WirelessWizard", "retryDirectWakeIo", err);
+                                            } finally {
                                                 pairingInFlight.set(false);
+                                            }
+                                            final SelfAdbReviver.ReviveResult finalRetryRes = retryRes;
+                                            host.runOnUiThread(() -> {
                                                 if (host.isFinishing() || host.isDestroyed()) return;
-                                                if (retryRes != null && retryRes.hubAlive) {
-                                                    tvPairFeedback.setText("后台副屏已激活！" + (retryRes.detail != null ? "\n" + retryRes.detail : ""));
+                                                if (finalRetryRes != null && finalRetryRes.hubAlive) {
+                                                    tvPairFeedback.setText("后台副屏已激活！" + (finalRetryRes.detail != null ? "\n" + finalRetryRes.detail : ""));
                                                     tvPairFeedback.setTextColor(greenText);
                                                     btnConfirmPair.setText("后台副屏已激活 · 完成");
                                                     btnConfirmPair.setEnabled(true);
@@ -1052,8 +1174,8 @@ final class WirelessPairingWizardDialog {
                                                         host.toast("后台副屏已激活");
                                                     }
                                                 } else {
-                                                    String failDetail = (retryRes != null && retryRes.detail != null && !retryRes.detail.trim().isEmpty())
-                                                            ? retryRes.detail.trim()
+                                                    String failDetail = (finalRetryRes != null && finalRetryRes.detail != null && !finalRetryRes.detail.trim().isEmpty())
+                                                            ? finalRetryRes.detail.trim()
                                                             : "仍未连上本机无线调试端口，请确认无线调试开关已打开后重试。";
                                                     tvPairFeedback.setText("配对已完成，但本机连接无线调试端口失败：" + failDetail);
                                                     tvPairFeedback.setTextColor(redText);

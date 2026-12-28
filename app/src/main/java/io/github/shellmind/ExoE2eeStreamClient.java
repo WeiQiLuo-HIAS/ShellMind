@@ -28,7 +28,9 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
 
 import javax.crypto.Cipher;
 import javax.crypto.Mac;
@@ -225,6 +227,14 @@ public final class ExoE2eeStreamClient {
         boolean isNetworkAvailable();
     }
 
+    /**
+     * 底层 TCP Socket 连接工厂：默认对局域网目标绕过 TRANSPORT_VPN 直走物理网卡，
+     * 同时也支持纯 JVM 单测注入替身验证绕过行为与并发流数量。
+     */
+    public interface SocketConnector {
+        Socket openTcpSocket(String host, int port, int connectTimeoutMs) throws IOException;
+    }
+
     private final Config config;
     private Context reportApp;
     private volatile boolean reportReceiptsEnabled;
@@ -235,14 +245,19 @@ public final class ExoE2eeStreamClient {
     private final RemoteRelayCommandPoller.CommandJournalStore journalStore;
     private final NetworkAvailability networkAvailability;
     private final RemoteRelayCommandPoller.Sleeper sleeper;
+    private final boolean useInterruptibleLockBackoff;
+    private final SocketConnector socketConnector;
 
     private final AtomicBoolean started = new AtomicBoolean(false);
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final AtomicBoolean connected = new AtomicBoolean(false);
     private final AtomicLong lastAckSeq = new AtomicLong(0L);
     private final AtomicLong clientOutSeq = new AtomicLong(0L);
+    private final AtomicLong networkWakeSeq = new AtomicLong(0L);
+    private final AtomicInteger activeStreamSocketCount = new AtomicInteger(0);
+    private final AtomicInteger peakStreamSocketCount = new AtomicInteger(0);
 
-    private final Object writeLock = new Object();
+    private final ReentrantLock writeLock = new ReentrantLock();
     private final Object reconnectLock = new Object();
 
     private volatile String activeSessionId;
@@ -253,6 +268,7 @@ public final class ExoE2eeStreamClient {
     private volatile long lastInboundActivityMs = 0L;
     private volatile long pendingPingSentAtMs = 0L;
     private volatile int consecutiveFailures = 0;
+    private volatile String lastSendRejectReason = "";
 
     private final ExecutorService relayExecPool = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "sm-e2ee-stream-relay-exec");
@@ -267,7 +283,7 @@ public final class ExoE2eeStreamClient {
     private volatile ScheduledFuture<?> heartbeatTask;
 
     public ExoE2eeStreamClient(Config config, StreamListener listener) {
-        this(config, listener, (RemoteRelayCommandPoller.CommandExecutor) null, null, null, null);
+        this(config, listener, (RemoteRelayCommandPoller.CommandExecutor) null, null, null, null, null);
     }
 
     public ExoE2eeStreamClient(
@@ -286,10 +302,11 @@ public final class ExoE2eeStreamClient {
                 androidContext != null
                         ? () -> RemoteRelayCommandPoller.isAnyNetworkAvailable(androidContext.getApplicationContext())
                         : () -> true,
-                Thread::sleep,
+                null,
                 androidContext != null
                         ? pairedJournal(androidContext.getApplicationContext(),config)
-                        : new RemoteRelayCommandPoller.InMemoryCommandJournalStore()
+                        : new RemoteRelayCommandPoller.InMemoryCommandJournalStore(),
+                null
         );
         this.reportApp = androidContext == null ? null : androidContext.getApplicationContext();
     }
@@ -301,7 +318,7 @@ public final class ExoE2eeStreamClient {
             NetworkAvailability networkAvailability,
             RemoteRelayCommandPoller.Sleeper sleeper
     ) {
-        this(config, listener, relayExecutor, networkAvailability, sleeper, null);
+        this(config, listener, relayExecutor, networkAvailability, sleeper, null, null);
     }
 
     public ExoE2eeStreamClient(
@@ -311,6 +328,18 @@ public final class ExoE2eeStreamClient {
             NetworkAvailability networkAvailability,
             RemoteRelayCommandPoller.Sleeper sleeper,
             RemoteRelayCommandPoller.CommandJournalStore journalStore
+    ) {
+        this(config, listener, relayExecutor, networkAvailability, sleeper, journalStore, null);
+    }
+
+    public ExoE2eeStreamClient(
+            Config config,
+            StreamListener listener,
+            RemoteRelayCommandPoller.CommandExecutor relayExecutor,
+            NetworkAvailability networkAvailability,
+            RemoteRelayCommandPoller.Sleeper sleeper,
+            RemoteRelayCommandPoller.CommandJournalStore journalStore,
+            SocketConnector socketConnector
     ) {
         if (config == null) throw new IllegalArgumentException("config required");
         if (!ExoE2eeCrypto.isValidKeyBase64(config.e2eeKeyB64)) {
@@ -326,7 +355,9 @@ public final class ExoE2eeStreamClient {
                 ? journalStore
                 : new RemoteRelayCommandPoller.InMemoryCommandJournalStore();
         this.networkAvailability = networkAvailability != null ? networkAvailability : () -> true;
+        this.useInterruptibleLockBackoff = (sleeper == null);
         this.sleeper = sleeper != null ? sleeper : Thread::sleep;
+        this.socketConnector = socketConnector;
         this.activeSessionId = config.initialSessionId;
     }
 
@@ -618,14 +649,33 @@ public final class ExoE2eeStreamClient {
     }
 
     /**
-     * 网络切换（如 Wi-Fi 切 5G）时主动触发重连并携带 lastAckSeq 无缝补帧。
+     * 网络切换（如 Wi-Fi 切 5G，即便公网 URL 未变）时立即递增唤醒序号并唤醒退避等待，
+     * 打破最长 30 秒退避、零延迟单流重连并携带 lastAckSeq 无缝补帧。
      */
     public void notifyNetworkChanged() {
         if (closed.get()) return;
         synchronized (reconnectLock) {
+            networkWakeSeq.incrementAndGet();
+            consecutiveFailures = 0;
             reconnectLock.notifyAll();
         }
         closeActiveSocketQuietly(false);
+    }
+
+    public int getActiveStreamSocketCount() {
+        return activeStreamSocketCount.get();
+    }
+
+    public int getPeakStreamSocketCount() {
+        return peakStreamSocketCount.get();
+    }
+
+    public long getNetworkWakeSeq() {
+        return networkWakeSeq.get();
+    }
+
+    public String getLastSendRejectReason() {
+        return lastSendRejectReason != null ? lastSendRejectReason : "";
     }
 
     public void close() {
@@ -800,24 +850,56 @@ public final class ExoE2eeStreamClient {
 
     private boolean sendOnConnection(JSONObject businessFrame, SessionKeys expected) {
         if (!isConnected() || businessFrame == null) return false;
-        synchronized (writeLock) {
+        byte[] plaintextBytes = businessFrame.toString().getBytes(StandardCharsets.UTF_8);
+        if (plaintextBytes.length > config.maxFrameBytes) {
+            lastSendRejectReason = "outbound_frame_exceeds_max_bytes:" + plaintextBytes.length;
+            ExoRemoteClient.logWarn("E2eeStream", "sendOnConnection:oversized_plaintext",
+                    new IOException(lastSendRejectReason + " > " + config.maxFrameBytes));
+            return false;
+        }
+        boolean shouldCloseAfterUnlock = false;
+        writeLock.lock();
+        try {
             final SessionKeys session = activeKeys;
             final OutputStream output = activeOut;
             if (!connected.get() || output == null || session == null
-                    || (expected != null && expected != session)) return false;
-            try {
-                long seq = clientOutSeq.incrementAndGet();
-                JSONObject env = encryptStreamEnvelope(
-                        session.c2sKey, DIR_C2S, seq, config.deviceId, businessFrame, null);
-                byte[] wireBytes = env.toString().getBytes(StandardCharsets.UTF_8);
-                if (wireBytes.length > config.maxFrameBytes) {
-                    throw new IOException("outbound_frame_exceeds_max_bytes:" + wireBytes.length);
-                }
-                writeWsFrame(output, OPCODE_TEXT, wireBytes, true);
-                return true;
-            } catch (Throwable t) {
-                if (activeKeys == session && activeOut == output) closeActiveSocketQuietly(false);
+                    || (expected != null && expected != session)) {
                 return false;
+            }
+            long candidateSeq = clientOutSeq.get() + 1L;
+            byte[] wireBytes;
+            try {
+                JSONObject env = encryptStreamRawBytes(
+                        session.c2sKey, DIR_C2S, candidateSeq, config.deviceId, plaintextBytes, null);
+                wireBytes = env.toString().getBytes(StandardCharsets.UTF_8);
+            } catch (Throwable encryptErr) {
+                lastSendRejectReason = "outbound_frame_encrypt_error:" + encryptErr.getClass().getSimpleName();
+                ExoRemoteClient.logWarn("E2eeStream", "sendOnConnection:encrypt", encryptErr);
+                return false;
+            }
+            // 超限帧仅返回 false 并记录原因，绝不递增 clientOutSeq，也绝不掐断健康的 WebSocket 连接！
+            if (wireBytes.length > config.maxFrameBytes) {
+                lastSendRejectReason = "outbound_frame_exceeds_max_bytes:" + wireBytes.length;
+                ExoRemoteClient.logWarn("E2eeStream", "sendOnConnection:oversized_wire",
+                        new IOException(lastSendRejectReason + " > " + config.maxFrameBytes));
+                return false;
+            }
+            try {
+                clientOutSeq.set(candidateSeq);
+                writeWsFrame(output, OPCODE_TEXT, wireBytes, true);
+                lastSendRejectReason = "";
+                return true;
+            } catch (Throwable ioErr) {
+                lastSendRejectReason = "outbound_frame_write_error:" + ioErr.getClass().getSimpleName();
+                if (activeKeys == session && activeOut == output) {
+                    shouldCloseAfterUnlock = true;
+                }
+                return false;
+            }
+        } finally {
+            writeLock.unlock();
+            if (shouldCloseAfterUnlock) {
+                closeActiveSocketQuietly(false);
             }
         }
     }
@@ -840,20 +922,30 @@ public final class ExoE2eeStreamClient {
                 if (closed.get()) break;
             }
 
+            final long attemptWakeSeq = networkWakeSeq.get();
             boolean securityFatal = false;
             String disconnectReason = "connection_closed";
             Throwable disconnectErr = null;
             Socket sock = null;
+            boolean countedSocket = false;
 
             try {
                 URI wsUri = resolveWebSocketUri(config.baseUrl);
                 sock = openSocket(wsUri);
+                countedSocket = true;
+                int nowActive = activeStreamSocketCount.incrementAndGet();
+                peakStreamSocketCount.accumulateAndGet(nowActive, Math::max);
                 activeSocket = sock;
                 sock.setSoTimeout(config.handshakeTimeoutMs);
 
                 BufferedInputStream in = new BufferedInputStream(sock.getInputStream(), 16 * 1024);
                 OutputStream out = sock.getOutputStream();
-                activeOut = out;
+                writeLock.lock();
+                try {
+                    activeOut = out;
+                } finally {
+                    writeLock.unlock();
+                }
 
                 // 1. RFC 6455 HTTP 101 升级握手
                 performWebSocketUpgrade(wsUri, in, out);
@@ -901,10 +993,19 @@ public final class ExoE2eeStreamClient {
                 packageReportStarted = false;
                 sentOpens.clear();
                 stopHeartbeat();
-                activeKeys = null;
-                activeOut = null;
-                if (activeSocket == sock) activeSocket = null;
+                // 先在锁外关闭底层 Socket，立刻打断可能阻塞在 out.write 中的线程，避免与 writeLock 死锁
                 closeSocketQuietly(sock);
+                writeLock.lock();
+                try {
+                    activeKeys = null;
+                    activeOut = null;
+                    if (activeSocket == sock) activeSocket = null;
+                } finally {
+                    writeLock.unlock();
+                }
+                if (countedSocket) {
+                    activeStreamSocketCount.decrementAndGet();
+                }
                 if (wasConnected || !config.autoReconnect || securityFatal) {
                     String r = disconnectReason;
                     Throwable e = disconnectErr;
@@ -925,16 +1026,39 @@ public final class ExoE2eeStreamClient {
                 break;
             }
 
+            // 若本轮期间已经收到切网通知，立即零延迟重连，绝不进入退避睡眠！
+            if (networkWakeSeq.get() != attemptWakeSeq) {
+                consecutiveFailures = 0;
+                continue;
+            }
+
             consecutiveFailures++;
             boolean upgradeUnsupported = isUpgradeUnsupportedReason(disconnectReason);
             long delayMs = upgradeUnsupported
                     ? RECONNECT_BACKOFF_MS[RECONNECT_BACKOFF_MS.length - 1]
                     : computeReconnectBackoffMs(consecutiveFailures);
             try {
-                sleeper.sleep(delayMs);
+                waitForReconnectBackoff(delayMs, attemptWakeSeq);
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
                 break;
+            }
+        }
+    }
+
+    private void waitForReconnectBackoff(long delayMs, long attemptWakeSeq) throws InterruptedException {
+        if (delayMs <= 0L) return;
+        if (!useInterruptibleLockBackoff) {
+            if (networkWakeSeq.get() != attemptWakeSeq) return;
+            sleeper.sleep(delayMs);
+            return;
+        }
+        long deadline = System.currentTimeMillis() + delayMs;
+        synchronized (reconnectLock) {
+            while (!closed.get() && networkWakeSeq.get() == attemptWakeSeq) {
+                long remaining = deadline - System.currentTimeMillis();
+                if (remaining <= 0L) break;
+                reconnectLock.wait(remaining);
             }
         }
     }
@@ -944,22 +1068,37 @@ public final class ExoE2eeStreamClient {
         String host = wsUri.getHost();
         int port = wsUri.getPort() > 0 ? wsUri.getPort() : (isWss ? 443 : 80);
 
-        Socket raw = new Socket();
+        Socket raw;
+        if (socketConnector != null) {
+            raw = socketConnector.openTcpSocket(host, port, config.connectTimeoutMs);
+        } else {
+            raw = ExoRemoteClient.openLanAwareRawSocket(reportApp, host, port, config.connectTimeoutMs);
+        }
         raw.setTcpNoDelay(true);
-        raw.connect(new InetSocketAddress(host, port), config.connectTimeoutMs);
+        raw.setSoTimeout(config.handshakeTimeoutMs);
         if (!isWss) {
             return raw;
         }
         SSLSocketFactory factory = (SSLSocketFactory) SSLSocketFactory.getDefault();
         SSLSocket ssl = (SSLSocket) factory.createSocket(raw, host, port, true);
-        SSLParameters params = ssl.getSSLParameters();
-        if (params != null) {
-            params.setEndpointIdentificationAlgorithm("HTTPS");
-            ssl.setSSLParameters(params);
+        try {
+            SSLParameters params = ssl.getSSLParameters();
+            if (params != null) {
+                params.setEndpointIdentificationAlgorithm("HTTPS");
+                ssl.setSSLParameters(params);
+            }
+            ssl.setTcpNoDelay(true);
+            // WSS TLS 握手前强制设置读超时，彻底消除网络黑洞下 startHandshake 无限挂死
+            ssl.setSoTimeout(config.handshakeTimeoutMs);
+            ssl.startHandshake();
+            return ssl;
+        } catch (IOException ioe) {
+            closeSocketQuietly(ssl);
+            throw ioe;
+        } catch (Throwable t) {
+            closeSocketQuietly(ssl);
+            throw new IOException("wss_handshake_failed", t);
         }
-        ssl.setTcpNoDelay(true);
-        ssl.startHandshake();
-        return ssl;
     }
 
     private void performWebSocketUpgrade(URI wsUri, BufferedInputStream in, OutputStream out) throws Exception {
@@ -1049,8 +1188,11 @@ public final class ExoE2eeStreamClient {
             hello.put("sessionId", sid);
         }
 
-        synchronized (writeLock) {
+        writeLock.lock();
+        try {
             writeWsFrame(out, OPCODE_TEXT, hello.toString().getBytes(StandardCharsets.UTF_8), true);
+        } finally {
+            writeLock.unlock();
         }
 
         // 等待服务端返回 hello_ok 明文文本帧（期间容忍服务端 Ping）
@@ -1088,8 +1230,13 @@ public final class ExoE2eeStreamClient {
                 throw new SecurityException("e2ee_stream_invalid_server_auth_tag");
             }
 
-            this.activeKeys = derived;
-            this.clientOutSeq.set(0L);
+            writeLock.lock();
+            try {
+                this.activeKeys = derived;
+                this.clientOutSeq.set(0L);
+            } finally {
+                writeLock.unlock();
+            }
             String prevSid = sid;
             String respSid = resp.optString("sessionId", "").trim();
             int resumedCount = resp.optInt("resumedCount", 0);
@@ -1119,8 +1266,13 @@ public final class ExoE2eeStreamClient {
             if (msg == null) return;
             lastInboundActivityMs = System.currentTimeMillis();
             if (msg.opcode == OPCODE_CLOSE) {
-                synchronized (writeLock) {
-                    try { writeWsFrame(out, OPCODE_CLOSE, new byte[0], true); } catch (Throwable ignored) {}
+                if (writeLock.tryLock()) {
+                    try {
+                        writeWsFrame(out, OPCODE_CLOSE, new byte[0], true);
+                    } catch (Throwable ignored) {
+                    } finally {
+                        writeLock.unlock();
+                    }
                 }
                 return;
             }
@@ -1324,15 +1476,21 @@ public final class ExoE2eeStreamClient {
                 closeActiveSocketQuietly(false);
                 return;
             }
-            synchronized (writeLock) {
+            boolean pingWriteFailed = false;
+            writeLock.lock();
+            try {
                 if (!connected.get() || activeOut == null) return;
-                try {
-                    byte[] pingPayload = Long.toString(now).getBytes(StandardCharsets.US_ASCII);
-                    pendingPingSentAtMs = now;
-                    writeWsFrame(activeOut, OPCODE_PING, pingPayload, true);
-                } catch (Throwable ignored) {
-                    closeActiveSocketQuietly(false);
-                }
+                byte[] pingPayload = Long.toString(now).getBytes(StandardCharsets.US_ASCII);
+                pendingPingSentAtMs = now;
+                writeWsFrame(activeOut, OPCODE_PING, pingPayload, true);
+            } catch (Throwable ignored) {
+                pingWriteFailed = true;
+            } finally {
+                writeLock.unlock();
+            }
+            if (pingWriteFailed) {
+                closeActiveSocketQuietly(false);
+                return;
             }
             if(isConnected())TurnReplyAlerts.pulse(reportApp,this::reportHost);
         }, interval, interval, TimeUnit.MILLISECONDS);
@@ -1358,10 +1516,13 @@ public final class ExoE2eeStreamClient {
             // 控制帧可穿插在分片之间
             if (raw.opcode == OPCODE_PING) {
                 lastInboundActivityMs = System.currentTimeMillis();
-                synchronized (writeLock) {
+                writeLock.lock();
+                try {
                     if (out != null) {
                         writeWsFrame(out, OPCODE_PONG, raw.payload, true);
                     }
+                } finally {
+                    writeLock.unlock();
                 }
                 continue;
             }
@@ -1483,11 +1644,16 @@ public final class ExoE2eeStreamClient {
     private void closeActiveSocketQuietly(boolean sendCloseFrame) {
         Socket s = activeSocket;
         OutputStream o = activeOut;
-        if (sendCloseFrame && o != null) {
-            synchronized (writeLock) {
-                try {
+        // 严禁在关闭/切网路径阻塞争抢 writeLock（若写线程正卡在半开连接，直接关闭 Socket 唤醒写线程）
+        if (sendCloseFrame && o != null && writeLock.tryLock()) {
+            try {
+                if (activeOut == o && s != null && !s.isClosed()) {
+                    try { s.setSoTimeout(300); } catch (Throwable ignored) {}
                     writeWsFrame(o, OPCODE_CLOSE, new byte[0], true);
-                } catch (Throwable ignored) {}
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                writeLock.unlock();
             }
         }
         closeSocketQuietly(s);

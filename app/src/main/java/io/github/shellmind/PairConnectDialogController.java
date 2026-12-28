@@ -21,8 +21,10 @@ import android.widget.TextView;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -30,6 +32,16 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * 从 {@link MainActivity} 拆出，独立维护连接弹窗生命周期与 Wi-Fi 跳回重开状态。
  */
 final class PairConnectDialogController {
+
+    private static final class HostItemViews {
+        final View statusDot;
+        final TextView tvChannel;
+
+        HostItemViews(View statusDot, TextView tvChannel) {
+            this.statusDot = statusDot;
+            this.tvChannel = tvChannel;
+        }
+    }
 
     private final MainActivity host;
     WeakReference<AlertDialog> activePairConnectDialogRef;
@@ -39,9 +51,138 @@ final class PairConnectDialogController {
     private boolean lastPairConnectPreferRemotePrimary = false;
     private volatile AtomicBoolean activePairApprovalCancel = null;
     private volatile AlertDialog activePairApprovalWaitDialog = null;
+    private final Map<String, HostItemViews> activeHostItemViews = new HashMap<>();
+    private WeakReference<EditText> activeCustomFrpInputRef;
+    private WeakReference<View> activeFrpCardRef;
+    private WeakReference<TextView> activeFrpStatusRef;
+    private String activeCustomFrpInitialText = "";
+    private String pendingCustomFrpDraft = null;
+    private boolean pendingFrpExpanded = false;
 
     PairConnectDialogController(MainActivity host) {
         this.host = host;
+    }
+
+    void dismissIfShowing() {
+        cancelActivePairApprovalPoll();
+        AlertDialog dlg = activePairConnectDialogRef != null ? activePairConnectDialogRef.get() : null;
+        if (dlg != null && dlg.isShowing()) {
+            try {
+                dlg.dismiss();
+            } catch (Throwable err) {
+                ExoRemoteClient.logWarn("PairConnect", "dismissIfShowing", err);
+            }
+        }
+    }
+
+    private void activatePairedBackgroundServices() {
+        if (!AutoStealthGuard.isLevel1ManualStealthActive(host)) {
+            Context appCtx = host.getApplicationContext();
+            ExoRemoteClient.startOrEnsureMobileWorkerLoop(appCtx);
+            RemoteRelayCommandPoller.ensureSyncedWithHostState(appCtx);
+            ExoStreamHub.ensureSyncedWithHostState(appCtx);
+        }
+    }
+
+    static boolean shouldUseCustomFrpOnlyShortcut(
+            ExoHostProfileStore.HostProfile existingActive,
+            String inputName,
+            String inputTokenRaw,
+            String resolvedKeyB64,
+            String resolvedKeyId,
+            String safeUrl
+    ) {
+        if (existingActive == null || !existingActive.hasE2ee()) return false;
+        if (resolvedKeyB64 == null || resolvedKeyId == null || safeUrl == null || safeUrl.isEmpty()) return false;
+        if (!resolvedKeyB64.equals(existingActive.e2eeKey) || !resolvedKeyId.equals(existingActive.keyId)) {
+            return false;
+        }
+        if (ConfigManager.isUsbLoopbackUrl(safeUrl) || ExoRemoteClient.isRfc1918PrivateLanHost(safeUrl)) {
+            return false;
+        }
+        String cleanName = inputName == null ? "" : inputName.trim();
+        String cleanToken = inputTokenRaw == null ? "" : inputTokenRaw.trim();
+        boolean nameChanged = !cleanName.isEmpty() && !cleanName.equals(existingActive.hostName);
+        boolean tokenChanged = !cleanToken.isEmpty() && !cleanToken.equals(existingActive.token);
+        return !nameChanged && !tokenChanged;
+    }
+
+    static boolean shouldDeferDialogRebuildForUserInput(
+            boolean fromOnResume,
+            boolean inputFocused,
+            boolean frpExpanded,
+            String currentFrpText,
+            String initialFrpText
+    ) {
+        if (fromOnResume) return false;
+        if (inputFocused) return true;
+        if (!frpExpanded) return false;
+        String cur = currentFrpText == null ? "" : currentFrpText.trim();
+        String init = initialFrpText == null ? "" : initialFrpText.trim();
+        return !cur.equals(init);
+    }
+
+    private boolean isEditingCustomAddressInActiveDialog(boolean fromOnResume) {
+        EditText et = activeCustomFrpInputRef != null ? activeCustomFrpInputRef.get() : null;
+        View card = activeFrpCardRef != null ? activeFrpCardRef.get() : null;
+        boolean focused = et != null && et.isAttachedToWindow() && et.hasFocus();
+        boolean expanded = card != null && card.getVisibility() == View.VISIBLE;
+        String curText = et != null ? et.getText().toString() : "";
+        return shouldDeferDialogRebuildForUserInput(
+                fromOnResume, focused, expanded, curText, activeCustomFrpInitialText);
+    }
+
+    private boolean updateActivePairDialogHostStatusInPlace(
+            ExoHostProfileStore.HostProfile targetHost,
+            boolean online,
+            String channelLabel,
+            String errTip
+    ) {
+        AlertDialog dlg = activePairConnectDialogRef != null ? activePairConnectDialogRef.get() : null;
+        if (dlg == null || !dlg.isShowing() || targetHost == null) return false;
+        ThemeManager theme = host.currentTheme();
+        int greenColor = ThemeManager.parseColorSafe(ThemeManager.SEMANTIC_GREEN, Color.GREEN);
+        int amberColor = ThemeManager.parseColorSafe(ThemeManager.SEMANTIC_AMBER, Color.YELLOW);
+        int textMuted = ThemeManager.parseColorSafe(theme.textMuted, Color.GRAY);
+        int textSub = ThemeManager.parseColorSafe(theme.textSecondary, Color.GRAY);
+        int greenText = ThemeManager.parseColorSafe(theme.greenTextHex(), Color.DKGRAY);
+        int redText = ThemeManager.parseColorSafe(theme.redTextHex(), Color.RED);
+
+        HostItemViews rowViews = activeHostItemViews.get(targetHost.hostId);
+        if (rowViews != null) {
+            GradientDrawable dotBg = new GradientDrawable();
+            dotBg.setShape(GradientDrawable.OVAL);
+            dotBg.setColor(online ? greenColor
+                    : (targetHost.hasRemoteEngine() ? amberColor : textMuted));
+            rowViews.statusDot.setBackground(dotBg);
+
+            String chText;
+            if (!online) {
+                chText = "离线";
+            } else if (channelLabel != null && channelLabel.contains("USB")) {
+                chText = "数据线已连";
+            } else if (channelLabel != null && channelLabel.contains("热点")) {
+                chText = "热点已连";
+            } else if (channelLabel != null && (channelLabel.contains("Wi-Fi") || channelLabel.contains("局域网"))) {
+                chText = "局域网已连";
+            } else {
+                chText = "远程已连";
+            }
+            rowViews.tvChannel.setText(chText);
+            rowViews.tvChannel.setTextColor(online ? greenText : textSub);
+            rowViews.tvChannel.setTypeface(null, online ? Typeface.BOLD : Typeface.NORMAL);
+        }
+        TextView tvFrpStatus = activeFrpStatusRef != null ? activeFrpStatusRef.get() : null;
+        if (tvFrpStatus != null && targetHost.samePair(ExoHostProfileStore.getActiveHost(host))) {
+            if (online) {
+                tvFrpStatus.setText("连接检测通过" + (channelLabel != null && !channelLabel.isEmpty() ? (" · " + channelLabel) : ""));
+                tvFrpStatus.setTextColor(greenText);
+            } else if (errTip != null && !errTip.isEmpty()) {
+                tvFrpStatus.setText(errTip);
+                tvFrpStatus.setTextColor(redText);
+            }
+        }
+        return rowViews != null;
     }
 
     void cancelActivePairApprovalPoll() {
@@ -158,6 +299,7 @@ final class PairConnectDialogController {
                     if (!res.desktopName.isEmpty()) {
                         ConfigManager.saveDesktopName(host.getApplicationContext(), res.desktopName);
                     }
+                    activatePairedBackgroundServices();
                     host.desktopConnectedCached = true;
                     host.exoSettingsOpen = false;
                     host.exoSettingsManualOverride = false;
@@ -215,23 +357,26 @@ final class PairConnectDialogController {
         final AlertDialog dlg = host.showThemedDialog(host.createThemedDialogBuilder()
                 .setTitle("输入电脑的 6 位限时配对码")
                 .setView(box)
-                .setPositiveButton("立即验证连接", (d, w) -> {
-                    String rawCode = etCode.getText().toString().replaceAll("[^0-9]", "");
-                    if (!rawCode.matches("^\\d{6}$")) return;
-                    if (!submitted.compareAndSet(false, true)) return;
-                    if (!hasLocalLanOrUsbLinkForPairing()) {
-                        submitted.set(false);
-                        showNeedWifiForLanPairingDialog();
-                        return;
-                    }
-                    submitDesktopSixDigitCodeAsync(targetUrlHint, rawCode);
-                })
+                .setPositiveButton("立即验证连接", null)
                 .setNegativeButton("取消", null));
 
         final Button btnConfirm = dlg.getButton(AlertDialog.BUTTON_POSITIVE);
         if (btnConfirm != null) {
             btnConfirm.setEnabled(false);
             btnConfirm.setAlpha(0.42f);
+            btnConfirm.setOnClickListener(v -> {
+                String rawCode = etCode.getText().toString().replaceAll("[^0-9]", "");
+                if (!rawCode.matches("^\\d{6}$")) return;
+                if (!hasLocalLanOrUsbLinkForPairing()) {
+                    tvCodeProgress.setText("当前未连 Wi-Fi 或数据线，已保留 6 位码；连上后点「立即验证连接」");
+                    tvCodeProgress.setTextColor(ThemeManager.parseColorSafe(theme.amberTextHex(), Color.DKGRAY));
+                    showNeedWifiForLanPairingDialog();
+                    return;
+                }
+                if (!submitted.compareAndSet(false, true)) return;
+                if (dlg.isShowing()) dlg.dismiss();
+                submitDesktopSixDigitCodeAsync(targetUrlHint, rawCode);
+            });
         }
 
         etCode.addTextChangedListener(new TextWatcher() {
@@ -246,15 +391,15 @@ final class PairConnectDialogController {
                     btnConfirm.setAlpha(ready ? 1.0f : 0.42f);
                 }
                 if (ready) {
+                    if (!hasLocalLanOrUsbLinkForPairing()) {
+                        tvCodeProgress.setText("当前未连 Wi-Fi 或数据线，已保留 6 位码；连上后点「立即验证连接」");
+                        tvCodeProgress.setTextColor(ThemeManager.parseColorSafe(theme.amberTextHex(), Color.DKGRAY));
+                        showNeedWifiForLanPairingDialog();
+                        return;
+                    }
                     tvCodeProgress.setText("已输满 6 位，正在发起校验连接…");
                     tvCodeProgress.setTextColor(ThemeManager.parseColorSafe(theme.greenTextHex(), Color.DKGRAY));
                     if (submitted.compareAndSet(false, true)) {
-                        if (!hasLocalLanOrUsbLinkForPairing()) {
-                            submitted.set(false);
-                            if (dlg.isShowing()) dlg.dismiss();
-                            showNeedWifiForLanPairingDialog();
-                            return;
-                        }
                         if (dlg.isShowing()) dlg.dismiss();
                         submitDesktopSixDigitCodeAsync(targetUrlHint, digits);
                     }
@@ -300,6 +445,7 @@ final class PairConnectDialogController {
                     if (!res.desktopName.isEmpty()) {
                         ConfigManager.saveDesktopName(host.getApplicationContext(), res.desktopName);
                     }
+                    activatePairedBackgroundServices();
                     host.desktopConnectedCached = true;
                     host.exoSettingsOpen = false;
                     host.exoSettingsManualOverride = false;
@@ -341,11 +487,7 @@ final class PairConnectDialogController {
             if (showFeedbackToast) host.toastLong("导入电脑配置失败，请重试");
             return false;
         }
-        if (!AutoStealthGuard.isLevel1ManualStealthActive(host)) {
-            ExoRemoteClient.startOrEnsureMobileWorkerLoop(host.getApplicationContext());
-            RemoteRelayCommandPoller.ensureSyncedWithHostState(host.getApplicationContext());
-            ExoStreamHub.ensureSyncedWithHostState(host.getApplicationContext());
-        }
+        activatePairedBackgroundServices();
         host.updateTopConnectionPill();
         host.refreshDrawerData();
         if (showFeedbackToast) {
@@ -452,9 +594,11 @@ final class PairConnectDialogController {
                         host.toastLong("请输入有效的公网中转地址（http://公网IP:端口 或 https://域名）或局域网地址");
                         return;
                     }
+                    String inputName = etName.getText().toString().trim();
+                    String inputTokenRaw = etToken.getText().toString().trim();
                     String keyB64 = etE2eeKey.getText().toString().trim();
                     String keyId = etKeyId.getText().toString().trim().toLowerCase(Locale.ROOT);
-                    String tokenVal = etToken.getText().toString().trim();
+                    String tokenVal = inputTokenRaw;
                     if (existingActive != null) {
                         if (keyB64.isEmpty() && keyId.isEmpty() && existingActive.hasE2ee()) {
                             keyB64 = existingActive.e2eeKey;
@@ -477,16 +621,12 @@ final class PairConnectDialogController {
                         host.toastLong("公网 http:// 中转地址必须配合端到端加密密钥使用，请先粘贴配对链接完成一次配对");
                         return;
                     }
-                    if (existingActive != null && existingActive.hasE2ee()
-                            && keyB64.equals(existingActive.e2eeKey)
-                            && keyId.equals(existingActive.keyId)
-                            && !ConfigManager.isUsbLoopbackUrl(safeUrl)
-                            && !ExoRemoteClient.isRfc1918PrivateLanHost(safeUrl)) {
+                    if (shouldUseCustomFrpOnlyShortcut(
+                            existingActive, inputName, inputTokenRaw, keyB64, keyId, safeUrl)) {
                         ExoHostProfileStore.HostProfile updated = ExoHostProfileStore.updateHostCustomFrpUrl(
                                 host, existingActive.hostId, safeUrl);
                         if (updated != null) {
-                            RemoteRelayCommandPoller.ensureSyncedWithHostState(host.getApplicationContext());
-                            ExoStreamHub.ensureSyncedWithHostState(host.getApplicationContext());
+                            activatePairedBackgroundServices();
                             host.updateTopConnectionPill();
                             host.refreshDrawerData();
                             host.toast("已更新「" + updated.hostName + "」公网中转地址，正在加密测通…");
@@ -494,27 +634,45 @@ final class PairConnectDialogController {
                             return;
                         }
                     }
-                    String name = etName.getText().toString().trim();
+                    String name = inputName;
                     if (name.isEmpty()) {
                         String hostStr = ExoRemoteClient.extractHostFromUrlOrHost(safeUrl);
                         name = !hostStr.isEmpty() ? hostStr : "远程主机";
                     }
+                    boolean samePairedExisting = existingActive != null
+                            && hasValidE2ee
+                            && existingActive.hasE2ee()
+                            && keyB64.equals(existingActive.e2eeKey)
+                            && keyId.equals(existingActive.keyId);
                     List<String> lanUrls = new ArrayList<>();
                     List<String> remoteUrls = new ArrayList<>();
                     String usbUrl = "";
                     String customFrp = "";
+                    String hostIdToSave = "";
+                    String selectedAgentId = ExoHostProfileStore.DEFAULT_AGENT_HOST_ID;
+                    String selectedAgentName = ExoHostProfileStore.DEFAULT_AGENT_HOST_NAME;
+                    if (samePairedExisting) {
+                        hostIdToSave = existingActive.hostId;
+                        usbUrl = existingActive.usbUrl;
+                        lanUrls.addAll(existingActive.lanUrls);
+                        remoteUrls.addAll(existingActive.remoteUrls);
+                        selectedAgentId = existingActive.selectedAgentHostId;
+                        selectedAgentName = existingActive.selectedAgentHostName;
+                    }
                     if (ConfigManager.isUsbLoopbackUrl(safeUrl)) {
                         usbUrl = safeUrl;
                     } else if (ExoRemoteClient.isRfc1918PrivateLanHost(safeUrl)) {
-                        lanUrls.add(safeUrl);
+                        if (!lanUrls.contains(safeUrl)) lanUrls.add(0, safeUrl);
                     } else {
-                        remoteUrls.add(safeUrl);
+                        if (!remoteUrls.contains(safeUrl)) remoteUrls.add(0, safeUrl);
                         if (ExoE2eeCrypto.isFrpPublicEndpoint(safeUrl)) {
                             customFrp = safeUrl;
+                        } else if (samePairedExisting) {
+                            customFrp = existingActive.customFrpUrl;
                         }
                     }
                     ExoHostProfileStore.HostProfile profile = new ExoHostProfileStore.HostProfile(
-                            "",
+                            hostIdToSave,
                             name,
                             usbUrl,
                             lanUrls,
@@ -522,15 +680,14 @@ final class PairConnectDialogController {
                             tokenVal,
                             keyB64,
                             keyId,
-                            ExoHostProfileStore.DEFAULT_AGENT_HOST_ID,
-                            ExoHostProfileStore.DEFAULT_AGENT_HOST_NAME,
+                            selectedAgentId,
+                            selectedAgentName,
                             ExoHostProfileStore.CHANNEL_OFFLINE,
                             0L,
                             customFrp
                     );
                     ExoHostProfileStore.HostProfile saved = ExoHostProfileStore.upsertHost(host, profile, true);
-                    RemoteRelayCommandPoller.ensureSyncedWithHostState(host.getApplicationContext());
-                    ExoStreamHub.ensureSyncedWithHostState(host.getApplicationContext());
+                    activatePairedBackgroundServices();
                     host.updateTopConnectionPill();
                     host.refreshDrawerData();
                     if (saved != null) {
@@ -586,18 +743,31 @@ final class PairConnectDialogController {
                     host.updateTopConnectionPill();
                     host.refreshDrawerData();
                 }
+                String errTip = "";
                 if (finalOnline) {
                     host.toast("已连上「" + targetHost.identityLabel() + "」" + (!chLabel.isEmpty() ? (" · " + chLabel) : ""));
                     host.syncRemoteMemoryCardsAsync();
                     host.maybeTriggerFirstAiConsultantGreeting();
                 } else {
-                    String errTip = (st.status == 401 || st.status == 403)
-                            ? "令牌校验未通过，请重新粘贴配对链接"
-                            : "暂未连上「" + targetHost.identityLabel() + "」，请确认电脑引擎已运行";
+                    ExoConnectionResilienceEngine.DiagnosticReport diag =
+                            ExoConnectionResilienceEngine.global().getLatestDiagnostic();
+                    if (diag != null && diag.hasIssue() && !diag.detail.isEmpty()) {
+                        errTip = diag.detail;
+                    } else if (st.status == 401 || st.status == 403) {
+                        errTip = "电脑身份或密钥校验未通过（401 keyId），请在电脑外骨骼重新生成配对码并扫码配对。";
+                    } else if (st.error != null && !st.error.trim().isEmpty()
+                            && !st.error.startsWith("http_") && !"unreachable".equals(st.error)) {
+                        errTip = st.error;
+                    } else {
+                        errTip = "暂未连上「" + targetHost.identityLabel() + "」，请在电脑外骨骼检查服务与中转状态。";
+                    }
                     host.toastLong(errTip);
                 }
                 AlertDialog dlg = activePairConnectDialogRef != null ? activePairConnectDialogRef.get() : null;
-                if ((dlg != null && dlg.isShowing()) || reopenConnectDialogOnDone) {
+                if (dlg != null && dlg.isShowing()) {
+                    // 就地刷新状态与通道文本，绝不暴力销毁重弹 AlertDialog 闪屏
+                    updateActivePairDialogHostStatusInPlace(targetHost, finalOnline, chLabel, errTip);
+                } else if (reopenConnectDialogOnDone) {
                     showPairConnectDialog();
                 }
             });
@@ -618,10 +788,32 @@ final class PairConnectDialogController {
         ConnectionStateEngine.Snapshot latest = host.captureCurrentConnectionSnapshot();
         boolean layoutChanged = latest.lanDirectGate.isReady() != lastPairConnectLanReady
                 || latest.preferRemotePrimary != lastPairConnectPreferRemotePrimary;
+        if (showing && isEditingCustomAddressInActiveDialog(fromOnResume)) {
+            // Wi-Fi 抖动时不销毁重建正在手填远程地址的配对窗，仅就地同步当前主机在线态
+            ExoHostProfileStore.HostProfile active = ExoHostProfileStore.getActiveHost(host);
+            if (active != null) {
+                updateActivePairDialogHostStatusInPlace(
+                        active, latest.isEngineConnected(), latest.activeLinkDisplayLabel, "");
+            }
+            return;
+        }
         if (!shouldReopen && !layoutChanged) {
+            if (showing) {
+                ExoHostProfileStore.HostProfile active = ExoHostProfileStore.getActiveHost(host);
+                if (active != null) {
+                    updateActivePairDialogHostStatusInPlace(
+                            active, latest.isEngineConnected(), latest.activeLinkDisplayLabel, "");
+                }
+            }
             return;
         }
         if (showing) {
+            EditText curFrp = activeCustomFrpInputRef != null ? activeCustomFrpInputRef.get() : null;
+            View curFrpCard = activeFrpCardRef != null ? activeFrpCardRef.get() : null;
+            if (curFrp != null) {
+                pendingCustomFrpDraft = curFrp.getText().toString();
+            }
+            pendingFrpExpanded = curFrpCard != null && curFrpCard.getVisibility() == View.VISIBLE;
             pairConnectDialogReplacing = true;
             try {
                 dlg.dismiss();
@@ -649,6 +841,10 @@ final class PairConnectDialogController {
         lastPairConnectLanReady = snap.lanDirectGate.isReady();
         lastPairConnectPreferRemotePrimary = snap.preferRemotePrimary;
         pairConnectDialogShouldReopenOnResume = false;
+        activeHostItemViews.clear();
+        activeCustomFrpInputRef = null;
+        activeFrpCardRef = null;
+        activeFrpStatusRef = null;
 
         ThemeManager theme = host.currentTheme();
         int surfaceColor = ThemeManager.parseColorSafe(theme.surface, Color.LTGRAY);
@@ -841,6 +1037,7 @@ final class PairConnectDialogController {
                 tvCh.setTypeface(null, isOnlineNow ? Typeface.BOLD : Typeface.NORMAL);
                 topRow.addView(tvCh);
                 itemCard.addView(topRow);
+                activeHostItemViews.put(savedHost.hostId, new HostItemViews(stDot, tvCh));
 
                 StringBuilder subInfo = new StringBuilder();
                 if (savedHost.hasE2ee()) subInfo.append("已加密保护");
@@ -999,14 +1196,26 @@ final class PairConnectDialogController {
         frpCard.addView(tvFrpSub);
 
         final String currentFrpPrefill = activeHost != null ? activeHost.primaryFrpUrl() : "";
+        final String initialFrpInput = pendingCustomFrpDraft != null ? pendingCustomFrpDraft : currentFrpPrefill;
+        final boolean restoreFrpExpanded = pendingFrpExpanded;
+        pendingCustomFrpDraft = null;
+        pendingFrpExpanded = false;
+        activeCustomFrpInitialText = currentFrpPrefill;
+        if (restoreFrpExpanded) {
+            frpCard.setVisibility(View.VISIBLE);
+            ivFrpChev.setRotation(180f);
+        }
         final EditText etCustomFrp = host.makeStyledEdit(
-                currentFrpPrefill,
+                initialFrpInput,
                 "http://公网IP:端口 或 https://你的域名",
                 false);
         etCustomFrp.setSingleLine(true);
         frpCard.addView(etCustomFrp);
+        activeCustomFrpInputRef = new WeakReference<>(etCustomFrp);
+        activeFrpCardRef = new WeakReference<>(frpCard);
 
         final TextView tvFrpProbeStatus = new TextView(host);
+        activeFrpStatusRef = new WeakReference<>(tvFrpProbeStatus);
         if (activeHost == null || !activeHost.hasE2ee()) {
             tvFrpProbeStatus.setText("提示：请先用下方配对链接配对一次电脑，获取端到端加密密钥后即可直接加密连通。");
             tvFrpProbeStatus.setTextColor(amberText);
@@ -1354,6 +1563,12 @@ final class PairConnectDialogController {
             if (!pairConnectDialogReplacing) {
                 if (activePairConnectDialogRef != null && activePairConnectDialogRef.get() == d) {
                     activePairConnectDialogRef = null;
+                    activeHostItemViews.clear();
+                    activeCustomFrpInputRef = null;
+                    activeFrpCardRef = null;
+                    activeFrpStatusRef = null;
+                    pendingCustomFrpDraft = null;
+                    pendingFrpExpanded = false;
                 }
                 pairConnectDialogShouldReopenOnResume = false;
             }

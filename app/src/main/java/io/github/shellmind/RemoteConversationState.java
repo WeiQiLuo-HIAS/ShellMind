@@ -496,15 +496,99 @@ final class RemoteConversationState {
         return mergeTimelineAt(target, serverMessages, attachmentStore, System.currentTimeMillis());
     }
 
+    /**
+     * 服务端分页/续拉幂等合并工具（纯 JVM 可单测）：
+     * 1. 按 messageId 原地合并后续修正，保留更完整的附件并按 sha256/mediaToken 去重；
+     * 2. 切网按原游标或原消息 ID 重拉时，不会重复落地相同消息或同一张图片，也不会用旧页覆写新修正；
+     * 3. 返回本次合并是否产生内容变化。
+     */
+    static boolean mergeServerPage(
+            java.util.LinkedHashMap<String, Message> store,
+            List<Message> incoming,
+            boolean earlier,
+            boolean retainVerifiedOnQuietRefresh
+    ) {
+        if (store == null || incoming == null || incoming.isEmpty()) return false;
+        boolean changed = false;
+        if (earlier) {
+            java.util.LinkedHashMap<String, Message> reordered = new java.util.LinkedHashMap<>();
+            for (Message msg : incoming) {
+                if (msg == null || msg.id.isEmpty()) continue;
+                Message existing = store.get(msg.id);
+                if (existing != null) {
+                    Message merged = existing.mergeRevision(msg, true);
+                    if (!sameMessageSnapshot(existing, merged)) changed = true;
+                    reordered.put(msg.id, merged);
+                } else {
+                    changed = true;
+                    reordered.put(msg.id, msg);
+                }
+            }
+            for (Map.Entry<String, Message> e : store.entrySet()) {
+                if (!reordered.containsKey(e.getKey())) {
+                    reordered.put(e.getKey(), e.getValue());
+                }
+            }
+            store.clear();
+            store.putAll(reordered);
+            return changed;
+        }
+        for (Message raw : incoming) {
+            if (raw == null || raw.id.isEmpty()) continue;
+            Message old = store.get(raw.id);
+            Message next = raw;
+            if (old != null) {
+                if (retainVerifiedOnQuietRefresh) {
+                    next = next.retainVerified(old);
+                }
+                next = old.mergeRevision(next, false);
+                if (!sameMessageSnapshot(old, next)) changed = true;
+            } else {
+                changed = true;
+            }
+            store.put(next.id, next);
+        }
+        return changed;
+    }
+
+    private static boolean sameMessageSnapshot(Message a, Message b) {
+        if (a == b) return true;
+        if (a == null || b == null) return false;
+        if (!a.id.equals(b.id) || !a.role.equals(b.role) || !a.phase.equals(b.phase)
+                || !a.text.equals(b.text) || !a.deliveryId.equals(b.deliveryId)
+                || !a.requestId.equals(b.requestId) || a.attachments.size() != b.attachments.size()) {
+            return false;
+        }
+        for (int i = 0; i < a.attachments.size(); i++) {
+            Attachment aa = a.attachments.get(i);
+            Attachment ba = b.attachments.get(i);
+            if (!aa.sha256.equals(ba.sha256) || !aa.mediaToken.equals(ba.mediaToken)
+                    || !aa.localPath.equals(ba.localPath) || !aa.name.equals(ba.name)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     MergedTimeline mergeTimelineAt(
             Target target,
             Collection<Message> serverMessages,
             RemoteAttachmentStore attachmentStore,
             long nowMs
     ) {
-        List<Message> serverList = serverMessages == null
-                ? Collections.emptyList()
-                : new ArrayList<>(serverMessages);
+        java.util.LinkedHashMap<String, Message> dedupedServer = new java.util.LinkedHashMap<>();
+        if (serverMessages != null) {
+            for (Message m : serverMessages) {
+                if (m == null) continue;
+                if (m.id.isEmpty()) {
+                    dedupedServer.put("anon-" + dedupedServer.size(), m);
+                } else {
+                    Message prev = dedupedServer.get(m.id);
+                    dedupedServer.put(m.id, prev == null ? m : prev.mergeRevision(m, false));
+                }
+            }
+        }
+        List<Message> serverList = new ArrayList<>(dedupedServer.values());
         List<OptimisticTurn> turns = target == null
                 ? Collections.emptyList()
                 : optimisticByTarget.getOrDefault(target.key(), Collections.emptyList());

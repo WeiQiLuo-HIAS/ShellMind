@@ -11,9 +11,11 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -174,6 +176,35 @@ public class ModelProfileManager {
         return dirty;
     }
 
+    static byte[] readAllBytes(InputStream is) throws IOException {
+        if (is == null) return new byte[0];
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        byte[] chunk = new byte[4096];
+        int total = 0;
+        final int maxBytes = 4 * 1024 * 1024;
+        int n;
+        while ((n = is.read(chunk)) != -1) {
+            if (n == 0) continue;
+            int toWrite = Math.min(n, maxBytes - total);
+            if (toWrite > 0) {
+                bos.write(chunk, 0, toWrite);
+                total += toWrite;
+            }
+            if (total >= maxBytes) break;
+        }
+        return bos.toByteArray();
+    }
+
+    static JSONObject parseProfileStream(InputStream is) throws Exception {
+        byte[] data = readAllBytes(is);
+        if (data.length <= 10) return null;
+        JSONObject parsed = new JSONObject(new String(data, StandardCharsets.UTF_8));
+        if (SCHEMA.equals(parsed.optString("schema")) && parsed.has("primary")) {
+            return parsed;
+        }
+        return null;
+    }
+
     public static synchronized JSONObject ensureLoaded(Context ctx) {
         File f = new File(ctx.getFilesDir(), PROFILE_FILENAME);
         if (cachedProfile != null && f.exists() && SCHEMA.equals(cachedProfile.optString("schema"))) {
@@ -184,17 +215,13 @@ public class ModelProfileManager {
         }
         if (f.exists() && f.length() > 10) {
             try (FileInputStream fis = new FileInputStream(f)) {
-                byte[] buf = new byte[(int) f.length()];
-                int n = fis.read(buf);
-                if (n > 0) {
-                    JSONObject parsed = new JSONObject(new String(buf, 0, n, StandardCharsets.UTF_8));
-                    if (SCHEMA.equals(parsed.optString("schema")) && parsed.has("primary")) {
-                        if (migrateFictionalModelsIfNeeded(ctx, parsed)) {
-                            persistQuietly(ctx, parsed);
-                        }
-                        cachedProfile = parsed;
-                        return cachedProfile;
+                JSONObject parsed = parseProfileStream(fis);
+                if (parsed != null) {
+                    if (migrateFictionalModelsIfNeeded(ctx, parsed)) {
+                        persistQuietly(ctx, parsed);
                     }
+                    cachedProfile = parsed;
+                    return cachedProfile;
                 }
             } catch (Throwable ignored) {}
         }
@@ -922,7 +949,7 @@ public class ModelProfileManager {
 
     private static JSONObject buildGeminiProbeConfig(String model) throws Exception {
         JSONObject genCfg = new JSONObject().put("maxOutputTokens", 4);
-        if (model != null && model.startsWith("gemini-4")) {
+        if (AiRouterClient.supportsGeminiThinking(model)) {
             genCfg.put("thinkingConfig", new JSONObject().put("thinkingLevel", "LOW"));
         }
         return genCfg;
@@ -1101,9 +1128,30 @@ public class ModelProfileManager {
     }
 
     private static void persistQuietly(Context ctx, JSONObject root) {
-        try (FileOutputStream fos = new FileOutputStream(new File(ctx.getFilesDir(), PROFILE_FILENAME))) {
-            fos.write(root.toString(2).getBytes(StandardCharsets.UTF_8));
-        } catch (Throwable ignored) {}
+        if (ctx == null || root == null) return;
+        File dir = ctx.getFilesDir();
+        if (dir != null && !dir.exists()) dir.mkdirs();
+        File target = new File(dir, PROFILE_FILENAME);
+        File tmp = new File(dir, PROFILE_FILENAME + ".tmp");
+        try {
+            byte[] bytes = root.toString(2).getBytes(StandardCharsets.UTF_8);
+            try (FileOutputStream fos = new FileOutputStream(tmp, false)) {
+                fos.write(bytes);
+                fos.flush();
+            }
+            if (!tmp.renameTo(target)) {
+                if (target.exists()) target.delete();
+                if (!tmp.renameTo(target)) {
+                    try (FileOutputStream fos = new FileOutputStream(target, false)) {
+                        fos.write(bytes);
+                        fos.flush();
+                    }
+                    tmp.delete();
+                }
+            }
+        } catch (Throwable ignored) {
+            try { tmp.delete(); } catch (Throwable ignored2) {}
+        }
     }
 
     private static String readStream(InputStream is) throws Exception {

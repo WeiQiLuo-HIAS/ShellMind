@@ -1,5 +1,12 @@
 package io.github.shellmind;
 
+import android.app.Notification;
+import android.app.RemoteInput;
+import android.content.Context;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
+import android.os.Bundle;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -12,6 +19,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -221,53 +229,50 @@ public final class NotificationInfoExtractor {
         }
     }
 
-    // ==================== 已知常见应用包名与中文名称映射 ====================
+    // ==================== 动态应用名解析缓存与通知能力驱动的 IM 状态 ====================
 
-    private static final Map<String, String> APP_NAMES = new LinkedHashMap<>();
-    private static final Set<String> IM_PACKAGES = new LinkedHashSet<>();
+    private static volatile Context boundAppContext;
+    private static final Map<String, String> RESOLVED_APP_NAME_CACHE = new ConcurrentHashMap<>();
+    private static final Set<String> OBSERVED_IM_PACKAGES = ConcurrentHashMap.newKeySet();
 
-    static {
-        APP_NAMES.put("com.tencent.mm", "微信");
-        APP_NAMES.put("com.tencent.mobileqq", "QQ");
-        APP_NAMES.put("com.tencent.tim", "TIM");
-        APP_NAMES.put("com.tencent.wework", "企业微信");
-        APP_NAMES.put("com.alibaba.android.rimet", "钉钉");
-        APP_NAMES.put("com.ss.android.lark", "飞书");
-        APP_NAMES.put("com.ss.android.lark.kami", "飞书");
-        APP_NAMES.put("org.telegram.messenger", "Telegram");
-        APP_NAMES.put("com.whatsapp", "WhatsApp");
-        APP_NAMES.put("com.android.mms", "短信");
-        APP_NAMES.put("com.google.android.apps.messaging", "信息");
-        APP_NAMES.put("com.huawei.message", "信息");
-        APP_NAMES.put("com.miui.mms", "短信");
-        APP_NAMES.put("com.coloros.mms", "信息");
-        APP_NAMES.put("com.eg.android.AlipayGphone", "支付宝");
-        APP_NAMES.put("com.cainiao.wireless", "菜鸟");
-        APP_NAMES.put("com.sf.activity", "顺丰速运");
-        APP_NAMES.put("com.MobileTicket", "铁路12306");
-        APP_NAMES.put("com.umetrip.android.msky.app", "航旅纵横");
-        APP_NAMES.put("com.feeyo.vz.pro.cdm", "飞常准");
-        APP_NAMES.put("ctrip.android.view", "携程旅行");
-        APP_NAMES.put("com.sankuai.meituan", "美团");
-        APP_NAMES.put("com.sankuai.meituan.takeoutnew", "美团外卖");
-        APP_NAMES.put("me.ele", "饿了么");
-        APP_NAMES.put("com.sankuai.movie", "猫眼");
-        APP_NAMES.put("cn.damai", "大麦");
+    private static final Set<String> GENERIC_PKG_NOISE_SEGMENTS = new LinkedHashSet<>(Arrays.asList(
+            "com", "cn", "org", "net", "io", "me", "app", "android", "mobile",
+            "client", "view", "activity", "wireless", "main", "pro", "release", "beta", "lite"
+    ));
 
-        IM_PACKAGES.add("com.tencent.mm");
-        IM_PACKAGES.add("com.tencent.mobileqq");
-        IM_PACKAGES.add("com.tencent.tim");
-        IM_PACKAGES.add("com.tencent.wework");
-        IM_PACKAGES.add("com.alibaba.android.rimet");
-        IM_PACKAGES.add("com.ss.android.lark");
-        IM_PACKAGES.add("com.ss.android.lark.kami");
-        IM_PACKAGES.add("org.telegram.messenger");
-        IM_PACKAGES.add("com.whatsapp");
-        IM_PACKAGES.add("com.android.mms");
-        IM_PACKAGES.add("com.google.android.apps.messaging");
-        IM_PACKAGES.add("com.huawei.message");
-        IM_PACKAGES.add("com.miui.mms");
-        IM_PACKAGES.add("com.coloros.mms");
+    private static final Set<String> GENERIC_MESSAGING_SEGMENTS = new LinkedHashSet<>(Arrays.asList(
+            "mms", "sms", "messaging", "message", "messages", "chat", "messenger", "im"
+    ));
+
+    public static void bindApplicationContext(Context ctx) {
+        if (ctx != null) {
+            Context app = ctx.getApplicationContext();
+            boundAppContext = app != null ? app : ctx;
+        }
+    }
+
+    static void registerResolvedAppName(String packageName, String appLabel) {
+        String pkg = packageName != null ? packageName.trim() : "";
+        String label = appLabel != null ? appLabel.trim() : "";
+        if (!pkg.isEmpty() && !label.isEmpty()) {
+            RESOLVED_APP_NAME_CACHE.put(pkg, label);
+        }
+    }
+
+    public static void recordObservedImCapability(String packageName, boolean isMessagingCapable) {
+        String pkg = packageName != null ? packageName.trim() : "";
+        if (pkg.isEmpty()) return;
+        if (isMessagingCapable) {
+            OBSERVED_IM_PACKAGES.add(pkg);
+        } else {
+            OBSERVED_IM_PACKAGES.remove(pkg);
+        }
+    }
+
+    static void resetResolvedCachesForTest() {
+        boundAppContext = null;
+        RESOLVED_APP_NAME_CACHE.clear();
+        OBSERVED_IM_PACKAGES.clear();
     }
 
     // ==================== 6 类信息捕手正则 ====================
@@ -353,19 +358,126 @@ public final class NotificationInfoExtractor {
     private NotificationInfoExtractor() {}
 
     public static String getFriendlyAppName(String packageName) {
+        return getFriendlyAppName(boundAppContext, packageName);
+    }
+
+    public static String getFriendlyAppName(Context ctx, String packageName) {
         if (packageName == null || packageName.trim().isEmpty()) return "未知应用";
         String clean = packageName.trim();
-        String mapped = APP_NAMES.get(clean);
-        if (mapped != null) return mapped;
-        int lastDot = clean.lastIndexOf('.');
-        if (lastDot >= 0 && lastDot + 1 < clean.length()) {
-            return clean.substring(lastDot + 1);
+        String cached = RESOLVED_APP_NAME_CACHE.get(clean);
+        if (cached != null && !cached.isEmpty()) {
+            return cached;
         }
-        return clean;
+        Context effectiveCtx = ctx != null ? ctx : boundAppContext;
+        if (effectiveCtx != null) {
+            try {
+                PackageManager pm = effectiveCtx.getPackageManager();
+                if (pm != null) {
+                    ApplicationInfo ai = pm.getApplicationInfo(clean, 0);
+                    if (ai != null) {
+                        CharSequence labelCs = pm.getApplicationLabel(ai);
+                        String label = labelCs != null ? labelCs.toString().trim() : "";
+                        if (!label.isEmpty() && !label.equals(clean)) {
+                            RESOLVED_APP_NAME_CACHE.put(clean, label);
+                            return label;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        return humanizePackageName(clean);
+    }
+
+    static String humanizePackageName(String packageName) {
+        if (packageName == null || packageName.trim().isEmpty()) return "未知应用";
+        String clean = packageName.trim();
+        String[] parts = clean.split("\\.");
+        String picked = "";
+        for (int i = parts.length - 1; i >= 0; i--) {
+            String seg = parts[i] != null ? parts[i].trim() : "";
+            if (seg.isEmpty()) continue;
+            if (!GENERIC_PKG_NOISE_SEGMENTS.contains(seg.toLowerCase(Locale.ROOT))) {
+                picked = seg;
+                break;
+            }
+        }
+        if (picked.isEmpty()) {
+            picked = parts[parts.length - 1].trim();
+        }
+        if (picked.isEmpty()) return clean;
+        String spaced = picked
+                .replace('_', ' ')
+                .replace('-', ' ')
+                .replaceAll("([a-z0-9])([A-Z])", "$1 $2")
+                .replaceAll("\\s+", " ")
+                .trim();
+        if (spaced.isEmpty()) return clean;
+        StringBuilder sb = new StringBuilder();
+        for (String token : spaced.split(" ")) {
+            if (token.isEmpty()) continue;
+            if (sb.length() > 0) sb.append(' ');
+            if (token.length() <= 3 && token.equals(token.toUpperCase(Locale.ROOT))) {
+                sb.append(token);
+            } else {
+                sb.append(Character.toUpperCase(token.charAt(0)));
+                if (token.length() > 1) sb.append(token.substring(1));
+            }
+        }
+        return sb.length() > 0 ? sb.toString() : clean;
+    }
+
+    /**
+     * 基于系统通知通用能力的 IM 判定（优先依据 MessagingStyle / RemoteInput / CATEGORY_MESSAGE）。
+     */
+    public static boolean isInstantMessagingNotification(
+            boolean hasRemoteInput,
+            boolean hasMessagingStyle,
+            String category
+    ) {
+        if (hasRemoteInput || hasMessagingStyle) return true;
+        return category != null && Notification.CATEGORY_MESSAGE.equalsIgnoreCase(category.trim());
+    }
+
+    public static boolean isInstantMessagingNotification(Notification notification) {
+        if (notification == null) return false;
+        boolean hasRemoteInput = false;
+        if (notification.actions != null) {
+            for (Notification.Action act : notification.actions) {
+                if (act == null) continue;
+                RemoteInput[] inputs = act.getRemoteInputs();
+                if (inputs != null && inputs.length > 0) {
+                    hasRemoteInput = true;
+                    break;
+                }
+            }
+        }
+        boolean hasMessagingStyle = false;
+        Bundle extras = notification.extras;
+        if (extras != null) {
+            try {
+                if (extras.getParcelableArray(Notification.EXTRA_MESSAGES) != null) {
+                    hasMessagingStyle = true;
+                } else {
+                    String template = extras.getString(Notification.EXTRA_TEMPLATE, "");
+                    if (template != null && template.contains("MessagingStyle")) {
+                        hasMessagingStyle = true;
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        return isInstantMessagingNotification(hasRemoteInput, hasMessagingStyle, notification.category);
     }
 
     public static boolean isInstantMessagingPackage(String packageName) {
-        return packageName != null && IM_PACKAGES.contains(packageName.trim());
+        if (packageName == null || packageName.trim().isEmpty()) return false;
+        String clean = packageName.trim();
+        if (OBSERVED_IM_PACKAGES.contains(clean)) return true;
+        for (String seg : clean.toLowerCase(Locale.ROOT).split("\\.")) {
+            if (GENERIC_MESSAGING_SEGMENTS.contains(seg)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -1024,12 +1136,10 @@ public final class NotificationInfoExtractor {
                     "先按这个来吧"
             ));
         }
-        // 9. 默认工作/日常场景区分
-        boolean workIm = "com.alibaba.android.rimet".equals(pkg)
-                || "com.ss.android.lark".equals(pkg)
-                || "com.ss.android.lark.kami".equals(pkg)
-                || "com.tencent.wework".equals(pkg);
-        if (workIm) {
+        // 9. 默认工作/日常场景区分（按消息与会话语义判定，不硬编码任何商业包名）
+        String ctxText = (senderTitle != null ? senderTitle : "") + " " + cleanMsg;
+        boolean workContext = matchesAny(ctxText, "项目", "需求", "工单", "评审", "汇报", "方案", "上线", "客户", "排期", "同事", "部门");
+        if (workContext) {
             return Collections.unmodifiableList(Arrays.asList(
                     "收到，马上跟进",
                     "好的，已了解",

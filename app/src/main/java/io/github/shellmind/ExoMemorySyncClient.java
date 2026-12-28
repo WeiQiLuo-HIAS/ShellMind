@@ -254,12 +254,69 @@ final class ExoMemorySyncClient {
         }
     }
 
+    /**
+     * 按记忆领域映射到桌面端外置皮层合法相对路径（符合 cortex/store.mjs 规范，拒绝空 path 导致 400）。
+     */
+    static String resolveMemoryProposalPath(String domain) {
+        String raw = domain != null ? domain.trim().toLowerCase(Locale.ROOT) : "";
+        if (raw.isEmpty()
+                || "mobile".equals(raw)
+                || "mobile-notes".equals(raw)
+                || "notes".equals(raw)
+                || "mobile-preferences".equals(raw)
+                || "preferences".equals(raw)
+                || "preference".equals(raw)) {
+            return "domains/mobile-notes.md";
+        }
+        if ("work".equals(raw) || "engineering".equals(raw) || "code".equals(raw) || "project".equals(raw)) {
+            return "domains/work.md";
+        }
+        if ("life".equals(raw) || "personal".equals(raw) || "daily".equals(raw)) {
+            return "domains/life.md";
+        }
+        if ("research".equals(raw) || "study".equals(raw) || "chemistry".equals(raw)) {
+            return "domains/research.md";
+        }
+        String slug = raw.replaceAll("[^a-z0-9_-]+", "-")
+                .replaceAll("-{2,}", "-")
+                .replaceAll("^-+|-+$", "");
+        if (slug.isEmpty() || "00_index".equals(slug) || "archive".equals(slug)) {
+            return "domains/mobile-notes.md";
+        }
+        if (slug.length() > 40) {
+            slug = slug.substring(0, 40).replaceAll("-+$", "");
+        }
+        return slug.isEmpty() ? "domains/mobile-notes.md" : ("domains/" + slug + ".md");
+    }
+
+    private static String extractProposeErrorDetail(JSONObject bodyJson, String fallbackErr, int httpCode) {
+        String detail = "";
+        if (bodyJson != null) {
+            detail = ExoRemoteClient.firstNonEmpty(
+                    bodyJson.optString("error", ""),
+                    bodyJson.optString("message", ""),
+                    bodyJson.optString("reason", ""));
+        }
+        if (detail.isEmpty() && fallbackErr != null && !fallbackErr.trim().isEmpty()) {
+            detail = fallbackErr.trim();
+        }
+        if (httpCode >= 400) {
+            return detail.isEmpty()
+                    ? ("http_" + httpCode)
+                    : (detail.startsWith("http_") || detail.startsWith("HTTP ") ? detail : ("HTTP " + httpCode + ": " + detail));
+        }
+        return !detail.isEmpty() ? detail : "propose_failed";
+    }
+
     static JSONObject buildMemoryProposePayload(String domain, String title, String content) {
         String cleanDomain = (domain != null && !domain.trim().isEmpty()) ? domain.trim() : "mobile-preferences";
         String cleanTitle = (title != null && !title.trim().isEmpty()) ? title.trim() : "手机端偏好记录";
         String cleanContent = content != null ? content.trim() : "";
+        String targetPath = resolveMemoryProposalPath(cleanDomain);
         JSONObject payload = new JSONObject();
         try {
+            payload.put("path", targetPath);
+            payload.put("mode", "append");
             payload.put("domain", cleanDomain);
             payload.put("title", cleanTitle);
             payload.put("content", cleanContent);
@@ -299,11 +356,23 @@ final class ExoMemorySyncClient {
             ExoRemoteClient.HttpWireResponse resp = ExoRemoteClient.executeHttpRequest(
                     ctx, endpoint, "POST", headers,
                     payload.toString().getBytes(StandardCharsets.UTF_8), 2000, 3500);
+            JSONObject bodyJson = ExoRemoteClient.parseJsonSafe(resp.body);
             if (resp.code >= 200 && resp.code < 300) {
+                boolean rejectedInBody = bodyJson != null
+                        && (bodyJson.optBoolean("blocked", false)
+                        || (bodyJson.has("ok") && !bodyJson.optBoolean("ok", true)));
+                if (rejectedInBody) {
+                    return new ExoRemoteClient.MemoryProposeResult(false, false, resp.code,
+                            extractProposeErrorDetail(bodyJson, "rejected", resp.code));
+                }
                 return new ExoRemoteClient.MemoryProposeResult(true, false, resp.code, "proposed");
             }
-            return new ExoRemoteClient.MemoryProposeResult(false, true, resp.code,
-                    resp.code == 404 ? "legacy_hub_404_fallback" : ("http_" + resp.code));
+            if (resp.code == 404) {
+                return new ExoRemoteClient.MemoryProposeResult(false, true, 404, "legacy_hub_404_fallback");
+            }
+            // HTTP 4xx/5xx（含 400/401/403/500）返回真实失败结果与错误文案，绝不静默吞掉
+            return new ExoRemoteClient.MemoryProposeResult(false, false, resp.code,
+                    extractProposeErrorDetail(bodyJson, resp.body, resp.code));
         } catch (Throwable t) {
             ExoRemoteClient.logWarn(LOG_AREA, "proposeMemoryCardToDesktopUrl", t);
             return new ExoRemoteClient.MemoryProposeResult(false, true, 0,
@@ -330,15 +399,29 @@ final class ExoMemorySyncClient {
             ExoRemoteClient.EngineJsonResponse er = ExoRemoteClient.requestEngineJson(
                     ctx, activeHost, "POST", "/api/exoskeleton/memory/propose", payload);
             if (er.ok) {
+                boolean rejectedInBody = er.data != null
+                        && (er.data.optBoolean("blocked", false)
+                        || (er.data.has("ok") && !er.data.optBoolean("ok", true)));
+                if (rejectedInBody) {
+                    return new ExoRemoteClient.MemoryProposeResult(false, false, er.status,
+                            extractProposeErrorDetail(er.data, er.error, er.status));
+                }
                 return new ExoRemoteClient.MemoryProposeResult(true, false, er.status, "proposed");
             }
             if (er.outcomeUnknown) {
-                return new ExoRemoteClient.MemoryProposeResult(false, true, er.status, "unknown_timeout");
+                return new ExoRemoteClient.MemoryProposeResult(false, false, er.status, "unknown_timeout");
             }
-            if (er.status == 401 || er.status == 403 || er.status == 404 || activeHost.hasE2ee()) {
+            if (er.status == 404) {
+                return new ExoRemoteClient.MemoryProposeResult(false, true, 404, "legacy_hub_404_fallback");
+            }
+            // 任何来自桌面端的 4xx/5xx 错误必须如实返回错误码与详情，绝不跌落覆盖或静默吞 400！
+            if (er.status >= 400) {
+                return new ExoRemoteClient.MemoryProposeResult(false, false, er.status,
+                        extractProposeErrorDetail(er.data, er.error, er.status));
+            }
+            if (activeHost.hasE2ee()) {
                 return new ExoRemoteClient.MemoryProposeResult(false, true, er.status,
-                        er.status == 404 ? "legacy_hub_404_fallback"
-                                : (!er.error.isEmpty() ? er.error : ("http_" + er.status)));
+                        !er.error.isEmpty() ? er.error : ("http_" + er.status));
             }
         }
         if (!ConfigManager.isExoPaired(ctx)) {
@@ -362,7 +445,11 @@ final class ExoMemorySyncClient {
         }
         ExoRemoteClient.BOOTSTRAP_SYNC_EXECUTOR.execute(() -> {
             try {
-                proposeMemoryCardToDesktop(appCtx, domain, title, content);
+                ExoRemoteClient.MemoryProposeResult res = proposeMemoryCardToDesktop(appCtx, domain, title, content);
+                if (res != null && !res.synced && res.httpCode >= 400) {
+                    ExoRemoteClient.logWarn(LOG_AREA, "proposeMemoryCardToDesktopAsync",
+                            new RuntimeException("http=" + res.httpCode + " msg=" + res.message));
+                }
             } catch (Throwable err) {
                 ExoRemoteClient.logWarn(LOG_AREA, "proposeMemoryCardToDesktopAsync", err);
             }

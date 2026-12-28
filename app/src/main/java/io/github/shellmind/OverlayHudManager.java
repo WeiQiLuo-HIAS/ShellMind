@@ -1,6 +1,7 @@
 package io.github.shellmind;
 
 import android.animation.ValueAnimator;
+import android.app.KeyguardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Canvas;
@@ -48,6 +49,61 @@ public class OverlayHudManager {
     public static final String LABEL_LIVE_OFFLINE_OCR = "实时离线提字";
     public static final String CLOSE_BALL_REOPEN_TOAST =
             "已关闭悬浮球，可在 抽屉 → 设置 → 隐私与隐身 → 屏幕边缘轻滑唤起 重新开启";
+
+    public enum OverlayApprovalOutcome {
+        SUCCEEDED,
+        EXPIRED,
+        FAILED
+    }
+
+    /**
+     * L1 语音舱及审批浮窗窗口标志：绝不包含 FLAG_SHOW_WHEN_LOCKED，防止锁屏界面穿透展示「允许执行」高危审批按钮。
+     */
+    static int buildL1WindowFlags(boolean keyboardMode) {
+        if (keyboardMode) {
+            return WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL;
+        }
+        return WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN;
+    }
+
+    static boolean isApprovalOverlayAllowedWhenKeyguardLocked(boolean keyguardLocked) {
+        return !keyguardLocked;
+    }
+
+    static boolean isKeyguardLocked(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            KeyguardManager km = (KeyguardManager) ctx.getSystemService(Context.KEYGUARD_SERVICE);
+            return km != null && km.isKeyguardLocked();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static OverlayApprovalOutcome evaluateOverlayApprovalResult(JSONObject resp, boolean expired) {
+        if (expired) {
+            return OverlayApprovalOutcome.EXPIRED;
+        }
+        if (resp != null && resp.optBoolean("ok", false)) {
+            return OverlayApprovalOutcome.SUCCEEDED;
+        }
+        return OverlayApprovalOutcome.FAILED;
+    }
+
+    static String extractOverlayApprovalError(JSONObject resp) {
+        if (resp == null) return "网络连接失败，未送达电脑";
+        String err = resp.optString("error", resp.optString("message", "")).trim();
+        return err.isEmpty() ? "发送失败，未送达电脑" : err;
+    }
+
+    static boolean isQuestionDecideFailure(String res) {
+        if (res == null || res.trim().isEmpty()) return true;
+        String s = res.trim();
+        return s.contains("失败") || s.contains("错误") || s.contains("无法")
+                || s.contains("超时") || s.contains("未连接") || s.contains("离线")
+                || s.toLowerCase(java.util.Locale.ROOT).contains("error");
+    }
 
     /**
      * 悬浮球长按快捷盘与 L1 语音舱顶栏视觉快捷动作回调接口：
@@ -419,7 +475,7 @@ public class OverlayHudManager {
 
             @Override
             public void onSwitchToImeAutoVoice() {
-                // 搜狗/百度/微信输入法且无外部语音服务的机器：自动展开输入栏并毫秒点击软键盘语音键
+                // 系统无外部语音服务时：自动展开输入栏并毫秒点击当前输入法软键盘语音键
                 imeAutoVoiceArmed = true;
                 switchKeyboardMode(app, true);
                 updateStatus(app, "输入法语音直听中", "正在调用当前输入法语音模型，说完停顿 1 秒自动执行…");
@@ -484,8 +540,7 @@ public class OverlayHudManager {
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                         | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-                        | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
-                        | WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED,
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT
         );
         l0Params.gravity = Gravity.TOP | Gravity.START;
@@ -703,8 +758,7 @@ public class OverlayHudManager {
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                         | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
-                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-                        | WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED,
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT
         );
         l0QuickTrayParams.gravity = Gravity.TOP | Gravity.START;
@@ -1052,7 +1106,7 @@ public class OverlayHudManager {
         etL1Input.setTextSize(13f);
         etL1Input.setSingleLine(true);
         etL1Input.setImeOptions(EditorInfo.IME_ACTION_SEND);
-        etL1Input.setPrivateImeOptions("com.sohu.inputmethod.sogou.voice,com.baidu.input.voice,voice_input");
+        etL1Input.setPrivateImeOptions("voice_input");
         GradientDrawable inBg = new GradientDrawable();
         inBg.setColor(Color.parseColor("#171B26"));
         inBg.setStroke(1, Color.parseColor("#2E3446"));
@@ -1180,9 +1234,7 @@ public class OverlayHudManager {
                 podWidth,
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-                        | WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED,
+                buildL1WindowFlags(false),
                 PixelFormat.TRANSLUCENT
         );
         l1Params.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
@@ -1246,9 +1298,7 @@ public class OverlayHudManager {
                 if (savedRestingY < 0) savedRestingY = l1Params.y;
                 if (boxKeyboardRow != null) boxKeyboardRow.setVisibility(View.VISIBLE);
                 if (btnToggleKeyboard != null) btnToggleKeyboard.setText("语音");
-                l1Params.flags &= ~(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN);
-                l1Params.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL;
+                l1Params.flags = buildL1WindowFlags(true);
                 l1Params.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
                         | WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE;
                 // 摘除 FLAG_LAYOUT_IN_SCREEN 后系统已锚定在软键盘工作区底部，仅留 12dp 呼吸间距即可紧贴键盘正上方
@@ -1272,9 +1322,7 @@ public class OverlayHudManager {
                 }
                 if (boxKeyboardRow != null) boxKeyboardRow.setVisibility(View.GONE);
                 if (btnToggleKeyboard != null) btnToggleKeyboard.setText("⌨ 键盘");
-                l1Params.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL;
-                l1Params.flags |= (WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN);
+                l1Params.flags = buildL1WindowFlags(false);
                 if (savedRestingY > 0) {
                     l1Params.y = savedRestingY;
                 } else {
@@ -1371,6 +1419,11 @@ public class OverlayHudManager {
             }
             final String aid = approvalObj.optString("approvalId", approvalObj.optString("id", "")).trim();
             if (aid.isEmpty()) return;
+            // 锁屏下严禁弹出带「允许执行」按钮的高危审批悬浮窗
+            if (!isApprovalOverlayAllowedWhenKeyguardLocked(isKeyguardLocked(app))) {
+                SelfDiagnostics.log("OVERLAY_HUD", "Skipped rendering high-risk approval overlay while device is locked: " + aid);
+                return;
+            }
             if (!showingL1 && PrivilegeSeedManager.canDrawOverlays(app)) {
                 HudForegroundService.ensureStarted(app, false);
                 hideL0Internal();
@@ -1408,8 +1461,15 @@ public class OverlayHudManager {
             tvDetail.setTextColor(Color.parseColor("#F1F5F9"));
             tvDetail.setTextSize(11.5f);
             tvDetail.setMaxLines(3);
-            tvDetail.setPadding(0, dp(app, 3), 0, dp(app, 6));
+            tvDetail.setPadding(0, dp(app, 3), 0, dp(app, 4));
             boxExoApproval.addView(tvDetail);
+
+            TextView tvErrHint = new TextView(app);
+            tvErrHint.setTextColor(Color.parseColor("#FBBF24"));
+            tvErrHint.setTextSize(11f);
+            tvErrHint.setPadding(0, 0, 0, dp(app, 5));
+            tvErrHint.setVisibility(View.GONE);
+            boxExoApproval.addView(tvErrHint);
 
             LinearLayout btnRow = new LinearLayout(app);
             btnRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -1432,28 +1492,12 @@ public class OverlayHudManager {
                 btnApprove.setEnabled(false);
                 btnReject.setEnabled(false);
                 btnApprove.setText("批准中…");
+                tvErrHint.setVisibility(View.GONE);
                 ExoRemoteClient.approveRemoteActionAsync(app, aid, true, (resp, expired) -> {
-                    MAIN.post(() -> {
-                        if (activeOverlayApprovalId.equals(aid)) {
-                            activeOverlayApprovalId = "";
-                            if (boxExoApproval != null) {
-                                boxExoApproval.removeAllViews();
-                                boxExoApproval.setVisibility(View.GONE);
-                            }
-                        }
-                    });
-                    if (expired && !origPrompt.isEmpty()) {
-                        CommandCoordinator.dispatchRecoveryToExoAsync(
-                                app, origPrompt, "审批超时自动续跑", false, false, true, false);
-                    }
-                });
-            });
-
-            btnReject.setOnClickListener(v -> {
-                btnApprove.setEnabled(false);
-                btnReject.setEnabled(false);
-                btnReject.setText("拦截中…");
-                ExoRemoteClient.approveRemoteActionAsync(app, aid, false, (resp, expired) ->
+                    OverlayApprovalOutcome outcome = evaluateOverlayApprovalResult(resp, expired);
+                    if (outcome == OverlayApprovalOutcome.SUCCEEDED || outcome == OverlayApprovalOutcome.EXPIRED) {
+                        try { ExoNotificationSync.cancelApprovalNotification(app, aid); } catch (Throwable ignored) {}
+                        try { CommandCoordinator.dismissApprovalAlert(app, aid, true); } catch (Throwable ignored) {}
                         MAIN.post(() -> {
                             if (activeOverlayApprovalId.equals(aid)) {
                                 activeOverlayApprovalId = "";
@@ -1462,7 +1506,60 @@ public class OverlayHudManager {
                                     boxExoApproval.setVisibility(View.GONE);
                                 }
                             }
-                        }));
+                        });
+                        if (outcome == OverlayApprovalOutcome.EXPIRED && !origPrompt.isEmpty()) {
+                            CommandCoordinator.dispatchRecoveryToExoAsync(
+                                    app, origPrompt, "审批超时自动续跑", false, false, true, false);
+                        }
+                    } else {
+                        String errText = extractOverlayApprovalError(resp);
+                        MAIN.post(() -> {
+                            if (activeOverlayApprovalId.equals(aid)) {
+                                btnApprove.setEnabled(true);
+                                btnReject.setEnabled(true);
+                                btnApprove.setText("重试允许");
+                                btnReject.setText("拒绝并拦截");
+                                tvErrHint.setText("发送失败：" + errText + "，卡片已保留请重试");
+                                tvErrHint.setVisibility(View.VISIBLE);
+                            }
+                        });
+                    }
+                });
+            });
+
+            btnReject.setOnClickListener(v -> {
+                btnApprove.setEnabled(false);
+                btnReject.setEnabled(false);
+                btnReject.setText("拦截中…");
+                tvErrHint.setVisibility(View.GONE);
+                ExoRemoteClient.approveRemoteActionAsync(app, aid, false, (resp, expired) -> {
+                    OverlayApprovalOutcome outcome = evaluateOverlayApprovalResult(resp, expired);
+                    if (outcome == OverlayApprovalOutcome.SUCCEEDED || outcome == OverlayApprovalOutcome.EXPIRED) {
+                        try { ExoNotificationSync.cancelApprovalNotification(app, aid); } catch (Throwable ignored) {}
+                        try { CommandCoordinator.dismissApprovalAlert(app, aid, false); } catch (Throwable ignored) {}
+                        MAIN.post(() -> {
+                            if (activeOverlayApprovalId.equals(aid)) {
+                                activeOverlayApprovalId = "";
+                                if (boxExoApproval != null) {
+                                    boxExoApproval.removeAllViews();
+                                    boxExoApproval.setVisibility(View.GONE);
+                                }
+                            }
+                        });
+                    } else {
+                        String errText = extractOverlayApprovalError(resp);
+                        MAIN.post(() -> {
+                            if (activeOverlayApprovalId.equals(aid)) {
+                                btnApprove.setEnabled(true);
+                                btnReject.setEnabled(true);
+                                btnApprove.setText("允许本次执行");
+                                btnReject.setText("重试拒绝");
+                                tvErrHint.setText("发送失败：" + errText + "，卡片已保留请重试");
+                                tvErrHint.setVisibility(View.VISIBLE);
+                            }
+                        });
+                    }
+                });
             });
 
             btnRow.addView(btnApprove);
@@ -1481,6 +1578,10 @@ public class OverlayHudManager {
         runOnMainSafe(() -> {
             if (isTrueStealthBlockingHud(app)) {
                 dismissAllOnMainInternal(app);
+                return;
+            }
+            if (questionObj != null && !isApprovalOverlayAllowedWhenKeyguardLocked(isKeyguardLocked(app))) {
+                SelfDiagnostics.log("OVERLAY_HUD", "Skipped rendering question overlay while device is locked");
                 return;
             }
             if (!showingL1 && questionObj != null && PrivilegeSeedManager.canDrawOverlays(app)) {
@@ -1531,10 +1632,24 @@ public class OverlayHudManager {
                     b.setText("正在回传拍板...");
                     new Thread(() -> {
                         String res = ExoRemoteClient.decideQuestion(app, qid, oneBased);
-                        updateStatus(app, "已拍板 #" + oneBased, res);
-                        MAIN.post(() -> {
-                            if (boxExoQuestion != null) boxExoQuestion.setVisibility(View.GONE);
-                        });
+                        boolean failed = isQuestionDecideFailure(res);
+                        if (failed) {
+                            updateStatus(app, "拍板发送失败", res);
+                            MAIN.post(() -> {
+                                b.setEnabled(true);
+                                b.setText("重试 " + oneBased + ". " + optLabel);
+                            });
+                        } else {
+                            try { ExoNotificationSync.cancelApprovalNotification(app, qid); } catch (Throwable ignored) {}
+                            try { CommandCoordinator.dismissApprovalAlert(app, qid, true); } catch (Throwable ignored) {}
+                            updateStatus(app, "已拍板 #" + oneBased, res);
+                            MAIN.post(() -> {
+                                if (boxExoQuestion != null) {
+                                    boxExoQuestion.removeAllViews();
+                                    boxExoQuestion.setVisibility(View.GONE);
+                                }
+                            });
+                        }
                     }).start();
                 });
                 boxExoQuestion.addView(b);
@@ -1571,8 +1686,7 @@ public class OverlayHudManager {
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                             | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
                             | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-                            | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
-                            | WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED,
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                     PixelFormat.TRANSLUCENT
             );
             try {

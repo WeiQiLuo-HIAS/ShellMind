@@ -13,9 +13,11 @@ import java.io.FileOutputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
+import java.util.Deque;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -25,7 +27,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  * - 零外部依赖、线程安全（synchronized），支持纯 File rootDir 签名以供 JVM 单元测试直连；
  * - 目录结构：
  *   - index.json: activeSessionId + sessions 元数据列表
- *   - <sessionId>/timeline.jsonl: UI 时间轴事件流（上限保留最近 250 条）
+ *   - <sessionId>/timeline.jsonl: 单调追加的完整时间轴归档流（支持按窗口/分页读取 UI 显示区，全量保留供导出与检索）
  *   - <sessionId>/llm_history.json: 多轮 LLM 上下文（落盘前非破坏性剥离超大 base64 inlineData）
  */
 public class HarnessSessionStore {
@@ -50,6 +52,7 @@ public class HarnessSessionStore {
     public static final String TYPE_FAILURE_CARD = "failure_card";
 
     public static final int MAX_TIMELINE_EVENTS = 250;
+    public static final int DEFAULT_DISPLAY_WINDOW_EVENTS = MAX_TIMELINE_EVENTS;
     public static final int INLINE_DATA_SCRUB_THRESHOLD = 256;
     public static final String ARCHIVED_MEDIA_PLACEHOLDER = "[历史多模态附件已归档]";
 
@@ -497,6 +500,14 @@ public class HarnessSessionStore {
         return loadTimelineEvents(getDefaultRootDir(ctx), sessionId);
     }
 
+    public static List<TimelineEvent> loadTimelineWindow(Context ctx, String sessionId, int maxEvents) {
+        return loadTimelineWindow(getDefaultRootDir(ctx), sessionId, maxEvents);
+    }
+
+    public static List<TimelineEvent> loadTimelinePage(Context ctx, String sessionId, int beforeIndexExclusive, int limit) {
+        return loadTimelinePage(getDefaultRootDir(ctx), sessionId, beforeIndexExclusive, limit);
+    }
+
     public static void saveLlmHistory(Context ctx, String sessionId, JSONArray history) {
         saveLlmHistory(getDefaultRootDir(ctx), sessionId, history);
     }
@@ -728,12 +739,6 @@ public class HarnessSessionStore {
 
         appendUtf8Line(timelineFile, ev.toJson().toString());
         meta.messageCount = meta.messageCount + 1;
-        if (meta.messageCount > MAX_TIMELINE_EVENTS) {
-            int trimmed = trimTimelineFile(timelineFile, MAX_TIMELINE_EVENTS);
-            if (trimmed >= 0) {
-                meta.messageCount = trimmed;
-            }
-        }
         meta.updatedAt = now;
 
         if (TYPE_USER.equals(type)) {
@@ -824,6 +829,59 @@ public class HarnessSessionStore {
             }
         } catch (Throwable ignored) {}
         return out;
+    }
+
+    /**
+     * 按内存显示窗口读取最新 N 条时间轴事件（UI 渲染使用），不截断也不改写底层 timeline.jsonl 归档文件。
+     */
+    public static synchronized List<TimelineEvent> loadTimelineWindow(File rootDir, String sessionId, int maxEvents) {
+        int window = maxEvents > 0 ? maxEvents : DEFAULT_DISPLAY_WINDOW_EVENTS;
+        if (rootDir == null || sessionId == null || sessionId.trim().isEmpty()) {
+            return new ArrayList<>();
+        }
+        File timelineFile = new File(new File(rootDir, sessionId.trim()), TIMELINE_FILE);
+        if (!timelineFile.exists()) return new ArrayList<>();
+        Deque<TimelineEvent> ring = new ArrayDeque<>(Math.min(window, 512));
+        try (BufferedReader br = new BufferedReader(
+                new InputStreamReader(new FileInputStream(timelineFile), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                String trimmed = line.trim();
+                if (trimmed.isEmpty()) continue;
+                try {
+                    TimelineEvent ev = TimelineEvent.fromJson(new JSONObject(trimmed));
+                    if (ev != null) {
+                        if (ring.size() >= window) {
+                            ring.pollFirst();
+                        }
+                        ring.addLast(ev);
+                    }
+                } catch (Throwable ignored) {}
+            }
+        } catch (Throwable ignored) {}
+        return new ArrayList<>(ring);
+    }
+
+    /**
+     * 按页读取时间轴历史切片：[max(0, end - pageSize), end)，保持原始升序。
+     * 当 beforeIndexExclusive <= 0 或超出总数时，返回尾部最新一页。
+     */
+    public static synchronized List<TimelineEvent> loadTimelinePage(
+            File rootDir,
+            String sessionId,
+            int beforeIndexExclusive,
+            int limit
+    ) {
+        int pageSize = limit > 0 ? limit : DEFAULT_DISPLAY_WINDOW_EVENTS;
+        if (beforeIndexExclusive <= 0) {
+            return loadTimelineWindow(rootDir, sessionId, pageSize);
+        }
+        List<TimelineEvent> all = loadTimelineEvents(rootDir, sessionId);
+        int total = all.size();
+        if (total == 0) return new ArrayList<>();
+        int end = Math.min(beforeIndexExclusive, total);
+        int start = Math.max(0, end - pageSize);
+        return new ArrayList<>(all.subList(start, end));
     }
 
     public static synchronized void saveLlmHistory(File rootDir, String sessionId, JSONArray history) {
@@ -934,12 +992,6 @@ public class HarnessSessionStore {
 
         File sessionDir = new File(rootDir, meta.id);
         File timelineFile = new File(sessionDir, TIMELINE_FILE);
-        if (timelineFile.exists()) {
-            int trimmed = trimTimelineFile(timelineFile, MAX_TIMELINE_EVENTS);
-            if (trimmed >= 0) {
-                meta.messageCount = trimmed;
-            }
-        }
 
         if (removed > 0) {
             int keptCount = total - cutIndex;
@@ -954,11 +1006,7 @@ public class HarnessSessionStore {
             );
             ensureDir(sessionDir);
             appendUtf8Line(timelineFile, note.toJson().toString());
-            meta.messageCount = meta.messageCount + 1;
-            if (meta.messageCount > MAX_TIMELINE_EVENTS) {
-                int trimmed = trimTimelineFile(timelineFile, MAX_TIMELINE_EVENTS);
-                if (trimmed >= 0) meta.messageCount = trimmed;
-            }
+            meta.messageCount = Math.max(meta.messageCount, getTimelineCount(rootDir, meta.id) - 1) + 1;
             meta.updatedAt = now;
         }
         saveIndex(rootDir, state);
@@ -1418,29 +1466,6 @@ public class HarnessSessionStore {
             root.put("sessions", arr);
             writeUtf8Atomic(new File(rootDir, INDEX_FILE), root.toString(2));
         } catch (Throwable ignored) {}
-    }
-
-    private static int trimTimelineFile(File file, int maxLines) {
-        if (file == null || !file.exists()) return 0;
-        List<String> lines = new ArrayList<>();
-        try (BufferedReader br = new BufferedReader(
-                new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = br.readLine()) != null) {
-                String t = line.trim();
-                if (!t.isEmpty()) lines.add(t);
-            }
-        } catch (Throwable ignored) {
-            return -1;
-        }
-        if (lines.size() <= maxLines) return lines.size();
-        int from = lines.size() - maxLines;
-        StringBuilder sb = new StringBuilder();
-        for (int i = from; i < lines.size(); i++) {
-            sb.append(lines.get(i)).append('\n');
-        }
-        writeUtf8Atomic(file, sb.toString());
-        return lines.size() - from;
     }
 
     private static void appendUtf8Line(File file, String line) {

@@ -6,6 +6,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -14,8 +15,12 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 
 /**
  * ShellMind 阶段二全双工 E2EE 实时流总装中枢 (ExoStreamHub)：
@@ -229,6 +234,47 @@ public final class ExoStreamHub {
         }
     }
 
+    public static final class SafetyStateEvent {
+        public final boolean halted;
+        public final String action;
+        public final String reason;
+        public final String eventId;
+        public final long receivedAtMs;
+
+        public SafetyStateEvent(boolean halted, String action, String reason, String eventId, long receivedAtMs) {
+            this.halted = halted;
+            this.action = clean(action);
+            this.reason = cleanHuman(reason);
+            this.eventId = clean(eventId);
+            this.receivedAtMs = receivedAtMs > 0L ? receivedAtMs : System.currentTimeMillis();
+        }
+    }
+
+    public static final class HandoffReadyEvent {
+        public final String handoffId;
+        public final String projectName;
+        public final String summary;
+        public final String workspaceDir;
+        public final String eventId;
+        public final long receivedAtMs;
+
+        public HandoffReadyEvent(
+                String handoffId,
+                String projectName,
+                String summary,
+                String workspaceDir,
+                String eventId,
+                long receivedAtMs
+        ) {
+            this.handoffId = clean(handoffId);
+            this.projectName = cleanHuman(projectName);
+            this.summary = cleanHuman(summary);
+            this.workspaceDir = clean(workspaceDir);
+            this.eventId = clean(eventId);
+            this.receivedAtMs = receivedAtMs > 0L ? receivedAtMs : System.currentTimeMillis();
+        }
+    }
+
     public static final class MirrorSnapshot {
         public final String hostId;
         public final String sessionId;
@@ -241,6 +287,7 @@ public final class ExoStreamHub {
         public final List<SessionSummary> sessions;
         public final List<WorkspaceSummary> workspaces;
         public final List<ExoRemoteClient.EngineQuestion> questions;
+        public final List<String> resolvedIds;
         public final List<MirrorMessage> messages;
         public final long receivedAtMs;
 
@@ -259,6 +306,26 @@ public final class ExoStreamHub {
                 List<MirrorMessage> messages,
                 long receivedAtMs
         ) {
+            this(hostId, sessionId, workspaceDir, workspaceSummary, title, runState, blueprintDraftCount,
+                    hosts, sessions, workspaces, questions, Collections.emptyList(), messages, receivedAtMs);
+        }
+
+        public MirrorSnapshot(
+                String hostId,
+                String sessionId,
+                String workspaceDir,
+                String workspaceSummary,
+                String title,
+                String runState,
+                int blueprintDraftCount,
+                List<ExoRemoteClient.AgentHostInfo> hosts,
+                List<SessionSummary> sessions,
+                List<WorkspaceSummary> workspaces,
+                List<ExoRemoteClient.EngineQuestion> questions,
+                List<String> resolvedIds,
+                List<MirrorMessage> messages,
+                long receivedAtMs
+        ) {
             this.hostId = clean(hostId);
             this.sessionId = clean(sessionId);
             this.workspaceDir = clean(workspaceDir);
@@ -270,6 +337,7 @@ public final class ExoStreamHub {
             this.sessions = sessions != null ? Collections.unmodifiableList(new ArrayList<>(sessions)) : Collections.emptyList();
             this.workspaces = workspaces != null ? Collections.unmodifiableList(new ArrayList<>(workspaces)) : Collections.emptyList();
             this.questions = questions != null ? Collections.unmodifiableList(new ArrayList<>(questions)) : Collections.emptyList();
+            this.resolvedIds = resolvedIds != null ? Collections.unmodifiableList(new ArrayList<>(resolvedIds)) : Collections.emptyList();
             this.messages = messages != null ? Collections.unmodifiableList(new ArrayList<>(messages)) : Collections.emptyList();
             this.receivedAtMs = receivedAtMs > 0L ? receivedAtMs : System.currentTimeMillis();
         }
@@ -373,6 +441,8 @@ public final class ExoStreamHub {
         default void onAssistantDone(String requestId, String actorLabel, String finalText, boolean ok, String error) {}
         default void onDecisionSyncReceived(List<ExoRemoteClient.EngineQuestion> questions, List<String> resolvedIds) {}
         default void onControlAckReceived(ControlActionResult res) {}
+        default void onSafetyStateChanged(SafetyStateEvent event) {}
+        default void onHandoffReadyReceived(HandoffReadyEvent event) {}
     }
 
     private static final class PendingSendTurn {
@@ -435,11 +505,15 @@ public final class ExoStreamHub {
         private final ConcurrentHashMap<String, PendingSendTurn> pendingSends = new ConcurrentHashMap<>();
         private final ConcurrentHashMap<String, PendingDecisionTurn> pendingDecisions = new ConcurrentHashMap<>();
         private final ConcurrentHashMap<String, PendingControlTurn> pendingControls = new ConcurrentHashMap<>();
+        private final ConcurrentHashMap<String, Set<String>> knownDecisionIdsByHost = new ConcurrentHashMap<>();
+        private final AtomicLong selectionGeneration = new AtomicLong(0L);
 
         private volatile ExoE2eeStreamClient activeClient;
         private volatile StreamEndpointSelection activeSelection;
         private volatile TransportMode transportMode = TransportMode.OFFLINE;
         private volatile MirrorSnapshot latestMirror;
+        private volatile SafetyStateEvent latestSafetyState;
+        private volatile HandoffReadyEvent latestHandoffReady;
         private volatile String lastDisconnectReason = "";
 
         public Engine(
@@ -477,6 +551,7 @@ public final class ExoStreamHub {
                 if (oldClient != null) failAllPendingTurns("stream_endpoint_changed");
                 if (activeSelection == null || !selection.hostId.equals(activeSelection.hostId)) latestMirror = null;
                 activeSelection = selection;
+                final long nextGeneration = selectionGeneration.incrementAndGet();
                 if (transportMode != TransportMode.FULL_DUPLEX_WS) {
                     transportMode = fallbackPoller.isPollerRunning()
                             ? TransportMode.HTTP_POLLING_FALLBACK
@@ -490,9 +565,10 @@ public final class ExoStreamHub {
                         .keyId(selection.keyId)
                         .e2eeKeyB64(selection.e2eeKeyB64)
                         .bearerToken(selection.bearerToken)
+                        .connectTimeoutMs(ExoHostProfileStore.CHANNEL_LAN.equals(selection.channel) ? 2_200 : ExoE2eeStreamClient.DEFAULT_CONNECT_TIMEOUT_MS)
                         .autoReconnect(true)
                         .build();
-                newClient = clientFactory.create(cfg, createInternalListener(selection));
+                newClient = clientFactory.create(cfg, createInternalListener(selection, nextGeneration));
                 activeClient = newClient;
             }
             if (oldClient != null) {
@@ -528,6 +604,7 @@ public final class ExoStreamHub {
         public void stopAndFallback(boolean keepHttpFallback) {
             ExoE2eeStreamClient oldClient;
             synchronized (lock) {
+                selectionGeneration.incrementAndGet();
                 oldClient = activeClient;
                 activeClient = null;
                 activeSelection = null;
@@ -565,8 +642,58 @@ public final class ExoStreamHub {
             return latestMirror;
         }
 
+        public SafetyStateEvent getLatestSafetyState() {
+            return latestSafetyState;
+        }
+
+        public HandoffReadyEvent getLatestHandoffReady() {
+            return latestHandoffReady;
+        }
+
+        private List<String> reconcileMirrorDecisionIds(
+                String hostId,
+                List<ExoRemoteClient.EngineQuestion> mirrorQuestions,
+                List<String> explicitResolvedIds
+        ) {
+            String key = clean(hostId);
+            Set<String> prevIds = knownDecisionIdsByHost.getOrDefault(key, Collections.emptySet());
+            List<String> mergedResolved = computeMirrorResolvedIds(prevIds, mirrorQuestions, explicitResolvedIds);
+            Set<String> nextIds = ConcurrentHashMap.newKeySet();
+            if (mirrorQuestions != null) {
+                for (ExoRemoteClient.EngineQuestion q : mirrorQuestions) {
+                    if (q != null && !q.questionId.isEmpty()) nextIds.add(q.questionId);
+                }
+            }
+            knownDecisionIdsByHost.put(key, nextIds);
+            return mergedResolved;
+        }
+
+        private void trackIncrementalDecisionSync(
+                String hostId,
+                List<ExoRemoteClient.EngineQuestion> incomingQuestions,
+                List<String> resolvedIds
+        ) {
+            String key = clean(hostId);
+            Set<String> tracked = knownDecisionIdsByHost.computeIfAbsent(key, k -> ConcurrentHashMap.newKeySet());
+            if (resolvedIds != null) {
+                for (String rid : resolvedIds) {
+                    String c = clean(rid);
+                    if (!c.isEmpty()) tracked.remove(c);
+                }
+            }
+            if (incomingQuestions != null) {
+                for (ExoRemoteClient.EngineQuestion q : incomingQuestions) {
+                    if (q != null && !q.questionId.isEmpty()) tracked.add(q.questionId);
+                }
+            }
+        }
+
         public String getLastDisconnectReason() {
             return lastDisconnectReason;
+        }
+
+        public long getSelectionGeneration() {
+            return selectionGeneration.get();
         }
 
         public boolean sendSessionAttach(String hostId, String sessionId, String workspaceDir, int tailLimit) {
@@ -727,11 +854,16 @@ public final class ExoStreamHub {
             return scoped;
         }
 
-        private ExoE2eeStreamClient.StreamListener createInternalListener(final StreamEndpointSelection sel) {
+        private ExoE2eeStreamClient.StreamListener createInternalListener(
+                final StreamEndpointSelection sel, final long generation) {
             return new ExoE2eeStreamClient.StreamListener() {
+                private boolean isCurrentSelection() {
+                    return selectionGeneration.get() == generation && activeSelection == sel;
+                }
+
                 @Override
                 public void onConnected(ExoE2eeStreamClient.HandshakeInfo info) {
-                    if (activeSelection != sel) return;
+                    if (!isCurrentSelection()) return;
                     lastDisconnectReason = "";
                     // 关键省电与去重纪律：全双工 WS 真正握手成功后立刻暂停 HTTP 长轮询！
                     fallbackPoller.setSuppressedByStream(true);
@@ -748,13 +880,13 @@ public final class ExoStreamHub {
 
                 @Override
                 public void onDisconnected(String reason, Throwable error) {
-                    if (activeSelection != sel) return;
+                    if (!isCurrentSelection()) return;
                     lastDisconnectReason = clean(reason);
                     // 关键容错降级纪律：WS 断开立刻解除抑制，无缝唤醒 HTTP 长轮询托底！
                     fallbackPoller.setSuppressedByStream(false);
                     fallbackPoller.ensurePollerSynced();
                     synchronized (lock) {
-                        if (activeSelection != sel) return;
+                        if (!isCurrentSelection()) return;
                         failAllPendingTurns("stream_disconnected:" + lastDisconnectReason);
                     }
                     TransportMode nextMode = fallbackPoller.isPollerRunning()
@@ -765,41 +897,63 @@ public final class ExoStreamHub {
 
                 @Override
                 public void onConnectAttemptFailed(int attempt, String reason, Throwable error) {
-                    if (activeSelection != sel) return;
+                    if (!isCurrentSelection()) return;
                     lastDisconnectReason = clean(reason);
-                    // 首次/后续 WS 升级失败（如拔掉 USB 线或切 4G 后旧地址不可达）：确保 HTTP 轮询兜底，并通知自动切换可用端点
+                    // 首次/后续 WS 升级失败（如校园网 AP 隔离死链 LAN 或拔掉 USB 线）：
+                    // LAN 首次失败即触发短周期熔断并立刻切远程中转，绝不再硬等 18 秒！
                     fallbackPoller.setSuppressedByStream(false);
                     fallbackPoller.ensurePollerSynced();
                     TransportMode nextMode = fallbackPoller.isPollerRunning()
                             ? TransportMode.HTTP_POLLING_FALLBACK
                             : TransportMode.OFFLINE;
                     updateTransportMode(nextMode, sel.channel);
-                    if (attempt >= 2 && (ExoHostProfileStore.CHANNEL_USB.equals(sel.channel)
-                            || ExoHostProfileStore.CHANNEL_LAN.equals(sel.channel))) {
+                    if (ExoHostProfileStore.CHANNEL_LAN.equals(sel.channel)
+                            || (attempt >= 2 && ExoHostProfileStore.CHANNEL_USB.equals(sel.channel))) {
                         fallbackPoller.onStreamEndpointFailed(sel, attempt);
                     }
                 }
 
                 @Override
                 public void onResyncRequired(long earliestSeq, long latestSeq, JSONObject rawFrame) {
-                    if (activeSelection != sel) return;
+                    if (!isCurrentSelection()) return;
                     sendSessionAttach("auto", "", "", 40);
                 }
 
                 @Override
                 public void onSessionMirror(String sessionId, JSONObject frame) {
-                    if (activeSelection != sel) return;
+                    if (!isCurrentSelection()) return;
                     MirrorSnapshot snap = parseMirrorSnapshot(frame);
                     latestMirror = snap;
+                    if (frame != null) {
+                        JSONObject safetyObj = frame.optJSONObject("safety");
+                        if (safetyObj != null && safetyObj.has("halted")) {
+                            boolean halted = safetyObj.optBoolean("halted", false);
+                            SafetyStateEvent prevSafety = latestSafetyState;
+                            if (prevSafety == null || prevSafety.halted != halted) {
+                                SafetyStateEvent mirrorSafety = new SafetyStateEvent(
+                                        halted,
+                                        halted ? "safety.stopped" : "safety.resumed",
+                                        safetyObj.optString("reason", ""),
+                                        "",
+                                        System.currentTimeMillis());
+                                latestSafetyState = mirrorSafety;
+                                if (halted || prevSafety != null) {
+                                    safeCall(() -> observer.onSafetyStateChanged(mirrorSafety));
+                                }
+                            }
+                        }
+                    }
                     safeCall(() -> observer.onMirrorUpdated(snap));
-                    if (!snap.questions.isEmpty()) {
-                        safeCall(() -> observer.onDecisionSyncReceived(fromComputer(snap.questions, sel), Collections.emptyList()));
+                    List<String> resolvedIds = reconcileMirrorDecisionIds(
+                            sel.hostId, snap.questions, snap.resolvedIds);
+                    if (!snap.questions.isEmpty() || !resolvedIds.isEmpty()) {
+                        safeCall(() -> observer.onDecisionSyncReceived(fromComputer(snap.questions, sel), resolvedIds));
                     }
                 }
 
                 @Override
                 public void onSessionDelta(String sessionId, JSONObject frame) {
-                    if (activeSelection != sel || frame == null) return;
+                    if (!isCurrentSelection() || frame == null) return;
                     String reqId = clean(frame.optString("requestId", ""));
                     // A broadcast cannot identify a turn, even if only one sender is waiting.
                     if (reqId.isEmpty()) return;
@@ -855,7 +1009,7 @@ public final class ExoStreamHub {
 
                 @Override
                 public void onSessionSendAck(JSONObject frame) {
-                    if (activeSelection != sel || frame == null) return;
+                    if (!isCurrentSelection() || frame == null) return;
                     String reqId = clean(frame.optString("requestId", ""));
                     PendingSendTurn turn = !reqId.isEmpty() ? pendingSends.get(reqId) : null;
                     if (turn == null) return;
@@ -892,19 +1046,41 @@ public final class ExoStreamHub {
                     turn.latch.countDown();
                 }
 
-                @Override
-                public void onDecisionSync(JSONObject frame) {
-                    if (activeSelection != sel || frame == null) return;
+                private void handleDecisionOrCrossEventFrame(JSONObject frame) {
+                    if (!isCurrentSelection() || frame == null) return;
+                    SafetyStateEvent safetyEv = parseSafetyEvent(frame);
+                    if (safetyEv != null) {
+                        latestSafetyState = safetyEv;
+                        safeCall(() -> observer.onSafetyStateChanged(safetyEv));
+                        return;
+                    }
+                    HandoffReadyEvent handoffEv = parseHandoffReadyEvent(frame);
+                    if (handoffEv != null) {
+                        latestHandoffReady = handoffEv;
+                        safeCall(() -> observer.onHandoffReadyReceived(handoffEv));
+                        return;
+                    }
                     List<ExoRemoteClient.EngineQuestion> questions = parseDecisionSyncQuestions(frame);
                     List<String> resolvedIds = parseDecisionSyncResolvedIds(frame);
                     if (!questions.isEmpty() || !resolvedIds.isEmpty()) {
+                        trackIncrementalDecisionSync(sel.hostId, questions, resolvedIds);
                         safeCall(() -> observer.onDecisionSyncReceived(fromComputer(questions, sel), resolvedIds));
                     }
                 }
 
                 @Override
+                public void onDecisionSync(JSONObject frame) {
+                    handleDecisionOrCrossEventFrame(frame);
+                }
+
+                @Override
+                public void onUnhandledFrame(String type, JSONObject frame) {
+                    handleDecisionOrCrossEventFrame(frame);
+                }
+
+                @Override
                 public void onDecisionResolveAck(JSONObject frame) {
-                    if (activeSelection != sel || frame == null) return;
+                    if (!isCurrentSelection() || frame == null) return;
                     String reqId = clean(frame.optString("requestId", ""));
                     ExoRemoteClient.EngineApprovalResult parsed = parseDecisionResolveAck(frame);
                     PendingDecisionTurn turn = !reqId.isEmpty() ? pendingDecisions.get(reqId) : null;
@@ -916,7 +1092,7 @@ public final class ExoStreamHub {
 
                 @Override
                 public void onControlAck(JSONObject frame) {
-                    if (activeSelection != sel || frame == null) return;
+                    if (!isCurrentSelection() || frame == null) return;
                     String reqId = clean(frame.optString("requestId", ""));
                     String action = clean(frame.optString("action", ""));
                     boolean ok = frame.optBoolean("ok", true);
@@ -949,7 +1125,7 @@ public final class ExoStreamHub {
 
                 @Override
                 public void onStreamError(String code, String error, String requestId, JSONObject rawFrame) {
-                    if (activeSelection != sel) return;
+                    if (!isCurrentSelection()) return;
                     if (!clean(requestId).isEmpty()) {
                         PendingSendTurn sendTurn = pendingSends.get(clean(requestId));
                         if (sendTurn != null) {
@@ -1014,6 +1190,26 @@ public final class ExoStreamHub {
             String fallbackToken,
             String deviceId
     ) {
+        return selectBestStreamEndpoint(
+                host, wifiOrHotspotActive, usbDetected, usbOriginUrl,
+                lastActiveEndpoint, fallbackToken, deviceId, false);
+    }
+
+    /**
+     * 支持当前 Wi-Fi 短周期 LAN 熔断（lanCircuitOpen=true）的选路重载：
+     * 一旦当前 Wi-Fi 下 LAN 触发熔断，立刻跳过失效 LAN（含 LAN 类型的 lastActiveEndpoint），
+     * 直接首选已验证的公网/远程中转端点，不再回退死链 LAN 卡死。
+     */
+    public static StreamEndpointSelection selectBestStreamEndpoint(
+            ExoHostProfileStore.HostProfile host,
+            boolean wifiOrHotspotActive,
+            boolean usbDetected,
+            String usbOriginUrl,
+            String lastActiveEndpoint,
+            String fallbackToken,
+            String deviceId,
+            boolean lanCircuitOpen
+    ) {
         if (host == null || !host.hasE2ee()) return null;
         String token = !host.token.isEmpty() ? host.token : clean(fallbackToken);
         if (token.isEmpty()) return null;
@@ -1027,7 +1223,7 @@ public final class ExoStreamHub {
                     host.hostId, host.hostName, host.keyId, host.e2eeKey, token, deviceId);
         }
 
-        // 2. 已实测成功的当前活跃端点（拔掉 USB 或离开 Wi-Fi 后必须严格丢弃已失效的本地端点，自动切往公网远程 E2EE）
+        // 2. 已实测成功的当前活跃端点（拔掉 USB、离开 Wi-Fi 或当前 Wi-Fi 触发 LAN 熔断后必须严格丢弃失效本地端点，自动切往公网远程 E2EE）
         String activeEp = clean(lastActiveEndpoint);
         // A recently active endpoint can belong to a different paired computer.
         if (!activeEp.isEmpty() && (activeEp.equals(host.usbUrl) || host.lanUrls.contains(activeEp)
@@ -1041,7 +1237,7 @@ public final class ExoStreamHub {
                             host.hostId, host.hostName, host.keyId, host.e2eeKey, token, deviceId);
                 }
             } else if (isLanEp) {
-                if (wifiOrHotspotActive) {
+                if (wifiOrHotspotActive && !lanCircuitOpen) {
                     return new StreamEndpointSelection(
                             activeEp, ExoHostProfileStore.CHANNEL_LAN, "lan",
                             host.hostId, host.hostName, host.keyId, host.e2eeKey, token, deviceId);
@@ -1055,8 +1251,8 @@ public final class ExoStreamHub {
             }
         }
 
-        // 3. 局域网 Wi-Fi / 个人热点直连
-        if (wifiOrHotspotActive && host.hasLan()) {
+        // 3. 局域网 Wi-Fi / 个人热点直连（当前 Wi-Fi 已熔断 LAN 时直接跳过）
+        if (wifiOrHotspotActive && !lanCircuitOpen && host.hasLan()) {
             return new StreamEndpointSelection(
                     host.primaryLanUrl(), ExoHostProfileStore.CHANNEL_LAN, "lan",
                     host.hostId, host.hostName, host.keyId, host.e2eeKey, token, deviceId);
@@ -1217,6 +1413,7 @@ public final class ExoStreamHub {
         }
 
         List<ExoRemoteClient.EngineQuestion> questions = parseDecisionSyncQuestions(frame);
+        List<String> resolvedIds = parseDecisionSyncResolvedIds(frame);
 
         List<MirrorMessage> messages = new ArrayList<>();
         JSONArray msgArr = frame.optJSONArray("messages");
@@ -1239,11 +1436,112 @@ public final class ExoStreamHub {
 
         return new MirrorSnapshot(
                 hostId, sessionId, workspaceDir, workspaceSummary, title, runState, draftCount,
-                hosts, sessions, workspaces, questions, messages, System.currentTimeMillis());
+                hosts, sessions, workspaces, questions, resolvedIds, messages, System.currentTimeMillis());
+    }
+
+    /**
+     * 解析桌面端推送的急停/恢复事件（支持 decision.sync.action 与顶层帧 type）：
+     * safety.emergency_stop / safety.stopped / safety.resumed / emergency_stop / emergency_resume。
+     */
+    public static SafetyStateEvent parseSafetyEvent(JSONObject frame) {
+        if (frame == null) return null;
+        String type = clean(frame.optString("type", "")).toLowerCase(Locale.ROOT);
+        String action = clean(frame.optString("action", "")).toLowerCase(Locale.ROOT);
+        String key = !action.isEmpty() ? action : type;
+        boolean isStop = "safety.emergency_stop".equals(key)
+                || "safety.stopped".equals(key)
+                || "emergency_stop".equals(key)
+                || "safety_stop".equals(key)
+                || "safety.emergency_stop".equals(type)
+                || "safety.stopped".equals(type);
+        boolean isResume = "safety.resumed".equals(key)
+                || "emergency_resume".equals(key)
+                || "safety_resume".equals(key)
+                || "safety.resumed".equals(type);
+        if (!isStop && !isResume) return null;
+        boolean halted = frame.has("halted") ? frame.optBoolean("halted", isStop) : isStop;
+        String reason = firstNonEmpty(
+                frame.optString("reason", ""),
+                frame.optString("summary", ""),
+                frame.optString("message", ""));
+        String eventId = firstNonEmpty(
+                frame.optString("eventId", ""),
+                frame.optString("id", ""));
+        return new SafetyStateEvent(halted, !action.isEmpty() ? action : type, reason, eventId, System.currentTimeMillis());
+    }
+
+    /**
+     * 解析桌面端推送的交接就绪事件（即使无 questionId 也能按 action/handoffId 路由，绝不静默丢弃）：
+     * handoff_ready / task.handoff_ready / handoff.ready。
+     */
+    public static HandoffReadyEvent parseHandoffReadyEvent(JSONObject frame) {
+        if (frame == null) return null;
+        String type = clean(frame.optString("type", "")).toLowerCase(Locale.ROOT);
+        String action = clean(frame.optString("action", "")).toLowerCase(Locale.ROOT);
+        boolean isHandoff = "handoff_ready".equals(action)
+                || "task.handoff_ready".equals(action)
+                || "handoff.ready".equals(action)
+                || "handoff_ready".equals(type)
+                || "task.handoff_ready".equals(type)
+                || "handoff.ready".equals(type);
+        if (!isHandoff) return null;
+        String eventId = firstNonEmpty(frame.optString("eventId", ""), frame.optString("id", ""));
+        String projectName = firstNonEmpty(
+                frame.optString("projectName", ""),
+                frame.optString("project", ""),
+                frame.optString("title", ""));
+        String summary = firstNonEmpty(
+                frame.optString("summary", ""),
+                frame.optString("detail", ""),
+                frame.optString("message", ""));
+        String workspaceDir = clean(frame.optString("workspaceDir", ""));
+        String handoffId = firstNonEmpty(
+                frame.optString("handoffId", ""),
+                eventId,
+                "handoff:" + (!projectName.isEmpty() ? projectName : (!summary.isEmpty() ? summary : "ready")));
+        return new HandoffReadyEvent(handoffId, projectName, summary, workspaceDir, eventId, System.currentTimeMillis());
+    }
+
+    /**
+     * 计算重连镜像 session.mirror 的已消解审批卡 ID 列表：
+     * 合并服务端显式 resolvedIds 与「上次已知待决集合 - 最新镜像 pendingDecisions」差集，确保桌面已决旧卡在手机端立即消解。
+     */
+    public static List<String> computeMirrorResolvedIds(
+            Collection<String> previouslyKnownIds,
+            List<ExoRemoteClient.EngineQuestion> currentMirrorQuestions,
+            List<String> explicitResolvedIds
+    ) {
+        Set<String> resolved = new LinkedHashSet<>();
+        if (explicitResolvedIds != null) {
+            for (String id : explicitResolvedIds) {
+                String c = clean(id);
+                if (!c.isEmpty()) resolved.add(c);
+            }
+        }
+        Set<String> currentIds = new LinkedHashSet<>();
+        if (currentMirrorQuestions != null) {
+            for (ExoRemoteClient.EngineQuestion q : currentMirrorQuestions) {
+                if (q != null && !q.questionId.isEmpty()) {
+                    currentIds.add(q.questionId);
+                }
+            }
+        }
+        if (previouslyKnownIds != null) {
+            for (String prevId : previouslyKnownIds) {
+                String c = clean(prevId);
+                if (!c.isEmpty() && !currentIds.contains(c)) {
+                    resolved.add(c);
+                }
+            }
+        }
+        return new ArrayList<>(resolved);
     }
 
     public static List<ExoRemoteClient.EngineQuestion> parseDecisionSyncQuestions(JSONObject frame) {
         if (frame == null) return Collections.emptyList();
+        if (parseSafetyEvent(frame) != null || parseHandoffReadyEvent(frame) != null) {
+            return Collections.emptyList();
+        }
         JSONArray arr = frame.optJSONArray("questions");
         if (arr == null) arr = frame.optJSONArray("pendingQuestions");
         if (arr == null) arr = frame.optJSONArray("pendingDecisions");
@@ -1256,12 +1554,13 @@ public final class ExoStreamHub {
         }
         if (out.isEmpty()) {
             JSONObject single = frame.optJSONObject("question");
+            if (single == null) single = frame.optJSONObject("approval");
             if (single != null) {
                 ExoRemoteClient.EngineQuestion q = parseSingleQuestion(single);
                 if (q != null) out.add(q);
             } else {
                 String action = clean(frame.optString("action", "")).toLowerCase(Locale.ROOT);
-                if (!"resolved".equals(action) && !"revoked".equals(action)) {
+                if (!"resolved".equals(action) && !"revoked".equals(action) && !"dismissed".equals(action)) {
                     ExoRemoteClient.EngineQuestion q = parseSingleQuestion(frame);
                     if (q != null) out.add(q);
                 }
@@ -1275,6 +1574,8 @@ public final class ExoStreamHub {
         Set<String> ids = new LinkedHashSet<>();
         JSONArray arr = frame.optJSONArray("resolvedIds");
         if (arr == null) arr = frame.optJSONArray("recentlyResolvedApprovals");
+        if (arr == null) arr = frame.optJSONArray("resolvedApprovals");
+        if (arr == null) arr = frame.optJSONArray("resolvedQuestionIds");
         if (arr != null) {
             for (String id : ExoRemoteClient.parseResolvedApprovalIds(arr)) {
                 if (!id.isEmpty()) ids.add(id);
@@ -1285,6 +1586,7 @@ public final class ExoStreamHub {
             String qid = firstNonEmpty(
                     frame.optString("questionId", ""),
                     frame.optString("approvalId", ""),
+                    frame.optString("eventId", ""),
                     frame.optString("id", ""));
             if (!qid.isEmpty()) ids.add(qid);
         }
@@ -1293,10 +1595,58 @@ public final class ExoStreamHub {
 
     private static ExoRemoteClient.EngineQuestion parseSingleQuestion(JSONObject o) {
         if (o == null) return null;
-        String qid = firstNonEmpty(o.optString("questionId", ""), o.optString("approvalId", ""), o.optString("id", ""));
-        String title = firstNonEmpty(o.optString("title", ""), o.optString("summary", ""), o.optString("question", ""));
-        String detail = firstNonEmpty(o.optString("detail", ""), o.optString("reason", ""), o.optString("context", ""));
-        if (qid.isEmpty() || (title.isEmpty() && detail.isEmpty())) return null;
+        String type = clean(o.optString("type", "")).toLowerCase(Locale.ROOT);
+        String action = clean(o.optString("action", "")).toLowerCase(Locale.ROOT);
+        boolean isRemoteApproval = "remote.approval".equals(type)
+                || "remote.approval".equals(action)
+                || "approval_requested".equals(action)
+                || "approval.requested".equals(action);
+
+        String topic = cleanHuman(firstNonEmpty(o.optString("topic", ""), o.optString("toolName", "")));
+        String projectName = cleanHuman(firstNonEmpty(o.optString("projectName", ""), o.optString("project", "")));
+        String goal = cleanHuman(o.optString("goal", ""));
+        String changeSummary = cleanHuman(firstNonEmpty(o.optString("changeSummary", ""), o.optString("diffSummary", "")));
+        String waitingImpact = cleanHuman(firstNonEmpty(o.optString("waitingImpact", ""), o.optString("impact", "")));
+
+        String rawQuestion = cleanHuman(o.optString("question", ""));
+        String rawTitle = cleanHuman(firstNonEmpty(
+                o.optString("title", ""),
+                topic,
+                o.optString("summary", ""),
+                rawQuestion,
+                changeSummary));
+        String rawDetail = cleanHuman(firstNonEmpty(
+                o.optString("detail", ""),
+                !rawQuestion.equals(rawTitle) ? rawQuestion : "",
+                o.optString("reason", ""),
+                o.optString("context", ""),
+                o.optString("summary", "")));
+        if (rawDetail.isEmpty()) {
+            StringBuilder composed = new StringBuilder();
+            if (!goal.isEmpty()) composed.append(goal);
+            if (!changeSummary.isEmpty()) {
+                if (composed.length() > 0) composed.append(" · ");
+                composed.append(changeSummary);
+            }
+            if (!waitingImpact.isEmpty()) {
+                if (composed.length() > 0) composed.append(" · ");
+                composed.append(waitingImpact);
+            }
+            rawDetail = composed.toString().trim();
+        }
+
+        String qid = firstNonEmpty(
+                o.optString("questionId", ""),
+                o.optString("approvalId", ""),
+                o.optString("eventId", ""),
+                o.optString("handoffId", ""),
+                o.optString("id", ""));
+        if (qid.isEmpty() && isRemoteApproval && (!rawTitle.isEmpty() || !rawDetail.isEmpty())) {
+            String seed = action + "|" + topic + "|" + projectName + "|" + rawTitle + "|" + rawDetail;
+            qid = "remote-approval-" + Integer.toHexString(seed.hashCode());
+        }
+        if (qid.isEmpty() || (rawTitle.isEmpty() && rawDetail.isEmpty())) return null;
+
         String hostName = firstNonEmpty(o.optString("hostName", ""), o.optString("actor", ""), "电脑端");
         List<String> opts = new ArrayList<>();
         JSONArray oa = o.optJSONArray("options");
@@ -1319,8 +1669,10 @@ public final class ExoStreamHub {
             opts.add("暂不执行");
         }
         String artVer = clean(o.optString("artifactVersion", ""));
-        return new ExoRemoteClient.EngineQuestion(qid, cleanHuman(title), cleanHuman(detail), cleanHuman(hostName),
-                opts, artVer, "", o.optString("workspaceDir", ""));
+        return new ExoRemoteClient.EngineQuestion(
+                qid, rawTitle, rawDetail, cleanHuman(hostName),
+                opts, artVer, "", o.optString("workspaceDir", ""),
+                topic, projectName, goal, changeSummary, waitingImpact);
     }
 
     public static String extractDeltaText(JSONObject frame) {
@@ -1382,6 +1734,11 @@ public final class ExoStreamHub {
     private static final Object SINGLETON_LOCK = new Object();
     private static volatile Engine sGlobalEngine;
     private static volatile Context sAppContext;
+    private static final ExecutorService DECISION_RESOLVE_EXECUTOR = Executors.newCachedThreadPool(r -> {
+        Thread t = new Thread(r, "sm-decision-resolve");
+        t.setDaemon(true);
+        return t;
+    });
 
     // 与被动镜像 sessionId 彻底隔离：仅在用户明确点选「继续电脑上的对话」时记录，默认发送一律为空，避免误把休眠旧会话送进排队
     static final class ExplicitTarget {
@@ -1457,6 +1814,12 @@ public final class ExoStreamHub {
                     if (ExoHostProfileStore.CHANNEL_USB.equals(failedSelection.channel)) {
                         ExoRemoteClient.clearUsbDirectCache();
                         ConfigManager.setEphemeralUsbHubUrl("");
+                    } else if (ExoHostProfileStore.CHANNEL_LAN.equals(failedSelection.channel)) {
+                        String netKey = ExoConnectionResilienceEngine.resolveCurrentNetworkKey(app);
+                        ExoConnectionResilienceEngine.global().getLanBreaker().recordLanFailure(
+                                netKey, System.currentTimeMillis(), "ws_lan_connect_failed");
+                        ExoHostProfileStore.recordLanUrlFailureAndPrune(
+                                app, failedSelection.hostId, failedSelection.baseUrl);
                     }
                     ExoHostProfileStore.HostProfile host = ExoHostProfileStore.getActiveHost(app);
                     if (host == null || !host.hasE2ee()) return;
@@ -1520,6 +1883,40 @@ public final class ExoStreamHub {
                                 res.action, res.ok, !res.message.isEmpty() ? res.message : res.error, res.result);
                     }
                 }
+
+                @Override
+                public void onSafetyStateChanged(SafetyStateEvent event) {
+                    if (event == null) return;
+                    JSONObject raw = new JSONObject();
+                    try {
+                        raw.put("halted", event.halted);
+                        raw.put("action", event.action);
+                        if (!event.reason.isEmpty()) raw.put("reason", event.reason);
+                        if (!event.eventId.isEmpty()) raw.put("eventId", event.eventId);
+                    } catch (Throwable ignored) {}
+                    String act = event.halted ? ACTION_EMERGENCY_STOP : ACTION_EMERGENCY_RESUME;
+                    String msg = !event.reason.isEmpty()
+                            ? event.reason
+                            : (event.halted ? "电脑已进入急停保护状态" : "电脑已恢复运行");
+                    CommandCoordinator.notifyStreamControlAck(act, true, msg, raw);
+                }
+
+                @Override
+                public void onHandoffReadyReceived(HandoffReadyEvent event) {
+                    if (event == null) return;
+                    JSONObject raw = new JSONObject();
+                    try {
+                        raw.put("handoffId", event.handoffId);
+                        if (!event.projectName.isEmpty()) raw.put("projectName", event.projectName);
+                        if (!event.summary.isEmpty()) raw.put("summary", event.summary);
+                        if (!event.workspaceDir.isEmpty()) raw.put("workspaceDir", event.workspaceDir);
+                        if (!event.eventId.isEmpty()) raw.put("eventId", event.eventId);
+                    } catch (Throwable ignored) {}
+                    String msg = !event.summary.isEmpty()
+                            ? event.summary
+                            : (!event.projectName.isEmpty() ? (event.projectName + " 已生成交接摘要") : "电脑任务交接已就绪");
+                    CommandCoordinator.notifyStreamControlAck("task.handoff_ready", true, msg, raw);
+                }
             };
             sGlobalEngine = new Engine(pollerCtrl, factory, observer);
             return sGlobalEngine;
@@ -1559,6 +1956,8 @@ public final class ExoStreamHub {
             stopQuietly();
             return;
         }
+        ExoConnectionResilienceEngine.global().onNetworkChanged(
+                ExoConnectionResilienceEngine.resolveCurrentNetworkKey(app));
         StreamEndpointSelection sel = resolveSelectionForContext(app);
         Engine eng = ensureGlobalEngine(app);
         if (sel == null || !sel.isValid()) {
@@ -1639,6 +2038,16 @@ public final class ExoStreamHub {
         return eng != null ? eng.getLatestMirror() : null;
     }
 
+    public static SafetyStateEvent getLatestSafetyState() {
+        Engine eng = sGlobalEngine;
+        return eng != null ? eng.getLatestSafetyState() : null;
+    }
+
+    public static HandoffReadyEvent getLatestHandoffReady() {
+        Engine eng = sGlobalEngine;
+        return eng != null ? eng.getLatestHandoffReady() : null;
+    }
+
     public static boolean attachDesktopSession(String hostId, String sessionId, String workspaceDir, int tailLimit) {
         Engine eng = sGlobalEngine;
         return eng != null && eng.sendSessionAttach(hostId, sessionId, workspaceDir, tailLimit);
@@ -1685,6 +2094,98 @@ public final class ExoStreamHub {
         return eng.resolveDecisionSync(questionId, choice, note, workspaceDir, seenArtifactVersion, timeoutMs);
     }
 
+    /**
+     * 公开异步审批回传接口（供群聊行内审批与待办卡片调用，绝不阻塞主线程）：
+     * 优先经全双工 E2EE 实时流发送 decision.resolve，WS 未连或写失败时自动无缝降级走多通道 HTTP submitEngineApproval。
+     */
+    public static void sendDecisionResolveAsync(
+            Context ctx,
+            String questionId,
+            String choice,
+            String note,
+            Consumer<ExoRemoteClient.EngineApprovalResult> callback
+    ) {
+        sendDecisionResolveAsync(ctx, questionId, choice, note, "", "", callback);
+    }
+
+    public static void sendDecisionResolveAsync(
+            Context ctx,
+            String questionId,
+            String choice,
+            String note,
+            String workspaceDir,
+            Consumer<ExoRemoteClient.EngineApprovalResult> callback
+    ) {
+        sendDecisionResolveAsync(ctx, questionId, choice, note, workspaceDir, "", callback);
+    }
+
+    public static void sendDecisionResolveAsync(
+            Context ctx,
+            String questionId,
+            String choice,
+            String note,
+            String workspaceDir,
+            String seenArtifactVersion,
+            Consumer<ExoRemoteClient.EngineApprovalResult> callback
+    ) {
+        final Context appCtx = ctx != null
+                ? (ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx)
+                : sAppContext;
+        final String cleanQid = clean(questionId);
+        final String cleanChoice = clean(choice);
+        final String cleanNote = note != null ? note.trim() : "";
+        final String cleanWs = clean(workspaceDir);
+        final String cleanVer = clean(seenArtifactVersion);
+        DECISION_RESOLVE_EXECUTOR.execute(() -> {
+            ExoRemoteClient.EngineApprovalResult res = null;
+            try {
+                if (cleanQid.isEmpty()) {
+                    res = new ExoRemoteClient.EngineApprovalResult(
+                            false, 400, "", "missing_question_id", false, false, "error");
+                } else {
+                    res = resolveDecisionSync(
+                            cleanQid, cleanChoice, cleanNote, cleanWs, cleanVer, DEFAULT_DECISION_TIMEOUT_MS);
+                    if (res == null && appCtx != null) {
+                        ExoHostProfileStore.HostProfile activeHost = ExoHostProfileStore.getActiveHost(appCtx);
+                        if (activeHost != null && activeHost.hasAnyEndpoint()) {
+                            res = ExoRemoteClient.submitEngineApproval(
+                                    appCtx, activeHost, cleanQid, cleanChoice, cleanNote, cleanVer, cleanWs);
+                        } else {
+                            res = new ExoRemoteClient.EngineApprovalResult(
+                                    false, 0, "", "no_active_host", false, false, "error");
+                        }
+                    }
+                    if (res == null) {
+                        res = new ExoRemoteClient.EngineApprovalResult(
+                                false, 0, "", "stream_not_connected", false, false, "error");
+                    }
+                    if (res.isAuthoritativelyResolved()) {
+                        Engine eng = sGlobalEngine;
+                        StreamEndpointSelection curSel = eng != null ? eng.getActiveSelection() : null;
+                        if (eng != null && curSel != null) {
+                            eng.trackIncrementalDecisionSync(
+                                    curSel.hostId, Collections.emptyList(), Collections.singletonList(cleanQid));
+                        }
+                        if (appCtx != null) {
+                            CommandCoordinator.notifyRemoteDecisionPushDetailed(
+                                    appCtx, Collections.emptyList(), Collections.singletonList(cleanQid));
+                        }
+                    }
+                }
+            } catch (Throwable err) {
+                ExoRemoteClient.logWarn("StreamHub", "sendDecisionResolveAsync", err);
+                res = new ExoRemoteClient.EngineApprovalResult(
+                        false, 0, "",
+                        err.getMessage() != null ? err.getMessage() : "resolve_exception",
+                        false, false, "error");
+            }
+            if (callback != null) {
+                final ExoRemoteClient.EngineApprovalResult finalRes = res;
+                safeCall(() -> callback.accept(finalRes));
+            }
+        });
+    }
+
     public static ControlActionResult sendControlActionSync(String action, JSONObject payload, long timeoutMs) {
         Engine eng = sGlobalEngine;
         if (eng == null || !eng.isConnected()) {
@@ -1698,14 +2199,17 @@ public final class ExoStreamHub {
         if (host == null || !host.hasE2ee()) return null;
         boolean wifiOrHotspot = WirelessAdbPairer.isWifiConnected(app)
                 || ExoRemoteClient.isMobileHotspotActive(app);
-        boolean usbDetected = ExoRemoteClient.isUsbDirectDetected()
-                || !ConfigManager.getEphemeralUsbHubUrl().isEmpty();
-        String usbOrigin = ConfigManager.getEphemeralUsbHubUrl();
-        String lastActive = ExoRemoteClient.getLastActiveEngineEndpoint();
+        boolean usbDetected = ExoRemoteClient.isUsbDirectDetectedForHost(host.hostId);
+        String usbOrigin = ExoRemoteClient.getLastDetectedUsbOriginForHost(host.hostId);
+        String netKey = ExoConnectionResilienceEngine.resolveCurrentNetworkKey(app);
+        boolean lanCircuitOpen = wifiOrHotspot
+                && ExoConnectionResilienceEngine.global().getLanBreaker().isOpen(netKey, System.currentTimeMillis());
+        String verifiedActive = ExoConnectionResilienceEngine.global().getLastVerifiedEndpointForHost(host.hostId);
+        String lastActive = !verifiedActive.isEmpty() ? verifiedActive : ExoRemoteClient.getLastActiveEngineEndpoint();
         String fallbackToken = ConfigManager.getHubToken(app);
         String deviceId = RemoteRelayCommandPoller.resolveStableDeviceId(app);
         return selectBestStreamEndpoint(
-                host, wifiOrHotspot, usbDetected, usbOrigin, lastActive, fallbackToken, deviceId);
+                host, wifiOrHotspot, usbDetected, usbOrigin, lastActive, fallbackToken, deviceId, lanCircuitOpen);
     }
 
     private static String extractWorkspaceBasename(String dir) {

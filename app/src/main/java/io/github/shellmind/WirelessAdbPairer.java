@@ -52,8 +52,12 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import javax.crypto.AEADBadTagException;
 import javax.crypto.Cipher;
@@ -80,6 +84,7 @@ public class WirelessAdbPairer {
     public static final String PAIRING_CHANNEL_ID = "sm_wireless_pair_v2";
     public static final int PAIRING_NOTIF_ID = 3072;
     public static final String PAIRING_SERVICE_TYPE = "_adb-tls-pairing._tcp.";
+    public static final long DISCOVERY_HARD_TIMEOUT_MS = 180_000L;
 
     public static final byte PACKET_VERSION = 1;
     public static final byte PACKET_TYPE_SPAKE2_MSG = 0;
@@ -264,10 +269,18 @@ public class WirelessAdbPairer {
     private static final Object NSD_LOCK = new Object();
     private static final CopyOnWriteArrayList<EndpointListener> ENDPOINT_LISTENERS =
             new CopyOnWriteArrayList<>();
+    private static final ScheduledExecutorService DISCOVERY_TIMEOUT_SCHEDULER =
+            Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "sm-pair-nsd-timeout");
+                t.setDaemon(true);
+                return t;
+            });
+    private static final AtomicLong DISCOVERY_SESSION_GEN = new AtomicLong(0L);
     private static NsdManager activeNsdManager;
     private static NsdManager.DiscoveryListener activeDiscoveryListener;
     private static WifiManager.MulticastLock activeMulticastLock;
     private static ExecutorService nsdResolveExecutor;
+    private static ScheduledFuture<?> activeDiscoveryTimeoutFuture;
     private static volatile DiscoveredEndpoint discoveredEndpoint;
     private static volatile boolean discoveryActive = false;
 
@@ -356,6 +369,38 @@ public class WirelessAdbPairer {
             return out;
         }
 
+        boolean isIdentity() {
+            BigInteger nz = z.mod(FIELD_P);
+            if (nz.signum() == 0) return false;
+            return x.mod(FIELD_P).signum() == 0 && y.mod(FIELD_P).equals(nz);
+        }
+
+        boolean isOnCurve() {
+            BigInteger nx = x.mod(FIELD_P);
+            BigInteger ny = y.mod(FIELD_P);
+            BigInteger nz = z.mod(FIELD_P);
+            BigInteger nt = t.mod(FIELD_P);
+            if (nz.signum() == 0) return false;
+            if (!nx.multiply(ny).mod(FIELD_P).equals(nz.multiply(nt).mod(FIELD_P))) {
+                return false;
+            }
+            BigInteger x2 = nx.multiply(nx).mod(FIELD_P);
+            BigInteger y2 = ny.multiply(ny).mod(FIELD_P);
+            BigInteger z2 = nz.multiply(nz).mod(FIELD_P);
+            BigInteger z4 = z2.multiply(z2).mod(FIELD_P);
+            BigInteger lhs = y2.subtract(x2).mod(FIELD_P).multiply(z2).mod(FIELD_P);
+            BigInteger rhs = z4.add(CURVE_D.multiply(x2).mod(FIELD_P).multiply(y2).mod(FIELD_P)).mod(FIELD_P);
+            return lhs.equals(rhs);
+        }
+
+        boolean isSmallOrder() {
+            if (isIdentity()) return true;
+            ExtendedPoint p2 = this.add(this);
+            ExtendedPoint p4 = p2.add(p2);
+            ExtendedPoint p8 = p4.add(p4);
+            return p8.isIdentity();
+        }
+
         static ExtendedPoint decode(byte[] encoded) {
             if (encoded == null || encoded.length != 32) {
                 throw new IllegalArgumentException("Ed25519 point must be 32 bytes");
@@ -363,7 +408,11 @@ public class WirelessAdbPairer {
             int sign = (encoded[31] >> 7) & 1;
             byte[] yLe = Arrays.copyOf(encoded, 32);
             yLe[31] &= 0x7f;
-            BigInteger ay = fromLittleEndian(yLe).mod(FIELD_P);
+            BigInteger ayRaw = fromLittleEndian(yLe);
+            if (ayRaw.compareTo(FIELD_P) >= 0) {
+                throw new IllegalArgumentException("Non-canonical Ed25519 y coordinate (>= p)");
+            }
+            BigInteger ay = ayRaw;
 
             BigInteger y2 = ay.multiply(ay).mod(FIELD_P);
             BigInteger u = y2.subtract(BigInteger.ONE).mod(FIELD_P);
@@ -381,10 +430,17 @@ public class WirelessAdbPairer {
                 ax = ax.multiply(SQRT_M1).mod(FIELD_P);
             }
 
+            if (ax.signum() == 0 && sign == 1) {
+                throw new IllegalArgumentException("Non-canonical negative zero x on Ed25519 curve");
+            }
             if (ax.testBit(0) != (sign == 1)) {
                 ax = FIELD_P.subtract(ax).mod(FIELD_P);
             }
-            return fromAffine(ax, ay);
+            ExtendedPoint decoded = fromAffine(ax, ay);
+            if (!decoded.isOnCurve()) {
+                throw new IllegalArgumentException("Decoded point failed Ed25519 curve equation");
+            }
+            return decoded;
         }
     }
 
@@ -457,12 +513,22 @@ public class WirelessAdbPairer {
             if (theirMsg == null || theirMsg.length != 32) {
                 throw new IllegalArgumentException("SPAKE2 peer message must be 32 bytes");
             }
-            processed = true;
 
             ExtendedPoint qStar = ExtendedPoint.decode(theirMsg);
+            if (qStar.isIdentity() || qStar.isSmallOrder()) {
+                throw new IllegalArgumentException("Invalid SPAKE2 peer point (identity or small-order)");
+            }
             ExtendedPoint peersMask = (role == Role.CLIENT ? SPAKE_N : SPAKE_M).scalarMult(passwordScalar);
             ExtendedPoint q = qStar.sub(peersMask);
-            byte[] dhShared = q.scalarMult(privateScalar).encode();
+            if (!q.isOnCurve() || q.isIdentity() || q.isSmallOrder()) {
+                throw new IllegalArgumentException("Invalid SPAKE2 unmasked point (identity or small-order)");
+            }
+            ExtendedPoint dhPoint = q.scalarMult(privateScalar);
+            if (!dhPoint.isOnCurve() || dhPoint.isIdentity()) {
+                throw new IllegalArgumentException("SPAKE2 shared secret collapsed to identity");
+            }
+            processed = true;
+            byte[] dhShared = dhPoint.encode();
 
             try {
                 MessageDigest md = MessageDigest.getInstance("SHA-512");
@@ -1319,15 +1385,22 @@ public class WirelessAdbPairer {
     }
 
     public static void startPairingDiscovery(Context ctx) {
+        startPairingDiscovery(ctx, DISCOVERY_HARD_TIMEOUT_MS);
+    }
+
+    static void startPairingDiscovery(Context ctx, long hardTimeoutMs) {
         if (ctx == null) return;
         final Context app = ctx.getApplicationContext();
         final NsdManager nsd = (NsdManager) app.getSystemService(Context.NSD_SERVICE);
         if (nsd == null) return;
 
+        final long sessionGen;
+        final long effectiveTimeoutMs = hardTimeoutMs > 0L ? hardTimeoutMs : DISCOVERY_HARD_TIMEOUT_MS;
         synchronized (NSD_LOCK) {
             stopPairingDiscoveryLocked();
             discoveredEndpoint = null;
             discoveryActive = true;
+            sessionGen = DISCOVERY_SESSION_GEN.incrementAndGet();
             activeNsdManager = nsd;
             activeMulticastLock = PrivilegeSeedManager.acquireMulticastLockQuietly(app, "sm_adb_pair_mdns");
             nsdResolveExecutor = Executors.newSingleThreadExecutor(r -> {
@@ -1338,13 +1411,17 @@ public class WirelessAdbPairer {
         }
         notifyEndpointListeners(null);
 
+        boolean started = false;
         synchronized (NSD_LOCK) {
-            if (!discoveryActive || activeNsdManager != nsd) return;
+            if (!discoveryActive || activeNsdManager != nsd || DISCOVERY_SESSION_GEN.get() != sessionGen) {
+                return;
+            }
 
             NsdManager.DiscoveryListener listener = new NsdManager.DiscoveryListener() {
                 @Override
                 public void onStartDiscoveryFailed(String serviceType, int errorCode) {
                     SelfDiagnostics.log("ADB_PAIR", "NSD startDiscoveryFailed err=" + errorCode);
+                    stopPairingDiscoveryIfSession(sessionGen);
                 }
 
                 @Override
@@ -1379,10 +1456,60 @@ public class WirelessAdbPairer {
             activeDiscoveryListener = listener;
             try {
                 nsd.discoverServices(PAIRING_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener);
+                started = true;
+                scheduleDiscoveryHardTimeoutLocked(sessionGen, effectiveTimeoutMs);
             } catch (Throwable t) {
                 SelfDiagnostics.log("ADB_PAIR", "NSD discoverServices err: " + t.getMessage());
+            } finally {
+                if (!started) {
+                    stopPairingDiscoveryLocked();
+                }
             }
         }
+    }
+
+    private static void scheduleDiscoveryHardTimeoutLocked(long sessionGen, long timeoutMs) {
+        if (activeDiscoveryTimeoutFuture != null) {
+            try { activeDiscoveryTimeoutFuture.cancel(false); } catch (Throwable ignored) {}
+            activeDiscoveryTimeoutFuture = null;
+        }
+        activeDiscoveryTimeoutFuture = DISCOVERY_TIMEOUT_SCHEDULER.schedule(() -> {
+            if (stopPairingDiscoveryIfSession(sessionGen)) {
+                SelfDiagnostics.log("ADB_PAIR",
+                        "NSD pairing discovery auto-stopped after hard timeout (" + timeoutMs + "ms)");
+            }
+        }, Math.max(50L, timeoutMs), TimeUnit.MILLISECONDS);
+    }
+
+    static boolean stopPairingDiscoveryIfSession(long sessionGen) {
+        synchronized (NSD_LOCK) {
+            if (!discoveryActive || DISCOVERY_SESSION_GEN.get() != sessionGen) {
+                return false;
+            }
+            stopPairingDiscoveryLocked();
+            return true;
+        }
+    }
+
+    /**
+     * 供纯 JVM 单测验证 NSD/MulticastLock 硬超时自动释放机制。
+     */
+    static long armDiscoverySessionForTimeoutTest(long timeoutMs, Runnable onAutoReleased) {
+        synchronized (NSD_LOCK) {
+            stopPairingDiscoveryLocked();
+            discoveryActive = true;
+            long sessionGen = DISCOVERY_SESSION_GEN.incrementAndGet();
+            activeDiscoveryTimeoutFuture = DISCOVERY_TIMEOUT_SCHEDULER.schedule(() -> {
+                if (stopPairingDiscoveryIfSession(sessionGen) && onAutoReleased != null) {
+                    onAutoReleased.run();
+                }
+            }, Math.max(20L, timeoutMs), TimeUnit.MILLISECONDS);
+            return sessionGen;
+        }
+    }
+
+    static boolean isDiscoveryActive() {
+        return discoveryActive;
     }
 
     private static void handleResolvedPairingService(Context app, InetAddress host, int port, List<InetAddress> allHosts) {
@@ -1553,18 +1680,38 @@ public class WirelessAdbPairer {
 
     private static void stopPairingDiscoveryLocked() {
         discoveryActive = false;
-        if (activeNsdManager != null && activeDiscoveryListener != null) {
-            try {
-                activeNsdManager.stopServiceDiscovery(activeDiscoveryListener);
-            } catch (Throwable ignored) {}
+        DISCOVERY_SESSION_GEN.incrementAndGet();
+        ScheduledFuture<?> timeoutFuture = activeDiscoveryTimeoutFuture;
+        activeDiscoveryTimeoutFuture = null;
+        if (timeoutFuture != null) {
+            try { timeoutFuture.cancel(false); } catch (Throwable ignored) {}
         }
+
+        NsdManager nsd = activeNsdManager;
+        NsdManager.DiscoveryListener listener = activeDiscoveryListener;
         activeDiscoveryListener = null;
         activeNsdManager = null;
-        PrivilegeSeedManager.releaseMulticastLockQuietly(activeMulticastLock);
+
+        WifiManager.MulticastLock lock = activeMulticastLock;
         activeMulticastLock = null;
-        if (nsdResolveExecutor != null) {
-            nsdResolveExecutor.shutdownNow();
-            nsdResolveExecutor = null;
+
+        ExecutorService exec = nsdResolveExecutor;
+        nsdResolveExecutor = null;
+
+        try {
+            if (nsd != null && listener != null) {
+                try {
+                    nsd.stopServiceDiscovery(listener);
+                } catch (Throwable ignored) {}
+            }
+        } finally {
+            try {
+                PrivilegeSeedManager.releaseMulticastLockQuietly(lock);
+            } finally {
+                if (exec != null) {
+                    try { exec.shutdownNow(); } catch (Throwable ignored) {}
+                }
+            }
         }
     }
 

@@ -1,5 +1,6 @@
 package io.github.shellmind;
 
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -8,6 +9,7 @@ import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.os.BatteryManager;
 import android.os.Build;
+import android.os.PowerManager;
 import android.provider.Settings;
 
 import org.json.JSONArray;
@@ -27,7 +29,11 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * 公网 frp / 远程加密双向反向指令监听与安全执行引擎 (RemoteRelayCommandPoller)：
@@ -239,6 +245,27 @@ public final class RemoteRelayCommandPoller {
         CommandJournalEntry get(String commandId);
         void put(CommandJournalEntry entry);
         List<CommandJournalEntry> listPendingReports();
+
+        /**
+         * 原子 Check-Then-Act 认领接口：若 commandId 尚不存在，原子写入 entry 并返回 null；
+         * 若已存在，保持原记录不变并返回已有条目。
+         */
+        default CommandJournalEntry putIfAbsent(CommandJournalEntry entry) {
+            synchronized (this) {
+                if (entry == null || entry.commandId.isEmpty()) return null;
+                CommandJournalEntry prev = get(entry.commandId);
+                if (prev != null) return prev;
+                put(entry);
+                return null;
+            }
+        }
+
+        /**
+         * 用于进程内在途并发去重锁的账本作用域标识（共享同一底层文件的包装器返回相同 key）。
+         */
+        default String journalScopeKey() {
+            return "mem@" + System.identityHashCode(this);
+        }
     }
 
     /**
@@ -254,7 +281,7 @@ public final class RemoteRelayCommandPoller {
             return "exo_relay_pair_"+java.util.UUID.nameUUIDFromBytes(
                     scope.getBytes(java.nio.charset.StandardCharsets.UTF_8))+".json";
         }
-        @Override public CommandJournalEntry get(String id) {
+        @Override public synchronized CommandJournalEntry get(String id) {
             CommandJournalEntry entry=local.get(id);
             if(entry!=null)return entry;
             CommandJournalEntry old=legacy.get(id);
@@ -264,8 +291,15 @@ public final class RemoteRelayCommandPoller {
             return new CommandJournalEntry(id,"legacy",JOURNAL_STATE_IN_PROGRESS,
                     false,null,"",false,"",0,0);
         }
-        @Override public void put(CommandJournalEntry entry){local.put(entry);}
+        @Override public synchronized void put(CommandJournalEntry entry){local.put(entry);}
+        @Override public synchronized CommandJournalEntry putIfAbsent(CommandJournalEntry entry) {
+            if (entry == null || entry.commandId.isEmpty()) return null;
+            CommandJournalEntry existing = get(entry.commandId);
+            if (existing != null) return existing;
+            return local.putIfAbsent(entry);
+        }
         @Override public List<CommandJournalEntry> listPendingReports(){return local.listPendingReports();}
+        @Override public String journalScopeKey() { return local.journalScopeKey(); }
     }
 
     public static final class FileCommandJournalStore implements CommandJournalStore {
@@ -273,10 +307,18 @@ public final class RemoteRelayCommandPoller {
                 new java.util.concurrent.ConcurrentHashMap<>();
 
         private final File file;
+        private final String canonicalScopeKey;
         private final LinkedHashMap<String, CommandJournalEntry> entries = new LinkedHashMap<>();
 
         public FileCommandJournalStore(File file) {
             this.file = file;
+            String key;
+            try {
+                key = file != null ? file.getCanonicalPath() : ("file@" + System.identityHashCode(this));
+            } catch (Throwable ignored) {
+                key = file != null ? file.getAbsolutePath() : ("file@" + System.identityHashCode(this));
+            }
+            this.canonicalScopeKey = "file:" + key;
             loadFromDiskLocked();
         }
 
@@ -326,6 +368,22 @@ public final class RemoteRelayCommandPoller {
             entries.put(entry.commandId, entry);
             pruneReportedLocked();
             saveToDiskLocked();
+        }
+
+        @Override
+        public synchronized CommandJournalEntry putIfAbsent(CommandJournalEntry entry) {
+            if (entry == null || entry.commandId.isEmpty()) return null;
+            CommandJournalEntry prev = entries.get(entry.commandId);
+            if (prev != null) return prev;
+            entries.put(entry.commandId, entry);
+            pruneReportedLocked();
+            saveToDiskLocked();
+            return null;
+        }
+
+        @Override
+        public String journalScopeKey() {
+            return canonicalScopeKey;
         }
 
         @Override
@@ -413,6 +471,15 @@ public final class RemoteRelayCommandPoller {
         }
 
         @Override
+        public synchronized CommandJournalEntry putIfAbsent(CommandJournalEntry entry) {
+            if (entry == null || entry.commandId.isEmpty()) return null;
+            CommandJournalEntry prev = entries.get(entry.commandId);
+            if (prev != null) return prev;
+            entries.put(entry.commandId, entry);
+            return null;
+        }
+
+        @Override
         public synchronized List<CommandJournalEntry> listPendingReports() {
             List<CommandJournalEntry> out = new ArrayList<>();
             for (CommandJournalEntry e : entries.values()) {
@@ -434,6 +501,11 @@ public final class RemoteRelayCommandPoller {
         default ExoRemoteClient.EngineJsonResponse ackCommand(JSONObject ackBody) {
             return new ExoRemoteClient.EngineJsonResponse(true, 200, new JSONObject(), "NONE", "", true, "");
         }
+
+        /**
+         * 进入隐身模式、锁屏 Doze 或主动停机时立刻中止在途阻塞读，防止后台偷跑耗电。
+         */
+        default void abortInFlight() {}
     }
 
     /**
@@ -444,12 +516,16 @@ public final class RemoteRelayCommandPoller {
     }
 
     /**
-     * 网络可达状态与设备/配对前置条件提供器。
+     * 网络可达状态、省电 Doze 状态与设备/配对前置条件提供器。
      */
     public interface RuntimeConditionProvider {
         boolean isPairedAndEnabled();
         boolean isNetworkAvailable();
         String getDeviceId();
+
+        default boolean isDeviceInDozeOrIdle() {
+            return false;
+        }
     }
 
     /**
@@ -470,6 +546,8 @@ public final class RemoteRelayCommandPoller {
     private static volatile RemoteRelayCommandPoller sActivePoller;
     private static volatile boolean sSuppressedByFullDuplexStream = false;
     private static final Object SINGLETON_LOCK = new Object();
+    private static final Set<String> ACTIVE_IN_FLIGHT_COMMANDS =
+            Collections.newSetFromMap(new ConcurrentHashMap<>());
 
     private final RuntimeConditionProvider conditionProvider;
     private final RelayTransport transport;
@@ -479,9 +557,12 @@ public final class RemoteRelayCommandPoller {
     private final CommandJournalStore journalStore;
     private ExoHostProfileStore.HostProfile pairedHost;
     private Runnable replyPulse;
+    private Context powerReceiverContext;
+    private BroadcastReceiver powerStateReceiver;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean waitingForNetwork = new AtomicBoolean(false);
+    private final AtomicBoolean waitingForDoze = new AtomicBoolean(false);
     private final Object networkWaitLock = new Object();
 
     private volatile Thread workerThread;
@@ -660,6 +741,7 @@ public final class RemoteRelayCommandPoller {
 
     public void start() {
         if (!running.compareAndSet(false, true)) return;
+        registerPowerReceiverIfNeeded();
         Thread t = new Thread(this::runLoop, "sm-remote-relay-poller");
         t.setDaemon(true);
         workerThread = t;
@@ -669,6 +751,11 @@ public final class RemoteRelayCommandPoller {
     public void stop() {
         running.set(false);
         waitingForNetwork.set(false);
+        waitingForDoze.set(false);
+        unregisterPowerReceiverQuietly();
+        try {
+            transport.abortInFlight();
+        } catch (Throwable ignored) {}
         synchronized (networkWaitLock) {
             networkWaitLock.notifyAll();
         }
@@ -687,6 +774,52 @@ public final class RemoteRelayCommandPoller {
 
     public boolean isWaitingForNetwork() {
         return waitingForNetwork.get();
+    }
+
+    public boolean isWaitingForDoze() {
+        return waitingForDoze.get();
+    }
+
+    private void registerPowerReceiverIfNeeded() {
+        Context app = powerReceiverContext;
+        if (app == null || powerStateReceiver != null) return;
+        try {
+            IntentFilter filter = new IntentFilter();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                filter.addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED);
+            }
+            filter.addAction(Intent.ACTION_SCREEN_ON);
+            filter.addAction(Intent.ACTION_SCREEN_OFF);
+            BroadcastReceiver rx = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    if (!running.get()) return;
+                    if (conditionProvider.isDeviceInDozeOrIdle() || !conditionProvider.isPairedAndEnabled()) {
+                        try { transport.abortInFlight(); } catch (Throwable ignored) {}
+                    }
+                    notifyNetworkAvailable();
+                }
+            };
+            if (Build.VERSION.SDK_INT >= 33) {
+                app.registerReceiver(rx, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                app.registerReceiver(rx, filter);
+            }
+            powerStateReceiver = rx;
+        } catch (Throwable ignored) {
+            powerStateReceiver = null;
+        }
+    }
+
+    private void unregisterPowerReceiverQuietly() {
+        Context app = powerReceiverContext;
+        BroadcastReceiver rx = powerStateReceiver;
+        powerStateReceiver = null;
+        if (app != null && rx != null) {
+            try {
+                app.unregisterReceiver(rx);
+            } catch (Throwable ignored) {}
+        }
     }
 
     public int getConsecutiveFailures() {
@@ -765,57 +898,68 @@ public final class RemoteRelayCommandPoller {
         if (cmd == null || cmd.commandId.isEmpty()) return true;
         String deviceId = sanitizeRelayDeviceId(rawDeviceId);
         CommandJournalStore store = journal != null ? journal : new InMemoryCommandJournalStore();
+        String inFlightKey = store.journalScopeKey() + "#" + cmd.commandId;
 
-        CommandJournalEntry existing = store.get(cmd.commandId);
-        if (existing != null) {
-            if (existing.isTerminal()) {
-                return deliverEntryAndMarkReported(deviceId, existing, store, resultSender);
-            }
-            if (JOURNAL_STATE_IN_PROGRESS.equals(existing.state)) {
-                ExecutionOutcome interrupted = ExecutionOutcome.unknownInterrupted(
-                        "上次执行该指令途中手机进程中断，执行结果未知，已阻止自动重跑以免重复操作，请核对后决定");
-                CommandJournalEntry terminalEntry = new CommandJournalEntry(
-                        cmd.commandId, cmd.commandType, JOURNAL_STATE_TERMINAL_PENDING,
-                        interrupted.ok, interrupted.result, interrupted.error,
-                        interrupted.blockedBySafetyGuard, interrupted.status,
-                        System.currentTimeMillis(), interrupted.completedAtMs);
-                store.put(terminalEntry);
-                return deliverEntryAndMarkReported(deviceId, terminalEntry, store, resultSender);
-            }
+        // 进程内原子在途去重：WS 实时流与 HTTP 轮询切换瞬间若同时收到同一 commandId，
+        // 仅允许率先抢占到的唯一线程执行，另一线程立即让出，杜绝双执行也绝不误覆盖为 unknown_interrupted。
+        if (!ACTIVE_IN_FLIGHT_COMMANDS.add(inFlightKey)) {
+            return true;
         }
 
-        // 1. 先确认收件 ack
-        if (ackSender != null) {
-            try {
-                ackSender.sendAck(deviceId, cmd.commandId, System.currentTimeMillis());
-            } catch (Throwable ignored) {}
-        }
-
-        // 2. 执行前落盘 in_progress
-        long nowMs = System.currentTimeMillis();
-        store.put(new CommandJournalEntry(
-                cmd.commandId, cmd.commandType, JOURNAL_STATE_IN_PROGRESS,
-                false, null, "", false, "", nowMs, 0L));
-
-        // 3. 安全分发执行
-        ExecutionOutcome outcome;
         try {
-            outcome = executor != null ? executor.execute(cmd) : ExecutionOutcome.failure("no_executor");
-            if (outcome == null) {
-                outcome = ExecutionOutcome.failure("null_executor_outcome");
-            }
-        } catch (Throwable ex) {
-            outcome = ExecutionOutcome.failure(
-                    ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName());
-        }
+            long nowMs = System.currentTimeMillis();
+            CommandJournalEntry inProgressEntry = new CommandJournalEntry(
+                    cmd.commandId, cmd.commandType, JOURNAL_STATE_IN_PROGRESS,
+                    false, null, "", false, "", nowMs, 0L);
 
-        // 4. 先持久化终态到待回传队列，再回传并严格校验确认
-        CommandJournalEntry terminalEntry = new CommandJournalEntry(
-                cmd.commandId, cmd.commandType, JOURNAL_STATE_TERMINAL_PENDING,
-                outcome.ok, outcome.result, outcome.error, outcome.blockedBySafetyGuard,
-                outcome.status, System.currentTimeMillis(), outcome.completedAtMs);
-        store.put(terminalEntry);
-        return deliverEntryAndMarkReported(deviceId, terminalEntry, store, resultSender);
+            // 原子 Check-Then-Act：只有 commandId 在账本中不存在时才会写入 in_progress 并获得唯一执行权
+            CommandJournalEntry existing = store.putIfAbsent(inProgressEntry);
+            if (existing != null) {
+                if (existing.isTerminal()) {
+                    return deliverEntryAndMarkReported(deviceId, existing, store, resultSender);
+                }
+                if (JOURNAL_STATE_IN_PROGRESS.equals(existing.state)) {
+                    ExecutionOutcome interrupted = ExecutionOutcome.unknownInterrupted(
+                            "上次执行该指令途中手机进程中断，执行结果未知，已阻止自动重跑以免重复操作，请核对后决定");
+                    CommandJournalEntry terminalEntry = new CommandJournalEntry(
+                            cmd.commandId, cmd.commandType, JOURNAL_STATE_TERMINAL_PENDING,
+                            interrupted.ok, interrupted.result, interrupted.error,
+                            interrupted.blockedBySafetyGuard, interrupted.status,
+                            System.currentTimeMillis(), interrupted.completedAtMs);
+                    store.put(terminalEntry);
+                    return deliverEntryAndMarkReported(deviceId, terminalEntry, store, resultSender);
+                }
+            }
+
+            // 1. 先确认收件 ack
+            if (ackSender != null) {
+                try {
+                    ackSender.sendAck(deviceId, cmd.commandId, System.currentTimeMillis());
+                } catch (Throwable ignored) {}
+            }
+
+            // 2. 安全分发执行
+            ExecutionOutcome outcome;
+            try {
+                outcome = executor != null ? executor.execute(cmd) : ExecutionOutcome.failure("no_executor");
+                if (outcome == null) {
+                    outcome = ExecutionOutcome.failure("null_executor_outcome");
+                }
+            } catch (Throwable ex) {
+                outcome = ExecutionOutcome.failure(
+                        ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName());
+            }
+
+            // 3. 先持久化终态到待回传队列，再回传并严格校验确认
+            CommandJournalEntry terminalEntry = new CommandJournalEntry(
+                    cmd.commandId, cmd.commandType, JOURNAL_STATE_TERMINAL_PENDING,
+                    outcome.ok, outcome.result, outcome.error, outcome.blockedBySafetyGuard,
+                    outcome.status, System.currentTimeMillis(), outcome.completedAtMs);
+            store.put(terminalEntry);
+            return deliverEntryAndMarkReported(deviceId, terminalEntry, store, resultSender);
+        } finally {
+            ACTIVE_IN_FLIGHT_COMMANDS.remove(inFlightKey);
+        }
     }
 
     /**
@@ -874,10 +1018,19 @@ public final class RemoteRelayCommandPoller {
             lastPullError = "not_paired_or_disabled";
             return false;
         }
+        if (conditionProvider.isDeviceInDozeOrIdle()) {
+            lastPullError = "device_doze_idle";
+            return false;
+        }
         String deviceId = sanitizeRelayDeviceId(conditionProvider.getDeviceId());
         boolean pendingFlushedOk = flushPendingReports(deviceId);
 
         ExoRemoteClient.EngineJsonResponse pullResp = transport.pull(deviceId, waitMs);
+        // 拉取阻塞返回瞬间再次复核隐身/Doze/停机态：绝不在隐身或 Doze 状态下消费并执行任何指令
+        if (!conditionProvider.isPairedAndEnabled() || conditionProvider.isDeviceInDozeOrIdle()) {
+            lastPullError = !conditionProvider.isPairedAndEnabled() ? "not_paired_or_disabled" : "device_doze_idle";
+            return false;
+        }
         if (pullResp == null || !pullResp.ok) {
             int st = pullResp != null ? pullResp.status : 0;
             String err = pullResp != null && !pullResp.error.isEmpty() ? pullResp.error : ("http_" + st);
@@ -913,6 +1066,7 @@ public final class RemoteRelayCommandPoller {
         };
 
         for (RelayCommand cmd : commands) {
+            if (!conditionProvider.isPairedAndEnabled() || conditionProvider.isDeviceInDozeOrIdle()) break;
             if (!running.get() && Thread.currentThread().isInterrupted()) break;
             if (cmd == null || cmd.commandId.isEmpty()) continue;
             if (!executeRelayCommandWithJournal(deviceId, cmd, journalStore, executor, ackSender, resultSender)) {
@@ -929,12 +1083,29 @@ public final class RemoteRelayCommandPoller {
                 if (!conditionProvider.isPairedAndEnabled()) {
                     break;
                 }
-                // 2. 断网挂起：无网络时安静阻塞等待，绝不空转刷电
+                // 2. 锁屏 Doze 深度休眠退让：安静挂起零网络轮询，绝不后台偷跑耗电
+                if (conditionProvider.isDeviceInDozeOrIdle()) {
+                    waitingForDoze.set(true);
+                    synchronized (networkWaitLock) {
+                        while (running.get()
+                                && conditionProvider.isPairedAndEnabled()
+                                && conditionProvider.isDeviceInDozeOrIdle()) {
+                            networkWaitLock.wait(60_000L);
+                        }
+                    }
+                    waitingForDoze.set(false);
+                    if (!running.get() || !conditionProvider.isPairedAndEnabled()) {
+                        break;
+                    }
+                    continue;
+                }
+                // 3. 断网挂起：无网络时安静阻塞等待，绝不空转刷电
                 if (!conditionProvider.isNetworkAvailable()) {
                     waitingForNetwork.set(true);
                     synchronized (networkWaitLock) {
                         while (running.get()
                                 && conditionProvider.isPairedAndEnabled()
+                                && !conditionProvider.isDeviceInDozeOrIdle()
                                 && !conditionProvider.isNetworkAvailable()) {
                             networkWaitLock.wait(60_000L);
                         }
@@ -946,7 +1117,7 @@ public final class RemoteRelayCommandPoller {
                     continue;
                 }
 
-                // 3. 拉取并执行指令
+                // 4. 拉取并执行指令
                 boolean ok;
                 try {
                     ok = pollAndProcessOnce();
@@ -957,6 +1128,9 @@ public final class RemoteRelayCommandPoller {
 
                 if (!running.get() || !conditionProvider.isPairedAndEnabled()) {
                     break;
+                }
+                if (conditionProvider.isDeviceInDozeOrIdle()) {
+                    continue;
                 }
 
                 if (ok) {
@@ -991,7 +1165,9 @@ public final class RemoteRelayCommandPoller {
             Thread.currentThread().interrupt();
         } finally {
             waitingForNetwork.set(false);
+            waitingForDoze.set(false);
             running.set(false);
+            unregisterPowerReceiverQuietly();
             if (workerThread == Thread.currentThread()) {
                 workerThread = null;
             }
@@ -1101,6 +1277,16 @@ public final class RemoteRelayCommandPoller {
         }
     }
 
+    public static boolean isDeviceIdleDoze(Context app) {
+        if (app == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return false;
+        try {
+            PowerManager pm = (PowerManager) app.getApplicationContext().getSystemService(Context.POWER_SERVICE);
+            return pm != null && pm.isDeviceIdleMode();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     public static RemoteRelayCommandPoller createAndroidPoller(Context ctx) {
         final Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
         final ExoHostProfileStore.HostProfile paired=ExoHostProfileStore.getActiveHost(app);
@@ -1119,9 +1305,25 @@ public final class RemoteRelayCommandPoller {
             public String getDeviceId() {
                 return resolveStableDeviceId(app);
             }
+
+            @Override
+            public boolean isDeviceInDozeOrIdle() {
+                return isDeviceIdleDoze(app);
+            }
         };
-        java.util.concurrent.atomic.AtomicReference<String> pairedPullKey = new java.util.concurrent.atomic.AtomicReference<>("");
+        final AtomicReference<String> pairedPullKey = new AtomicReference<>("");
+        final AtomicReference<CountDownLatch> inFlightPullLatch = new AtomicReference<>(null);
+        final AtomicBoolean inFlightAborted = new AtomicBoolean(false);
         RelayTransport transport = new RelayTransport() {
+            @Override
+            public void abortInFlight() {
+                inFlightAborted.set(true);
+                CountDownLatch latch = inFlightPullLatch.getAndSet(null);
+                if (latch != null) {
+                    latch.countDown();
+                }
+            }
+
             @Override
             public ExoRemoteClient.EngineJsonResponse pull(String deviceId, int waitMs) {
                 ExoHostProfileStore.HostProfile host = ExoHostProfileStore.getActiveHost(app);
@@ -1129,12 +1331,46 @@ public final class RemoteRelayCommandPoller {
                     return new ExoRemoteClient.EngineJsonResponse(false, 0, new JSONObject(),
                             "NONE", "", false, "no_host_profile");
                 }
+                if (!cond.isPairedAndEnabled() || cond.isDeviceInDozeOrIdle()) {
+                    return new ExoRemoteClient.EngineJsonResponse(false, 0, new JSONObject(),
+                            "NONE", "", false, "paused_for_stealth_or_doze");
+                }
                 String devName = Build.MODEL != null && !Build.MODEL.trim().isEmpty()
                         ? Build.MODEL.trim() : "Android";
                 String appVer = BuildConfig.VERSION_NAME != null ? BuildConfig.VERSION_NAME : "";
                 String path = buildPullPath(deviceId, waitMs, devName, appVer);
                 int readTimeoutMs = clampWaitMs(waitMs) + DEFAULT_READ_TIMEOUT_BUFFER_MS;
-                ExoRemoteClient.EngineJsonResponse result = ExoRemoteClient.requestEngineJsonForRelay(app, host, "GET", path, null, readTimeoutMs);
+
+                inFlightAborted.set(false);
+                CountDownLatch latch = new CountDownLatch(1);
+                inFlightPullLatch.set(latch);
+                AtomicReference<ExoRemoteClient.EngineJsonResponse> respHolder = new AtomicReference<>(null);
+                AppExecutors.runIo(() -> {
+                    try {
+                        ExoRemoteClient.EngineJsonResponse res = ExoRemoteClient.requestEngineJsonForRelay(
+                                app, host, "GET", path, null, readTimeoutMs);
+                        respHolder.set(res);
+                    } catch (Throwable t) {
+                        respHolder.set(new ExoRemoteClient.EngineJsonResponse(false, 0, new JSONObject(),
+                                "NONE", "", false, t.getMessage() != null ? t.getMessage() : "relay_pull_error"));
+                    } finally {
+                        latch.countDown();
+                    }
+                });
+                try {
+                    latch.await(readTimeoutMs + 2_000L, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    inFlightAborted.set(true);
+                } finally {
+                    inFlightPullLatch.compareAndSet(latch, null);
+                }
+                if (inFlightAborted.get() || !cond.isPairedAndEnabled() || cond.isDeviceInDozeOrIdle()) {
+                    pairedPullKey.set("");
+                    return new ExoRemoteClient.EngineJsonResponse(false, 0, new JSONObject(),
+                            "NONE", "", false, "aborted_for_stealth_or_doze");
+                }
+                ExoRemoteClient.EngineJsonResponse result = respHolder.get();
                 pairedPullKey.set(result != null && result.encrypted && result.ok ? host.keyId : "");
                 return result;
             }
@@ -1169,8 +1405,9 @@ public final class RemoteRelayCommandPoller {
         CommandJournalStore journal = FileCommandJournalStore.forPair(app,paired);
         RemoteRelayCommandPoller poller=new RemoteRelayCommandPoller(cond, transport, exec, Thread::sleep, DEFAULT_WAIT_MS, journal);
         poller.pairedHost=paired;
+        poller.powerReceiverContext=app;
         poller.replyPulse=()->TurnReplyAlerts.pulse(app,()->poller.running.get()
-                && cond.isPairedAndEnabled() && cond.isNetworkAvailable() ? paired : null);
+                && cond.isPairedAndEnabled() && !cond.isDeviceInDozeOrIdle() && cond.isNetworkAvailable() ? paired : null);
         return poller;
     }
 

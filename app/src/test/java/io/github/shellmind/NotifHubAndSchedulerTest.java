@@ -212,6 +212,9 @@ public class NotifHubAndSchedulerTest {
         assertTrue(NotificationVaultDb.SQL_CREATE_NOTIFICATIONS.contains("CREATE TABLE IF NOT EXISTS notifications"));
         assertTrue(NotificationVaultDb.SQL_CREATE_CARDS.contains("CREATE TABLE IF NOT EXISTS extracted_cards"));
 
+        // 模拟 Android PackageManager 在纯 JVM 单元测试中动态解析系统应用名（不再依赖硬编码商业包名表）
+        NotificationInfoExtractor.registerResolvedAppName("com.tencent.mm", "微信");
+
         NotificationVaultDb vault = NotificationVaultDb.createInMemoryForTest();
         long now = shanghaiTime(2026, 12, 27, 18, 0);
         long eightDaysAgo = now - 8L * 24L * 3600L * 1000L;
@@ -462,6 +465,9 @@ public class NotifHubAndSchedulerTest {
         assertFalse(afterFireOnce.enabled);
 
         // 验证 ScheduledTaskReceiver 触发「重要通知简报」时能把 NotificationVaultDb 的取件码/高铁/重点消息打包进通知
+        // 模拟 Android PackageManager 在纯 JVM 单元测试中动态解析系统应用名（不再依赖硬编码商业包名表）
+        NotificationInfoExtractor.registerResolvedAppName("com.tencent.mm", "微信");
+
         NotificationVaultDb vault = NotificationVaultDb.createInMemoryForTest();
         long fireNow = shanghaiTime(2026, 12, 28, 8, 0);
         vault.recordNotification("k1", "com.cainiao.wireless", "菜鸟驿站", "菜鸟驿站",

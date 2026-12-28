@@ -106,9 +106,6 @@ public class FastNluEngine {
             {"DND", "勿扰模式", "勿扰", "免打扰"},
             {"ALARM", "闹钟", "叫我起床", "定个闹钟"},
             {"TIMER", "倒计时", "计时器"},
-            {"ALIPAY_SCAN", "扫一扫", "支付宝扫码", "打开扫码"},
-            {"ALIPAY_PAY", "付款码", "支付码", "收付款"},
-            {"ALIPAY_BUS", "乘车码", "地铁码", "公交码"},
             {"POCKET_NOTE", "帮我记个取件码", "记个取件码", "记住取件码", "记一下取件码", "记取件码", "帮我记一下", "记一下", "记入跑腿账本", "记一下待办", "记个备忘", "记个待办", "备忘"}
     };
 
@@ -176,8 +173,23 @@ public class FastNluEngine {
     private static final Pattern ALARM_TIME_PATTERN = Pattern.compile("(\\d{1,2})\\s*(?:点|:|：)\\s*(半|\\d{1,2})?");
     private static final Pattern TIMER_MIN_SEC_PATTERN = Pattern.compile("(\\d{1,3})\\s*(小时|分钟|分|秒)");
     private static final Pattern SEARCH_PORTAL_PATTERN = Pattern.compile(
-            "^(?:打开|跳到)(淘宝|京东|美团|B站|哔哩哔哩|高德|高德地图)(?:并|上|里)?(?:搜索|搜一下|搜|导航去|导航到|去)(.+)",
+            "^(?:打开|跳到)([\\u4e00-\\u9fa5A-Za-z0-9]{1,10}?)(?:并|上|里)?(?:搜索|搜一下|搜|导航去|导航到)(.+)",
             Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+
+    /**
+     * 否定词护栏：凡带“别/不要/不用/不必/无需/不想/先别/千万别/请勿”等禁止执行表达（排除“别忘了/不要忘了”），
+     * 一律阻断本地硬件快反射，交由真智能理解，绝不出现“别定闹钟却定了闹钟”“不用进隐身却进隐身”。
+     */
+    private static final Pattern NEGATION_GUARD_PATTERN = Pattern.compile(
+            "(?:千万别|千万不要|千万不用|先别|先不要|暂时别|暂时不要|暂时不用|别再|不要再|别给我|不要给我|别帮我|不要帮我|别|不要|不用|不必|无需|不需要|不想|不打算|不准备|没必要|请勿)(?!忘|忘了)"
+    );
+
+    /**
+     * 闲聊/叙述/抱怨语境护栏：避免普通聊天里提到“闹钟/手电筒/声音/亮度/隐身/倒计时”被快反射抢跑截胡。
+     */
+    private static final Pattern NARRATIVE_CHAT_GUARD_PATTERN = Pattern.compile(
+            "(?:昨晚|昨天|前天|刚才|刚刚|上次|以前|之前|那时候|如果|假如|要是|听说|好像|感觉|以为|居然|竟然|没响|坏了|好亮|太亮|好暗|太暗|好吵|太吵|太大声|真亮|真吵|角色|技能|活动|买了|想买|买个|推荐个|怎么样|好用吗|是不是|迟到了|忘了|忘记)"
+    );
 
     private static final String[] BYPASS_CUES = {
             "为什么", "怎么", "如何", "哪个", "吗", "呢", "是什么", "能不能",
@@ -190,11 +202,23 @@ public class FastNluEngine {
             "以后", "永远", "记住我", "我不喜欢", "我喜欢"
     };
 
+    static boolean hasNegationGuard(String rawText) {
+        if (rawText == null || rawText.trim().isEmpty()) return false;
+        return NEGATION_GUARD_PATTERN.matcher(rawText.trim()).find();
+    }
+
+    static boolean isNarrativeOrChatSentence(String rawText) {
+        if (rawText == null || rawText.trim().isEmpty()) return false;
+        return NARRATIVE_CHAT_GUARD_PATTERN.matcher(rawText.trim()).find();
+    }
+
     static boolean shouldBypassLocalReflex(String rawText) {
         if (rawText == null) return true;
         String text = rawText.trim();
         if (text.isEmpty() || text.length() > 72) return true;
         if (text.contains("?") || text.contains("？")) return true;
+        if (hasNegationGuard(text)) return true;
+        if (isNarrativeOrChatSentence(text)) return true;
         String low = text.toLowerCase(Locale.ROOT);
         if (low.contains("http://") || low.contains("https://")) return true;
         if (text.contains("然后") || text.contains("接着") || text.contains("顺便") || text.contains("发给")) {
@@ -210,6 +234,63 @@ public class FastNluEngine {
             if (cueTarget.contains(cue)) return true;
         }
         return false;
+    }
+
+    private static boolean isExplicitTorchCommand(String text) {
+        if (text == null || text.length() > 16 || hasNegationGuard(text)) return false;
+        String c = text.replaceAll("[。！!，,\\s]+$", "");
+        return c.equals("手电筒") || c.equals("手电") || c.equals("闪光灯")
+                || c.matches("^(?:请)?(?:帮我)?(?:打开|开启|开一下|开|启动|关闭|关掉|关上|关)(?:一下)?(?:手机)?(?:手电筒|手电|闪光灯)$");
+    }
+
+    private static boolean isExplicitBrightnessCommand(String text) {
+        if (text == null || text.length() > 22 || hasNegationGuard(text)) return false;
+        return NUM_PATTERN.matcher(text).find()
+                || text.contains("调亮") || text.contains("调暗")
+                || text.contains("亮一点") || text.contains("暗一点")
+                || text.contains("调高") || text.contains("调低")
+                || text.contains("升高") || text.contains("降低")
+                || text.contains("最亮") || text.contains("最暗")
+                || text.contains("亮度调") || text.contains("亮度设");
+    }
+
+    private static boolean isExplicitVolumeCommand(String text) {
+        if (text == null || text.length() > 22 || hasNegationGuard(text)) return false;
+        String low = text.toLowerCase(Locale.ROOT);
+        if (low.contains("mute") || low.contains("unmute") || low.contains("silent")
+                || text.contains("静音") || text.contains("大声点") || text.contains("小声点")
+                || text.contains("恢复声音")) {
+            return true;
+        }
+        return NUM_PATTERN.matcher(text).find()
+                || text.contains("调大") || text.contains("调小")
+                || text.contains("调高") || text.contains("调低")
+                || text.contains("调到") || text.contains("设为")
+                || text.contains("音量加") || text.contains("音量减")
+                || text.contains("声音大") || text.contains("声音小")
+                || text.contains("关掉声音") || text.contains("关闭声音");
+    }
+
+    private static boolean isExplicitDndCommand(String text) {
+        if (text == null || text.length() > 18 || hasNegationGuard(text)) return false;
+        String c = text.replaceAll("[。！!，,\\s]+$", "");
+        return c.equals("勿扰") || c.equals("勿扰模式") || c.equals("免打扰")
+                || c.matches("^(?:请)?(?:帮我)?(?:打开|开启|开一下|开|启动|进入|关闭|关掉|退出|取消|解除|停用)(?:一下)?(?:系统)?(?:勿扰模式|勿扰|免打扰模式|免打扰)$");
+    }
+
+    private static boolean isExplicitAlarmCommand(String text) {
+        if (text == null || text.length() > 28 || hasNegationGuard(text)) return false;
+        if (!ALARM_TIME_PATTERN.matcher(text).find()) return false;
+        return text.contains("定") || text.contains("设") || text.contains("建")
+                || text.contains("加") || text.contains("叫我") || text.contains("喊我")
+                || text.startsWith("闹钟");
+    }
+
+    private static boolean isExplicitTimerCommand(String text) {
+        if (text == null || text.length() > 26 || hasNegationGuard(text)) return false;
+        if (!TIMER_MIN_SEC_PATTERN.matcher(text).find()) return false;
+        return text.contains("倒计时") || text.contains("计时")
+                || text.contains("开始") || text.contains("定") || text.contains("设");
     }
 
     static boolean isLongTermPreferenceStatement(String text) {
@@ -294,6 +375,7 @@ public class FastNluEngine {
         String text = rawText.trim();
         if (text.isEmpty() || text.length() > 22) return StealthCommandKind.NONE;
         if (text.contains("?") || text.contains("？")) return StealthCommandKind.NONE;
+        if (hasNegationGuard(text)) return StealthCommandKind.NONE;
         String clean = text.replaceAll("[。！!，,、\\s]+$", "");
         if (clean.isEmpty()) return StealthCommandKind.NONE;
         if (clean.contains("怎么") || clean.contains("如何") || clean.contains("为什么")
@@ -726,6 +808,8 @@ public class FastNluEngine {
         return new String[]{appWord, query};
     }
 
+    /** @deprecated 已停止在运行期使用硬编码商业私有深链，仅保留纯编码辅助供历史回归兼容。 */
+    @Deprecated
     static String buildJdSearchUri(String query) {
         try {
             JSONObject params = new JSONObject()
@@ -980,15 +1064,16 @@ public class FastNluEngine {
                 return done(t0, "设备体检 " + rep.passCount + "/6", rep.toMarkdown());
             }
 
-            // 3. 隐私隐身模式（统一走 AutoStealthGuard 1 级真隐身与无损恢复，零 WRITE_SECURE_SETTINGS 亦可生效）
-            if (tags.contains("RESTORE_DEV") || (tags.contains("SHIELD") && wantOff)) {
+            // 3. 隐私隐身模式（仅命中明确短指令且通过否定词护栏，统一走 AutoStealthGuard 1 级真隐身与无损恢复）
+            StealthCommandKind fallbackStealth = matchOfflineStealthCommand(text);
+            if (fallbackStealth == StealthCommandKind.EXIT) {
                 String msg = AutoStealthGuard.exitTrueStealth(ctx);
                 boolean failed = msg != null && (msg.startsWith("❌") || msg.contains("未能"));
                 String badge = failed ? "未能恢复调试开关" : "已退出隐私隐身模式";
                 return done(t0, badge, msg);
             }
-            if (tags.contains("SHIELD")) {
-                boolean forceFull = text.contains("彻底") || text.contains("强制") || text.contains("全关");
+            if (fallbackStealth == StealthCommandKind.ENTER || fallbackStealth == StealthCommandKind.ENTER_FORCE_FULL) {
+                boolean forceFull = fallbackStealth == StealthCommandKind.ENTER_FORCE_FULL;
                 String msg = AutoStealthGuard.enterTrueStealth(ctx, forceFull);
                 boolean failed = msg != null && (msg.startsWith("❌") || msg.contains("未能"));
                 String badge = failed ? "未能开启隐私隐身" : "已进入隐私隐身模式";
@@ -1008,16 +1093,16 @@ public class FastNluEngine {
                 }
             }
 
-            // 5. 手电筒
-            if (tags.contains("TORCH")) {
+            // 5. 手电筒（显式短指令校验 + 否定词护栏）
+            if (tags.contains("TORCH") && isExplicitTorchCommand(text)) {
                 StateSnapshotManager.setTorchWithSnapshot(ctx, !wantOff && wantOn);
                 FeedbackController.pulseSuccess(ctx);
                 return done(t0, "手电筒" + (wantOff ? "已关" : "已开"),
                         "已切换手机闪光灯开关（直接说「撤回」即可恢复）");
             }
 
-            // 6. 屏幕亮度
-            if (tags.contains("BRIGHTNESS")) {
+            // 6. 屏幕亮度（显式调节意图校验 + 否定词护栏）
+            if (tags.contains("BRIGHTNESS") && isExplicitBrightnessCommand(text)) {
                 int beforeMode = Settings.System.getInt(ctx.getContentResolver(),
                         Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL);
                 int cur = Settings.System.getInt(ctx.getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, 128);
@@ -1046,8 +1131,8 @@ public class FastNluEngine {
                 return done(t0, "亮度已调至 " + shownPct + "%", "屏幕亮度已调至 " + shownPct + "%（直接说「撤回」即可恢复）");
             }
 
-            // 10. 媒体/铃声/通知音量与静音
-            if (tags.contains("VOLUME")) {
+            // 10. 媒体/铃声/通知音量与静音（显式音量调节意图校验）
+            if (tags.contains("VOLUME") && isExplicitVolumeCommand(text)) {
                 AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
                 if (am != null) {
                     String lowText = text.toLowerCase(Locale.ROOT);
@@ -1126,8 +1211,8 @@ public class FastNluEngine {
                 }
             }
 
-            // 11. 勿扰模式（优先系统勿扰控制权限；走 WRITE_SECURE_SETTINGS 写 zen_mode 后必须 80ms 延迟双重回读，防止 Android 14 回滚导致假成功）
-            if (tags.contains("DND")) {
+            // 11. 勿扰模式（优先系统勿扰控制权限；显式开关校验 + 80ms 延迟双重回读）
+            if (tags.contains("DND") && isExplicitDndCommand(text)) {
                 NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
                 DndControlPort port = createAndroidDndPort(ctx, nm);
                 int prevZenInt = port.getZenModeInt();
@@ -1174,8 +1259,8 @@ public class FastNluEngine {
                 return done(t0, outcome.badge, outcome.summary);
             }
 
-            // 12. 静默定闹钟 (P0 EXTRA_SKIP_UI=true)
-            if (tags.contains("ALARM")) {
+            // 12. 静默定闹钟 (P0 EXTRA_SKIP_UI=true，显式设定意图 + 否定词护栏)
+            if (tags.contains("ALARM") && isExplicitAlarmCommand(text)) {
                 Matcher tm = ALARM_TIME_PATTERN.matcher(text);
                 if (tm.find()) {
                     int hour = Integer.parseInt(tm.group(1));
@@ -1183,6 +1268,8 @@ public class FastNluEngine {
                     int minute = "半".equals(minPart) ? 30 : (minPart != null ? Integer.parseInt(minPart) : 0);
                     if ((text.contains("下午") || text.contains("晚上") || text.contains("今晚")) && hour < 12) {
                         hour += 12;
+                    } else if ((text.contains("晚上") || text.contains("今晚") || text.contains("午夜") || text.contains("半夜")) && hour == 12) {
+                        hour = 0;
                     }
                     if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
                         Intent ai = new Intent(AlarmClock.ACTION_SET_ALARM)
@@ -1199,8 +1286,8 @@ public class FastNluEngine {
                 }
             }
 
-            // 13. 静默倒计时
-            if (tags.contains("TIMER")) {
+            // 13. 静默倒计时（显式启动意图 + 否定词护栏）
+            if (tags.contains("TIMER") && isExplicitTimerCommand(text)) {
                 Matcher mm = TIMER_MIN_SEC_PATTERN.matcher(text);
                 if (mm.find()) {
                     int val = Integer.parseInt(mm.group(1));
@@ -1217,54 +1304,7 @@ public class FastNluEngine {
                 }
             }
 
-            // 14. 支付宝高频快捷直达（扫一扫 / 付款码 / 乘车码）
-            if (tags.contains("ALIPAY_SCAN")) {
-                if (DeviceAssetCard.launchUriPortal(ctx, "alipays://platformapi/startapp?appId=10000007")) {
-                    FeedbackController.pulseSuccess(ctx);
-                    return done(t0, "直达支付宝扫一扫", "已跳过开屏直达扫码页");
-                }
-            }
-            if (tags.contains("ALIPAY_PAY")) {
-                if (DeviceAssetCard.launchUriPortal(ctx, "alipays://platformapi/startapp?appId=20000056")) {
-                    FeedbackController.pulseSuccess(ctx);
-                    return done(t0, "直达支付宝付款码", "已跳过开屏直达付款码");
-                }
-            }
-            if (tags.contains("ALIPAY_BUS")) {
-                if (DeviceAssetCard.launchUriPortal(ctx, "alipays://platformapi/startapp?appId=200011235")) {
-                    FeedbackController.pulseSuccess(ctx);
-                    return done(t0, "直达支付宝乘车码", "已跳过开屏直达乘车码");
-                }
-            }
-
-            // 15. 跨应用深链带词直搜（仅当机主明确以“打开/跳到”发起前台直达时）
-            if (ConfigManager.isPartEnabled(ctx, "x-ray-portal")) {
-                String[] portal = matchForegroundPortalSearch(text);
-                if (portal != null) {
-                    String appWord = portal[0];
-                    String query = portal[1];
-                    String enc = Uri.encode(query);
-                    String uri = null;
-                    if ("淘宝".equals(appWord)) {
-                        uri = "taobao://s.taobao.com/?q=" + enc;
-                    } else if ("京东".equals(appWord)) {
-                        uri = buildJdSearchUri(query);
-                    } else if ("美团".equals(appWord)) {
-                        uri = "imeituan://www.meituan.com/search?q=" + enc;
-                    } else if ("B站".equalsIgnoreCase(appWord) || "哔哩哔哩".equals(appWord)) {
-                        uri = "bilibili://search?keyword=" + enc;
-                    } else if (appWord.startsWith("高德")) {
-                        uri = "androidamap://poi?sourceApplication=shellmind&keywords=" + enc + "&dev=0";
-                    }
-                    if (uri != null && DeviceAssetCard.launchUriPortal(ctx, uri)) {
-                        FeedbackController.pulseSuccess(ctx);
-                        return done(t0, appWord + "直达：「" + query + "」",
-                                "已通过快捷直达跳过开屏打开结果页");
-                    }
-                }
-            }
-
-            // 15.5 X 光静态 shortcuts.xml 捷径直达（在打开应用首页前优先尝试直达内部二级功能）
+            // 15.5 X 光静态 shortcuts.xml 捷径直达（纯本机已安装应用动态发现，零商业私有深链硬编码）
             if (ConfigManager.isPartEnabled(ctx, "x-ray-portal")) {
                 List<String[]> scList = getDynamicShortcutCache(ctx);
                 String normInput = text.replaceFirst("^(打开|启动|进入|跳到)", "").trim().toLowerCase(Locale.ROOT);

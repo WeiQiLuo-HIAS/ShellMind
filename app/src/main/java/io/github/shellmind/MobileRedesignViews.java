@@ -18,6 +18,7 @@ import android.widget.TextView;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.regex.Pattern;
 
 /**
  * ShellMind v4.3.0 旗舰 4-Tab 视觉与页面组装器（暖纸白 × 森林青，与桌面外骨骼 100% 同血脉）：
@@ -92,7 +93,154 @@ final class MobileRedesignViews {
             "软件更新、备份与体检"
     };
 
+    static final String ROUTE_LOCAL_ONLY = "local_only";
+    static final String ROUTE_AUTO = "auto";
+    static final String ROUTE_PREFER_EXO = "prefer_exo";
+
+    static final String[][] ROUTE_MODE_OPTIONS = {
+            {ROUTE_LOCAL_ONLY, "仅手机（local_only）"},
+            {ROUTE_AUTO, "智能协同·优先手机（auto）"},
+            {ROUTE_PREFER_EXO, "优先电脑（prefer_exo）"}
+    };
+
+    private static final Pattern BUILD_HASH_SUFFIX_PATTERN = Pattern.compile(
+            "(?i)(?:\\+[a-z0-9._-]{4,}|[-.]?(?:sha|git|build|commit)[._-]?[0-9a-f]{6,}|-[0-9a-f]{7,})$");
+    private static final Pattern TRAILING_SHORT_HEX_TAG_PATTERN = Pattern.compile(
+            "(?i)\\s+#[0-9a-f]{4,8}$");
+
+    /** 面向 4-Tab 页面的电脑名净化：剥离 #XXXXXX 十六进制指纹，多台同名自动附加简洁序号。 */
+    static String sanitizePcDisplayName(Context ctx, String rawName, String fallback) {
+        ExoHostProfileStore.HostProfile active = ctx != null ? ExoHostProfileStore.getActiveHost(ctx) : null;
+        List<ExoHostProfileStore.HostProfile> saved = ctx != null ? ExoHostProfileStore.listHosts(ctx) : Collections.emptyList();
+        return sanitizePcDisplayName(rawName, saved, active, fallback);
+    }
+
+    static String sanitizePcDisplayName(
+            String rawName,
+            List<ExoHostProfileStore.HostProfile> savedHosts,
+            ExoHostProfileStore.HostProfile activeHost,
+            String fallback
+    ) {
+        String stripped = ExoHostProfileStore.stripHexFingerprintPrefix(rawName);
+        if (!stripped.isEmpty()) {
+            stripped = DualSpeedGroupTimelineView.cleanHumanParticipantName(stripped);
+        }
+        if (activeHost != null) {
+            String humanActive = activeHost.humanDisplayName(savedHosts);
+            if (stripped.isEmpty() || stripped.equalsIgnoreCase(activeHost.displayName())) {
+                return humanActive;
+            }
+        }
+        if (!stripped.isEmpty() && !DualSpeedGroupTimelineView.isSystemGeneratedCode(stripped)) {
+            return stripped;
+        }
+        return fallback != null ? fallback : ExoHostProfileStore.DEFAULT_HOST_NAME;
+    }
+
+    /** 面向 4-Tab 群聊列表的群名称净化：优先展示可读标题，绝不裸露 group-xxxx / room-xxxx / #xxxxxxxx。 */
+    static String sanitizeRoomTitle(ProjectRoomClient.Project project) {
+        if (project == null) return "未命名话题群";
+        return sanitizeRoomTitle(project.title, project.dir);
+    }
+
+    static String sanitizeRoomTitle(String rawTitle, String workspaceDir) {
+        String dir = workspaceDir == null ? "" : workspaceDir.trim();
+        if ("@all".equals(dir)) return ROOMS_ALL_GROUP_TITLE;
+        String cleaned = DualSpeedGroupTimelineView.cleanHumanParticipantName(rawTitle);
+        if (!cleaned.isEmpty()) return cleaned;
+        String normDir = dir.replace('\\', '/');
+        while (normDir.endsWith("/") && normDir.length() > 1) {
+            normDir = normDir.substring(0, normDir.length() - 1);
+        }
+        int slash = normDir.lastIndexOf('/');
+        String leaf = slash >= 0 ? normDir.substring(slash + 1) : normDir;
+        String cleanedLeaf = DualSpeedGroupTimelineView.cleanHumanParticipantName(leaf);
+        return cleanedLeaf.isEmpty() ? "未命名话题群" : cleanedLeaf;
+    }
+
+    /** 面向 4-Tab 直聊列表的会话标题净化：剥离短 UUID 与短十六进制 #xxxx 尾缀。 */
+    static String sanitizeDirectTargetTitle(RemoteCodexChat.Target target) {
+        if (target == null) return "电脑对话";
+        String raw = target.title != null ? target.title.trim() : "";
+        String cleaned = DualSpeedGroupTimelineView.cleanHumanParticipantName(raw);
+        if (!cleaned.isEmpty()) {
+            cleaned = TRAILING_SHORT_HEX_TAG_PATTERN.matcher(cleaned).replaceFirst("").trim();
+        }
+        if (!cleaned.isEmpty() && !DualSpeedGroupTimelineView.isSystemGeneratedCode(cleaned)) {
+            return cleaned;
+        }
+        String host = target.hostName();
+        return (host == null || host.trim().isEmpty()) ? "电脑对话" : (host.trim() + " 对话");
+    }
+
+    /** 面向 4-Tab 直聊列表的副标题净化：清除可能混入的系统编码与短 UUID 尾巴。 */
+    static String sanitizeDirectTargetSubtitle(RemoteCodexChat.Target target) {
+        if (target == null) return "";
+        return sanitizeInlineMetadataLine(target.subtitle());
+    }
+
+    static String sanitizeInlineMetadataLine(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return "";
+        String[] parts = raw.split("\\s*·\\s*");
+        StringBuilder out = new StringBuilder();
+        for (String part : parts) {
+            String p = part == null ? "" : part.trim();
+            if (p.isEmpty()) continue;
+            if (DualSpeedGroupTimelineView.isSystemGeneratedCode(p)) continue;
+            String cleaned = sanitizeVersionLabel(DualSpeedGroupTimelineView.cleanHumanParticipantName(p));
+            if (cleaned.isEmpty()) continue;
+            if (out.length() > 0) out.append(" · ");
+            out.append(cleaned);
+        }
+        return out.toString();
+    }
+
+    /** 清理版本号展示中附带的构建散列（如 4.4.0+g8a7b6c5d -> 4.4.0）。 */
+    static String sanitizeVersionLabel(String rawVersion) {
+        if (rawVersion == null) return "";
+        String s = rawVersion.trim();
+        if (s.isEmpty()) return "";
+        String cleaned = BUILD_HASH_SUFFIX_PATTERN.matcher(s).replaceFirst("").trim();
+        return cleaned.isEmpty() ? s : cleaned;
+    }
+
     private MobileRedesignViews() {}
+
+    static String normalizeRouteModeKey(String raw) {
+        if (raw == null) return ROUTE_AUTO;
+        String low = raw.trim().toLowerCase(Locale.ROOT);
+        if (ROUTE_LOCAL_ONLY.equals(low)) return ROUTE_LOCAL_ONLY;
+        if (ROUTE_PREFER_EXO.equals(low) || "desktop_first".equals(low)) return ROUTE_PREFER_EXO;
+        return ROUTE_AUTO;
+    }
+
+    static String formatRouteModeLabel(String raw) {
+        String norm = normalizeRouteModeKey(raw);
+        for (String[] opt : ROUTE_MODE_OPTIONS) {
+            if (opt[0].equals(norm)) return opt[1];
+        }
+        return ROUTE_MODE_OPTIONS[1][1];
+    }
+
+    static String formatRouteModeShortLabel(String raw) {
+        String norm = normalizeRouteModeKey(raw);
+        if (ROUTE_LOCAL_ONLY.equals(norm)) return "仅手机";
+        if (ROUTE_PREFER_EXO.equals(norm)) return "优先电脑";
+        return "智能协同·优先手机";
+    }
+
+    static String formatTtsModeLabel(String raw) {
+        String norm = raw == null ? ConfigManager.TTS_OFF : raw.trim().toUpperCase(Locale.ROOT);
+        if (ConfigManager.TTS_HEADSET_ONLY.equals(norm)) return "仅耳机播报";
+        if (ConfigManager.TTS_VOICE_WAKE_ONLY.equals(norm)) return "语音唤醒时";
+        if (ConfigManager.TTS_ALWAYS.equals(norm)) return "始终播报";
+        return "关闭";
+    }
+
+    static boolean isTtsEnabledMode(String raw) {
+        String norm = raw == null ? ConfigManager.TTS_OFF : raw.trim().toUpperCase(Locale.ROOT);
+        return !ConfigManager.TTS_OFF.equals(norm);
+    }
 
     static String normalizeNavTab(String raw) {
         if (raw == null) return TAB_ASSISTANT;
@@ -162,6 +310,8 @@ final class MobileRedesignViews {
         PairedUpdate.Manifest availablePairedUpdate;
         String pinnedRemoteLabel = "";
         boolean fullAccessModeEnabled;
+        String exoRouteMode = ROUTE_AUTO;
+        String ttsMode = ConfigManager.TTS_OFF;
     }
 
     interface Callbacks {
@@ -200,6 +350,137 @@ final class MobileRedesignViews {
         void onOpenExternalWebBookmark();
         void onToggleLightDark();
         default void onToggleAccessMode(boolean enableFullAccess) {}
+        default void onSelectExoRouteMode(String routeMode) {}
+        default void onSelectTtsMode(String ttsMode) {}
+    }
+
+    private static final class CallbackSlot {
+        Callbacks current;
+    }
+
+    private static final class BottomNavBarHolder {
+        final FrameLayout[] iconWraps = new FrameLayout[NAV_TAB_IDS.length];
+        final ImageView[] icons = new ImageView[NAV_TAB_IDS.length];
+        final TextView[] labels = new TextView[NAV_TAB_IDS.length];
+        final CallbackSlot cbSlot = new CallbackSlot();
+        String lastActiveTab = "";
+        String lastThemeKey = "";
+    }
+
+    private static final class BgStealthCardHolder {
+        final LinearLayout card;
+        final TextView tvTitle;
+        final TextView btnTrial;
+        final TextView btnPause;
+        final CallbackSlot cbSlot = new CallbackSlot();
+        boolean lastBgTaskActive;
+        String lastThemeKey = "";
+
+        BgStealthCardHolder(LinearLayout card, TextView tvTitle, TextView btnTrial, TextView btnPause) {
+            this.card = card;
+            this.tvTitle = tvTitle;
+            this.btnTrial = btnTrial;
+            this.btnPause = btnPause;
+        }
+    }
+
+    private static final class QuickChipsHolder {
+        final LinearLayout chipPocket;
+        final ImageView ivPocket;
+        final TextView tvPocket;
+        final LinearLayout chipStealth;
+        final ImageView ivStealth;
+        final TextView tvStealth;
+        final CallbackSlot cbSlot = new CallbackSlot();
+        int lastPocketCount = -1;
+        boolean lastStealthActive;
+        String lastThemeKey = "";
+
+        QuickChipsHolder(
+                LinearLayout chipPocket, ImageView ivPocket, TextView tvPocket,
+                LinearLayout chipStealth, ImageView ivStealth, TextView tvStealth
+        ) {
+            this.chipPocket = chipPocket;
+            this.ivPocket = ivPocket;
+            this.tvPocket = tvPocket;
+            this.chipStealth = chipStealth;
+            this.ivStealth = ivStealth;
+            this.tvStealth = tvStealth;
+        }
+    }
+
+    private static final class PageRenderCache {
+        final CallbackSlot cbSlot = new CallbackSlot();
+        String lastSignature = "";
+    }
+
+    private static String themeSignature(ThemeManager t) {
+        if (t == null) return "";
+        return (t.isDark ? "D|" : "L|") + t.bg + "|" + t.surface + "|" + t.accent + "|" + t.border + "|" + t.fontScale;
+    }
+
+    static String computeRoomsPageSignature(UiStateSnapshot st) {
+        if (st == null) return "";
+        StringBuilder sb = new StringBuilder(160);
+        sb.append(themeSignature(st.theme)).append('|')
+                .append(st.activeRoomsSegment).append('|')
+                .append(st.activeDirectHostId).append('|')
+                .append(st.pcConnected).append('|')
+                .append(st.hasSavedPc).append('|')
+                .append(st.pcDisplayName).append('|')
+                .append(st.roomsLoading).append('|')
+                .append(st.roomsError).append('|')
+                .append(st.directTargetsLoading).append('|')
+                .append(st.directTargetsExpanded).append('|')
+                .append(st.directTargetsError).append('|');
+        if (st.liveEngineHosts != null) {
+            sb.append("H").append(st.liveEngineHosts.size()).append(':');
+            for (ExoRemoteClient.AgentHostInfo h : st.liveEngineHosts) {
+                if (h != null) sb.append(h.hostId).append('=').append(h.hostName).append(',');
+            }
+        }
+        if (st.roomProjects != null) {
+            sb.append("|P").append(st.roomProjects.size()).append(':');
+            for (ProjectRoomClient.Project p : st.roomProjects) {
+                if (p != null) sb.append(p.dir).append('#').append(p.title).append('#').append(p.active).append(',');
+            }
+        }
+        if (st.directTargets != null) {
+            sb.append("|T").append(st.directTargets.size()).append(':');
+            for (RemoteCodexChat.Target t : st.directTargets) {
+                if (t != null) {
+                    sb.append(t.hostId).append('/').append(t.session).append('#')
+                            .append(t.title).append('#').append(t.isRunning()).append(',');
+                }
+            }
+        }
+        return sb.toString();
+    }
+
+    static String computeToolboxPageSignature(UiStateSnapshot st) {
+        if (st == null) return "";
+        boolean bgReady = st.hubAlive || (st.connSnap != null && st.connSnap.bgDisplayReady);
+        return themeSignature(st.theme) + "|"
+                + bgReady + "|" + st.overlayShowing + "|" + st.overlayPermGranted + "|"
+                + st.manualStealthActive + "|" + st.autoStealthEnabled + "|"
+                + st.activePocketCount + "|" + st.activeScheduledTaskCount + "|"
+                + st.quickSceneCount + "|" + st.memoryCardCount + "|"
+                + st.pcConnected + "|" + st.hasSavedPc + "|"
+                + st.pcDisplayName + "|" + st.pcChannelLabel;
+    }
+
+    static String computeMePageSignature(UiStateSnapshot st) {
+        if (st == null) return "";
+        boolean bgReady = st.hubAlive || (st.connSnap != null && st.connSnap.bgDisplayReady);
+        String updateId = st.availablePairedUpdate != null ? st.availablePairedUpdate.identity() : "";
+        return themeSignature(st.theme) + "|"
+                + st.versionName + "|" + st.versionCode + "|"
+                + st.localModelConfigured + "|" + st.localModelLabel + "|"
+                + normalizeRouteModeKey(st.exoRouteMode) + "|" + formatTtsModeLabel(st.ttsMode) + "|"
+                + bgReady + "|" + st.manualStealthActive + "|" + st.fullAccessModeEnabled + "|"
+                + st.pcConnected + "|" + st.hasSavedPc + "|" + st.pcDisplayName + "|" + st.pcChannelLabel + "|"
+                + st.developerModeEnabled + "|" + updateId + "|"
+                + st.auditLogCount + "|" + st.themeModeDesc;
     }
 
     // ==================== 1. 底部固定 4-Tab 导航栏 ====================
@@ -213,6 +494,41 @@ final class MobileRedesignViews {
     ) {
         if (ctx == null || bar == null || theme == null) return;
         String normActive = normalizeNavTab(activeTab);
+        String themeKey = themeSignature(theme);
+        int activeColor = c(theme.accent);
+        int activePillBg = c(theme.accentSoftHex());
+        int inactiveColor = c(theme.textSecondary);
+
+        Object existingTag = bar.getTag();
+        if (existingTag instanceof BottomNavBarHolder && bar.getChildCount() == NAV_TAB_IDS.length) {
+            BottomNavBarHolder holder = (BottomNavBarHolder) existingTag;
+            holder.cbSlot.current = cb;
+            if (normActive.equals(holder.lastActiveTab) && themeKey.equals(holder.lastThemeKey)) {
+                return;
+            }
+            bar.setBackgroundColor(c(theme.surface));
+            for (int i = 0; i < NAV_TAB_IDS.length; i++) {
+                boolean selected = NAV_TAB_IDS[i].equals(normActive);
+                if (selected) {
+                    GradientDrawable pill = new GradientDrawable();
+                    pill.setColor(activePillBg);
+                    pill.setCornerRadius(dp(ctx, 99));
+                    holder.iconWraps[i].setBackground(pill);
+                } else {
+                    holder.iconWraps[i].setBackground(null);
+                }
+                holder.icons[i].setImageDrawable(
+                        MonoIcons.create(ctx, NAV_TAB_ICONS[i], 19, selected ? activeColor : inactiveColor));
+                holder.labels[i].setTypeface(null, selected ? Typeface.BOLD : Typeface.NORMAL);
+                holder.labels[i].setTextColor(selected ? activeColor : inactiveColor);
+            }
+            holder.lastActiveTab = normActive;
+            holder.lastThemeKey = themeKey;
+            return;
+        }
+
+        BottomNavBarHolder holder = new BottomNavBarHolder();
+        holder.cbSlot.current = cb;
         bar.removeAllViews();
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setBaselineAligned(false);
@@ -220,10 +536,6 @@ final class MobileRedesignViews {
         bar.setBackgroundColor(c(theme.surface));
         bar.setMinimumHeight(dp(ctx, 56));
         bar.setPadding(dp(ctx, 8), dp(ctx, 5), dp(ctx, 8), dp(ctx, 6));
-
-        int activeColor = c(theme.accent);
-        int activePillBg = c(theme.accentSoftHex());
-        int inactiveColor = c(theme.textSecondary);
 
         for (int i = 0; i < NAV_TAB_IDS.length; i++) {
             final String tabId = NAV_TAB_IDS[i];
@@ -264,10 +576,17 @@ final class MobileRedesignViews {
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
             item.setOnClickListener(v -> {
-                if (cb != null) cb.onSelectNavTab(tabId);
+                Callbacks cur = holder.cbSlot.current;
+                if (cur != null) cur.onSelectNavTab(tabId);
             });
+            holder.iconWraps[i] = iconWrap;
+            holder.icons[i] = iv;
+            holder.labels[i] = tv;
             bar.addView(item, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         }
+        holder.lastActiveTab = normActive;
+        holder.lastThemeKey = themeKey;
+        bar.setTag(holder);
     }
 
     // ==================== 2. 助理首屏：云端新版升级微卡 + 后台隐身副屏微卡 + 底栏高频快捷胶囊 ====================
@@ -313,7 +632,7 @@ final class MobileRedesignViews {
         tvTitle.setEllipsize(TextUtils.TruncateAt.END);
         col.addView(tvTitle);
 
-        String sub = update.summary() + " · 加密直下，保留全部数据";
+        String sub = sanitizeInlineMetadataLine(update.summary()) + " · 加密直下，保留全部数据";
         TextView tvSub = text(ctx, sub, 11.4f, false, t.textSecondary);
         tvSub.setPadding(0, dp(ctx, 2), 0, 0);
         tvSub.setSingleLine(true);
@@ -341,8 +660,15 @@ final class MobileRedesignViews {
     ) {
         if (ctx == null || host == null || st == null || st.theme == null) return;
         if (!shouldShowPairedUpdateBanner(st.developerModeEnabled, st.availablePairedUpdate)) {
-            host.removeAllViews();
-            host.setVisibility(View.GONE);
+            if (host.getVisibility() != View.GONE || host.getChildCount() > 0) {
+                host.removeAllViews();
+                host.setVisibility(View.GONE);
+                host.setTag(null);
+            }
+            return;
+        }
+        String sig = themeSignature(st.theme) + "|" + st.availablePairedUpdate.identity();
+        if (sig.equals(host.getTag()) && host.getVisibility() == View.VISIBLE && host.getChildCount() > 0) {
             return;
         }
         host.removeAllViews();
@@ -353,6 +679,7 @@ final class MobileRedesignViews {
         lp.bottomMargin = dp(ctx, 2);
         card.setLayoutParams(lp);
         host.addView(card);
+        host.setTag(sig);
     }
 
     static void renderBgStealthMicroCard(
@@ -364,11 +691,36 @@ final class MobileRedesignViews {
         if (ctx == null || host == null || st == null || st.theme == null) return;
         boolean ready = st.connSnap != null && st.connSnap.bgDisplayReady;
         if (!shouldShowBgStealthMicroCard(st.hubAlive, ready, st.bgTaskActive)) {
-            host.removeAllViews();
-            host.setVisibility(View.GONE);
+            if (host.getVisibility() != View.GONE) {
+                host.setVisibility(View.GONE);
+            }
             return;
         }
         ThemeManager t = st.theme;
+        String themeKey = themeSignature(t);
+        Object existing = host.getTag();
+        if (existing instanceof BgStealthCardHolder && host.getChildCount() > 0) {
+            BgStealthCardHolder holder = (BgStealthCardHolder) existing;
+            holder.cbSlot.current = cb;
+            if (host.getVisibility() != View.VISIBLE) {
+                host.setVisibility(View.VISIBLE);
+            }
+            if (holder.lastBgTaskActive != st.bgTaskActive) {
+                holder.tvTitle.setText(buildBgStealthTitle(st.bgTaskActive));
+                holder.lastBgTaskActive = st.bgTaskActive;
+            }
+            if (!themeKey.equals(holder.lastThemeKey)) {
+                holder.card.setBackground(roundBox(ctx, t.accentSoftHex(), t.border, 14));
+                holder.tvTitle.setTextColor(c(t.accentTextHex()));
+                holder.btnTrial.setBackground(roundBox(ctx, t.primaryBtnBg, null, 99));
+                holder.btnTrial.setTextColor(c(t.primaryBtnFg));
+                holder.btnPause.setBackground(roundBox(ctx, t.surface, t.border, 99));
+                holder.btnPause.setTextColor(c(t.textPrimary));
+                holder.lastThemeKey = themeKey;
+            }
+            return;
+        }
+
         host.removeAllViews();
         host.setVisibility(View.VISIBLE);
 
@@ -407,22 +759,30 @@ final class MobileRedesignViews {
         LinearLayout.LayoutParams b1Lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         b1Lp.setMarginStart(dp(ctx, 8));
-        btnTrial.setOnClickListener(v -> {
-            if (cb != null) cb.onBgStealthTrial();
-        });
         card.addView(btnTrial, b1Lp);
 
         TextView btnPause = makeMiniPill(ctx, "暂停", t.surface, t.textPrimary, t.border);
         LinearLayout.LayoutParams b2Lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         b2Lp.setMarginStart(dp(ctx, 6));
-        btnPause.setOnClickListener(v -> {
-            if (cb != null) cb.onBgStealthPause();
-        });
         card.addView(btnPause, b2Lp);
+
+        BgStealthCardHolder holder = new BgStealthCardHolder(card, tvTitle, btnTrial, btnPause);
+        holder.cbSlot.current = cb;
+        holder.lastBgTaskActive = st.bgTaskActive;
+        holder.lastThemeKey = themeKey;
+        btnTrial.setOnClickListener(v -> {
+            Callbacks cur = holder.cbSlot.current;
+            if (cur != null) cur.onBgStealthTrial();
+        });
+        btnPause.setOnClickListener(v -> {
+            Callbacks cur = holder.cbSlot.current;
+            if (cur != null) cur.onBgStealthPause();
+        });
 
         host.addView(card, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        host.setTag(holder);
     }
 
     static void renderQuickActionChipsBar(
@@ -433,6 +793,32 @@ final class MobileRedesignViews {
     ) {
         if (ctx == null || host == null || st == null || st.theme == null) return;
         ThemeManager t = st.theme;
+        String themeKey = themeSignature(t);
+        String pocketLabel = st.activePocketCount > 0
+                ? ("取件码备忘 · " + st.activePocketCount)
+                : ASSISTANT_QUICK_CHIPS[1];
+        String stealthLabel = st.manualStealthActive ? "已隐身 · 恢复" : ASSISTANT_QUICK_CHIPS[2];
+
+        Object existing = host.getTag();
+        if (existing instanceof QuickChipsHolder && host.getChildCount() > 0 && themeKey.equals(((QuickChipsHolder) existing).lastThemeKey)) {
+            QuickChipsHolder holder = (QuickChipsHolder) existing;
+            holder.cbSlot.current = cb;
+            if (host.getVisibility() != View.VISIBLE) {
+                host.setVisibility(View.VISIBLE);
+            }
+            if (holder.lastPocketCount != st.activePocketCount) {
+                applyQuickChipVisual(ctx, t, holder.chipPocket, holder.ivPocket, holder.tvPocket,
+                        MonoIcons.Icon.BOOKMARK, pocketLabel, st.activePocketCount > 0, false);
+                holder.lastPocketCount = st.activePocketCount;
+            }
+            if (holder.lastStealthActive != st.manualStealthActive) {
+                applyQuickChipVisual(ctx, t, holder.chipStealth, holder.ivStealth, holder.tvStealth,
+                        MonoIcons.Icon.SHIELD, stealthLabel, false, st.manualStealthActive);
+                holder.lastStealthActive = st.manualStealthActive;
+            }
+            return;
+        }
+
         host.removeAllViews();
         host.setVisibility(View.VISIBLE);
 
@@ -446,24 +832,66 @@ final class MobileRedesignViews {
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(dp(ctx, 12), dp(ctx, 6), dp(ctx, 12), dp(ctx, 4));
 
-        String pocketLabel = st.activePocketCount > 0
-                ? ("取件码备忘 · " + st.activePocketCount)
-                : ASSISTANT_QUICK_CHIPS[1];
-        String stealthLabel = st.manualStealthActive ? "已隐身 · 恢复" : ASSISTANT_QUICK_CHIPS[2];
+        final CallbackSlot cbSlot = new CallbackSlot();
+        cbSlot.current = cb;
 
-        row.addView(makeQuickActionChip(ctx, t, MonoIcons.Icon.CAMERA, ASSISTANT_QUICK_CHIPS[0], false, false,
-                v -> { if (cb != null) cb.onQuickChipOcr(); }));
-        row.addView(makeQuickActionChip(ctx, t, MonoIcons.Icon.BOOKMARK, pocketLabel, st.activePocketCount > 0, false,
-                v -> { if (cb != null) cb.onQuickChipPocket(); }));
-        row.addView(makeQuickActionChip(ctx, t, MonoIcons.Icon.SHIELD, stealthLabel, false, st.manualStealthActive,
-                v -> { if (cb != null) cb.onQuickChipPrivacy(); }));
-        row.addView(makeQuickActionChip(ctx, t, MonoIcons.Icon.SPARK, ASSISTANT_QUICK_CHIPS[3], false, false,
-                v -> { if (cb != null) cb.onQuickChipRepeatLast(); }));
+        LinearLayout chipOcr = makeQuickActionChip(ctx, t, MonoIcons.Icon.CAMERA, ASSISTANT_QUICK_CHIPS[0], false, false,
+                v -> { if (cbSlot.current != null) cbSlot.current.onQuickChipOcr(); });
+        LinearLayout chipPocket = makeQuickActionChip(ctx, t, MonoIcons.Icon.BOOKMARK, pocketLabel, st.activePocketCount > 0, false,
+                v -> { if (cbSlot.current != null) cbSlot.current.onQuickChipPocket(); });
+        LinearLayout chipStealth = makeQuickActionChip(ctx, t, MonoIcons.Icon.SHIELD, stealthLabel, false, st.manualStealthActive,
+                v -> { if (cbSlot.current != null) cbSlot.current.onQuickChipPrivacy(); });
+        LinearLayout chipRepeat = makeQuickActionChip(ctx, t, MonoIcons.Icon.SPARK, ASSISTANT_QUICK_CHIPS[3], false, false,
+                v -> { if (cbSlot.current != null) cbSlot.current.onQuickChipRepeatLast(); });
+
+        row.addView(chipOcr);
+        row.addView(chipPocket);
+        row.addView(chipStealth);
+        row.addView(chipRepeat);
 
         hsv.addView(row, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         host.addView(hsv, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        QuickChipsHolder holder = new QuickChipsHolder(
+                chipPocket,
+                (ImageView) chipPocket.getChildAt(0),
+                (TextView) chipPocket.getChildAt(1),
+                chipStealth,
+                (ImageView) chipStealth.getChildAt(0),
+                (TextView) chipStealth.getChildAt(1)
+        );
+        holder.cbSlot.current = cb;
+        holder.lastPocketCount = st.activePocketCount;
+        holder.lastStealthActive = st.manualStealthActive;
+        holder.lastThemeKey = themeKey;
+        // 同步让 4 颗胶囊全部读 holder.cbSlot，后续复用时绝不指向旧回调对象
+        chipOcr.setOnClickListener(v -> { if (holder.cbSlot.current != null) holder.cbSlot.current.onQuickChipOcr(); });
+        chipPocket.setOnClickListener(v -> { if (holder.cbSlot.current != null) holder.cbSlot.current.onQuickChipPocket(); });
+        chipStealth.setOnClickListener(v -> { if (holder.cbSlot.current != null) holder.cbSlot.current.onQuickChipPrivacy(); });
+        chipRepeat.setOnClickListener(v -> { if (holder.cbSlot.current != null) holder.cbSlot.current.onQuickChipRepeatLast(); });
+        host.setTag(holder);
+    }
+
+    private static void applyQuickChipVisual(
+            Context ctx,
+            ThemeManager t,
+            LinearLayout chip,
+            ImageView iv,
+            TextView tv,
+            MonoIcons.Icon icon,
+            String label,
+            boolean softAccent,
+            boolean softAmber
+    ) {
+        String fillHex = softAmber ? t.amberSoftHex() : (softAccent ? t.accentSoftHex() : t.surface);
+        String fgHex = softAmber ? t.amberTextHex() : (softAccent ? t.accentTextHex() : t.textPrimary);
+        String strokeHex = (softAmber || softAccent) ? null : t.border;
+        chip.setBackground(roundBox(ctx, fillHex, strokeHex, 99));
+        iv.setImageDrawable(MonoIcons.create(ctx, icon, 14, c(fgHex)));
+        tv.setText(label);
+        tv.setTextColor(c(fgHex));
     }
 
     private static LinearLayout makeQuickActionChip(
@@ -522,6 +950,16 @@ final class MobileRedesignViews {
             Callbacks cb
     ) {
         if (ctx == null || container == null || st == null || st.theme == null) return;
+        String sig = computeRoomsPageSignature(st);
+        PageRenderCache cache = container.getTag() instanceof PageRenderCache
+                ? (PageRenderCache) container.getTag()
+                : new PageRenderCache();
+        cache.cbSlot.current = cb;
+        if (sig.equals(cache.lastSignature) && container.getChildCount() > 0) {
+            return;
+        }
+        cache.lastSignature = sig;
+        container.setTag(cache);
         ThemeManager t = st.theme;
         container.removeAllViews();
         container.setPadding(dp(ctx, 14), dp(ctx, 12), dp(ctx, 14), dp(ctx, 22));
@@ -583,7 +1021,7 @@ final class MobileRedesignViews {
         TextView tvHeroTitle = text(ctx, ROOMS_ALL_GROUP_TITLE, 15.5f, true, t.textPrimary);
         titleCol.addView(tvHeroTitle);
         String heroSub = st.pcConnected
-                ? ("已连电脑 " + safeName(st.pcDisplayName, "已配对电脑") + " · 随时把多助手拉进同一房间协作")
+                ? ("已连电脑 " + sanitizePcDisplayName(ctx, st.pcDisplayName, "已配对电脑") + " · 随时把多助手拉进同一房间协作")
                 : "连接电脑后一键汇集电脑端在线 AI 成员，查看真实已读回执与群聊记录";
         TextView tvHeroSub = text(ctx, heroSub, 12f, false, t.textSecondary);
         tvHeroSub.setPadding(0, dp(ctx, 3), 0, 0);
@@ -667,7 +1105,7 @@ final class MobileRedesignViews {
                 });
 
                 LinearLayout top = hRow(ctx);
-                TextView tvName = text(ctx, p.title, 14.5f, true, t.textPrimary);
+                TextView tvName = text(ctx, sanitizeRoomTitle(p), 14.5f, true, t.textPrimary);
                 tvName.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
                 top.addView(tvName);
 
@@ -870,7 +1308,7 @@ final class MobileRedesignViews {
                     dLp.setMarginEnd(dp(ctx, 7));
                     titleRow.addView(dot, dLp);
                 }
-                TextView tvT = text(ctx, target.title, 14f, true, t.textPrimary);
+                TextView tvT = text(ctx, sanitizeDirectTargetTitle(target), 14f, true, t.textPrimary);
                 tvT.setMaxLines(2);
                 tvT.setEllipsize(TextUtils.TruncateAt.END);
                 tvT.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -886,7 +1324,7 @@ final class MobileRedesignViews {
 
                 LinearLayout subRow = hRow(ctx);
                 subRow.setPadding(0, dp(ctx, 5), 0, 0);
-                TextView tvMeta = text(ctx, target.subtitle(), 11.8f, false, t.textSecondary);
+                TextView tvMeta = text(ctx, sanitizeDirectTargetSubtitle(target), 11.8f, false, t.textSecondary);
                 tvMeta.setSingleLine(true);
                 tvMeta.setEllipsize(TextUtils.TruncateAt.END);
                 tvMeta.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -956,6 +1394,16 @@ final class MobileRedesignViews {
             Callbacks cb
     ) {
         if (ctx == null || container == null || st == null || st.theme == null) return;
+        String sig = computeToolboxPageSignature(st);
+        PageRenderCache cache = container.getTag() instanceof PageRenderCache
+                ? (PageRenderCache) container.getTag()
+                : new PageRenderCache();
+        cache.cbSlot.current = cb;
+        if (sig.equals(cache.lastSignature) && container.getChildCount() > 0) {
+            return;
+        }
+        cache.lastSignature = sig;
+        container.setTag(cache);
         ThemeManager t = st.theme;
         container.removeAllViews();
         container.setPadding(dp(ctx, 14), dp(ctx, 12), dp(ctx, 14), dp(ctx, 22));
@@ -1080,10 +1528,11 @@ final class MobileRedesignViews {
         container.addView(reportCard);
 
         // 3. 扫码连接电脑 / 远程中转
+        String cleanPcToolbox = sanitizePcDisplayName(ctx, st.pcDisplayName, "我的电脑");
         String pcStateLine = st.pcConnected
-                ? ("已连上 · " + safeName(st.pcDisplayName, "我的电脑") + (st.pcChannelLabel.isEmpty() ? "" : ("（" + st.pcChannelLabel + "）")))
+                ? ("已连上 · " + cleanPcToolbox + (st.pcChannelLabel.isEmpty() ? "" : ("（" + st.pcChannelLabel + "）")))
                 : (st.hasSavedPc
-                        ? ("已保存电脑 " + safeName(st.pcDisplayName, "") + " · 点此重连或切换")
+                        ? ("已保存电脑 " + sanitizePcDisplayName(ctx, st.pcDisplayName, "已配对电脑") + " · 点此重连或切换")
                         : "支持同 Wi-Fi、热点、数据线与出门 4G 加密直连");
         container.addView(makeBonusActionCard(ctx, t, MonoIcons.Icon.LINK,
                 TOOLBOX_PC_BONUS_TITLES[2],
@@ -1101,6 +1550,16 @@ final class MobileRedesignViews {
             Callbacks cb
     ) {
         if (ctx == null || container == null || st == null || st.theme == null) return;
+        String sig = computeMePageSignature(st);
+        PageRenderCache cache = container.getTag() instanceof PageRenderCache
+                ? (PageRenderCache) container.getTag()
+                : new PageRenderCache();
+        cache.cbSlot.current = cb;
+        if (sig.equals(cache.lastSignature) && container.getChildCount() > 0) {
+            return;
+        }
+        cache.lastSignature = sig;
+        container.setTag(cache);
         ThemeManager t = st.theme;
         container.removeAllViews();
         container.setPadding(dp(ctx, 14), dp(ctx, 12), dp(ctx, 14), dp(ctx, 24));
@@ -1119,7 +1578,8 @@ final class MobileRedesignViews {
         pInfo.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         LinearLayout titleLine = hRow(ctx);
         titleLine.addView(text(ctx, "ShellMind", 16f, true, t.textPrimary));
-        TextView verPill = makeMiniPill(ctx, "v" + st.versionName, t.accentSoftHex(), t.accentTextHex(), null);
+        String cleanVer = sanitizeVersionLabel(st.versionName);
+        TextView verPill = makeMiniPill(ctx, "v" + cleanVer, t.accentSoftHex(), t.accentTextHex(), null);
         LinearLayout.LayoutParams vLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         vLp.setMarginStart(dp(ctx, 8));
@@ -1178,6 +1638,99 @@ final class MobileRedesignViews {
         btnSwitch.setOnClickListener(v -> { if (cb != null) cb.onOpenHostSwitcher(); });
         c1Btns.addView(btnSwitch, sLp);
         card1.addView(c1Btns);
+
+        // 回答优先路线（三档路由严格 1:1 对齐：仅手机 / 智能协同·优先手机 / 优先电脑）
+        View routeDiv = new View(ctx);
+        routeDiv.setBackgroundColor(c(t.border));
+        LinearLayout.LayoutParams rDivLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1);
+        rDivLp.topMargin = dp(ctx, 12);
+        rDivLp.bottomMargin = dp(ctx, 10);
+        card1.addView(routeDiv, rDivLp);
+
+        String curRoute = normalizeRouteModeKey(st.exoRouteMode);
+        LinearLayout routeHead = hRow(ctx);
+        routeHead.addView(text(ctx, "回答优先路线", 13.5f, true, t.textPrimary),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        routeHead.addView(makeMiniPill(ctx, formatRouteModeShortLabel(curRoute),
+                t.accentSoftHex(), t.accentTextHex(), null));
+        card1.addView(routeHead);
+
+        String routeHint;
+        if (ROUTE_LOCAL_ONLY.equals(curRoute)) {
+            routeHint = "当前：仅手机（local_only），所有对话固定在手机本地处理，不发往电脑。";
+        } else if (ROUTE_PREFER_EXO.equals(curRoute)) {
+            routeHint = "当前：优先电脑（prefer_exo），电脑在线时优先由电脑端 AI 处理。";
+        } else {
+            routeHint = "当前：智能协同·优先手机（auto），优先使用手机本地模型，需要协同或无本机密钥时自动转电脑。";
+        }
+        TextView tvRouteDesc = text(ctx, routeHint, 11.6f, false, t.textSecondary);
+        tvRouteDesc.setPadding(0, dp(ctx, 4), 0, dp(ctx, 8));
+        card1.addView(tvRouteDesc);
+
+        LinearLayout routeCol = vCol(ctx);
+        for (int i = 0; i < ROUTE_MODE_OPTIONS.length; i++) {
+            final String modeKey = ROUTE_MODE_OPTIONS[i][0];
+            final String modeLabel = ROUTE_MODE_OPTIONS[i][1];
+            boolean selected = modeKey.equals(curRoute);
+            Button btnMode = makePillButton(ctx, t, modeLabel, selected);
+            btnMode.setTextSize(11.8f);
+            btnMode.setOnClickListener(v -> {
+                if (cb != null) cb.onSelectExoRouteMode(modeKey);
+            });
+            LinearLayout.LayoutParams mBtnLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (i > 0) mBtnLp.topMargin = dp(ctx, 6);
+            routeCol.addView(btnMode, mBtnLp);
+        }
+        card1.addView(routeCol);
+
+        // 语音播报（TTS）开关与档位
+        View ttsDiv = new View(ctx);
+        ttsDiv.setBackgroundColor(c(t.border));
+        LinearLayout.LayoutParams tDivLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1);
+        tDivLp.topMargin = dp(ctx, 12);
+        tDivLp.bottomMargin = dp(ctx, 10);
+        card1.addView(ttsDiv, tDivLp);
+
+        String curTts = st.ttsMode != null ? st.ttsMode.trim().toUpperCase(Locale.ROOT) : ConfigManager.TTS_OFF;
+        boolean ttsOn = isTtsEnabledMode(curTts);
+        LinearLayout ttsHead = hRow(ctx);
+        ttsHead.addView(text(ctx, "语音播报（TTS）", 13.5f, true, t.textPrimary),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        ttsHead.addView(makeMiniPill(ctx, formatTtsModeLabel(curTts),
+                ttsOn ? t.accentSoftHex() : t.inputBg,
+                ttsOn ? t.accentTextHex() : t.textSecondary,
+                null));
+        card1.addView(ttsHead);
+
+        TextView tvTtsDesc = text(ctx,
+                ttsOn ? "收到回复后按所选场景自动朗读，可随时切回静默关闭。"
+                        : "当前为静默关闭，点下方可开启仅耳机或始终语音播报。",
+                11.6f, false, t.textSecondary);
+        tvTtsDesc.setPadding(0, dp(ctx, 4), 0, dp(ctx, 8));
+        card1.addView(tvTtsDesc);
+
+        String[][] ttsChoices = {
+                {ConfigManager.TTS_OFF, "关闭"},
+                {ConfigManager.TTS_HEADSET_ONLY, "仅耳机"},
+                {ConfigManager.TTS_VOICE_WAKE_ONLY, "语音唤醒时"},
+                {ConfigManager.TTS_ALWAYS, "始终播报"}
+        };
+        LinearLayout ttsRow = hRow(ctx);
+        for (int i = 0; i < ttsChoices.length; i++) {
+            final String ttsKey = ttsChoices[i][0];
+            boolean sel = ttsKey.equals(curTts);
+            Button btnTts = makePillButton(ctx, t, ttsChoices[i][1], sel);
+            btnTts.setTextSize(11.2f);
+            btnTts.setPadding(dp(ctx, 6), dp(ctx, 6), dp(ctx, 6), dp(ctx, 6));
+            btnTts.setOnClickListener(v -> {
+                if (cb != null) cb.onSelectTtsMode(ttsKey);
+            });
+            LinearLayout.LayoutParams tl = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) tl.setMarginStart(dp(ctx, 5));
+            ttsRow.addView(btnTts, tl);
+        }
+        card1.addView(ttsRow);
         container.addView(card1);
 
         // 卡片 2：后台副屏与无线唤醒
@@ -1264,10 +1817,11 @@ final class MobileRedesignViews {
                 st.pcConnected ? t.accentTextHex() : t.textSecondary,
                 null));
         card3.addView(c3Head);
+        String cleanPcMe = sanitizePcDisplayName(ctx, st.pcDisplayName, "我的电脑");
         String pcDetail = st.pcConnected
-                ? ("当前在线电脑：" + safeName(st.pcDisplayName, "我的电脑") + (st.pcChannelLabel.isEmpty() ? "" : (" · " + st.pcChannelLabel)))
+                ? ("当前在线电脑：" + cleanPcMe + (st.pcChannelLabel.isEmpty() ? "" : (" · " + st.pcChannelLabel)))
                 : (st.hasSavedPc
-                        ? ("已记住电脑：" + safeName(st.pcDisplayName, "已配对电脑") + "（暂未在线，点下方随时重连或切换）")
+                        ? ("已记住电脑：" + sanitizePcDisplayName(ctx, st.pcDisplayName, "已配对电脑") + "（暂未在线，点下方随时重连或切换）")
                         : "无需电脑即可完整使用手机助理；连上电脑后额外解锁多 AI 大群、电脑文件与加密推送自更新。");
         TextView c3Desc = text(ctx, pcDetail, 12.2f, false, t.textSecondary);
         c3Desc.setPadding(0, dp(ctx, 5), 0, dp(ctx, 10));
@@ -1290,7 +1844,7 @@ final class MobileRedesignViews {
         LinearLayout c4Head = hRow(ctx);
         c4Head.addView(text(ctx, ME_CARD_TITLES[3], 14.5f, true, t.textPrimary),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        c4Head.addView(makeMiniPill(ctx, "v" + st.versionName, t.accentSoftHex(), t.accentTextHex(), null));
+        c4Head.addView(makeMiniPill(ctx, "v" + cleanVer, t.accentSoftHex(), t.accentTextHex(), null));
         card4.addView(c4Head);
 
         TextView c4Desc = text(ctx,
@@ -1339,7 +1893,7 @@ final class MobileRedesignViews {
 
         LinearLayout rowsBox = vCol(ctx);
         rowsBox.setPadding(0, dp(ctx, 4), 0, 0);
-        addMeActionRow(ctx, t, rowsBox, "关于与更新", "v" + st.versionName + " (" + st.versionCode + ")", false,
+        addMeActionRow(ctx, t, rowsBox, "关于与更新", "v" + cleanVer, false,
                 v -> { if (cb != null) cb.onOpenAboutAndUpdate(); });
         addMeActionRow(ctx, t, rowsBox, "换机与记忆备份", "导出 / 恢复", true,
                 v -> { if (cb != null) cb.onOpenBackupManage(); });
@@ -1376,10 +1930,13 @@ final class MobileRedesignViews {
                     out[i] = "Claude";
                 } else if ("web-ai".equals(hid) || lower.contains("网页")) {
                     out[i] = "网页 AI";
-                } else if (!name.isEmpty()) {
-                    out[i] = name.length() > 6 ? name.substring(0, 6) : name;
                 } else {
-                    out[i] = "AI";
+                    String cleanBadge = DualSpeedGroupTimelineView.cleanHumanParticipantName(name);
+                    if (!cleanBadge.isEmpty()) {
+                        out[i] = cleanBadge.length() > 6 ? cleanBadge.substring(0, 6) : cleanBadge;
+                    } else {
+                        out[i] = "AI";
+                    }
                 }
             }
             return out;
@@ -1641,10 +2198,6 @@ final class MobileRedesignViews {
         tv.setTextColor(c(colorHex));
         if (bold) tv.setTypeface(null, Typeface.BOLD);
         return tv;
-    }
-
-    private static String safeName(String value, String fallback) {
-        return (value != null && !value.trim().isEmpty()) ? value.trim() : fallback;
     }
 
     private static int c(String hex) {

@@ -38,18 +38,19 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
+import java.lang.ref.WeakReference;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
@@ -58,10 +59,175 @@ import static io.github.shellmind.RemoteCodexChat.*;
 
 /**
  * 现代多模态远程会话 Harness：
- * 支持零延迟乐观消息气泡、实时思考活态与 2.5s/6.5s 智能轮询、真实图片缩略图预览与全屏看图、
- * 亮暗双态主题化圆角弹窗，以及防抢焦的「有新消息」悬浮回底胶囊。
+ * 支持零延迟乐观消息气泡、实时思考活态与自适应受控轮询、增量气泡更新保住文本选区、
+ * 多观察者远端图片加载防灰块、亮暗双态主题化圆角弹窗，以及防抢焦的「有新消息」悬浮回底胶囊。
  */
 final class RemoteConversationPane {
+
+    /** 增量气泡差分快照（纯 JVM 可单测）。 */
+    static final class RowSnapshot {
+        final String key;
+        final String fingerprint;
+
+        RowSnapshot(String key, String fingerprint) {
+            this.key = key == null ? "" : key;
+            this.fingerprint = fingerprint == null ? "" : fingerprint;
+        }
+    }
+
+    enum RowActionKind {
+        REUSE,
+        REPLACE,
+        INSERT
+    }
+
+    static final class RowAction {
+        final RowActionKind kind;
+        final String key;
+        final int nextIndex;
+
+        RowAction(RowActionKind kind, String key, int nextIndex) {
+            this.kind = kind;
+            this.key = key;
+            this.nextIndex = nextIndex;
+        }
+    }
+
+    static final class TimelineDiffPlan {
+        final List<RowAction> actions;
+        final Set<String> removedKeys;
+        final int reusedCount;
+        final int replacedCount;
+        final int insertedCount;
+
+        TimelineDiffPlan(List<RowAction> actions, Set<String> removedKeys,
+                         int reusedCount, int replacedCount, int insertedCount) {
+            this.actions = Collections.unmodifiableList(actions);
+            this.removedKeys = Collections.unmodifiableSet(removedKeys);
+            this.reusedCount = reusedCount;
+            this.replacedCount = replacedCount;
+            this.insertedCount = insertedCount;
+        }
+    }
+
+    /** 按稳定 rowKey 差分，确保仅变动的单行重建，未变气泡原地保留（保住文本选区与已加载图片）。 */
+    static TimelineDiffPlan computeIncrementalPlan(List<RowSnapshot> previous, List<RowSnapshot> next) {
+        Map<String, String> prevMap = new LinkedHashMap<>();
+        if (previous != null) {
+            for (RowSnapshot snap : previous) {
+                if (snap != null && !snap.key.isEmpty()) {
+                    prevMap.put(snap.key, snap.fingerprint);
+                }
+            }
+        }
+        List<RowAction> actions = new ArrayList<>();
+        Set<String> nextKeys = new LinkedHashSet<>();
+        int reused = 0, replaced = 0, inserted = 0;
+        if (next != null) {
+            for (int i = 0; i < next.size(); i++) {
+                RowSnapshot cur = next.get(i);
+                if (cur == null || cur.key.isEmpty()) continue;
+                nextKeys.add(cur.key);
+                String oldFp = prevMap.get(cur.key);
+                if (oldFp == null) {
+                    actions.add(new RowAction(RowActionKind.INSERT, cur.key, i));
+                    inserted++;
+                } else if (oldFp.equals(cur.fingerprint)) {
+                    actions.add(new RowAction(RowActionKind.REUSE, cur.key, i));
+                    reused++;
+                } else {
+                    actions.add(new RowAction(RowActionKind.REPLACE, cur.key, i));
+                    replaced++;
+                }
+            }
+        }
+        Set<String> removed = new LinkedHashSet<>();
+        for (String oldKey : prevMap.keySet()) {
+            if (!nextKeys.contains(oldKey)) {
+                removed.add(oldKey);
+            }
+        }
+        return new TimelineDiffPlan(actions, removed, reused, replaced, inserted);
+    }
+
+    /**
+     * 多观察者远端媒体加载协调器（纯 JVM 可单测）：
+     * 同一 mediaToken 在下载期间若视图重建或被多处绑定，所有新观察者都会入队并在下载完成后全部收到回调，
+     * 根治旧版 ConcurrentHashMap.newKeySet() 丢弃新观察者导致的远端图片永久灰块。
+     */
+    static final class MediaObserverRegistry<T> {
+        private final Map<String, List<T>> inFlight = new HashMap<>();
+
+        synchronized boolean register(String token, T observer) {
+            if (token == null || token.isEmpty() || observer == null) return false;
+            List<T> list = inFlight.get(token);
+            if (list == null) {
+                list = new ArrayList<>();
+                list.add(observer);
+                inFlight.put(token, list);
+                return true;
+            }
+            list.add(observer);
+            return false;
+        }
+
+        synchronized List<T> completeAndDrain(String token) {
+            if (token == null || token.isEmpty()) return Collections.emptyList();
+            List<T> removed = inFlight.remove(token);
+            return removed == null ? Collections.emptyList() : new ArrayList<>(removed);
+        }
+
+        synchronized void failAndClear(String token) {
+            if (token == null || token.isEmpty()) return;
+            inFlight.remove(token);
+        }
+
+        synchronized int pendingObserverCount(String token) {
+            List<T> list = token == null ? null : inFlight.get(token);
+            return list == null ? 0 : list.size();
+        }
+
+        synchronized void clearAll() {
+            inFlight.clear();
+        }
+    }
+
+    /** E2EE 实时流在线时降低 HTTP 兜底轮询频率；流断开时回退正常轮询间隔。 */
+    static long computeAdaptivePollDelayMs(long baseDelayMs, boolean streamOnline, boolean hasThinkingTurn) {
+        long safeBase = Math.max(1000L, baseDelayMs);
+        if (!streamOnline) return safeBase;
+        return hasThinkingTurn
+                ? Math.max(safeBase * 3L, 8_000L)
+                : Math.max(safeBase * 3L, 20_000L);
+    }
+
+    private static final class ImageBindObserver {
+        final WeakReference<ImageView> viewRef;
+        final String cacheKey;
+        final int reqPx;
+        final int revision;
+        final Target target;
+
+        ImageBindObserver(ImageView view, String cacheKey, int reqPx, int revision, Target target) {
+            this.viewRef = new WeakReference<>(view);
+            this.cacheKey = cacheKey;
+            this.reqPx = reqPx;
+            this.revision = revision;
+            this.target = target;
+        }
+    }
+
+    private static final class BoundTimelineRow {
+        final String key;
+        final String fingerprint;
+        final View view;
+
+        BoundTimelineRow(String key, String fingerprint, View view) {
+            this.key = key;
+            this.fingerprint = fingerprint;
+            this.view = view;
+        }
+    }
 
     private final Activity app;
     private final ExoHostProfileStore.HostProfile computer;
@@ -71,13 +237,18 @@ final class RemoteConversationPane {
     private final ThemeManager theme;
     private final Dialog screen;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final ExecutorService pollExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread th = new Thread(r, "sm-remote-poll");
+        th.setDaemon(true);
+        return th;
+    });
     private final ExecutorService mediaPool = Executors.newFixedThreadPool(2, r -> {
         Thread th = new Thread(r, "sm-remote-media");
         th.setDaemon(true);
         return th;
     });
     private final LruCache<String, Bitmap> thumbCache = new LruCache<>(24);
-    private final Set<String> inFlightMediaTokens = ConcurrentHashMap.newKeySet();
+    private final MediaObserverRegistry<ImageBindObserver> mediaObservers = new MediaObserverRegistry<>();
 
     private final LinearLayout root, menu, drawer, threads, timeline, previewStrip, bannerRow, emptyBox;
     private final HorizontalScrollView previewScroll;
@@ -92,6 +263,9 @@ final class RemoteConversationPane {
 
     private final Map<String, String> labels = new HashMap<>();
     private final LinkedHashMap<String, Message> messages = new LinkedHashMap<>();
+    private final Map<String, BoundTimelineRow> boundTimelineRows = new LinkedHashMap<>();
+    private List<RowSnapshot> renderedRowSnapshots = new ArrayList<>();
+    private View thinkingBubbleView;
     private final List<Dialog> openDialogs = new ArrayList<>();
     private final List<View> pulseDots = new ArrayList<>();
 
@@ -107,7 +281,7 @@ final class RemoteConversationPane {
     private boolean userPinnedToBottom = true;
     private boolean hasUnreadBelow;
     private boolean bannerClickableForReceipt;
-    private String lastRenderedSignature = "";
+    private boolean windowHasFocus = true;
     private String lastServerMessageTailId = "";
     private Consumer<String> returnToRoom;
     private String roomDestination = "";
@@ -579,6 +753,21 @@ final class RemoteConversationPane {
     }
 
     private final ViewTreeObserver.OnScrollChangedListener scrollWatcher = this::onHistoryScrolled;
+    private final ViewTreeObserver.OnWindowFocusChangeListener windowFocusWatcher = this::onWindowFocusChanged;
+
+    private void onWindowFocusChanged(boolean hasFocus) {
+        windowHasFocus = hasFocus;
+        syncReplyFocus();
+        if (!hasFocus) {
+            mainHandler.removeCallbacks(tick);
+            stopThinkingPulse();
+        } else if (active()) {
+            scheduleNextTick();
+            if (thinkingBubbleView != null && !pulseDots.isEmpty()) {
+                startThinkingPulse();
+            }
+        }
+    }
 
     private void onHistoryScrolled() {
         boolean near = isNearBottom();
@@ -613,19 +802,29 @@ final class RemoteConversationPane {
             Toast.makeText(app, "请先连接有此会话的电脑。", Toast.LENGTH_SHORT).show();
             return;
         }
+        windowHasFocus = true;
         screen.setContentView(root, new ViewGroup.LayoutParams(-1, -1));
-        root.getViewTreeObserver().addOnWindowFocusChangeListener(f -> syncReplyFocus());
+        root.getViewTreeObserver().addOnWindowFocusChangeListener(windowFocusWatcher);
         history.getViewTreeObserver().addOnScrollChangedListener(scrollWatcher);
         screen.setOnDismissListener(d -> {
+            windowHasFocus = false;
             TurnReplyAlerts.focus(root, computer, null);
             mainHandler.removeCallbacks(tick);
             stopThinkingPulse();
             try {
+                root.getViewTreeObserver().removeOnWindowFocusChangeListener(windowFocusWatcher);
+            } catch (Throwable ignored) {}
+            try {
                 history.getViewTreeObserver().removeOnScrollChangedListener(scrollWatcher);
             } catch (Throwable ignored) {}
             dismissOpenDialogs();
+            mediaObservers.clearAll();
+            pollExecutor.shutdownNow();
             mediaPool.shutdownNow();
             thumbCache.evictAll();
+            boundTimelineRows.clear();
+            renderedRowSnapshots.clear();
+            thinkingBubbleView = null;
             state.close();
             Consumer<String> back = returnToRoom;
             returnToRoom = null;
@@ -668,10 +867,12 @@ final class RemoteConversationPane {
             screen.dismiss();
             if ("reports".equals(hostId)) app.startActivity(new Intent(app, DesktopReportActivity.class));
             else if (!nested) {
+                ExoHostProfileStore.HostProfile freshHost = resolveFreshHost();
+                ExoHostProfileStore.HostProfile targetHost = freshHost != null ? freshHost : computer;
                 if (app instanceof MainActivity) {
-                    ((MainActivity) app).openProjectRoomDirect(computer, "", "project".equals(hostId));
+                    ((MainActivity) app).openProjectRoomDirect(targetHost, "", "project".equals(hostId));
                 } else {
-                    new ProjectRoomDialog(app, computer, "project".equals(hostId), state).show();
+                    new ProjectRoomDialog(app, targetHost, "project".equals(hostId), state).show();
                 }
             }
             return;
@@ -694,10 +895,11 @@ final class RemoteConversationPane {
     private boolean active() { return screen.isShowing() && !app.isFinishing() && !app.isDestroyed(); }
 
     private void fetchList() {
+        if (pollExecutor.isShutdown()) return;
         final int id = ++listRequest;
         final String host = state.host;
         summary.setText("正在从电脑读取对话…");
-        new Thread(() -> {
+        pollExecutor.execute(() -> {
             try {
                 List<Target> list = client.list(host);
                 app.runOnUiThread(() -> {
@@ -710,7 +912,7 @@ final class RemoteConversationPane {
                     if (active() && id == listRequest) summary.setText(error(problem));
                 });
             }
-        }, "sm-desktop-list").start();
+        });
     }
 
     private void rows() {
@@ -824,7 +1026,6 @@ final class RemoteConversationPane {
         hasUnreadBelow = false;
         pendingIndex = 0;
         nextLookup = 0;
-        lastRenderedSignature = "";
         lastServerMessageTailId = "";
         stopThinkingPulse();
         dismissOpenDialogs();
@@ -832,6 +1033,9 @@ final class RemoteConversationPane {
         labels.clear();
         scope = cursor = "";
         messages.clear();
+        boundTimelineRows.clear();
+        renderedRowSnapshots.clear();
+        thinkingBubbleView = null;
         timeline.removeAllViews();
         older.setVisibility(View.GONE);
         jumpToBottom.setVisibility(View.GONE);
@@ -1017,16 +1221,22 @@ final class RemoteConversationPane {
 
     private void scheduleNextTick() {
         mainHandler.removeCallbacks(tick);
-        if (!active()) return;
-        long delay = state.pollIntervalMs(state.current);
+        if (!active() || !windowHasFocus || !root.hasWindowFocus()) return;
+        Target cur = state.current;
+        long baseDelay = state.pollIntervalMs(cur);
+        boolean streamOnline = computer != null
+                && ExoStreamHub.isStreamConnected()
+                && ExoStreamHub.connectedToComputer(computer.hostId);
+        boolean thinking = cur != null && state.hasThinkingTurn(cur);
+        long delay = computeAdaptivePollDelayMs(baseDelay, streamOnline, thinking);
         mainHandler.postDelayed(tick, delay);
     }
 
     private final Runnable tick = new Runnable() {
         @Override
         public void run() {
-            if (!active()) return;
-            if (root.hasWindowFocus() && state.current != null && (wide || drawer.getVisibility() != View.VISIBLE)) {
+            if (!active() || !windowHasFocus || !root.hasWindowFocus()) return;
+            if (state.current != null && (wide || drawer.getVisibility() != View.VISIBLE)) {
                 load(false, false);
                 checkReceipt();
             }
@@ -1041,11 +1251,11 @@ final class RemoteConversationPane {
     private void load(boolean earlier, boolean manual) {
         final Target t = state.current;
         final int rev = state.revision();
-        if (loading || t == null) return;
+        if (loading || t == null || pollExecutor.isShutdown()) return;
         loading = true;
         older.setEnabled(false);
         String page = earlier ? cursor : "";
-        new Thread(() -> {
+        pollExecutor.execute(() -> {
             try {
                 Page data = client.history(t, page, manual);
                 app.runOnUiThread(() -> {
@@ -1060,23 +1270,10 @@ final class RemoteConversationPane {
                     boolean wasNearBottom = first || userPinnedToBottom || isNearBottom();
                     boolean changed = first || earlier || manual;
 
-                    if (earlier) {
-                        LinkedHashMap<String, Message> all = new LinkedHashMap<>();
-                        for (Message msg : data.messages) all.put(msg.id, msg);
-                        all.putAll(messages);
-                        messages.clear();
-                        messages.putAll(all);
-                    } else {
-                        for (Message msg : data.messages) {
-                            if (!manual && data.receiptSupported) msg = msg.retainVerified(messages.get(msg.id));
-                            Message old = messages.put(msg.id, msg);
-                            if (old == null || !msg.text.equals(old.text) || !msg.phase.equals(old.phase)
-                                    || !msg.role.equals(old.role) || !msg.deliveryId.equals(old.deliveryId)
-                                    || !msg.requestId.equals(old.requestId)
-                                    || msg.attachments.size() != old.attachments.size()) {
-                                changed = true;
-                            }
-                        }
+                    boolean pageChanged = RemoteConversationState.mergeServerPage(
+                            messages, data.messages, earlier, !manual && data.receiptSupported);
+                    if (pageChanged) {
+                        changed = true;
                     }
                     String newTailId = lastServerId();
                     boolean gotBrandNewMessage = !first && !earlier && !newTailId.isEmpty()
@@ -1102,7 +1299,7 @@ final class RemoteConversationPane {
                     }
                 });
             }
-        }, "sm-conversation-history").start();
+        });
     }
 
     private String lastServerId() {
@@ -1128,17 +1325,12 @@ final class RemoteConversationPane {
         List<RemoteTurnStore.Entry> routes = renderTurns(t);
         RemoteConversationState.MergedTimeline merged = state.mergeTimeline(t, messages.values(), attachmentStore);
 
-        String sig = buildTimelineSignature(merged);
-        if (sig.equals(lastRenderedSignature) && timeline.getChildCount() > 0 && !preserveEarlierScroll) {
-            updateHeaderMeta(t, merged.showThinkingBubble);
-            return;
-        }
-        lastRenderedSignature = sig;
-
-        stopThinkingPulse();
-        timeline.removeAllViews();
-
         if (merged.items.isEmpty() && !merged.showThinkingBubble) {
+            stopThinkingPulse();
+            boundTimelineRows.clear();
+            renderedRowSnapshots.clear();
+            thinkingBubbleView = null;
+            timeline.removeAllViews();
             emptyBox.setVisibility(View.VISIBLE);
             emptyTitle.setText("还没有可见对话消息");
             emptySub.setText("发一句消息或附一张图给 " + t.hostName() + " 试试看。");
@@ -1147,16 +1339,86 @@ final class RemoteConversationPane {
         }
         emptyBox.setVisibility(View.GONE);
 
-        for (RemoteConversationState.DisplayItem item : merged.items) {
-            timeline.addView(buildMessageRow(t, rev, item, routes));
+        // 为每条气泡构建稳定 rowKey 与 fingerprint，执行增量更新，保住用户文本选区与已加载缩略图
+        List<RowSnapshot> nextSnapshots = new ArrayList<>(merged.items.size());
+        Map<String, RemoteConversationState.DisplayItem> itemByKey = new LinkedHashMap<>();
+        Set<String> usedKeys = new LinkedHashSet<>();
+        for (int i = 0; i < merged.items.size(); i++) {
+            RemoteConversationState.DisplayItem item = merged.items.get(i);
+            String key = buildStableRowKey(item, i, usedKeys);
+            usedKeys.add(key);
+            String fp = buildRowFingerprint(item, serverReceiptSupported, routes);
+            nextSnapshots.add(new RowSnapshot(key, fp));
+            itemByKey.put(key, item);
         }
+
+        TimelineDiffPlan diff = computeIncrementalPlan(renderedRowSnapshots, nextSnapshots);
+        boolean structureChanged = !diff.removedKeys.isEmpty() || diff.replacedCount > 0 || diff.insertedCount > 0;
+
+        for (String removedKey : diff.removedKeys) {
+            BoundTimelineRow old = boundTimelineRows.remove(removedKey);
+            if (old != null && old.view.getParent() == timeline) {
+                timeline.removeView(old.view);
+            }
+        }
+
+        List<View> orderedViews = new ArrayList<>(nextSnapshots.size() + 1);
+        Map<String, BoundTimelineRow> nextBoundRows = new LinkedHashMap<>();
+        for (RowAction action : diff.actions) {
+            RemoteConversationState.DisplayItem item = itemByKey.get(action.key);
+            RowSnapshot snap = nextSnapshots.get(action.nextIndex);
+            BoundTimelineRow existing = boundTimelineRows.get(action.key);
+            View rowView;
+            if (action.kind == RowActionKind.REUSE && existing != null) {
+                rowView = existing.view;
+            } else {
+                if (existing != null && existing.view.getParent() == timeline) {
+                    timeline.removeView(existing.view);
+                }
+                rowView = buildMessageRow(t, rev, item, routes);
+            }
+            nextBoundRows.put(action.key, new BoundTimelineRow(action.key, snap.fingerprint, rowView));
+            orderedViews.add(rowView);
+        }
+        boundTimelineRows.clear();
+        boundTimelineRows.putAll(nextBoundRows);
+        renderedRowSnapshots = nextSnapshots;
 
         if (merged.showThinkingBubble) {
-            timeline.addView(buildThinkingBubble(t));
-            startThinkingPulse();
+            if (thinkingBubbleView == null) {
+                thinkingBubbleView = buildThinkingBubble(t);
+                if (windowHasFocus) startThinkingPulse();
+                structureChanged = true;
+            }
+            orderedViews.add(thinkingBubbleView);
+        } else if (thinkingBubbleView != null) {
+            stopThinkingPulse();
+            if (thinkingBubbleView.getParent() == timeline) {
+                timeline.removeView(thinkingBubbleView);
+            }
+            thinkingBubbleView = null;
+            structureChanged = true;
         }
+
+        // 就地对齐子 View 顺序，未变且已在正确位置的 View 完全不 detach
+        Set<View> retained = new LinkedHashSet<>(orderedViews);
+        for (int i = timeline.getChildCount() - 1; i >= 0; i--) {
+            if (!retained.contains(timeline.getChildAt(i))) {
+                timeline.removeViewAt(i);
+            }
+        }
+        for (int i = 0; i < orderedViews.size(); i++) {
+            View v = orderedViews.get(i);
+            if (i < timeline.getChildCount() && timeline.getChildAt(i) == v) continue;
+            if (v.getParent() == timeline) timeline.removeView(v);
+            timeline.addView(v, i);
+        }
+
         updateHeaderMeta(t, merged.showThinkingBubble);
 
+        if (!structureChanged && !preserveEarlierScroll) {
+            return;
+        }
         history.post(() -> {
             if (!current(rev, t)) return;
             if (preserveEarlierScroll) {
@@ -1170,21 +1432,50 @@ final class RemoteConversationPane {
         });
     }
 
-    private static String buildTimelineSignature(RemoteConversationState.MergedTimeline merged) {
+    private static String buildStableRowKey(
+            RemoteConversationState.DisplayItem item,
+            int index,
+            Set<String> usedKeys
+    ) {
+        String base;
+        if (item.fromServer && item.message != null && !item.message.id.isEmpty()) {
+            base = "srv:" + item.message.id;
+        } else if (item.optimistic != null && !item.optimistic.localId.isEmpty()) {
+            base = (item.message != null && "assistant".equals(item.message.role) ? "opt-r:" : "opt:")
+                    + item.optimistic.localId;
+        } else {
+            base = "idx:" + index;
+        }
+        String candidate = base;
+        int suffix = 1;
+        while (usedKeys.contains(candidate)) {
+            candidate = base + "#" + (suffix++);
+        }
+        return candidate;
+    }
+
+    private static String buildRowFingerprint(
+            RemoteConversationState.DisplayItem item,
+            boolean receiptSupported,
+            List<RemoteTurnStore.Entry> routes
+    ) {
+        Message m = item.message;
         StringBuilder sb = new StringBuilder();
-        sb.append(merged.showThinkingBubble ? '1' : '0').append('|');
-        for (RemoteConversationState.DisplayItem item : merged.items) {
-            Message m = item.message;
-            sb.append(m.id).append(':').append(m.role).append(':').append(m.phase)
-                    .append(':').append(m.text.length()).append(':').append(m.text.hashCode())
-                    .append(':').append(m.attachments.size()).append(':').append(m.deliveryId);
-            for (Attachment att : m.attachments) {
-                sb.append(',').append(att.localPath.hashCode()).append('/').append(att.mediaToken);
-            }
-            if (item.optimistic != null) {
-                sb.append(':').append(item.optimistic.status).append(':').append(item.optimistic.progressText);
-            }
-            sb.append(';');
+        sb.append(item.fromServer ? 'S' : 'O').append('|')
+                .append(m.id).append('|').append(m.role).append('|').append(m.phase)
+                .append('|').append(m.text.length()).append(':').append(m.text.hashCode())
+                .append('|').append(m.deliveryId).append('|').append(m.attachments.size());
+        for (Attachment att : m.attachments) {
+            sb.append(',').append(att.attachmentId).append('/')
+                    .append(att.localPath.hashCode()).append('/')
+                    .append(att.mediaToken).append('/').append(att.remoteUrl);
+        }
+        if (item.optimistic != null) {
+            sb.append('|').append(item.optimistic.status).append(':').append(item.optimistic.progressText);
+        }
+        if (receiptSupported && item.fromServer && "user".equals(m.role)) {
+            Receipt route = RemoteTurnStore.exact(routes, m);
+            sb.append('|').append(route != null ? route.requestId + ":" + route.state : "");
         }
         return sb.toString();
     }
@@ -1469,27 +1760,44 @@ final class RemoteConversationPane {
     }
 
     private void fetchRemoteMediaAndBind(ImageView iv, String cacheKey, Attachment att, Target target, int reqPx) {
-        if (mediaPool.isShutdown() || !inFlightMediaTokens.add(att.mediaToken)) return;
+        if (mediaPool.isShutdown() || iv == null || att == null || att.mediaToken.isEmpty()) return;
         final int rev = state.revision();
+        ImageBindObserver observer = new ImageBindObserver(iv, cacheKey, reqPx, rev, target);
+        // 即使已有在途下载，也把新 ImageView 挂入多观察者队列，彻底杜绝视图重建后永久灰块
+        boolean shouldStartDownload = mediaObservers.register(att.mediaToken, observer);
+        if (!shouldStartDownload) return;
         mediaPool.execute(() -> {
             try {
                 MediaPayload payload = client.fetchSessionMedia(target, att.mediaToken);
                 File saved = attachmentStore.saveDownloadedMedia(att.mediaToken, payload.mimeType, payload.bytes);
-                if (saved != null) {
-                    Bitmap bmp = RemoteAttachmentStore.decodeSampledBitmap(saved, reqPx, reqPx);
+                List<ImageBindObserver> waiters = mediaObservers.completeAndDrain(att.mediaToken);
+                if (saved == null || waiters.isEmpty()) return;
+                Map<Integer, Bitmap> decodedBySize = new HashMap<>();
+                for (ImageBindObserver w : waiters) {
+                    ImageView view = w.viewRef.get();
+                    if (view == null) continue;
+                    Bitmap bmp = decodedBySize.get(w.reqPx);
+                    if (bmp == null) {
+                        bmp = RemoteAttachmentStore.decodeSampledBitmap(saved, w.reqPx, w.reqPx);
+                        if (bmp != null) {
+                            decodedBySize.put(w.reqPx, bmp);
+                        }
+                    }
                     if (bmp != null) {
-                        thumbCache.put(cacheKey, bmp);
+                        thumbCache.put(w.cacheKey, bmp);
+                        final Bitmap finalBmp = bmp;
                         mainHandler.post(() -> {
-                            if (current(rev, target) && cacheKey.equals(iv.getTag()) && !bmp.isRecycled()) {
-                                iv.setImageBitmap(bmp);
+                            ImageView liveView = w.viewRef.get();
+                            if (liveView != null && current(w.revision, w.target)
+                                    && w.cacheKey.equals(liveView.getTag()) && !finalBmp.isRecycled()) {
+                                liveView.setImageBitmap(finalBmp);
                             }
                         });
                     }
                 }
             } catch (Throwable ignored) {
-                // 拉取失败保留占位卡，点开看图时可手动重试
-            } finally {
-                inFlightMediaTokens.remove(att.mediaToken);
+                // 拉取失败清空在途队列，保留占位卡以便下次刷新或点击看图重试
+                mediaObservers.failAndClear(att.mediaToken);
             }
         });
     }
@@ -1560,6 +1868,11 @@ final class RemoteConversationPane {
 
     private void stopThinkingPulse() {
         mainHandler.removeCallbacks(thinkingPulseTask);
+        for (View dot : pulseDots) {
+            if (dot != null) {
+                try { dot.animate().cancel(); } catch (Throwable ignored) {}
+            }
+        }
         pulseDots.clear();
     }
 
@@ -1912,7 +2225,11 @@ final class RemoteConversationPane {
         } else {
             popup = null;
         }
-        new Thread(() -> {
+        if (pollExecutor.isShutdown()) {
+            checking = false;
+            return;
+        }
+        pollExecutor.execute(() -> {
             Receipt received = null;
             String failure = "";
             try { received = client.exchange(t, route, null); }
@@ -1959,7 +2276,7 @@ final class RemoteConversationPane {
                 if (route.waitingForId() && result.accepted()) load(false, true);
                 else if (result.completed) load(false, false);
             });
-        }, "sm-conversation-receipt").start();
+        });
     }
 
     private String receiptText(Receipt result) {
@@ -1979,9 +2296,12 @@ final class RemoteConversationPane {
         return String.format(Locale.ROOT, "%.2f MiB", bytes / 1048576.0);
     }
 
+    private ExoHostProfileStore.HostProfile resolveFreshHost() {
+        return ExoHostProfileStore.resolveFreshSamePairHost(app, computer);
+    }
+
     private boolean sameComputer() {
-        ExoHostProfileStore.HostProfile now = ExoHostProfileStore.getActiveHost(app);
-        return computer.samePair(now);
+        return resolveFreshHost() != null;
     }
 
     // ================= 附件选择与无阻断多模态发送 =================
@@ -2008,7 +2328,7 @@ final class RemoteConversationPane {
                 int count = draft.count(), bytes = draft.bytes();
                 state.reading(t, true);
                 controls();
-                new Thread(() -> {
+                AppExecutors.runBackground(() -> {
                     try {
                         List<ConversationMaterials.Item> files = ConversationFilePicker.copy(app, data, count, bytes);
                         app.runOnUiThread(() -> {
@@ -2038,7 +2358,7 @@ final class RemoteConversationPane {
                             if (active() && state.current != null && t.key().equals(state.current.key())) controls();
                         });
                     }
-                }, "sm-read-materials").start();
+                });
             });
         } catch (IllegalStateException e) {
             showBanner(e.getMessage(), "error", false);
@@ -2164,7 +2484,7 @@ final class RemoteConversationPane {
         renderTimeline(t, true, false);
         scrollToBottom(true);
 
-        new Thread(() -> {
+        AppExecutors.runIo(() -> {
             // 立刻把本机图片轻高清副本与索引持久化到 files/remote_media/
             List<Attachment> persisted = attachmentStore.saveOutgoing(t, request.requestId, body, snapshotItems);
             if (!persisted.isEmpty()) {
@@ -2214,7 +2534,7 @@ final class RemoteConversationPane {
                 scheduleNextTick();
                 if (ok) load(false, true);
             });
-        }, "sm-conversation-materials").start();
+        });
     }
 
     private void dispatch(Target t, String body, String retryLocalId) {
@@ -2236,7 +2556,7 @@ final class RemoteConversationPane {
         renderTimeline(t, true, false);
         scrollToBottom(true);
 
-        new Thread(() -> {
+        AppExecutors.runIo(() -> {
             boolean accepted = false, pending = false, completed = false;
             String message, id = clientRequestId, deliveryId = "", inlineReply = "";
             try {
@@ -2282,7 +2602,7 @@ final class RemoteConversationPane {
                 scheduleNextTick();
                 if (ok || unknown) load(false, true);
             });
-        }, "sm-conversation-send").start();
+        });
     }
 
     private void retryFailedOptimistic(Target t, RemoteConversationState.OptimisticTurn opt) {
