@@ -255,33 +255,56 @@ public class BgVirtualDisplayManager {
         switch (low) {
             case "open":
             case "bg_open":
+            case "mobile_open":
+            case "mobile_bg_open":
                 return "bg_open";
             case "search":
             case "bg_search":
+            case "mobile_search":
+            case "mobile_bg_search":
                 return "bg_search";
             case "snapshot":
             case "bg_snapshot":
+            case "mobile_snapshot":
+            case "mobile_bg_snapshot":
                 return "bg_snapshot";
             case "act":
             case "act_batch":
+            case "bg_act":
             case "bg_action":
             case "bg_act_batch":
+            case "mobile_act":
+            case "mobile_bg_act":
+            case "mobile_bg_act_batch":
                 return "bg_act_batch";
             case "recipe":
             case "bg_recipe":
+            case "mobile_recipe":
+            case "mobile_bg_recipe":
                 return "bg_recipe";
             case "handoff":
             case "handoff_human":
+            case "bg_handoff":
             case "bg_handoff_human":
+            case "mobile_handoff":
+            case "mobile_handoff_human":
+            case "mobile_bg_handoff":
+            case "mobile_bg_handoff_human":
                 return "bg_handoff_human";
             case "catalog":
             case "bg_catalog":
+            case "mobile_catalog":
+            case "mobile_bg_catalog":
                 return "bg_catalog";
             case "scroll_collect":
             case "bg_scroll_collect":
+            case "mobile_scroll_collect":
+            case "mobile_bg_scroll_collect":
                 return "bg_scroll_collect";
             case "close":
             case "bg_close":
+            case "mobile_close":
+            case "mobile_bg_close":
                 return "bg_close";
             default:
                 return low;
@@ -1201,9 +1224,12 @@ public class BgVirtualDisplayManager {
         try {
             if ("bg_open".equals(op) || "bg_search".equals(op)) {
                 boolean isSearch = "bg_search".equals(op);
-                String rawApp = firstNonEmptyArg(safeArgs, "pkg", "package", "packageName", "app", "recipeId");
+                String rawApp = firstNonEmptyArg(safeArgs, "pkg", "package", "packageName", "package_name", "app", "recipeId");
                 String pkg = resolvePackageOrAppName(app, rawApp);
                 String query = firstNonEmptyArg(safeArgs, "query", "keyword", "text", "q");
+                if (isSearch && query.isEmpty()) {
+                    query = firstNonEmptyArg(safeArgs, "goal");
+                }
                 String uri = safeArgs.optString("uri", "").trim();
 
                 if ((pkg.isEmpty() || !PrivilegeExecutor.isValidPackageOrComponent(pkg)) && uri.isEmpty()) {
@@ -1442,6 +1468,7 @@ public class BgVirtualDisplayManager {
                             : UnifiedScreenEngine.captureDisplayJpegBase64(app, displayId, 1024, 76);
                     if (b64 != null && !b64.isEmpty()) {
                         out.put("imageJpegB64", b64);
+                        out.put("screenshotAttached", true);
                         if (uploadToExo) {
                             String label = firstNonEmptyArg(safeArgs, "label", "previewLabel", "app", "prefer_pkg");
                             String ticketId = firstNonEmptyArg(safeArgs, "ticket_id", "ticketId");

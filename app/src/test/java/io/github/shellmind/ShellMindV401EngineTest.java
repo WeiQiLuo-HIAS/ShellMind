@@ -313,9 +313,9 @@ public class ShellMindV401EngineTest {
 
     @Test
     public void v401UiAuditInvariantsAndZeroCrashColdStartChips() throws Exception {
-        // 1. 版本号升级至 4.7.0 (versionCode 59)
-        assertEquals("4.7.0", BuildConfig.VERSION_NAME);
-        assertEquals(59, BuildConfig.VERSION_CODE);
+        // 1. 版本号升级至 4.7.2 (versionCode 61)
+        assertEquals("4.7.2", BuildConfig.VERSION_NAME);
+        assertEquals(61, BuildConfig.VERSION_CODE);
 
         // 2. 远程通道名称默认回退
         assertEquals(RemoteWebChannelManager.DEFAULT_LABEL, MainActivity.resolveRemoteChannelLabel(null));

@@ -1421,9 +1421,25 @@ public final class ExoE2eeStreamClient {
 
     private void handleInboundRelayCommand(JSONObject frame) {
         String cmdId = firstNonEmpty(frame.optString("commandId", ""), frame.optString("id", ""));
-        String cmdType = firstNonEmpty(frame.optString("commandType", ""), frame.optString("command", ""));
+        String cmdType = firstNonEmpty(
+                frame.optString("commandType", ""),
+                frame.optString("command", ""),
+                frame.optString("op", ""));
         JSONObject payload = frame.optJSONObject("payload");
-        if (payload == null) payload = new JSONObject();
+        if (payload == null) {
+            Object rawPayload = frame.opt("payload");
+            if (rawPayload instanceof String) {
+                String s = ((String) rawPayload).trim();
+                if (s.startsWith("{") && s.endsWith("}")) {
+                    try {
+                        payload = new JSONObject(s);
+                    } catch (Throwable ignored) {}
+                }
+            }
+        }
+        if (payload == null) {
+            payload = RemoteRelayCommandPoller.extractFallbackPayloadFromEnvelope(frame);
+        }
         Object rawCreated = frame.opt("createdAt");
         String createdAt = rawCreated != null && rawCreated != JSONObject.NULL ? String.valueOf(rawCreated) : "";
         RemoteRelayCommandPoller.RelayCommand cmd = new RemoteRelayCommandPoller.RelayCommand(

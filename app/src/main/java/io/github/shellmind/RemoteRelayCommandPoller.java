@@ -543,6 +543,21 @@ public final class RemoteRelayCommandPoller {
         boolean sendResult(String deviceId, String commandId, ExecutionOutcome outcome);
     }
 
+    @FunctionalInterface
+    interface MobileOpInvoker {
+        JSONObject invoke(Context app, String normalizedOp, JSONObject args);
+    }
+
+    private static volatile MobileOpInvoker sMobileOpInvoker = BgVirtualDisplayManager::executeMobileOp;
+
+    static void setMobileOpInvokerForTest(MobileOpInvoker invoker) {
+        sMobileOpInvoker = invoker != null ? invoker : BgVirtualDisplayManager::executeMobileOp;
+    }
+
+    static void resetMobileOpInvokerForTest() {
+        sMobileOpInvoker = BgVirtualDisplayManager::executeMobileOp;
+    }
+
     private static volatile RemoteRelayCommandPoller sActivePoller;
     private static volatile boolean sSuppressedByFullDuplexStream = false;
     private static final Object SINGLETON_LOCK = new Object();
@@ -714,7 +729,11 @@ public final class RemoteRelayCommandPoller {
             JSONObject item = arr.optJSONObject(i);
             if (item == null) continue;
             String cmdId = firstNonEmpty(item.optString("commandId", ""), item.optString("id", ""));
-            String cmdType = firstNonEmpty(item.optString("commandType", ""), item.optString("type", ""));
+            String cmdType = firstNonEmpty(
+                    item.optString("commandType", ""),
+                    item.optString("type", ""),
+                    item.optString("command", ""),
+                    item.optString("op", ""));
             if (cmdId.isEmpty() || cmdType.isEmpty()) continue;
             JSONObject payload = item.optJSONObject("payload");
             if (payload == null) {
@@ -728,11 +747,32 @@ public final class RemoteRelayCommandPoller {
                     }
                 }
             }
-            if (payload == null) payload = new JSONObject();
+            if (payload == null) {
+                payload = extractFallbackPayloadFromEnvelope(item);
+            }
             Object rawCreated = item.opt("createdAt");
             String createdAt = rawCreated != null && rawCreated != JSONObject.NULL
                     ? String.valueOf(rawCreated).trim() : "";
             out.add(new RelayCommand(cmdId, cmdType, payload, createdAt));
+        }
+        return out;
+    }
+
+    static JSONObject extractFallbackPayloadFromEnvelope(JSONObject envelope) {
+        JSONObject out = new JSONObject();
+        if (envelope == null) return out;
+        Iterator<String> it = envelope.keys();
+        while (it.hasNext()) {
+            String k = it.next();
+            if ("type".equals(k) || "commandId".equals(k) || "id".equals(k)
+                    || "commandType".equals(k) || "command".equals(k)
+                    || "createdAt".equals(k) || "deviceId".equals(k)
+                    || "s".equals(k) || "seq".equals(k) || "payload".equals(k)) {
+                continue;
+            }
+            try {
+                out.put(k, envelope.opt(k));
+            } catch (Throwable ignored) {}
         }
         return out;
     }
@@ -1485,10 +1525,189 @@ public final class RemoteRelayCommandPoller {
     }
 
     /**
+     * 规范化电脑经 mobileRelay 下发的全部后台副屏动作名与别名：
+     * 覆盖 bg_* / mobile_* / mobile_bg_* 与简写形式，未命中时返回空串。
+     */
+    public static String normalizeBgMobileOp(String rawOp) {
+        if (rawOp == null) return "";
+        String low = rawOp.trim().toLowerCase(Locale.ROOT);
+        switch (low) {
+            case "bg_catalog":
+            case "mobile_catalog":
+            case "mobile_bg_catalog":
+            case "catalog":
+                return "bg_catalog";
+            case "bg_open":
+            case "mobile_open":
+            case "mobile_bg_open":
+            case "open":
+                return "bg_open";
+            case "bg_search":
+            case "mobile_search":
+            case "mobile_bg_search":
+            case "search":
+                return "bg_search";
+            case "bg_snapshot":
+            case "mobile_snapshot":
+            case "mobile_bg_snapshot":
+            case "snapshot":
+                return "bg_snapshot";
+            case "bg_scroll_collect":
+            case "mobile_scroll_collect":
+            case "mobile_bg_scroll_collect":
+            case "scroll_collect":
+                return "bg_scroll_collect";
+            case "bg_action":
+            case "bg_act":
+            case "bg_act_batch":
+            case "mobile_act":
+            case "mobile_bg_act":
+            case "mobile_bg_act_batch":
+            case "act":
+            case "act_batch":
+                return "bg_act_batch";
+            case "bg_close":
+            case "mobile_close":
+            case "mobile_bg_close":
+            case "close":
+                return "bg_close";
+            case "bg_recipe":
+            case "mobile_recipe":
+            case "mobile_bg_recipe":
+            case "recipe":
+                return "bg_recipe";
+            case "bg_handoff":
+            case "bg_handoff_human":
+            case "mobile_handoff":
+            case "mobile_handoff_human":
+            case "mobile_bg_handoff":
+            case "mobile_bg_handoff_human":
+            case "handoff":
+            case "handoff_human":
+                return "bg_handoff_human";
+            default:
+                return "";
+        }
+    }
+
+    /**
+     * 判断指令类型是否应由后台副屏操控链路执行（包括直接下发 bg_* / mobile_* 与通用封装 mobile_op / background_task / mobile_action）。
+     */
+    public static boolean isMobileBgDispatchType(String commandType) {
+        if (commandType == null) return false;
+        String low = commandType.trim().toLowerCase(Locale.ROOT);
+        if (low.isEmpty()) return false;
+        if ("background_task".equals(low) || "mobile_action".equals(low) || "mobile_op".equals(low)) {
+            return true;
+        }
+        return !normalizeBgMobileOp(low).isEmpty();
+    }
+
+    /**
+     * 从 RelayCommand 的 commandType 与 payload 解析出最终送往 BgVirtualDisplayManager.executeMobileOp 的标准动作名。
+     */
+    public static String resolveMobileOpFromCommand(String commandType, JSONObject payload) {
+        String cleanType = commandType != null ? commandType.trim().toLowerCase(Locale.ROOT) : "";
+        String direct = normalizeBgMobileOp(cleanType);
+        if (!direct.isEmpty()) {
+            return direct;
+        }
+        JSONObject p = payload != null ? payload : new JSONObject();
+        JSONObject params = p.optJSONObject("params");
+        JSONObject args = p.optJSONObject("args");
+        String rawInner = firstNonEmpty(
+                p.optString("op", ""),
+                p.optString("tool", ""),
+                p.optString("operation", ""),
+                p.optString("command", ""),
+                params != null ? params.optString("op", "") : "",
+                args != null ? args.optString("op", "") : "",
+                params != null ? params.optString("tool", "") : "",
+                args != null ? args.optString("tool", "") : "",
+                p.optString("action", ""),
+                params != null ? params.optString("action", "") : "",
+                args != null ? args.optString("action", "") : "");
+        if (!rawInner.isEmpty()) {
+            String normalizedInner = normalizeBgMobileOp(rawInner);
+            return !normalizedInner.isEmpty() ? normalizedInner : rawInner.trim().toLowerCase(Locale.ROOT);
+        }
+        if ("mobile_op".equals(cleanType)) {
+            return "";
+        }
+        return "bg_snapshot";
+    }
+
+    /**
+     * 合并 payload 顶层参数与嵌套 args / params，确保 app、query、goal、steps、maxPages、includeScreenshot、packageName 等全量透传不丢失。
+     */
+    public static JSONObject buildMobileOpArgs(JSONObject payload, String normalizedOp) {
+        JSONObject merged = new JSONObject();
+        if (payload != null) {
+            Iterator<String> it = payload.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                if ("params".equals(k) || "args".equals(k)) continue;
+                try {
+                    merged.put(k, payload.opt(k));
+                } catch (Throwable ignored) {}
+            }
+            JSONObject nestedArgs = payload.optJSONObject("args");
+            if (nestedArgs != null) {
+                copyJsonKeys(nestedArgs, merged);
+            }
+            JSONObject nestedParams = payload.optJSONObject("params");
+            if (nestedParams != null) {
+                copyJsonKeys(nestedParams, merged);
+            }
+        }
+        try {
+            if (!merged.has("packageName")) {
+                String snakePkg = merged.optString("package_name", "").trim();
+                if (!snakePkg.isEmpty()) {
+                    merged.put("packageName", snakePkg);
+                }
+            }
+            if (!merged.has("maxPages") && merged.has("max_pages")) {
+                merged.put("maxPages", merged.opt("max_pages"));
+            }
+            if (!merged.has("stopKeywords") && merged.has("stop_keywords")) {
+                merged.put("stopKeywords", merged.opt("stop_keywords"));
+            }
+            if (!merged.has("includeScreenshot")) {
+                if (merged.has("include_screenshot")) {
+                    merged.put("includeScreenshot", merged.optBoolean("include_screenshot", false));
+                } else if (merged.has("includeImage")) {
+                    merged.put("includeScreenshot", merged.optBoolean("includeImage", false));
+                } else if (merged.has("include_image")) {
+                    merged.put("includeScreenshot", merged.optBoolean("include_image", false));
+                } else if (merged.has("screenshot")) {
+                    merged.put("includeScreenshot", merged.optBoolean("screenshot", false));
+                }
+            }
+            if ("bg_search".equals(normalizedOp)) {
+                String existingQuery = firstNonEmpty(
+                        merged.optString("query", ""),
+                        merged.optString("keyword", ""),
+                        merged.optString("text", ""),
+                        merged.optString("q", ""));
+                String goal = merged.optString("goal", "").trim();
+                if (existingQuery.isEmpty() && !goal.isEmpty()) {
+                    merged.put("query", goal);
+                }
+            }
+        } catch (Throwable ignored) {}
+        return merged;
+    }
+
+    /**
      * 执行后结果红线复核：仅认结构化安全拦截状态（如 guardState=payment_blocked / blockedBySafetyGuard=true），
      * 绝不因普通文案或错误信息中包含“支付/付款/密码”子串而整条抹除结果。
      */
     public static ExecutionOutcome normalizeMobileOpOutcome(JSONObject opResult) {
+        return normalizeMobileOpOutcome(opResult, "");
+    }
+
+    public static ExecutionOutcome normalizeMobileOpOutcome(JSONObject opResult, String normalizedOp) {
         if (opResult == null) {
             return ExecutionOutcome.failure("empty_mobile_op_result");
         }
@@ -1506,10 +1725,136 @@ public final class RemoteRelayCommandPoller {
             return ExecutionOutcome.blocked(!errText.isEmpty() ? errText : "检测到支付或密码敏感界面，已由安全守卫拦截");
         }
         boolean ok = opResult.optBoolean("ok", false);
-        if (ok) {
-            return ExecutionOutcome.success(opResult);
+        if (!ok) {
+            return ExecutionOutcome.failure(!errText.isEmpty() ? errText : "mobile_op_failed");
         }
-        return ExecutionOutcome.failure(!errText.isEmpty() ? errText : "mobile_op_failed");
+        JSONObject normalized = new JSONObject();
+        try {
+            Iterator<String> it = opResult.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                if ("imageJpegB64".equals(k) || "screenshotJpegB64".equals(k)
+                        || "jpegBase64".equals(k) || "screenshotBase64".equals(k)) {
+                    continue;
+                }
+                normalized.put(k, opResult.opt(k));
+            }
+            String imageB64 = firstNonEmpty(
+                    opResult.optString("imageJpegB64", ""),
+                    opResult.optString("screenshotJpegB64", ""),
+                    opResult.optString("jpegBase64", ""),
+                    opResult.optString("screenshotBase64", ""));
+            if (!imageB64.isEmpty()) {
+                normalized.put("imageJpegB64", imageB64);
+                normalized.put("screenshotAttached", true);
+            }
+            String cleanOp = normalizedOp != null ? normalizedOp.trim() : "";
+            if (!cleanOp.isEmpty() && normalized.optString("op", "").trim().isEmpty()) {
+                normalized.put("op", cleanOp);
+            }
+            if (normalized.optString("currentApp", "").trim().isEmpty()) {
+                String currentApp = firstNonEmpty(
+                        normalized.optString("packageName", ""),
+                        normalized.optString("pkg", ""),
+                        normalized.optString("app", ""));
+                if (!currentApp.isEmpty()) {
+                    normalized.put("currentApp", currentApp);
+                }
+            }
+            if (normalized.optString("summary", "").trim().isEmpty()) {
+                String summary = buildMobileOpTextSummary(normalized, cleanOp);
+                if (!summary.isEmpty()) {
+                    normalized.put("summary", summary);
+                }
+            }
+        } catch (Throwable ignored) {}
+        return ExecutionOutcome.success(normalized);
+    }
+
+    private static String buildMobileOpTextSummary(JSONObject res, String normalizedOp) {
+        if (res == null) return "";
+        String collected = res.optString("collectedText", "").trim();
+        if (!collected.isEmpty()) {
+            return truncateText(collected, 1200);
+        }
+        String ocrText = res.optString("ocrText", "").trim();
+        if (!ocrText.isEmpty()) {
+            return truncateText(ocrText, 1200);
+        }
+        JSONArray digest = res.optJSONArray("pageDigest");
+        if (digest != null && digest.length() > 0) {
+            StringBuilder sb = new StringBuilder();
+            int limit = Math.min(20, digest.length());
+            for (int i = 0; i < limit; i++) {
+                Object elem = digest.opt(i);
+                String piece = "";
+                if (elem instanceof JSONObject) {
+                    JSONObject obj = (JSONObject) elem;
+                    piece = firstNonEmpty(obj.optString("text", ""), obj.optString("desc", ""), obj.optString("label", ""));
+                } else if (elem != null && elem != JSONObject.NULL) {
+                    piece = String.valueOf(elem).trim();
+                }
+                if (piece.isEmpty()) continue;
+                if (sb.length() > 0) sb.append('\n');
+                sb.append(piece);
+                if (sb.length() >= 1200) break;
+            }
+            if (sb.length() > 0) {
+                return truncateText(sb.toString(), 1200);
+            }
+        }
+        JSONArray apps = res.optJSONArray("installedApps");
+        JSONArray savedRecipes = res.optJSONArray("savedRecipes");
+        if (apps != null || savedRecipes != null) {
+            int appCount = apps != null ? apps.length() : 0;
+            int recipeCount = savedRecipes != null ? savedRecipes.length() : 0;
+            StringBuilder sb = new StringBuilder();
+            sb.append("已安装应用 ").append(appCount).append(" 个，已保存配方 ").append(recipeCount).append(" 个");
+            if (apps != null && appCount > 0) {
+                sb.append("：");
+                int show = Math.min(6, appCount);
+                for (int i = 0; i < show; i++) {
+                    JSONObject a = apps.optJSONObject(i);
+                    if (a == null) continue;
+                    String name = firstNonEmpty(a.optString("app", ""), a.optString("packageName", ""));
+                    if (name.isEmpty()) continue;
+                    if (i > 0) sb.append("、");
+                    sb.append(name);
+                }
+            }
+            return sb.toString();
+        }
+        JSONArray recipes = res.optJSONArray("recipes");
+        if (recipes != null) {
+            return "已保存应用配方 " + recipes.length() + " 个";
+        }
+        if (res.optJSONObject("recipe") != null) {
+            JSONObject r = res.optJSONObject("recipe");
+            String name = firstNonEmpty(r.optString("displayName", ""), r.optString("appName", ""), r.optString("pkg", ""));
+            return name.isEmpty() ? "应用配方操作成功" : ("应用配方就绪：" + name);
+        }
+        String directText = firstNonEmpty(
+                res.optString("message", ""),
+                res.optString("log", ""),
+                res.optString("reason", ""));
+        if (!directText.isEmpty()) {
+            return truncateText(directText, 1200);
+        }
+        if ("bg_close".equals(normalizedOp)) {
+            return "后台副屏已关闭";
+        }
+        String curApp = res.optString("currentApp", "").trim();
+        if (!normalizedOp.isEmpty() && !curApp.isEmpty()) {
+            return normalizedOp + " 完成 (" + curApp + ")";
+        }
+        return !normalizedOp.isEmpty() ? (normalizedOp + " 完成") : "";
+    }
+
+    private static String truncateText(String raw, int maxLen) {
+        if (raw == null) return "";
+        String trimmed = raw.trim();
+        if (trimmed.length() <= maxLen) return trimmed;
+        return trimmed.substring(0, Math.max(0, maxLen)).trim();
     }
 
     /**
@@ -1608,7 +1953,8 @@ public final class RemoteRelayCommandPoller {
         Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
         String type = cmd.commandType;
 
-        if ("ping".equals(type) || "status".equals(type)) {
+        if ("ping".equals(type) || "status".equals(type)
+                || "mobile_status".equals(type) || "mobile_bg_status".equals(type)) {
             return ExecutionOutcome.success(collectPhoneStatusJson(app));
         }
 
@@ -1634,12 +1980,15 @@ public final class RemoteRelayCommandPoller {
             return ExecutionOutcome.success(ack);
         }
 
-        if ("ocr".equals(type) || "background_task".equals(type) || "mobile_action".equals(type)) {
+        if ("ocr".equals(type) || isMobileBgDispatchType(type)) {
+            String resolvedOp = "ocr".equals(type) ? "bg_snapshot" : resolveMobileOpFromCommand(type, cmd.payload);
+            JSONObject mergedArgs = buildMobileOpArgs(cmd.payload, resolvedOp);
             String targetPkg = firstNonEmpty(
-                    cmd.payload.optString("packageName", ""),
-                    cmd.payload.optString("pkg", ""),
-                    cmd.payload.optString("package", ""),
-                    cmd.payload.optString("app", ""));
+                    mergedArgs.optString("packageName", ""),
+                    mergedArgs.optString("package_name", ""),
+                    mergedArgs.optString("pkg", ""),
+                    mergedArgs.optString("package", ""),
+                    mergedArgs.optString("app", ""));
             Set<String> blacklist = AutoStealthGuard.parseCustomProtectedSet(
                     ConfigManager.getPrivacyBlacklist(app));
             SafetyGuardVerdict verdict = evaluateSafetyGuard(
@@ -1657,7 +2006,7 @@ public final class RemoteRelayCommandPoller {
             if ("ocr".equals(type)) {
                 return executeOcrRelayCommand(app, cmd.payload);
             }
-            return executeBackgroundOrMobileActionCommand(app, cmd.payload);
+            return executeBackgroundOrMobileActionCommand(app, type, cmd.payload);
         }
 
         return ExecutionOutcome.failure("unsupported_command_type:" + type);
@@ -1691,26 +2040,26 @@ public final class RemoteRelayCommandPoller {
             } catch (Throwable ignored) {}
             return ExecutionOutcome.success(out);
         }
-        JSONObject args = new JSONObject();
+        JSONObject args = buildMobileOpArgs(payload, "bg_snapshot");
         try {
-            copyJsonKeys(payload, args);
             args.put("forceOcr", true);
         } catch (Throwable ignored) {}
-        JSONObject opRes = BgVirtualDisplayManager.executeMobileOp(app, "bg_snapshot", args);
-        return normalizeMobileOpOutcome(opRes);
+        JSONObject opRes = sMobileOpInvoker.invoke(app, "bg_snapshot", args);
+        return normalizeMobileOpOutcome(opRes, "bg_snapshot");
     }
 
-    private static ExecutionOutcome executeBackgroundOrMobileActionCommand(Context app, JSONObject payload) {
-        String op = firstNonEmpty(
-                payload.optString("op", ""),
-                payload.optString("action", ""),
-                payload.optString("tool", ""),
-                "bg_snapshot");
-        JSONObject params = payload.optJSONObject("params");
-        if (params == null) params = payload.optJSONObject("args");
-        if (params == null) params = payload;
-        JSONObject opRes = BgVirtualDisplayManager.executeMobileOp(app, op, params);
-        return normalizeMobileOpOutcome(opRes);
+    private static ExecutionOutcome executeBackgroundOrMobileActionCommand(
+            Context app,
+            String commandType,
+            JSONObject payload
+    ) {
+        String normalizedOp = resolveMobileOpFromCommand(commandType, payload);
+        if (normalizedOp.isEmpty()) {
+            return ExecutionOutcome.failure("missing_mobile_op");
+        }
+        JSONObject args = buildMobileOpArgs(payload, normalizedOp);
+        JSONObject opRes = sMobileOpInvoker.invoke(app, normalizedOp, args);
+        return normalizeMobileOpOutcome(opRes, normalizedOp);
     }
 
     public static JSONObject collectPhoneStatusJson(Context app) {
@@ -1814,7 +2163,7 @@ public final class RemoteRelayCommandPoller {
         List<String> out = new ArrayList<>();
         if (payload == null) return out;
         String[] keys = {"text", "target", "click_text", "input_text", "query", "keyword",
-                "prompt", "screenText", "ocrText", "label", "app", "reason"};
+                "goal", "prompt", "screenText", "ocrText", "label", "app", "reason"};
         for (String k : keys) {
             String v = payload.optString(k, "").trim();
             if (!v.isEmpty()) out.add(v);
