@@ -321,8 +321,8 @@ public class SwarmEntryAndRouteAuditTest {
         assertEquals("offline_single_brain", offlineJson.getString("status"));
         assertEquals("", offlineJson.getString("roomId"));
         assertEquals("", offlineJson.getString("topicId"));
-        assertTrue(offlineJson.getString("message").contains("仅手机单脑在线"));
-        assertTrue(offlineJson.getString("nextStepHint").contains("待讨论议题"));
+        assertTrue(offlineJson.getString("message").contains("手机助手单独回答"));
+        assertTrue(offlineJson.getString("nextStepHint").contains("待讨论话题"));
 
         // 2. 显式仅本地隐私拦截：绝不触碰远端端口
         ExecutionGuard.ExecutionContext localTurn = ExecutionGuard.beginTurn(true);
@@ -592,7 +592,7 @@ public class SwarmEntryAndRouteAuditTest {
         assertFalse(blockedNew.offline);
         assertEquals("anonymous_unsupported", blockedNew.status);
         assertTrue(blockedNew.anonymous);
-        assertTrue(blockedNew.message.contains("暂未开启匿名通道"));
+        assertTrue(blockedNew.message.contains("暂未开启匿名"));
         assertTrue(blockedNew.message.contains("以免暴露身份"));
         assertEquals(Collections.singletonList(LocalUtilityToolPack.ROUTE_THOUGHT + ":create"), thoughtBlockedCalls);
 

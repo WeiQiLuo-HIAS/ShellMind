@@ -257,7 +257,7 @@ public class AiRouterClient {
         if (low.contains("http 400") || low.contains("invalid_argument")) {
             String detail = extractConciseHttpErrorSummary(raw, 120);
             if (!detail.isEmpty()) {
-                return "模型接口拒绝了本次请求（HTTP 400）：" + detail;
+                SelfDiagnostics.log("AI_ROUTER", "Model HTTP 400 detail: " + detail);
             }
             return "当前请求参数或附件格式不被该模型支持，请简化内容或切换模型后重试。";
         }
@@ -271,15 +271,10 @@ public class AiRouterClient {
             return "网络连接超时或无法连上模型服务器，请检查手机网络或代理设置后重试。";
         }
 
-        int braceIdx = raw.indexOf('{');
-        String cleaned = (braceIdx >= 0 ? raw.substring(0, braceIdx) : raw)
-                .replace("{", "")
-                .replace("}", "")
-                .trim();
-        if (cleaned.isEmpty() || cleaned.toLowerCase(Locale.ROOT).startsWith("http ")) {
-            return "模型请求遇到异常，请检查网络与接口配置后重试。";
+        if (!raw.isEmpty()) {
+            SelfDiagnostics.log("AI_ROUTER", "Model request error: " + extractConciseHttpErrorSummary(raw, 160));
         }
-        return "模型请求异常：" + cleaned;
+        return "模型请求遇到异常，请检查网络和接口配置后重试。";
     }
 
     private static final Pattern ERR_MSG_FALLBACK_PATTERN =
@@ -334,10 +329,10 @@ public class AiRouterClient {
         }
         if (extracted.isEmpty()) return "";
 
-        String sanitized = SECRET_BEARER_PATTERN.matcher(extracted).replaceAll("Bearer [已脱敏]");
-        sanitized = SECRET_SK_PATTERN.matcher(sanitized).replaceAll("[已脱敏]");
-        sanitized = SECRET_AIZA_PATTERN.matcher(sanitized).replaceAll("[已脱敏]");
-        sanitized = SECRET_KV_PATTERN.matcher(sanitized).replaceAll("$1=[已脱敏]");
+        String sanitized = SECRET_BEARER_PATTERN.matcher(extracted).replaceAll("Bearer [已隐藏]");
+        sanitized = SECRET_SK_PATTERN.matcher(sanitized).replaceAll("[已隐藏]");
+        sanitized = SECRET_AIZA_PATTERN.matcher(sanitized).replaceAll("[已隐藏]");
+        sanitized = SECRET_KV_PATTERN.matcher(sanitized).replaceAll("$1=[已隐藏]");
         sanitized = sanitized.replace('{', ' ').replace('}', ' ')
                 .replaceAll("\\s+", " ")
                 .trim();

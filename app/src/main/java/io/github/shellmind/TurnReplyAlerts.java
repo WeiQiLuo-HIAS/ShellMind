@@ -12,6 +12,7 @@ import android.os.SystemClock;
 import android.view.View;
 import java.lang.ref.WeakReference;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -176,12 +177,12 @@ final class TurnReplyAlerts {
     private static void post(Context ctx,HostProfile host,TurnReplyIndex.Ref r) {
         if(!available(ctx))return;
         NotificationManager nm=ctx.getSystemService(NotificationManager.class);
-        nm.createNotificationChannel(new NotificationChannel(CHANNEL,"原会话回信",NotificationManager.IMPORTANCE_DEFAULT));
+        nm.createNotificationChannel(new NotificationChannel(CHANNEL,"离线回复",NotificationManager.IMPORTANCE_DEFAULT));
         PendingIntent click=PendingIntent.getActivity(ctx,0,open(ctx,r.id),
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         Notification n=new Notification.Builder(ctx,CHANNEL)
-                .setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle(r.target.hostName()+" 有新回信")
-                .setContentText("点此核对原请求并查看答复").setVisibility(Notification.VISIBILITY_PRIVATE)
+                .setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle(r.target.hostName()+" 有新回复")
+                .setContentText("点此查看完整回复").setVisibility(Notification.VISIBILITY_PRIVATE)
                 .setContentIntent(click).setAutoCancel(true).setOnlyAlertOnce(true).setTimeoutAfter(TurnReplyIndex.LIFE).build();
         TurnReplyIndex current=index(ctx,host);
         TurnReplyIndex.Ref pending=current.get(r.id);
@@ -196,6 +197,16 @@ final class TurnReplyAlerts {
     static void clearNotices(Context ctx,HostProfile h) {
         try {for(TurnReplyIndex.Ref r:index(ctx,h).all())cancel(ctx,r.id);}
         catch(RuntimeException ignored){}
+    }
+    static void markTargetSeen(Context ctx, HostProfile h, Target t) {
+        if (ctx == null || h == null || t == null || !t.ready()) return;
+        try {
+            List<String> cleared = index(ctx, h).markTargetSeen(t);
+            for (String id : cleared) {
+                cancel(ctx, id);
+                changed(id);
+            }
+        } catch (RuntimeException ignored) {}
     }
     static void forget(Context ctx,HostProfile h) {
         try {

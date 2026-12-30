@@ -1,6 +1,14 @@
 package io.github.shellmind;
 
+import android.app.KeyguardManager;
 import android.content.Context;
+import android.net.ConnectivityManager;
+import android.net.LinkAddress;
+import android.net.LinkProperties;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.os.Build;
+import android.provider.Settings;
 import android.util.Base64;
 
 import java.io.ByteArrayInputStream;
@@ -14,6 +22,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.math.BigInteger;
+import java.net.Inet4Address;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketException;
@@ -34,7 +44,11 @@ import java.security.interfaces.RSAPublicKey;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 
 import javax.crypto.Cipher;
 import javax.net.ssl.KeyManager;
@@ -79,20 +93,533 @@ public class SelfAdbReviver {
     private static final String FEATURES_STR =
             "host::features=shell_v2,cmd,stat_v2,ls_v2,fixed_push_mkdir,apex,abb,sendrecv_v2,openscreen_mdns\0";
 
+    public enum ReviveOutcomeCode {
+        ALREADY_ALIVE,
+        REVIVED,
+        BLOCKED_STEALTH,
+        BLOCKED_LOCKED,
+        BLOCKED_NO_PERMISSION,
+        BLOCKED_NO_KEY,
+        BLOCKED_NO_WIFI,
+        CACHED_FAILURE,
+        CANCELLED_BY_STEALTH,
+        PAIRING_REQUIRED,
+        FAILED
+    }
+
     public static class ReviveResult {
         public final boolean portFound;
         public final int port;
         public final boolean tlsHandshakeOk;
         public final boolean hubAlive;
         public final String detail;
+        public final ReviveOutcomeCode outcomeCode;
+        public final boolean preservedPreExistingWifiAdb;
+        public final boolean wifiAdbRestoredToOff;
 
         public ReviveResult(boolean portFound, int port, boolean tlsHandshakeOk, boolean hubAlive, String detail) {
+            this(portFound, port, tlsHandshakeOk, hubAlive, detail,
+                    inferOutcomeCode(hubAlive, detail), false, false);
+        }
+
+        public ReviveResult(
+                boolean portFound,
+                int port,
+                boolean tlsHandshakeOk,
+                boolean hubAlive,
+                String detail,
+                ReviveOutcomeCode outcomeCode,
+                boolean preservedPreExistingWifiAdb,
+                boolean wifiAdbRestoredToOff
+        ) {
             this.portFound = portFound;
             this.port = port;
             this.tlsHandshakeOk = tlsHandshakeOk;
             this.hubAlive = hubAlive;
-            this.detail = detail;
+            this.detail = detail != null ? detail : "";
+            this.outcomeCode = outcomeCode != null ? outcomeCode : inferOutcomeCode(hubAlive, detail);
+            this.preservedPreExistingWifiAdb = preservedPreExistingWifiAdb;
+            this.wifiAdbRestoredToOff = wifiAdbRestoredToOff;
         }
+
+        private static ReviveOutcomeCode inferOutcomeCode(boolean hubAlive, String detail) {
+            if (hubAlive) return ReviveOutcomeCode.REVIVED;
+            if (isExplicitUnpairedDetail(detail)) return ReviveOutcomeCode.PAIRING_REQUIRED;
+            return ReviveOutcomeCode.FAILED;
+        }
+    }
+
+    /**
+     * 按需静默自动恢复环境接口（解耦 Android 系统依赖，支持纯 JVM 全路径红队测试）。
+     */
+    public interface AutoResumeEnv {
+        boolean isHubAlive();
+        boolean isKeyguardLocked();
+        boolean isManualStealthActive();
+        boolean isAutoStealthActive();
+        boolean hasWriteSecureSettings();
+        boolean hasPersistedWirelessKey();
+        boolean isWifiConnected();
+        String getNetworkSignature();
+        boolean isWifiAdbEnabled();
+        boolean setWifiAdbEnabled(boolean enabled);
+        boolean enableDeveloperOptions();
+        ReviveResult performLocalAdbRevive(BooleanSupplier cancelChecker);
+    }
+
+    enum FailureCacheKind {
+        TRANSIENT_NETWORK,
+        PAIRING_REQUIRED,
+        PERMISSION_REVOKED
+    }
+
+    static final class FailureCacheEntry {
+        final String networkSignature;
+        final FailureCacheKind kind;
+        final String detail;
+        final long recordedAtMs;
+
+        FailureCacheEntry(String networkSignature, FailureCacheKind kind, String detail, long recordedAtMs) {
+            this.networkSignature = networkSignature != null ? networkSignature : "";
+            this.kind = kind;
+            this.detail = detail != null ? detail : "";
+            this.recordedAtMs = recordedAtMs;
+        }
+    }
+
+    /**
+     * 后台副屏按需静默自动恢复协调器：
+     * - 绝不在开机或切网广播时主动拨动无线调试，仅在真实发起后台副屏操作时按需触发；
+     * - 强门控：解锁态 + 非手动/自动隐身 + WRITE_SECURE_SETTINGS + 持久化无线密钥 + Wi-Fi 在线；
+     * - 单飞合并（Single-flight coalescing）：并发请求共享唯一在飞尝试，杜绝重复开关 adb_wifi_enabled；
+     * - 原值守恒：仅当我们自己将 adb_wifi_enabled 从 0 打开为 1 时，才在 finally 恢复为 0；
+     * - 网络签名防循环缓存：同网失败后绝不盲目重试，换网/显式重试/配对成功后自动清除；
+     * - 隐私盾瞬间取消：手动或自动隐私隐身激活时立刻中止在飞尝试并还原无线调试状态。
+     */
+    public static final class OnDemandAutoResumeCoordinator {
+        private static final class InFlightAttempt {
+            final CountDownLatch doneLatch = new CountDownLatch(1);
+            final AtomicBoolean cancelled = new AtomicBoolean(false);
+            volatile Thread workerThread;
+            volatile ReviveResult result;
+        }
+
+        private final Object lock = new Object();
+        private InFlightAttempt activeAttempt = null;
+        private FailureCacheEntry failureCache = null;
+
+        public ReviveResult ensureHubReadyOnDemand(AutoResumeEnv env, boolean userExplicitRetry) {
+            if (env == null) {
+                return new ReviveResult(false, -1, false, false,
+                        "上下文不可用，无法执行按需自动恢复。",
+                        ReviveOutcomeCode.FAILED, false, false);
+            }
+            if (env.isHubAlive()) {
+                synchronized (lock) {
+                    failureCache = null;
+                }
+                return new ReviveResult(true, 0, true, true,
+                        "后台小窗已在线，可直接运行。",
+                        ReviveOutcomeCode.ALREADY_ALIVE, false, false);
+            }
+            if (env.isManualStealthActive() || env.isAutoStealthActive()) {
+                return new ReviveResult(false, -1, false, false,
+                        "当前处于隐私隐身护盾状态，已跳过后台小屏自动恢复。",
+                        ReviveOutcomeCode.BLOCKED_STEALTH, false, false);
+            }
+            if (env.isKeyguardLocked()) {
+                return new ReviveResult(false, -1, false, false,
+                        "手机处于锁屏状态，解锁后再试即可按需自动恢复后台小屏。",
+                        ReviveOutcomeCode.BLOCKED_LOCKED, false, false);
+            }
+            if (!env.hasWriteSecureSettings()) {
+                String msg = "缺少修改系统安全设置授权，请到「设备状态体检」开启一次权限后再试。";
+                synchronized (lock) {
+                    failureCache = new FailureCacheEntry(
+                            safeSig(env.getNetworkSignature()),
+                            FailureCacheKind.PERMISSION_REVOKED,
+                            msg,
+                            System.currentTimeMillis());
+                }
+                return new ReviveResult(false, -1, false, false,
+                        msg, ReviveOutcomeCode.BLOCKED_NO_PERMISSION, false, false);
+            }
+            if (!env.hasPersistedWirelessKey()) {
+                String msg = "本机尚未完成无线调试首次配对，请到「设置 → 后台小屏」完成一次 6 位码配对。";
+                synchronized (lock) {
+                    failureCache = new FailureCacheEntry(
+                            safeSig(env.getNetworkSignature()),
+                            FailureCacheKind.PAIRING_REQUIRED,
+                            msg,
+                            System.currentTimeMillis());
+                }
+                return new ReviveResult(false, -1, false, false,
+                        msg, ReviveOutcomeCode.BLOCKED_NO_KEY, false, false);
+            }
+            if (!env.isWifiConnected()) {
+                return new ReviveResult(false, -1, false, false,
+                        "重启或断开后首次自动唤醒需要连上 Wi-Fi，连上 Wi-Fi 后再试即可自动恢复（拉起后拔线或切 4G/5G 也能继续用）。",
+                        ReviveOutcomeCode.BLOCKED_NO_WIFI, false, false);
+            }
+
+            final String currentNetSig = safeSig(env.getNetworkSignature());
+            InFlightAttempt leader = null;
+            InFlightAttempt joinTarget = null;
+
+            synchronized (lock) {
+                if (activeAttempt != null) {
+                    joinTarget = activeAttempt;
+                } else {
+                    if (userExplicitRetry) {
+                        failureCache = null;
+                    } else if (failureCache != null) {
+                        if (failureCache.kind == FailureCacheKind.PAIRING_REQUIRED) {
+                            return new ReviveResult(false, -1, false, false,
+                                    failureCache.detail,
+                                    ReviveOutcomeCode.PAIRING_REQUIRED, false, false);
+                        }
+                        if (failureCache.kind == FailureCacheKind.PERMISSION_REVOKED) {
+                            return new ReviveResult(false, -1, false, false,
+                                    failureCache.detail,
+                                    ReviveOutcomeCode.BLOCKED_NO_PERMISSION, false, false);
+                        }
+                        if (currentNetSig.equals(failureCache.networkSignature)) {
+                            return new ReviveResult(false, -1, false, false,
+                                    failureCache.detail,
+                                    ReviveOutcomeCode.CACHED_FAILURE, false, false);
+                        }
+                        // 网络签名确实变化：清除旧网缓存，允许在新网络尝试一次
+                        failureCache = null;
+                    }
+                    leader = new InFlightAttempt();
+                    leader.workerThread = Thread.currentThread();
+                    activeAttempt = leader;
+                }
+            }
+
+            if (joinTarget != null) {
+                try {
+                    joinTarget.doneLatch.await();
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return new ReviveResult(false, -1, false, env.isHubAlive(),
+                            "等待后台小屏自动恢复时被中断。",
+                            ReviveOutcomeCode.CANCELLED_BY_STEALTH, false, false);
+                }
+                ReviveResult shared = joinTarget.result;
+                return shared != null ? shared : new ReviveResult(false, -1, false, env.isHubAlive(),
+                        "后台小屏自动恢复未完成。", ReviveOutcomeCode.FAILED, false, false);
+            }
+
+            final InFlightAttempt myAttempt = leader;
+            boolean wasWifiAdbAlreadyOn = false;
+            boolean weEnabledWifiAdb = false;
+            boolean restoredToOff = false;
+            ReviveResult finalResult = null;
+
+            final BooleanSupplier isCancelled = () -> myAttempt.cancelled.get()
+                    || env.isManualStealthActive()
+                    || env.isAutoStealthActive()
+                    || Thread.currentThread().isInterrupted();
+
+            try {
+                if (isCancelled.getAsBoolean()) {
+                    finalResult = new ReviveResult(false, -1, false, false,
+                            "检测到隐私保护或取消信号，已停止后台小屏自动恢复。",
+                            ReviveOutcomeCode.CANCELLED_BY_STEALTH, false, false);
+                } else if (env.isHubAlive()) {
+                    synchronized (lock) { failureCache = null; }
+                    finalResult = new ReviveResult(true, 0, true, true,
+                            "后台小窗已在线，可直接运行。",
+                            ReviveOutcomeCode.ALREADY_ALIVE, false, false);
+                } else {
+                    wasWifiAdbAlreadyOn = env.isWifiAdbEnabled();
+                    if (!wasWifiAdbAlreadyOn) {
+                        if (isCancelled.getAsBoolean()) {
+                            finalResult = new ReviveResult(false, -1, false, false,
+                                    "检测到隐私保护或取消信号，已停止后台小屏自动恢复。",
+                                    ReviveOutcomeCode.CANCELLED_BY_STEALTH, false, false);
+                        } else {
+                            env.enableDeveloperOptions();
+                            weEnabledWifiAdb = env.setWifiAdbEnabled(true);
+                        }
+                    }
+
+                    if (finalResult == null && isCancelled.getAsBoolean()) {
+                        finalResult = new ReviveResult(false, -1, false, false,
+                                "检测到隐私保护已开启，已中止无线调试唤醒。",
+                                ReviveOutcomeCode.CANCELLED_BY_STEALTH, wasWifiAdbAlreadyOn, false);
+                    }
+
+                    if (finalResult == null) {
+                        ReviveResult raw = env.performLocalAdbRevive(isCancelled);
+                        boolean cancelledAfter = isCancelled.getAsBoolean();
+                        boolean aliveNow = !cancelledAfter && ((raw != null && raw.hubAlive) || env.isHubAlive());
+                        if (cancelledAfter) {
+                            finalResult = new ReviveResult(false, -1, false, false,
+                                    "隐私保护已生效，已安全中止本次后台小屏唤醒。",
+                                    ReviveOutcomeCode.CANCELLED_BY_STEALTH, wasWifiAdbAlreadyOn, false);
+                        } else if (aliveNow) {
+                            synchronized (lock) { failureCache = null; }
+                            int port = raw != null ? raw.port : 0;
+                            String detail = (raw != null && !raw.detail.isEmpty())
+                                    ? raw.detail : "后台小窗已静默自动恢复，拔线也能继续用。";
+                            finalResult = new ReviveResult(true, port, true, true, detail,
+                                    ReviveOutcomeCode.REVIVED, wasWifiAdbAlreadyOn, false);
+                        } else {
+                            String rawDetail = raw != null ? raw.detail : "";
+                            boolean pairingNeeded = (raw != null && raw.outcomeCode == ReviveOutcomeCode.PAIRING_REQUIRED)
+                                    || isExplicitUnpairedDetail(rawDetail);
+                            boolean permRevoked = !env.hasWriteSecureSettings()
+                                    || (raw != null && raw.outcomeCode == ReviveOutcomeCode.BLOCKED_NO_PERMISSION);
+
+                            if (permRevoked) {
+                                String msg = "系统修改安全设置授权已失效，请到「设备状态体检」重新开启后再试。";
+                                synchronized (lock) {
+                                    failureCache = new FailureCacheEntry(
+                                            currentNetSig, FailureCacheKind.PERMISSION_REVOKED, msg, System.currentTimeMillis());
+                                }
+                                finalResult = new ReviveResult(false, -1, false, false, msg,
+                                        ReviveOutcomeCode.BLOCKED_NO_PERMISSION, wasWifiAdbAlreadyOn, false);
+                            } else if (pairingNeeded) {
+                                String msg = !rawDetail.isEmpty() ? rawDetail
+                                        : "本机无线调试配对已失效，请到「设置 → 后台小屏」用 6 位码重新配对一次。";
+                                synchronized (lock) {
+                                    failureCache = new FailureCacheEntry(
+                                            currentNetSig, FailureCacheKind.PAIRING_REQUIRED, msg, System.currentTimeMillis());
+                                }
+                                finalResult = new ReviveResult(raw != null && raw.portFound, raw != null ? raw.port : -1,
+                                        false, false, msg, ReviveOutcomeCode.PAIRING_REQUIRED, wasWifiAdbAlreadyOn, false);
+                            } else {
+                                String failMsg = !rawDetail.isEmpty() ? rawDetail
+                                        : "当前网络下暂未自动唤醒后台小屏（已避免重复重试），可检查 Wi-Fi 后手动点「重新唤醒」。";
+                                synchronized (lock) {
+                                    failureCache = new FailureCacheEntry(
+                                            currentNetSig, FailureCacheKind.TRANSIENT_NETWORK, failMsg, System.currentTimeMillis());
+                                }
+                                finalResult = new ReviveResult(raw != null && raw.portFound, raw != null ? raw.port : -1,
+                                        raw != null && raw.tlsHandshakeOk, false, failMsg,
+                                        ReviveOutcomeCode.FAILED, wasWifiAdbAlreadyOn, false);
+                            }
+                        }
+                    }
+                }
+            } finally {
+                // 原值守恒：仅当我们自己将 adb_wifi_enabled 从 0 打开为 1 时才恢复回 0；
+                // 用户原本已开启无线调试时绝不擅自关闭！
+                if (weEnabledWifiAdb) {
+                    try {
+                        restoredToOff = env.setWifiAdbEnabled(false);
+                    } catch (Throwable ignored) {}
+                }
+                if (finalResult != null && restoredToOff && !finalResult.wifiAdbRestoredToOff) {
+                    finalResult = new ReviveResult(
+                            finalResult.portFound,
+                            finalResult.port,
+                            finalResult.tlsHandshakeOk,
+                            finalResult.hubAlive,
+                            finalResult.detail,
+                            finalResult.outcomeCode,
+                            finalResult.preservedPreExistingWifiAdb,
+                            true);
+                }
+                myAttempt.result = finalResult;
+                synchronized (lock) {
+                    if (activeAttempt == myAttempt) {
+                        activeAttempt = null;
+                    }
+                }
+                myAttempt.doneLatch.countDown();
+            }
+            return finalResult;
+        }
+
+        public boolean cancelActiveAttempt(String reason) {
+            InFlightAttempt cur;
+            synchronized (lock) {
+                cur = activeAttempt;
+            }
+            if (cur == null) return false;
+            cur.cancelled.set(true);
+            Thread wt = cur.workerThread;
+            if (wt != null && wt != Thread.currentThread()) {
+                try { wt.interrupt(); } catch (Throwable ignored) {}
+            }
+            SelfDiagnostics.log("ADB_REVIVE", "Cancelled active on-demand auto-resume: reason=" + reason);
+            return true;
+        }
+
+        public void invalidateFailureCache(String reason) {
+            synchronized (lock) {
+                failureCache = null;
+            }
+            SelfDiagnostics.log("ADB_REVIVE", "Invalidated auto-resume failure cache: reason=" + reason);
+        }
+
+        public boolean hasActiveAttempt() {
+            synchronized (lock) {
+                return activeAttempt != null;
+            }
+        }
+
+        public boolean hasCachedFailureForNetwork(String networkSignature) {
+            synchronized (lock) {
+                if (failureCache == null) return false;
+                if (failureCache.kind != FailureCacheKind.TRANSIENT_NETWORK) return true;
+                return safeSig(networkSignature).equals(failureCache.networkSignature);
+            }
+        }
+
+        private static String safeSig(String sig) {
+            return sig == null ? "" : sig.trim();
+        }
+    }
+
+    private static final OnDemandAutoResumeCoordinator GLOBAL_AUTO_RESUME = new OnDemandAutoResumeCoordinator();
+    private static volatile Socket activeReviveSocket = null;
+
+    public static void cancelActiveAutoResume(String reason) {
+        GLOBAL_AUTO_RESUME.cancelActiveAttempt(reason);
+        Socket sock = activeReviveSocket;
+        if (sock != null) {
+            try { sock.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    public static void invalidateAutoResumeFailureCache(String reason) {
+        GLOBAL_AUTO_RESUME.invalidateFailureCache(reason);
+    }
+
+    public static boolean hasPersistedWirelessKeyFiles(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            File dir = ctx.getFilesDir();
+            if (dir == null) return false;
+            File priv = new File(dir, "adb_reviver.pk8");
+            File pub = new File(dir, "adb_reviver.pub");
+            return priv.isFile() && priv.length() > 0 && pub.isFile() && pub.length() > 0;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    public static String computeNetworkSignature(Context ctx) {
+        if (ctx == null) return "no_ctx";
+        if (!WirelessAdbPairer.isWifiConnected(ctx)) {
+            return "no_wifi";
+        }
+        try {
+            ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return "wifi_unknown";
+            Network active = cm.getActiveNetwork();
+            if (active == null) return "no_wifi";
+            NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+            if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                return "no_wifi";
+            }
+            StringBuilder sb = new StringBuilder("wifi:");
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                sb.append(active.getNetworkHandle());
+            }
+            LinkProperties lp = cm.getLinkProperties(active);
+            if (lp != null) {
+                if (lp.getInterfaceName() != null) {
+                    sb.append('|').append(lp.getInterfaceName());
+                }
+                List<String> v4s = new ArrayList<>();
+                for (LinkAddress la : lp.getLinkAddresses()) {
+                    if (la == null || la.getAddress() == null) continue;
+                    InetAddress addr = la.getAddress();
+                    if (addr instanceof Inet4Address && !addr.isLoopbackAddress()) {
+                        v4s.add(addr.getHostAddress());
+                    }
+                }
+                Collections.sort(v4s);
+                for (String ip : v4s) {
+                    sb.append('|').append(ip);
+                }
+            }
+            return sb.toString();
+        } catch (Throwable ignored) {
+            return "wifi_fallback";
+        }
+    }
+
+    private static AutoResumeEnv createAndroidAutoResumeEnv(Context ctx) {
+        final Context app = ctx != null && ctx.getApplicationContext() != null
+                ? ctx.getApplicationContext() : ctx;
+        return new AutoResumeEnv() {
+            @Override public boolean isHubAlive() {
+                return ShizukuCompatHub.isHubAlive();
+            }
+
+            @Override public boolean isKeyguardLocked() {
+                if (app == null) return false;
+                try {
+                    KeyguardManager km = (KeyguardManager) app.getSystemService(Context.KEYGUARD_SERVICE);
+                    return km != null && km.isKeyguardLocked();
+                } catch (Throwable ignored) {
+                    return false;
+                }
+            }
+
+            @Override public boolean isManualStealthActive() {
+                return app != null && AutoStealthGuard.isTrueStealthActive(app);
+            }
+
+            @Override public boolean isAutoStealthActive() {
+                return AutoStealthGuard.isAutoStealthCurrentlyActive();
+            }
+
+            @Override public boolean hasWriteSecureSettings() {
+                return PrivilegeSeedManager.hasWriteSecureSettings(app);
+            }
+
+            @Override public boolean hasPersistedWirelessKey() {
+                return hasPersistedWirelessKeyFiles(app);
+            }
+
+            @Override public boolean isWifiConnected() {
+                return app != null && WirelessAdbPairer.isWifiConnected(app);
+            }
+
+            @Override public String getNetworkSignature() {
+                return computeNetworkSignature(app);
+            }
+
+            @Override public boolean isWifiAdbEnabled() {
+                if (app == null) return false;
+                try {
+                    return "1".equals(Settings.Global.getString(app.getContentResolver(), "adb_wifi_enabled"));
+                } catch (Throwable ignored) {
+                    return false;
+                }
+            }
+
+            @Override public boolean setWifiAdbEnabled(boolean enabled) {
+                return app != null && PrivilegeSeedManager.putGlobal(app, "adb_wifi_enabled", enabled ? "1" : "0");
+            }
+
+            @Override public boolean enableDeveloperOptions() {
+                return app != null && PrivilegeSeedManager.putGlobal(app, "development_settings_enabled", "1");
+            }
+
+            @Override public ReviveResult performLocalAdbRevive(BooleanSupplier cancelChecker) {
+                return reviveShizukuHubOverLocalTlsInternal(app, false, cancelChecker);
+            }
+        };
+    }
+
+    /**
+     * 后台副屏按需静默自动恢复统一入口（推荐 BgVirtualDisplayManager / CommandCoordinator 调用）。
+     */
+    public static ReviveResult ensureHubReadyOnDemand(Context ctx, boolean userExplicitRetry) {
+        if (ctx == null) {
+            return new ReviveResult(false, -1, false, false,
+                    "上下文不可用，无法执行按需自动恢复。",
+                    ReviveOutcomeCode.FAILED, false, false);
+        }
+        return GLOBAL_AUTO_RESUME.ensureHubReadyOnDemand(createAndroidAutoResumeEnv(ctx), userExplicitRetry);
     }
 
     private static class AdbPacket {
@@ -151,41 +678,51 @@ public class SelfAdbReviver {
     }
 
     private static boolean isExplicitUnpairedDetail(String detail) {
-        return detail != null && (detail.contains("尚未授信") || detail.contains("重新用 6 位配对码"));
+        return detail != null && (detail.contains("尚未授信") || detail.contains("重新用 6 位配对码") || detail.contains("授权已失效"));
     }
 
     private static boolean isRsaAuthPendingDetail(String detail) {
-        return detail != null && (detail.contains("RSA 鉴权") || detail.contains("一律允许"));
+        return detail != null && (detail.contains("允许 USB 调试吗") || detail.contains("一律允许"));
     }
 
     public static ReviveResult autoEnsureShizukuHub(Context ctx, boolean interactiveKeyBind) {
         if (ShizukuCompatHub.isHubAlive()) {
             ensurePermissionsAutoGrantedViaHub(ctx);
-            return new ReviveResult(true, 0, true, true, "内置高权限服务 (uid=2000) 已在线，无需重复唤醒。");
+            return new ReviveResult(true, 0, true, true, "后台小窗已开启，拔线也能继续用。",
+                    ReviveOutcomeCode.ALREADY_ALIVE, false, false);
+        }
+        if (ctx != null && AutoStealthGuard.isAnyStealthActive(ctx)) {
+            return new ReviveResult(false, -1, false, false,
+                    "当前处于隐私隐身护盾状态，已跳过无线调试唤醒。",
+                    ReviveOutcomeCode.BLOCKED_STEALTH, false, false);
+        }
+        if (!interactiveKeyBind) {
+            return ensureHubReadyOnDemand(ctx, false);
         }
         String bootCmd = ShizukuCompatHub.buildAppProcessBootCommand(ctx);
         ReviveResult r5555 = executeLocalAdbShellInternal(
                 ctx, "127.0.0.1", 5555, bootCmd,
-                interactiveKeyBind ? INTERACTIVE_KEY_BIND_WAIT_MS : 3500L,
-                interactiveKeyBind);
+                INTERACTIVE_KEY_BIND_WAIT_MS,
+                true, null);
         ReviveResult r5555BootFailure = null;
         if (r5555.tlsHandshakeOk) {
-            boolean alive = r5555.hubAlive || pollHubAlive(HUB_ALIVE_POLL_MS);
+            boolean alive = r5555.hubAlive || pollHubAlive(HUB_ALIVE_POLL_MS, null);
             if (alive) {
                 ensurePermissionsAutoGrantedViaHub(ctx);
+                invalidateAutoResumeFailureCache("revived_5555");
                 return new ReviveResult(true, 5555, true, true,
-                        "脱机本地 ADB (127.0.0.1:5555) 唤醒成功！内置高权限服务 (uid=2000) 已上线。");
+                        "后台小窗已开启，拔线也能继续用。");
             }
             String logTail = readShzBootLogTail(ctx, "127.0.0.1", 5555);
-            String diagDetail = r5555.detail;
             if (!logTail.isEmpty()) {
-                diagDetail = diagDetail + "；sm_shz.log 尾部：" + logTail;
+                SelfDiagnostics.log("ADB_REVIVE", "5555 hub boot log tail: " + logTail);
             }
-            r5555BootFailure = new ReviveResult(true, 5555, true, false, diagDetail);
+            r5555BootFailure = new ReviveResult(true, 5555, true, false,
+                    "已连上无线调试，但后台小窗暂时未能启动，请稍后重试。");
         }
         boolean port5555AwaitingRsaAuth = isRsaAuthPendingDetail(r5555.detail);
 
-        ReviveResult tlsRes = reviveShizukuHubOverLocalTls(ctx);
+        ReviveResult tlsRes = ensureHubReadyOnDemand(ctx, true);
         if (tlsRes != null && tlsRes.hubAlive) {
             return tlsRes;
         }
@@ -207,12 +744,24 @@ public class SelfAdbReviver {
 
     public static ReviveResult autoEnsureShizukuHubOnPort(
             Context ctx, int knownConnectPort, String knownHost, boolean interactiveKeyBind) {
+        return autoEnsureShizukuHubOnPortInternal(ctx, knownConnectPort, knownHost, interactiveKeyBind, null);
+    }
+
+    private static ReviveResult autoEnsureShizukuHubOnPortInternal(
+            Context ctx, int knownConnectPort, String knownHost, boolean interactiveKeyBind, BooleanSupplier cancelChecker) {
         if (ShizukuCompatHub.isHubAlive()) {
             ensurePermissionsAutoGrantedViaHub(ctx);
-            return new ReviveResult(true, knownConnectPort, true, true, "内置高权限服务 (uid=2000) 已在线，无需重复唤醒。");
+            return new ReviveResult(true, knownConnectPort, true, true, "后台小窗已开启，拔线也能继续用。",
+                    ReviveOutcomeCode.ALREADY_ALIVE, false, false);
+        }
+        if ((cancelChecker != null && cancelChecker.getAsBoolean())
+                || (ctx != null && AutoStealthGuard.isAnyStealthActive(ctx))) {
+            return new ReviveResult(false, -1, false, false,
+                    "隐私保护已生效，已停止后台小屏唤醒。",
+                    ReviveOutcomeCode.CANCELLED_BY_STEALTH, false, false);
         }
         if (knownConnectPort <= 0) {
-            return reviveShizukuHubOverLocalTls(ctx);
+            return reviveShizukuHubOverLocalTlsInternal(ctx, true, cancelChecker);
         }
         String bootCmd = ShizukuCompatHub.buildAppProcessBootCommand(ctx);
         SelfDiagnostics.log("ADB_REVIVE", "Direct connect known port=" + knownConnectPort
@@ -220,42 +769,48 @@ public class SelfAdbReviver {
                 + " interactiveKeyBind=" + interactiveKeyBind);
         long authWaitMs = interactiveKeyBind ? INTERACTIVE_KEY_BIND_WAIT_MS : 4500L;
         ReviveResult res = executeLocalAdbShellOnHosts(
-                ctx, knownHost, knownConnectPort, bootCmd, authWaitMs, interactiveKeyBind);
+                ctx, knownHost, knownConnectPort, bootCmd, authWaitMs, interactiveKeyBind, cancelChecker);
         if (res.tlsHandshakeOk) {
             if (knownConnectPort != 5555) {
                 ConfigManager.saveLastWirelessAdbEndpoint(ctx, knownHost, knownConnectPort);
             }
-            boolean alive = res.hubAlive || pollHubAlive(HUB_ALIVE_POLL_MS);
+            boolean alive = res.hubAlive || pollHubAlive(HUB_ALIVE_POLL_MS, cancelChecker);
             if (alive) {
                 ensurePermissionsAutoGrantedViaHub(ctx);
-                String okMsg = knownConnectPort == 5555
-                        ? "脱机本地 ADB (127.0.0.1:5555) 唤醒成功！内置高权限服务 (uid=2000) 已上线。"
-                        : "脱机 TLSv1.3 本地无线 ADB 唤醒成功（端口 " + knownConnectPort + "），内置高权限服务 (uid=2000) 已上线。";
-                return new ReviveResult(true, knownConnectPort, true, true, okMsg);
+                invalidateAutoResumeFailureCache("revived_on_port");
+                return new ReviveResult(true, knownConnectPort, true, true,
+                        "后台小窗已开启，拔线也能继续用。");
             }
             String logTail = readShzBootLogTail(ctx, knownHost, knownConnectPort);
-            String diagDetail = res.detail;
-            if (!logTail.isEmpty()) {
-                diagDetail = diagDetail + "；sm_shz.log 尾部：" + logTail;
-            }
             SelfDiagnostics.log("ADB_REVIVE", "Hub not alive after " + HUB_ALIVE_POLL_MS + "ms; logTail=" + logTail);
-            return new ReviveResult(true, knownConnectPort, true, false, diagDetail);
+            return new ReviveResult(true, knownConnectPort, true, false,
+                    "已连上无线调试，但后台小窗暂时未能启动，请稍后重试。");
         }
         return res;
     }
 
     private static boolean pollHubAlive(long maxWaitMs) {
+        return pollHubAlive(maxWaitMs, null);
+    }
+
+    private static boolean pollHubAlive(long maxWaitMs, BooleanSupplier cancelChecker) {
         long deadline = System.currentTimeMillis() + Math.max(0L, maxWaitMs);
         while (System.currentTimeMillis() < deadline) {
+            if (cancelChecker != null && cancelChecker.getAsBoolean()) {
+                return false;
+            }
             if (ShizukuCompatHub.isHubAlive()) {
                 return true;
             }
             try {
-                Thread.sleep(200L);
+                Thread.sleep(80L);
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
                 break;
             }
+        }
+        if (cancelChecker != null && cancelChecker.getAsBoolean()) {
+            return false;
         }
         return ShizukuCompatHub.isHubAlive();
     }
@@ -290,9 +845,21 @@ public class SelfAdbReviver {
     }
 
     public static ReviveResult reviveShizukuHubOverLocalTls(Context ctx) {
+        return ensureHubReadyOnDemand(ctx, true);
+    }
+
+    private static ReviveResult reviveShizukuHubOverLocalTlsInternal(
+            Context ctx, boolean toggleWifiAdbIfOff, BooleanSupplier cancelChecker) {
         if (ShizukuCompatHub.isHubAlive()) {
             ensurePermissionsAutoGrantedViaHub(ctx);
-            return new ReviveResult(true, 0, true, true, "内置高权限服务 (uid=2000) 已在线，无需重复唤醒。");
+            return new ReviveResult(true, 0, true, true, "后台小窗已开启，拔线也能继续用。",
+                    ReviveOutcomeCode.ALREADY_ALIVE, false, false);
+        }
+        if ((cancelChecker != null && cancelChecker.getAsBoolean())
+                || (ctx != null && AutoStealthGuard.isAnyStealthActive(ctx))) {
+            return new ReviveResult(false, -1, false, false,
+                    "隐私保护已生效，已停止后台小屏唤醒。",
+                    ReviveOutcomeCode.CANCELLED_BY_STEALTH, false, false);
         }
 
         // 优先复用最近一次成功连接的无线调试 (host, port)，先做 350ms TCP 连通探活
@@ -303,15 +870,22 @@ public class SelfAdbReviver {
             PrivilegeSeedManager.WirelessEndpoint liveRemembered =
                     PrivilegeSeedManager.probeReachableWirelessEndpoint(rememberedHost, rememberedPort);
             if (liveRemembered != null) {
+                if (cancelChecker != null && cancelChecker.getAsBoolean()) {
+                    return new ReviveResult(false, -1, false, false,
+                            "隐私保护已生效，已停止后台小屏唤醒。",
+                            ReviveOutcomeCode.CANCELLED_BY_STEALTH, false, false);
+                }
                 SelfDiagnostics.log("ADB_REVIVE",
                         "Reusing reachable remembered wireless endpoint "
                                 + liveRemembered.host + ":" + liveRemembered.port);
-                ReviveResult r = autoEnsureShizukuHubOnPort(ctx, liveRemembered.port, liveRemembered.host, false);
+                ReviveResult r = autoEnsureShizukuHubOnPortInternal(
+                        ctx, liveRemembered.port, liveRemembered.host, false, cancelChecker);
                 if (r != null && r.hubAlive) {
                     return r;
                 }
                 rememberedFail = r;
-                if (r != null && isExplicitUnpairedDetail(r.detail)) {
+                if (r != null && (isExplicitUnpairedDetail(r.detail)
+                        || r.outcomeCode == ReviveOutcomeCode.CANCELLED_BY_STEALTH)) {
                     return r;
                 }
             } else {
@@ -321,19 +895,31 @@ public class SelfAdbReviver {
             }
         }
 
+        if (cancelChecker != null && cancelChecker.getAsBoolean()) {
+            return new ReviveResult(false, -1, false, false,
+                    "隐私保护已生效，已停止后台小屏唤醒。",
+                    ReviveOutcomeCode.CANCELLED_BY_STEALTH, false, false);
+        }
+
         PrivilegeSeedManager.WirelessEndpoint ep =
-                PrivilegeSeedManager.autoReviveAndDiscoverWirelessAdbEndpoint(ctx, 4500);
+                PrivilegeSeedManager.autoReviveAndDiscoverWirelessAdbEndpoint(
+                        ctx, 4500, toggleWifiAdbIfOff, cancelChecker);
+        if (cancelChecker != null && cancelChecker.getAsBoolean()) {
+            return new ReviveResult(false, -1, false, false,
+                    "隐私保护已生效，已停止后台小屏唤醒。",
+                    ReviveOutcomeCode.CANCELLED_BY_STEALTH, false, false);
+        }
         if (ep == null || ep.port <= 0) {
             if (rememberedFail != null) {
                 return rememberedFail;
             }
             SelfDiagnostics.log("ADB_REVIVE", "autoRevive port=-1 (no wifi or adb_wifi blocked)");
             return new ReviveResult(false, -1, false, false,
-                    "未探测到本机无线调试 TLS 端口（请确认已连接 Wi-Fi 且系统无线调试开关处于开启状态；也可点下方手动填 5 位连接端口）。");
+                    "未找到无线调试连接端口，请确认已连 Wi-Fi 并开启系统「无线调试」，也可点下方手动填 5 位连接端口。");
         }
 
         SelfDiagnostics.log("ADB_REVIVE", "Discovered local _adb-tls-connect " + ep.host + ":" + ep.port);
-        return autoEnsureShizukuHubOnPort(ctx, ep.port, ep.host, false);
+        return autoEnsureShizukuHubOnPortInternal(ctx, ep.port, ep.host, false, cancelChecker);
     }
 
     public static ReviveResult executeLocalShellOverTls(Context ctx, int port, String shellCommand) {
@@ -341,15 +927,21 @@ public class SelfAdbReviver {
     }
 
     public static ReviveResult executeLocalShellOverTls(Context ctx, String knownHost, int port, String shellCommand) {
-        return executeLocalAdbShellOnHosts(ctx, knownHost, port, shellCommand, 4500L, false);
+        return executeLocalAdbShellOnHosts(ctx, knownHost, port, shellCommand, 4500L, false, null);
     }
 
     public static ReviveResult executeLocalAdbShell(Context ctx, int port, String shellCommand, long authWaitMs) {
-        return executeLocalAdbShellOnHosts(ctx, null, port, shellCommand, authWaitMs, authWaitMs >= 5000L);
+        return executeLocalAdbShellOnHosts(ctx, null, port, shellCommand, authWaitMs, authWaitMs >= 5000L, null);
     }
 
     private static ReviveResult executeLocalAdbShellOnHosts(
             Context ctx, String knownHost, int port, String shellCommand, long authWaitMs, boolean interactiveKeyBind) {
+        return executeLocalAdbShellOnHosts(ctx, knownHost, port, shellCommand, authWaitMs, interactiveKeyBind, null);
+    }
+
+    private static ReviveResult executeLocalAdbShellOnHosts(
+            Context ctx, String knownHost, int port, String shellCommand, long authWaitMs,
+            boolean interactiveKeyBind, BooleanSupplier cancelChecker) {
         List<String> hosts = new ArrayList<>(2);
         if (knownHost != null && !knownHost.trim().isEmpty() && !"127.0.0.1".equals(knownHost.trim())) {
             hosts.add(knownHost.trim());
@@ -358,14 +950,22 @@ public class SelfAdbReviver {
 
         ReviveResult lastRes = null;
         for (int i = 0; i < hosts.size(); i++) {
+            if (cancelChecker != null && cancelChecker.getAsBoolean()) {
+                return new ReviveResult(false, port, false, false,
+                        "隐私保护已生效，已停止后台小屏唤醒。",
+                        ReviveOutcomeCode.CANCELLED_BY_STEALTH, false, false);
+            }
             String h = hosts.get(i);
-            ReviveResult r = executeLocalAdbShellInternal(ctx, h, port, shellCommand, authWaitMs, interactiveKeyBind);
+            ReviveResult r = executeLocalAdbShellInternal(
+                    ctx, h, port, shellCommand, authWaitMs, interactiveKeyBind, cancelChecker);
             if (r.tlsHandshakeOk || r.hubAlive) {
                 return r;
             }
             lastRes = r;
-            // 若已连通并走完协议判断（例如明确未授信密钥或 RSA 鉴权等待），无需对另一路重复握手
-            if (isExplicitUnpairedDetail(r.detail) || isRsaAuthPendingDetail(r.detail)) {
+            // 若已连通并走完协议判断（例如明确未授信密钥、RSA 鉴权等待或隐私盾取消），无需对另一路重复握手
+            if (isExplicitUnpairedDetail(r.detail)
+                    || isRsaAuthPendingDetail(r.detail)
+                    || r.outcomeCode == ReviveOutcomeCode.CANCELLED_BY_STEALTH) {
                 return r;
             }
         }
@@ -440,11 +1040,12 @@ public class SelfAdbReviver {
             Context ctx, String host, int port, PostTlsCnxnOutcome outcome) {
         if (outcome == null) {
             return new ReviveResult(true, port, false, ShizukuCompatHub.isHubAlive(),
-                    "端口 `" + host + ":" + port + "` TLSv1.3 握手后状态未知，请重试。");
+                    "无线调试连接状态异常，请稍后重试。");
         }
         if (outcome.status == PostTlsCnxnStatus.CONNECTED) {
             ConfigManager.markWirelessAdbPaired(ctx, true);
             ConfigManager.saveLastWirelessAdbEndpoint(ctx, host, port);
+            invalidateAutoResumeFailureCache("post_tls_connected");
             return null;
         }
         if (outcome.status == PostTlsCnxnStatus.TIMEOUT) {
@@ -452,32 +1053,39 @@ public class SelfAdbReviver {
                     "TLS 1.3 post-handshake CNXN timeout on " + host + ":" + port
                             + " (preserve paired flag): " + outcome.errorDetail);
             return new ReviveResult(true, port, false, ShizukuCompatHub.isHubAlive(),
-                    "端口 `" + host + ":" + port + "` TLSv1.3 握手后等待 adbd 响应超时（已保留配对状态，请重试或重新开关一次无线调试）。");
+                    "连接无线调试超时，请关闭再重开一次系统「无线调试」后重试（已保留配对状态）。");
         }
         if (outcome.status == PostTlsCnxnStatus.PEER_REJECTED) {
             ConfigManager.markWirelessAdbPaired(ctx, false);
             SelfDiagnostics.log("ADB_REVIVE",
                     "TLS 1.3 handshake ok, peer rejected/closed on CNXN (unpaired key): " + outcome.errorDetail);
             return new ReviveResult(true, port, false, ShizukuCompatHub.isHubAlive(),
-                    "端口 `" + host + ":" + port + "` TLSv1.3 握手成功，但对端立即断开拒绝（本机 adbd 尚未授信 ShellMind 密钥，请重新用 6 位配对码完成一次无线调试配对）。");
+                    "无线调试授权已失效（尚未授信），请重新用 6 位配对码配对一次。");
         }
         SelfDiagnostics.log("ADB_REVIVE",
                 "TLS 1.3 post-handshake error on " + host + ":" + port + ": " + outcome.errorDetail);
         return new ReviveResult(true, port, false, ShizukuCompatHub.isHubAlive(),
-                "端口 `" + host + ":" + port + "` TLSv1.3 握手后通信异常（已保留配对状态）：" + outcome.errorDetail);
+                "连接无线调试出现异常，请稍后重试（已保留配对状态）。");
     }
 
     private static ReviveResult executeLocalAdbShellInternal(
-            Context ctx, String targetHost, int port, String shellCommand, long authWaitMs, boolean interactiveKeyBind) {
+            Context ctx, String targetHost, int port, String shellCommand, long authWaitMs,
+            boolean interactiveKeyBind, BooleanSupplier cancelChecker) {
         String host = (targetHost != null && !targetHost.trim().isEmpty()) ? targetHost.trim() : "127.0.0.1";
         Socket plain = null;
         SSLSocket sslSocket = null;
         try {
+            if (cancelChecker != null && cancelChecker.getAsBoolean()) {
+                return new ReviveResult(false, port, false, false,
+                        "隐私保护已生效，已停止后台小屏唤醒。",
+                        ReviveOutcomeCode.CANCELLED_BY_STEALTH, false, false);
+            }
             KeyPair kp = loadOrCreateKeyPair(ctx);
             X509Certificate cert = buildSelfSignedX509(kp);
 
             int connectTimeoutMs = Math.max(1500, (int) Math.min(3500L, authWaitMs));
             plain = new Socket();
+            activeReviveSocket = plain;
             plain.connect(new InetSocketAddress(host, port), connectTimeoutMs);
             plain.setSoTimeout(5000);
 
@@ -489,7 +1097,7 @@ public class SelfAdbReviver {
             AdbPacket first = readPacket(in);
             if (first == null) {
                 return new ReviveResult(true, port, false, ShizukuCompatHub.isHubAlive(),
-                        "端口 `" + host + ":" + port + "` 已连通，但 adbd 无响应。");
+                        "已连上无线调试，但系统暂时没有回应，请稍后重试。");
             }
 
             boolean usedTls = false;
@@ -500,6 +1108,7 @@ public class SelfAdbReviver {
                 SSLContext sslCtx = createTls13Context(kp.getPrivate(), cert);
                 SSLSocketFactory factory = sslCtx.getSocketFactory();
                 sslSocket = (SSLSocket) factory.createSocket(plain, host, port, true);
+                activeReviveSocket = sslSocket;
                 sslSocket.setEnabledProtocols(new String[]{"TLSv1.3", "TLSv1.2"});
                 sslSocket.setUseClientMode(true);
                 sslSocket.startHandshake();
@@ -521,8 +1130,9 @@ public class SelfAdbReviver {
                 sslSocket.setSoTimeout(5000);
             } else if (first.cmd == A_AUTH) {
                 if (first.arg0 != A_AUTH_TOKEN || first.payload.length == 0) {
+                    SelfDiagnostics.log("ADB_REVIVE", "Unexpected AUTH challenge arg0=" + first.arg0);
                     return new ReviveResult(true, port, false, ShizukuCompatHub.isHubAlive(),
-                            "端口 `" + host + ":" + port + "` 返回未知 AUTH 挑战 (arg0=" + first.arg0 + ")。");
+                            "系统调试授权异常，请重新开关一次无线调试后再试。");
                 }
                 byte[] sig = signAdbAuthToken(kp.getPrivate(), first.payload);
                 sendPacket(out, A_AUTH, A_AUTH_SIGNATURE, 0, sig);
@@ -542,11 +1152,12 @@ public class SelfAdbReviver {
                 }
                 if (authResp == null || authResp.cmd != A_CNXN) {
                     return new ReviveResult(true, port, false, ShizukuCompatHub.isHubAlive(),
-                            "本机调试端口 `" + host + ":" + port + "` 处于 RSA 鉴权模式：请在屏幕弹出「允许 USB 调试吗？」弹窗时勾选「一律允许」并确认（勾选一次后拔线纯 4G 也可自动唤醒）。");
+                            "请在屏幕弹出「允许 USB 调试吗？」弹窗时勾选「一律允许」并确认，确认一次后拔线也能继续用。");
                 }
             } else if (first.cmd != A_CNXN) {
+                SelfDiagnostics.log("ADB_REVIVE", "Unexpected ADB packet cmd=0x" + Integer.toHexString(first.cmd));
                 return new ReviveResult(true, port, false, ShizukuCompatHub.isHubAlive(),
-                        "端口 `" + host + ":" + port + "` 返回未知 ADB 帧：0x" + Integer.toHexString(first.cmd));
+                        "无线调试连接响应异常，请关闭再重开一次系统「无线调试」后重试。");
             }
 
             // 4. OPEN shell:<command> 并接收输出（预留足够窗口接完 sm_shz_hub 驻留确认与日志首行）
@@ -556,8 +1167,13 @@ public class SelfAdbReviver {
 
             StringBuilder output = new StringBuilder();
             long deadline = System.currentTimeMillis() + 5500L;
-            activeSocket.setSoTimeout(1500);
+            activeSocket.setSoTimeout(600);
             while (System.currentTimeMillis() < deadline) {
+                if (cancelChecker != null && cancelChecker.getAsBoolean()) {
+                    return new ReviveResult(true, port, usedTls, false,
+                            "隐私保护已生效，已停止后台小屏唤醒。",
+                            ReviveOutcomeCode.CANCELLED_BY_STEALTH, false, false);
+                }
                 AdbPacket p;
                 try {
                     p = readPacketStrict(in);
@@ -579,21 +1195,28 @@ public class SelfAdbReviver {
                 }
             }
 
-            Thread.sleep(350);
-            boolean alive = ShizukuCompatHub.isHubAlive();
+            boolean alive = pollHubAlive(1200L, cancelChecker);
             String protoLabel = usedTls ? "TLSv1.3 本地无线 ADB" : "本地 RSA ADB";
             String trimmedOut = output.toString().trim();
             SelfDiagnostics.log("ADB_REVIVE", protoLabel + " shell exec finished " + host + ":" + port
                     + " hubAlive=" + alive
                     + (trimmedOut.isEmpty() ? "" : " out=" + (trimmedOut.length() > 160 ? trimmedOut.substring(0, 160) : trimmedOut)));
             return new ReviveResult(true, port, true, alive,
-                    (alive ? "脱机 " + protoLabel + " 唤醒成功！内置高权限服务 (uid=2000) 已上线。"
-                            : protoLabel + " 命令已投递到端口 `" + host + ":" + port + "`，输出：" + trimmedOut));
+                    alive ? "后台小窗已开启，拔线也能继续用。"
+                            : "已向系统发送启动指令，但后台小窗暂未就绪，请稍后重试。");
         } catch (Throwable e) {
+            if (cancelChecker != null && cancelChecker.getAsBoolean()) {
+                return new ReviveResult(false, port, false, false,
+                        "隐私保护已生效，已停止后台小屏唤醒。",
+                        ReviveOutcomeCode.CANCELLED_BY_STEALTH, false, false);
+            }
             SelfDiagnostics.log("ADB_REVIVE", "ADB revive err " + host + ":" + port + " msg=" + e.getMessage());
             return new ReviveResult(true, port, false, ShizukuCompatHub.isHubAlive(),
-                    "调试端口 `" + host + ":" + port + "` 握手未完成：" + e.getMessage());
+                    "连接无线调试失败，请确认系统「无线调试」已开启后重试。");
         } finally {
+            if (activeReviveSocket == sslSocket || activeReviveSocket == plain) {
+                activeReviveSocket = null;
+            }
             try { if (sslSocket != null) sslSocket.close(); } catch (Throwable ignored) {}
             try { if (plain != null) plain.close(); } catch (Throwable ignored) {}
         }

@@ -557,7 +557,7 @@ public class SwarmRoomMemoryAndOutcomeAuditTest {
         HarnessV2Contracts.ContextualActionCard conclusionCard = cards.get("m-c1");
         assertNotNull(conclusionCard);
         assertEquals("转给电脑执行", conclusionCard.primaryLabel);
-        assertEquals("沉淀为知识卡", conclusionCard.secondaryLabel);
+        assertEquals("存进记忆", conclusionCard.secondaryLabel);
         assertEquals("group-design-2026", conclusionCard.targetHostId);
         assertEquals("m-c1", conclusionCard.targetSessionId);
         assertEquals("v2", conclusionCard.refVersionId);

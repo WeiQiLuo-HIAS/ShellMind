@@ -58,7 +58,7 @@ final class AgentHostSwitcherDialog {
         if (p.isEmpty()) return "";
         String low = p.toLowerCase(Locale.ROOT);
         if (low.contains("/brain/") || low.matches(".*[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}.*")) {
-            return "当前会话工作区";
+            return "当前项目";
         }
         int slash = p.lastIndexOf('/');
         String leaf = slash >= 0 ? p.substring(slash + 1) : p;
@@ -680,7 +680,7 @@ final class AgentHostSwitcherDialog {
                         } catch (Throwable err) {
                             ExoRemoteClient.logWarn("HostSwitcher", "switchWorkspacePayload", err);
                         }
-                        dispatchDesktopControlActionAsync(ExoStreamHub.ACTION_SWITCH_WORKSPACE, payload, "正在切换电脑工作区…");
+                        dispatchDesktopControlActionAsync(ExoStreamHub.ACTION_SWITCH_WORKSPACE, payload, "正在切换电脑项目…");
                         if (dlgRef[0] != null) dlgRef[0].dismiss();
                     });
                     listContainer.addView(wRow);
@@ -719,7 +719,7 @@ final class AgentHostSwitcherDialog {
                 roomEntryWrap.addView(btnRoom);
 
                 TextView tvRoomTip = new TextView(host);
-                tvRoomTip.setText("多助手群聊与电脑原会话直聊也可直接从底部「群聊」进入");
+                tvRoomTip.setText("也可以直接从底部「消息」进入群聊或电脑对话");
                 tvRoomTip.setTextColor(textMuted);
                 tvRoomTip.setTextSize(11.4f);
                 tvRoomTip.setPadding(host.dp(2), host.dp(5), 0, 0);
@@ -915,7 +915,7 @@ final class AgentHostSwitcherDialog {
         box.addView(tvHead);
 
         TextView tvSub = new TextView(host);
-        tvSub.setText("仅用于保存备用网页入口；日常连接电脑请在「连接我的电脑」使用原生加密引擎。");
+        tvSub.setText("仅用于保存备用网页入口；日常连电脑请在「我的电脑」里直接配对。");
         tvSub.setTextColor(textSub);
         tvSub.setTextSize(12f);
         tvSub.setPadding(0, host.dp(4), 0, host.dp(10));

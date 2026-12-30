@@ -188,7 +188,7 @@ public class ShellMindV421ClosureTest {
                             .selectedAgentHostLabel("开放宿主")
                             .build());
             assertEquals(ConnectionStateEngine.RouteTier.REMOTE_TUNNEL, snap.activeRouteTier);
-            assertEquals("远程加密直连", snap.engineChannelLabel);
+            assertEquals("远程已连", snap.engineChannelLabel);
             assertFalse("Top pill must not stay on USB 直连", snap.topPillText.contains("USB"));
             assertTrue(livePort > 0);
         } finally {

@@ -156,8 +156,8 @@ final class ChatTimelineCardRenderer {
         host.removeWelcomeCardIfPresent();
         removeActiveThinkingCard();
         String reqKey = requestId != null ? requestId.trim() : "";
-        String cleanActor = MonoIcons.stripColorEmoji(actorLabel != null ? actorLabel : "").trim();
-        if (cleanActor.isEmpty()) cleanActor = "电脑外骨骼";
+        String rawActor = MonoIcons.stripColorEmoji(actorLabel != null ? actorLabel : "").trim();
+        String cleanActor = rawActor.isEmpty() ? "电脑助手" : rawActor;
         String cleanStage = MonoIcons.stripColorEmoji(stageNote != null ? stageNote : "").trim();
         String cleanText = MonoIcons.stripColorEmoji(accumulatedText != null ? accumulatedText : "");
         if (artifact != null) {
@@ -174,7 +174,7 @@ final class ChatTimelineCardRenderer {
         }
 
         if (!cleanStage.isEmpty()) {
-            host.showCompactProgressBar(cleanStage, "实时加密流 · " + cleanActor);
+            host.showCompactProgressBar(cleanStage, rawActor.isEmpty() ? "正在回复" : ("正在回复 · " + rawActor));
         }
 
         boolean needNewCard = activeStreamingCard == null
@@ -261,13 +261,13 @@ final class ChatTimelineCardRenderer {
         if (!matchesActive) return;
 
         String cleanActor = MonoIcons.stripColorEmoji(actorLabel != null ? actorLabel : "").trim();
-        if (cleanActor.isEmpty()) cleanActor = "电脑外骨骼";
+        if (cleanActor.isEmpty()) cleanActor = "电脑助手";
         String cleanFinal = MonoIcons.stripColorEmoji(finalText != null ? finalText : "").trim();
         if (cleanFinal.isEmpty()) cleanFinal = activeStreamingText.trim();
 
         if (activeStreamingStageView != null) {
-            if (!ok || !"投递回执".contentEquals(activeStreamingStageView.getText())) {
-                activeStreamingStageView.setText(ok ? "实时直连" : "已中断");
+            if (!ok || !"已发送".contentEquals(activeStreamingStageView.getText())) {
+                activeStreamingStageView.setText(ok ? "已回复" : "已中断");
             }
         }
         if (activeStreamingMdBox != null && !cleanFinal.isEmpty()) {
@@ -292,9 +292,49 @@ final class ChatTimelineCardRenderer {
         host.scrollToBottom();
     }
 
+    static String resolveFriendlyAppLabel(Context ctx, String rawPkg) {
+        if (rawPkg == null) return "";
+        String pkg = rawPkg.trim();
+        if (pkg.isEmpty()) return "";
+        if (ctx != null) {
+            try {
+                android.content.pm.PackageManager pm = ctx.getPackageManager();
+                if (pm != null) {
+                    android.content.pm.ApplicationInfo info = pm.getApplicationInfo(pkg, 0);
+                    CharSequence label = pm.getApplicationLabel(info);
+                    if (label != null) {
+                        String s = label.toString().trim();
+                        if (!s.isEmpty() && !s.equals(pkg) && !s.matches("^[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+$")) {
+                            return s;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        String low = pkg.toLowerCase(java.util.Locale.ROOT);
+        if ("com.sankuai.meituan".equals(low)) return "美团";
+        if ("com.tencent.mm".equals(low)) return "微信";
+        if ("com.eg.android.alipaygphone".equals(low)) return "支付宝";
+        if ("com.taobao.taobao".equals(low)) return "淘宝";
+        if ("com.jingdong.app.mall".equals(low)) return "京东";
+        if ("com.ss.android.ugc.aweme".equals(low)) return "抖音";
+        if ("com.xingin.xhs".equals(low)) return "小红书";
+        if ("com.sdu.didi.psnger".equals(low)) return "滴滴出行";
+        if ("com.xunmeng.pinduoduo".equals(low)) return "拼多多";
+        if ("com.autonavi.minimap".equals(low)) return "高德地图";
+        if ("com.mobileticket".equals(low)) return "铁路 12306";
+        if ("ctrip.android.view".equals(low)) return "携程";
+        if ("tv.danmaku.bili".equals(low)) return "哔哩哔哩";
+        if (pkg.matches("^[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+$")) {
+            return "";
+        }
+        return pkg;
+    }
+
     void addCheckpointCard(JSONObject cp, boolean scroll) {
         ThemeManager theme = host.currentTheme();
         String pkg = cp != null ? cp.optString("pkg", "").trim() : "";
+        String friendlyApp = resolveFriendlyAppLabel(host, pkg);
         String reason = cp != null ? cp.optString("reason", "").trim() : "";
         if (reason.isEmpty()) reason = "遇到登录、验证或最终确认界面，请顺手处理后点下方按钮继续";
         String resumePrompt = cp != null ? cp.optString("resumePrompt", "").trim() : "";
@@ -302,7 +342,7 @@ final class ChatTimelineCardRenderer {
 
         LinearLayout card = host.makeCard(theme.surface, ThemeManager.SEMANTIC_AMBER, theme.cornerRadiusDp);
         TextView header = new TextView(host);
-        header.setText("待人工接手（Checkpoint）" + (!pkg.isEmpty() ? " · " + pkg : ""));
+        header.setText("需要你顺手操作一下" + (!friendlyApp.isEmpty() ? " · " + friendlyApp : ""));
         header.setTextColor(ThemeManager.parseColorSafe(theme.amberTextHex(), Color.DKGRAY));
         header.setTextSize(12.5f);
         header.setTypeface(null, Typeface.BOLD);
@@ -368,7 +408,7 @@ final class ChatTimelineCardRenderer {
         } else if (isHandoffKind) {
             headerText = "需要你顺手登录或验证";
         } else if (CommandCoordinator.FAILURE_PHONE_OFFLINE.equals(kind)) {
-            headerText = "手机通道暂未联通";
+            headerText = "手机连接暂未就绪";
         } else if (CommandCoordinator.FAILURE_MODEL_RATE_LIMIT.equals(kind)) {
             headerText = "电脑主模型限流繁忙";
         } else if (CommandCoordinator.FAILURE_TOOL_TIMEOUT.equals(kind)) {
@@ -1226,7 +1266,7 @@ final class ChatTimelineCardRenderer {
         String cleanLabel = (channelLabel != null && !channelLabel.trim().isEmpty())
                 ? channelLabel.trim()
                 : RemoteWebChannelManager.DEFAULT_LABEL;
-        tvTitle.setText("远程通道 · " + cleanLabel);
+        tvTitle.setText("远程网页 · " + cleanLabel);
         tvTitle.setTextColor(ThemeManager.parseColorSafe(theme.textPrimary, Color.BLACK));
         tvTitle.setTextSize(13.2f * theme.fontScale);
         tvTitle.setTypeface(null, Typeface.BOLD);

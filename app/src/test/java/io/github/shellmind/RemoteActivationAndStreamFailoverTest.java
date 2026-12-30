@@ -232,7 +232,9 @@ public class RemoteActivationAndStreamFailoverTest {
             httpStatus.set(401);
             assertTrue(ExoRemoteClient.checkPairedUsb(null, host).contains("校验未通过"));
             httpStatus.set(302);
-            assertTrue(ExoRemoteClient.checkPairedUsb(null, host).contains("--device-port " + server.getLocalPort()));
+            String usbFailMsg = ExoRemoteClient.checkPairedUsb(null, host);
+            assertTrue(usbFailMsg.contains("USB 暂未连上"));
+            assertFalse("Must not leak raw CLI command to everyday users", usbFailMsg.contains("node bin/exo"));
             assertEquals(4, requests.get());
             httpStatus.set(404);
             response.set("{\"ok\":false,\"error\":\"session_not_found\"}");

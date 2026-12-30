@@ -156,7 +156,8 @@ public class LiveVisionCameraActivity extends Activity {
         try {
             app.startActivity(buildLaunchIntent(app, initialMode));
         } catch (Throwable err) {
-            Toast.makeText(app, "打开实时相机失败：" + err.getMessage(), Toast.LENGTH_SHORT).show();
+            SelfDiagnostics.log("LIVE_CAM", "launch err: " + err.getMessage());
+            Toast.makeText(app, "暂时无法打开实时相机，请检查相机权限后重试", Toast.LENGTH_SHORT).show();
         }
     }
 
@@ -1046,7 +1047,7 @@ public class LiveVisionCameraActivity extends Activity {
             btnToggleTextInput.setVisibility(View.VISIBLE);
             btnSpeakToggle.setVisibility(View.VISIBLE);
         } else {
-            tvModeSubHint.setText("不联网零消耗 · 对准纸页、屏幕或铭牌点按即抠字");
+            tvModeSubHint.setText("离线可用 · 对准纸页、屏幕或铭牌点按即可提取文字");
             btnPrimaryAction.setText("离线提取镜头文字（零消耗）");
             btnToggleTextInput.setVisibility(View.GONE);
             btnSpeakToggle.setVisibility(View.GONE);

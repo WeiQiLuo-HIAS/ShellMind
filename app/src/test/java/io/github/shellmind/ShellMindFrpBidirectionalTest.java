@@ -270,7 +270,7 @@ public class ShellMindFrpBidirectionalTest {
                         .remoteEndpointUrl("http://47.100.12.34:18955")
                         .build());
         assertEquals(ConnectionStateEngine.RouteTier.LAN_WIFI, lanSnap.activeRouteTier);
-        assertEquals("Wi-Fi 局域网直连", lanSnap.activeLinkDisplayLabel);
+        assertEquals("Wi-Fi 已连", lanSnap.activeLinkDisplayLabel);
         assertEquals(ThemeManager.SEMANTIC_GREEN, lanSnap.topPillDotColorHex);
 
         // 3b. 出门切 4G/5G 命中公网 frp 加密直连
@@ -285,9 +285,9 @@ public class ShellMindFrpBidirectionalTest {
                         .activeHostName("书房主机")
                         .build());
         assertEquals(ConnectionStateEngine.RouteTier.REMOTE_TUNNEL, frpSnap.activeRouteTier);
-        assertEquals("阿里云 frp 加密直连", frpSnap.engineChannelLabel);
-        assertEquals("阿里云 frp 加密直连", frpSnap.activeLinkDisplayLabel);
-        assertEquals("阿里云 frp 加密直连", frpSnap.topPillText);
+        assertEquals("远程已连", frpSnap.engineChannelLabel);
+        assertEquals("远程已连", frpSnap.activeLinkDisplayLabel);
+        assertEquals("远程已连", frpSnap.topPillText);
         assertEquals(ThemeManager.SEMANTIC_GREEN, frpSnap.topPillDotColorHex);
 
         // 3c. 自动识别裸公网 IP:端口为公网 frp 加密直连
@@ -299,8 +299,8 @@ public class ShellMindFrpBidirectionalTest {
                         .remoteEngineOnline(true)
                         .remoteEndpointUrl("http://47.100.12.34:18955")
                         .build());
-        assertEquals("公网 frp 加密直连", genericFrpSnap.engineChannelLabel);
-        assertEquals("公网 frp 加密直连", genericFrpSnap.topPillText);
+        assertEquals("远程已连", genericFrpSnap.engineChannelLabel);
+        assertEquals("远程已连", genericFrpSnap.topPillText);
 
         // 3d. 断网离线后严禁假绿灯（topPillDotColorHex 绝不能为绿，activeLinkDisplayLabel 必须为「离线」）
         ConnectionStateEngine.Snapshot offlineFrpSnap = ConnectionStateEngine.evaluate(

@@ -189,18 +189,56 @@ public class OverlayHudManager {
 
     private static TargetHaloView haloView;
     private static Runnable hideHaloRunnable;
-    private static Runnable imeSilenceSubmitRunnable;
 
     private static volatile boolean showingL0 = false;
     private static volatile boolean showingL0QuickTray = false;
     private static volatile boolean showingL1 = false;
     private static volatile boolean keyboardModeActive = false;
-    private static volatile boolean imeAutoVoiceArmed = false;
     private static volatile int consecutiveSilentErrors = 0;
     private static volatile boolean manualVoiceStop = false;
     private static int savedRestingY = -1;
     private static volatile String currentStatusBadge = "AI 助手待命";
     private static volatile String currentDetailText = "直接开口说话，点右上可切键盘或识屏";
+    private static final OverlayDraftController OVERLAY_DRAFT_CONTROLLER = new OverlayDraftController();
+
+    /**
+     * 悬浮窗输入草稿与发送安全门控（纯 Java 可单测）：
+     * - 任何键盘/输入法听写 EditText 文本变动或停顿（即使超过 1.15s）都绝不自动发送草稿；
+     * - 草稿在暂停、切走或键盘折叠后安全留存；
+     * - 仅允许显式发送操作（点「发送」/键盘回车）或直连语音识别器的 onFinalTranscript 触发发送。
+     */
+    static final class OverlayDraftController {
+        private String draft = "";
+
+        synchronized void onDraftTextChanged(String text) {
+            this.draft = text != null ? text : "";
+        }
+
+        synchronized String getDraft() {
+            return draft;
+        }
+
+        /**
+         * 文本停顿计时判定：在手打/输入法编辑模式下，无论停顿多久都恒为 false，绝不自动误发。
+         */
+        boolean shouldAutoSubmitOnTextPause(long pauseElapsedMs, boolean inKeyboardOrImeMode) {
+            return false;
+        }
+
+        synchronized String consumeExplicitSend() {
+            String trimmed = draft != null ? draft.trim() : "";
+            draft = "";
+            return trimmed;
+        }
+
+        String evaluateDirectRecognizerFinalTranscript(String finalText) {
+            return finalText != null ? finalText.trim() : "";
+        }
+
+        synchronized void resetForTest() {
+            draft = "";
+        }
+    }
 
     /**
      * 开启悬浮随叫球时的直观轻引导文案（对标豆包手机随叫体验）。
@@ -440,7 +478,6 @@ public class OverlayHudManager {
 
     private static void beginVoiceCaptureInPod(Context app) {
         if (!showingL1) return;
-        imeAutoVoiceArmed = false;
         manualVoiceStop = false;
         if (waveView != null) waveView.setActive(true);
         updateStatus(app, "正在准备收音…", "请直接开口说话…");
@@ -500,10 +537,25 @@ public class OverlayHudManager {
 
             @Override
             public void onSwitchToImeAutoVoice() {
-                // 系统无外部语音服务时：自动展开输入栏并毫秒点击当前输入法软键盘语音键
-                imeAutoVoiceArmed = true;
+                // 系统无外部语音服务或未授本应用麦克风权限时：展开输入栏交由输入法键盘听写，绝不按停顿时间自动误发草稿
+                if (waveView != null) waveView.setActive(false);
                 switchKeyboardMode(app, true);
-                updateStatus(app, "输入法语音直听中", "正在调用当前输入法语音模型，说完停顿 1 秒自动执行…");
+                updateStatus(app, "键盘输入已就绪", "正在准备输入法语音，说完确认后点「发送」");
+            }
+
+            @Override
+            public boolean isImeTargetEditTextFocused() {
+                return showingL1 && keyboardModeActive && etL1Input != null && etL1Input.isFocused();
+            }
+
+            @Override
+            public void onImeAutoVoiceResult(UniversalVoiceEngine.ImeVoiceOutcome outcome, String honestHint) {
+                if (outcome == UniversalVoiceEngine.ImeVoiceOutcome.CANCELLED) return;
+                if (outcome == UniversalVoiceEngine.ImeVoiceOutcome.CLICKED) {
+                    updateStatus(app, "输入法语音已打开", "说完确认文字后，点击「发送」执行");
+                } else {
+                    updateStatus(app, "键盘已打开", "请直接点输入法上的语音键说话，或打字后点「发送」");
+                }
             }
 
             @Override
@@ -915,7 +967,7 @@ public class OverlayHudManager {
         header.addView(tvL1Title);
 
         btnToggleKeyboard = new TextView(app);
-        btnToggleKeyboard.setText("⌨ 键盘");
+        btnToggleKeyboard.setText("键盘");
         btnToggleKeyboard.setTextColor(Color.parseColor("#CBD5E1"));
         btnToggleKeyboard.setTextSize(11.5f);
         btnToggleKeyboard.setTypeface(null, Typeface.BOLD);
@@ -1142,20 +1194,21 @@ public class OverlayHudManager {
         elp.setMarginEnd(dp(app, 6));
         etL1Input.setLayoutParams(elp);
 
+        String savedDraft = OVERLAY_DRAFT_CONTROLLER.getDraft();
+        if (!savedDraft.isEmpty()) {
+            etL1Input.setText(savedDraft);
+            etL1Input.setSelection(savedDraft.length());
+        }
+
         etL1Input.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
             @Override
             public void afterTextChanged(Editable s) {
-                if (imeAutoVoiceArmed && s != null && s.length() > 0) {
-                    if (imeSilenceSubmitRunnable != null) MAIN.removeCallbacks(imeSilenceSubmitRunnable);
-                    imeSilenceSubmitRunnable = () -> {
-                        if (imeAutoVoiceArmed) {
-                            imeAutoVoiceArmed = false;
-                            submitFromKeyboardInput(app);
-                        }
-                    };
-                    MAIN.postDelayed(imeSilenceSubmitRunnable, 1150);
+                String current = s != null ? s.toString() : "";
+                OVERLAY_DRAFT_CONTROLLER.onDraftTextChanged(current);
+                if (!current.isEmpty()) {
+                    UniversalVoiceEngine.cancelPendingImeVoiceTakeover("overlay_manual_typing");
                 }
             }
         });
@@ -1331,6 +1384,11 @@ public class OverlayHudManager {
                 wm.updateViewLayout(l1Root, l1Params);
                 Runnable showImeTry = () -> {
                     if (etL1Input != null && keyboardModeActive) {
+                        String existingDraft = OVERLAY_DRAFT_CONTROLLER.getDraft();
+                        if (!existingDraft.isEmpty() && etL1Input.getText().length() == 0) {
+                            etL1Input.setText(existingDraft);
+                            etL1Input.setSelection(existingDraft.length());
+                        }
                         etL1Input.setFocusableInTouchMode(true);
                         etL1Input.requestFocus();
                         InputMethodManager imm = (InputMethodManager) app.getSystemService(Context.INPUT_METHOD_SERVICE);
@@ -1340,13 +1398,16 @@ public class OverlayHudManager {
                 etL1Input.postDelayed(showImeTry, 120);
                 etL1Input.postDelayed(showImeTry, 320);
             } else {
-                if (imeSilenceSubmitRunnable != null) MAIN.removeCallbacks(imeSilenceSubmitRunnable);
+                UniversalVoiceEngine.cancelPendingImeVoiceTakeover("overlay_keyboard_hidden");
+                if (etL1Input != null) {
+                    OVERLAY_DRAFT_CONTROLLER.onDraftTextChanged(etL1Input.getText().toString());
+                }
                 InputMethodManager imm = (InputMethodManager) app.getSystemService(Context.INPUT_METHOD_SERVICE);
                 if (imm != null && etL1Input != null) {
                     imm.hideSoftInputFromWindow(etL1Input.getWindowToken(), 0);
                 }
                 if (boxKeyboardRow != null) boxKeyboardRow.setVisibility(View.GONE);
-                if (btnToggleKeyboard != null) btnToggleKeyboard.setText("⌨ 键盘");
+                if (btnToggleKeyboard != null) btnToggleKeyboard.setText("键盘");
                 l1Params.flags = buildL1WindowFlags(false);
                 if (savedRestingY > 0) {
                     l1Params.y = savedRestingY;
@@ -1361,7 +1422,8 @@ public class OverlayHudManager {
 
     private static void submitFromKeyboardInput(Context app) {
         if (etL1Input == null) return;
-        String cmdText = etL1Input.getText().toString().trim();
+        OVERLAY_DRAFT_CONTROLLER.onDraftTextChanged(etL1Input.getText().toString());
+        String cmdText = OVERLAY_DRAFT_CONTROLLER.consumeExplicitSend();
         etL1Input.setText("");
         switchKeyboardMode(app, false);
         if (cmdText.isEmpty()) return;
@@ -1371,6 +1433,10 @@ public class OverlayHudManager {
     private static void hideL1Internal() {
         manualVoiceStop = true;
         consecutiveSilentErrors = 0;
+        UniversalVoiceEngine.cancelPendingImeVoiceTakeover("overlay_hidden");
+        if (etL1Input != null) {
+            OVERLAY_DRAFT_CONTROLLER.onDraftTextChanged(etL1Input.getText().toString());
+        }
         CommandCoordinator.cancelPendingContinuousVoiceTurn();
         if (waveView != null) {
             waveView.setActive(false);
@@ -1398,7 +1464,7 @@ public class OverlayHudManager {
     private static void refreshContinuousChipStyle(Context app) {
         if (btnContinuousToggle == null || app == null) return;
         boolean on = ConfigManager.isContinuousVoiceMode(app);
-        btnContinuousToggle.setText(on ? "连续语音对话：已开启（点击关闭）" : "连续语音对话：已关闭（点击开启）");
+        btnContinuousToggle.setText(on ? "连续对话：开" : "连续对话：关");
         btnContinuousToggle.setTextColor(Color.parseColor(on ? "#4ADE80" : "#94A3B8"));
         GradientDrawable gd = new GradientDrawable();
         gd.setColor(Color.parseColor(on ? "#132A20" : "#151926"));
@@ -1467,11 +1533,12 @@ public class OverlayHudManager {
                     approvalObj.optString("reason", "")).trim();
             String risk = approvalObj.optString("riskLevel", approvalObj.optString("risk", "")).trim();
             final String origPrompt = approvalObj.optString("originalPrompt", "").trim();
+            String riskLabel = formatHumanRiskTag(risk);
 
             boxExoApproval.setVisibility(View.VISIBLE);
 
             TextView tvTitle = new TextView(app);
-            tvTitle.setText("电脑端请求安全审批" + (risk.isEmpty() ? "" : " [" + risk + "]"));
+            tvTitle.setText("电脑端请求安全审批" + (riskLabel.isEmpty() ? "" : "（" + riskLabel + "）"));
             tvTitle.setTextColor(Color.parseColor("#FCA5A5"));
             tvTitle.setTextSize(12f);
             tvTitle.setTypeface(null, Typeface.BOLD);
@@ -1622,7 +1689,7 @@ public class OverlayHudManager {
                 return;
             }
             String qid = questionObj.optString("questionId", questionObj.optString("id", ""));
-            String prompt = questionObj.optString("question", questionObj.optString("title", "电脑端请求拍板"));
+            String prompt = questionObj.optString("question", questionObj.optString("title", "电脑端需要你确认"));
             JSONArray opts = questionObj.optJSONArray("options");
             if (qid.isEmpty() || opts == null || opts.length() == 0) {
                 boxExoQuestion.setVisibility(View.GONE);
@@ -1633,7 +1700,7 @@ public class OverlayHudManager {
             boxExoQuestion.setVisibility(View.VISIBLE);
 
             TextView tvQ = new TextView(app);
-            tvQ.setText("电脑端待你拍板：" + prompt);
+            tvQ.setText("电脑端待你确认：" + prompt);
             tvQ.setTextColor(Color.parseColor("#FBBF24"));
             tvQ.setTextSize(12f);
             tvQ.setTypeface(null, Typeface.BOLD);
@@ -1654,12 +1721,12 @@ public class OverlayHudManager {
                 b.setLayoutParams(lp);
                 b.setOnClickListener(v -> {
                     b.setEnabled(false);
-                    b.setText("正在回传拍板...");
+                    b.setText("正在提交选择…");
                     new Thread(() -> {
                         String res = ExoRemoteClient.decideQuestion(app, qid, oneBased);
                         boolean failed = isQuestionDecideFailure(res);
                         if (failed) {
-                            updateStatus(app, "拍板发送失败", res);
+                            updateStatus(app, "提交失败", res);
                             MAIN.post(() -> {
                                 b.setEnabled(true);
                                 b.setText("重试 " + oneBased + ". " + optLabel);
@@ -1667,7 +1734,7 @@ public class OverlayHudManager {
                         } else {
                             try { ExoNotificationSync.cancelApprovalNotification(app, qid); } catch (Throwable ignored) {}
                             try { CommandCoordinator.dismissApprovalAlert(app, qid, true); } catch (Throwable ignored) {}
-                            updateStatus(app, "已拍板 #" + oneBased, res);
+                            updateStatus(app, "已确认 #" + oneBased, res);
                             MAIN.post(() -> {
                                 if (boxExoQuestion != null) {
                                     boxExoQuestion.removeAllViews();
@@ -1680,6 +1747,19 @@ public class OverlayHudManager {
                 boxExoQuestion.addView(b);
             }
         });
+    }
+
+    static String formatHumanRiskTag(String rawRisk) {
+        if (rawRisk == null) return "";
+        String r = rawRisk.trim().toUpperCase(java.util.Locale.ROOT);
+        if (r.isEmpty()) return "";
+        if ("CRITICAL".equals(r) || "HIGH".equals(r) || "DANGER".equals(r) || "SEVERE".equals(r)) {
+            return "高风险";
+        }
+        if ("MEDIUM".equals(r) || "MODERATE".equals(r) || "WARN".equals(r) || "WARNING".equals(r) || "LOW".equals(r)) {
+            return "需确认";
+        }
+        return r.matches("[A-Z0-9_\\-]+") ? "需确认" : rawRisk.trim();
     }
 
     public static void showTargetHalo(Context ctx, Rect targetRect, String line1, String line2) {

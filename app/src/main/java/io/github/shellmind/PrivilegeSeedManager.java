@@ -36,6 +36,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 
 /**
  * 本机持久化系统授权 (Privilege Grafting) + 脉冲幽灵无障碍 + 无线调试自复活 + 隐私与隐身护盾：
@@ -366,6 +367,7 @@ public class PrivilegeSeedManager {
         if (ctx == null) {
             return "未能开启隐私隐身：上下文无效。";
         }
+        SelfAdbReviver.cancelActiveAutoResume("clean_shield");
         PrivilegeExecutor.releaseBgDisplay();
         try {
             ConfigManager.setCleanShieldStealthActive(ctx, true);
@@ -726,11 +728,25 @@ public class PrivilegeSeedManager {
      * 并对候选端点做轻量 TCP 探活以自动跳过过期僵尸缓存端口。
      */
     public static WirelessEndpoint autoReviveAndDiscoverWirelessAdbEndpoint(Context ctx, long timeoutMs) {
+        return autoReviveAndDiscoverWirelessAdbEndpoint(ctx, timeoutMs, true, null);
+    }
+
+    /**
+     * 可控无线调试端口探测重载：
+     * - {@code toggleWifiAdbIfOff == false} 时由调用方统一管理 {@code adb_wifi_enabled} 开关与原值还原；
+     * - 支持通过 {@code cancelChecker} 在隐私护盾开启或外部取消时 50ms 内中断 NSD 扫描并释放锁。
+     */
+    public static WirelessEndpoint autoReviveAndDiscoverWirelessAdbEndpoint(
+            Context ctx, long timeoutMs, boolean toggleWifiAdbIfOff, BooleanSupplier cancelChecker) {
         if (ctx == null) return null;
-        boolean alreadyWifiAdbOn = "1".equals(readGlobalSettingQuietly(ctx, "adb_wifi_enabled"));
-        if (!alreadyWifiAdbOn) {
-            putGlobal(ctx, "development_settings_enabled", "1");
-            putGlobal(ctx, "adb_wifi_enabled", "1");
+        if (AutoStealthGuard.isAnyStealthActive(ctx)) return null;
+        if (cancelChecker != null && cancelChecker.getAsBoolean()) return null;
+        if (toggleWifiAdbIfOff) {
+            boolean alreadyWifiAdbOn = "1".equals(readGlobalSettingQuietly(ctx, "adb_wifi_enabled"));
+            if (!alreadyWifiAdbOn) {
+                putGlobal(ctx, "development_settings_enabled", "1");
+                putGlobal(ctx, "adb_wifi_enabled", "1");
+            }
         }
 
         final NsdManager nsd = (NsdManager) ctx.getSystemService(Context.NSD_SERVICE);
@@ -746,9 +762,17 @@ public class PrivilegeSeedManager {
 
         Thread resolverThread = new Thread(() -> {
             while (running.get() && matchedLocal.get() == null) {
+                if ((cancelChecker != null && cancelChecker.getAsBoolean())
+                        || AutoStealthGuard.isAnyStealthActive(ctx)) {
+                    break;
+                }
                 try {
-                    NsdServiceInfo candidate = resolveQueue.poll(300, TimeUnit.MILLISECONDS);
+                    NsdServiceInfo candidate = resolveQueue.poll(120, TimeUnit.MILLISECONDS);
                     if (candidate == null) continue;
+                    if ((cancelChecker != null && cancelChecker.getAsBoolean())
+                            || AutoStealthGuard.isAnyStealthActive(ctx)) {
+                        break;
+                    }
                     if (Build.VERSION.SDK_INT >= 34) {
                         Api34NsdResolver.resolveOnce(
                                 nsd, candidate, 1800L, matchedLocal, fallbackCandidate, latch);
@@ -817,13 +841,30 @@ public class PrivilegeSeedManager {
 
         try {
             nsd.discoverServices("_adb-tls-connect._tcp.", NsdManager.PROTOCOL_DNS_SD, listener);
-            latch.await(timeoutMs, TimeUnit.MILLISECONDS);
+            long deadline = System.currentTimeMillis() + Math.max(100L, timeoutMs);
+            while (System.currentTimeMillis() < deadline) {
+                if ((cancelChecker != null && cancelChecker.getAsBoolean())
+                        || AutoStealthGuard.isAnyStealthActive(ctx)
+                        || Thread.currentThread().isInterrupted()) {
+                    break;
+                }
+                long remaining = Math.min(50L, Math.max(1L, deadline - System.currentTimeMillis()));
+                if (latch.await(remaining, TimeUnit.MILLISECONDS)) {
+                    break;
+                }
+            }
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
         } catch (Throwable ignored) {
         } finally {
             running.set(false);
             resolverThread.interrupt();
             try { nsd.stopServiceDiscovery(listener); } catch (Throwable ignored) {}
             releaseMulticastLockQuietly(multicastLock);
+        }
+        if ((cancelChecker != null && cancelChecker.getAsBoolean())
+                || AutoStealthGuard.isAnyStealthActive(ctx)) {
+            return null;
         }
         PrivilegeExecutor.ensureUserServiceAsync();
         WirelessEndpoint best = matchedLocal.get();

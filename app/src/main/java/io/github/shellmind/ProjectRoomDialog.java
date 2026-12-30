@@ -483,7 +483,7 @@ final class ProjectRoomDialog {
                     titleText,
                     summaryText,
                     "转给电脑执行",
-                    "沉淀为知识卡",
+                    "存进记忆",
                     m.refVersionId,
                     m.roomId,
                     m.id
@@ -598,7 +598,7 @@ final class ProjectRoomDialog {
     /** 纯大白话待核对横幅文案：不在界面上把 req-xxxx / UUID 糊在用户脸上，底层仍严格按 sentRequestId 核对。 */
     public static String formatPendingVerifyBannerText(boolean verifying, boolean confirmedMissing) {
         if (verifying) return "正在核对刚才发出的消息…";
-        if (confirmedMissing) return "群里还没查到刚才那条消息，可安全补发（不会重复）";
+        if (confirmedMissing) return "群里还没查到刚才那条消息，可重新发送（不会重复）";
         return "刚才发出的消息尚未确认送达，点右侧核对";
     }
 
@@ -606,7 +606,7 @@ final class ProjectRoomDialog {
         if (entry == null || (entry.origin.isEmpty() && entry.recordType.isEmpty())) return "";
         String label = "summary".equals(entry.origin) ? "历史摘要"
                 : "excerpt".equals(entry.origin) ? "原文节选"
-                : "event".equals(entry.origin) ? "群内原件" : "群内记录";
+                : "event".equals(entry.origin) ? "群内原文" : "群内记录";
         String shortVer = DualSpeedGroupTimelineView.formatHumanShortVersion(entry.recordVersion);
         return shortVer.isEmpty() ? label : (label + " · " + shortVer);
     }
@@ -871,8 +871,8 @@ final class ProjectRoomDialog {
         }
         if (sel.explicitSilent) {
             String addrText = sel.replyTo.isEmpty()
-                    ? "仅发讨论（不提醒） · 选择收件人"
-                    : "仅引用材料（不提醒） · 选择收件人";
+                    ? "仅发讨论（不提醒） · @ 谁"
+                    : "仅引用（不提醒） · @ 谁";
             return new EffectiveSendPlan(
                     SendMode.EXPLICIT_SILENT_DISCUSSION,
                     Collections.emptyList(),
@@ -881,7 +881,7 @@ final class ProjectRoomDialog {
                     true,
                     addrText,
                     "仅发讨论",
-                    "仅记录在群里，不会唤醒任何会话"
+                    "仅记录在群里，不会唤醒任何助手"
             );
         }
         List<String> allMembers = new ArrayList<>(safeFeed.people.keySet());
@@ -892,9 +892,9 @@ final class ProjectRoomDialog {
                 true,
                 false,
                 hasAnyMember,
-                "@ 全群 " + allMembers.size() + " 人 · 选择收件人",
+                "@ 全群 " + allMembers.size() + " 人 · @ 谁",
                 allMembers.size() > 1 ? "发到全群(" + allMembers.size() + ")" : "发到全群",
-                "消息将提醒群内所有会话"
+                "说点什么，或 @ 某位助手"
         );
     }
 
@@ -1275,18 +1275,25 @@ final class ProjectRoomDialog {
         pushedPreviewStripHost = column();
         pushedPreviewStripHost.setVisibility(View.GONE);
         root.addView(pushedPreviewStripHost, new LinearLayout.LayoutParams(-1, -2));
+        status = label("正在连接配对的电脑…", false, 12f);
+        status.setBackgroundColor(color(theme.surface));
+        status.setPadding(dp(12), dp(5), dp(12), dp(5));
+        status.setSingleLine(true);
+        status.setEllipsize(TextUtils.TruncateAt.END);
+        root.addView(status, new LinearLayout.LayoutParams(-1, -2));
+
         LinearLayout tools = row();
         tools.setBackgroundColor(color(theme.bg));
         tools.setPadding(dp(12), dp(6), dp(12), dp(6));
-        status = label("正在核对已配对的电脑…", false, 12f);
-        tools.addView(status, weighted());
-        catchupBtn = chipButton("三句速览", true);
-        LinearLayout.LayoutParams cbLp = new LinearLayout.LayoutParams(-2, -2);
+        catchupBtn = chipButton("消息速览", true);
+        catchupBtn.setSingleLine(true);
+        LinearLayout.LayoutParams cbLp = new LinearLayout.LayoutParams(0, -2, 1f);
         cbLp.setMarginEnd(dp(6));
         catchupBtn.setOnClickListener(v -> requestRoomCatchupBrief());
         tools.addView(catchupBtn, cbLp);
         expandAllBtn = chipButton("看全部", false);
-        LinearLayout.LayoutParams ebLp = new LinearLayout.LayoutParams(-2, -2);
+        expandAllBtn.setSingleLine(true);
+        LinearLayout.LayoutParams ebLp = new LinearLayout.LayoutParams(0, -2, 1f);
         ebLp.setMarginEnd(dp(6));
         expandAllBtn.setOnClickListener(v -> {
             expandAllThreads = !expandAllThreads;
@@ -1295,9 +1302,10 @@ final class ProjectRoomDialog {
             renderDualSpeedTimeline();
         });
         tools.addView(expandAllBtn, ebLp);
-        invite = chipButton("邀请会话", false);
+        invite = chipButton("拉助手", false);
+        invite.setSingleLine(true);
         invite.setOnClickListener(v -> inviteDialog());
-        tools.addView(invite);
+        tools.addView(invite, new LinearLayout.LayoutParams(0, -2, 1f));
         root.addView(tools);
         scroll = new ScrollView(app);
         scroll.setBackgroundColor(color(theme.bg));
@@ -1356,12 +1364,12 @@ final class ProjectRoomDialog {
         pendingVerifyText.setTextColor(color(theme.amberTextHex()));
         pendingVerifyText.setMaxLines(2);
         pendingVerifyBar.addView(pendingVerifyText, weighted());
-        verifyPendingBtn = chipButton("核对这一笔", true);
+        verifyPendingBtn = chipButton("查一下", true);
         verifyPendingBtn.setOnClickListener(v -> verifyPendingSendByRequestId());
         LinearLayout.LayoutParams vpLp = new LinearLayout.LayoutParams(-2, -2);
         vpLp.setMarginStart(dp(6));
         pendingVerifyBar.addView(verifyPendingBtn, vpLp);
-        resendPendingBtn = chipButton("安全补发", true);
+        resendPendingBtn = chipButton("重新发送", true);
         resendPendingBtn.setVisibility(View.GONE);
         resendPendingBtn.setOnClickListener(v -> resendVerifiedMissingPending());
         LinearLayout.LayoutParams rpLp = new LinearLayout.LayoutParams(-2, -2);
@@ -1397,7 +1405,7 @@ final class ProjectRoomDialog {
         LinearLayout recipientRow = row();
         recipientRow.setBackgroundColor(color(theme.surface));
         recipientRow.setPadding(dp(10), dp(6), dp(10), dp(2));
-        address = chipButton("选择收件人", true);
+        address = chipButton("@ 谁", true);
         address.setOnClickListener(v -> pickTargets());
         LinearLayout.LayoutParams addrLp = weighted();
         addrLp.setMarginEnd(dp(6));
@@ -1439,7 +1447,7 @@ final class ProjectRoomDialog {
         LinearLayout.LayoutParams atLp = new LinearLayout.LayoutParams(dp(40), dp(40));
         atLp.setMarginEnd(dp(8));
         composer.addView(attachBtn, atLp);
-        editor = input("提醒群内所有会话");
+        editor = input("说点什么，或 @ 某位助手");
         editor.setMaxLines(4);
         editor.addTextChangedListener(new TextWatcher() {
             public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
@@ -2107,7 +2115,7 @@ final class ProjectRoomDialog {
                 else {
                     if (changed) review = problem;
                     if (!silentBackgroundPoll || write) {
-                        status.setText(problem + (write && !changed && !keepExactMessage ? " 请先刷新核对，未重发。" : ""));
+                        setStatusNotice(problem + (write && !changed && !keepExactMessage ? " 请先刷新核对，未重发。" : ""));
                     }
                     if (write) Toast.makeText(app, status.getText(), Toast.LENGTH_LONG).show();
                     if (onError != null && errObj != null) onError.accept(errObj);
@@ -2176,7 +2184,7 @@ final class ProjectRoomDialog {
             explicitSilentMode = true;
             stickyRecipientNeedsRechoose = true;
             if (notifyUser && !res.noticeText.isEmpty()) {
-                status.setText(res.noticeText);
+                setStatusNotice(res.noticeText);
                 tell(res.noticeText);
             }
         } else if (notifyUser && !res.noticeText.isEmpty()) {
@@ -2229,12 +2237,23 @@ final class ProjectRoomDialog {
         }
     }
 
+    private void setStatusNotice(String text) {
+        String clean = text == null ? "" : text.trim();
+        status.setText(clean);
+        status.setVisibility(clean.isEmpty() ? View.GONE : View.VISIBLE);
+    }
+
+    private void clearStatusNotice() {
+        setStatusNotice("");
+    }
+
     private void requestRoomCatchupBrief() {
         if (project == null) return;
         final Project chosen = project;
         final String roomId = chosen.dir;
         final String sinceId = CommandCoordinator.getSharedUtilityState().cursor(roomId);
-        status.setText("正在生成群聊三句速览…");
+        setStatusNotice("正在整理消息速览…");
+        final boolean[] usedRecentFallback = {false};
         async(() -> {
             LocalUtilityToolPack.DesktopTransportPort port = null;
             try {
@@ -2243,15 +2262,26 @@ final class ProjectRoomDialog {
                     port = LocalUtilityToolPack.pairedDesktop(app, roomHost, Collections.emptyList());
                 }
             } catch (Throwable ignored) {}
-            return LocalUtilityToolPack.fetchReturnCatchup(
+            HarnessV2Contracts.CatchupBrief result = LocalUtilityToolPack.fetchReturnCatchup(
                     roomId, sinceId, port, CommandCoordinator.getSharedUtilityState());
+            if ((result == null || result.bullets.isEmpty()) && sinceId != null && !sinceId.isEmpty()) {
+                HarnessV2Contracts.CatchupBrief recent = LocalUtilityToolPack.fetchReturnCatchup(
+                        roomId, "", port, CommandCoordinator.getSharedUtilityState());
+                if (recent != null && !recent.bullets.isEmpty()) {
+                    usedRecentFallback[0] = true;
+                    return recent;
+                }
+            }
+            return result;
         }, brief -> {
             if (project != chosen) return;
             activeCatchupBrief = brief;
             if (brief == null || brief.bullets.isEmpty()) {
-                status.setText("当前没有新的未读进展可汇总。");
+                setStatusNotice("当前群里暂时还没有可汇总的对话进展。");
+            } else if (usedRecentFallback[0]) {
+                setStatusNotice("暂无新增未读，为你整理了近期 " + brief.bullets.size() + " 条关键进展，点任意一条可跳回原话。");
             } else {
-                status.setText("已生成 " + brief.bullets.size() + " 条离屏速览，点任意一条可定位原话。");
+                setStatusNotice("已整理 " + brief.bullets.size() + " 条消息速览，点任意一条可跳回原话。");
             }
             renderDualSpeedTimeline();
             if (brief != null && !brief.bullets.isEmpty()) {
@@ -2337,7 +2367,7 @@ final class ProjectRoomDialog {
                             DualSpeedGroupTimelineView.resolveAnchor(renderedDualMessages, bullet);
                     if (target == null) {
                         if (!dualTimeline.announceBriefIssue(bullet)) {
-                            tell("当前记录中找不到这条原文或版本，正在核对本群原件…");
+                            tell("当前记录中找不到这条原文，正在核对群记录…");
                         }
                         if (!bullet.targetMessageId.isEmpty()) openOriginal(bullet.targetMessageId);
                         return;
@@ -2364,7 +2394,7 @@ final class ProjectRoomDialog {
                     final int ver = epoch;
                     final String wsDir = currentRoomSpaceId();
                     final String wireChoice = mapDecisionToWireChoice(decision);
-                    status.setText("正在向电脑回传审批决定…");
+                    setStatusNotice("正在向电脑回传确认结果…");
                     approvalDispatcher.resolve(app, request.approvalId, wireChoice, "", wsDir, res ->
                             app.runOnUiThread(() -> {
                                 if (!DIALOG_GUARD.isCurrent(gen) || ver != epoch
@@ -2381,12 +2411,12 @@ final class ProjectRoomDialog {
                                     }
                                     String labelText = decision == HarnessV2Contracts.ApprovalDecision.ALLOW_ONCE
                                             ? "已允许本次" : "已拒绝";
-                                    status.setText("审批已回传电脑：" + labelText);
-                                    tell("审批已送达电脑：" + labelText);
+                                    setStatusNotice("已通知电脑：" + labelText);
+                                    tell("已通知电脑：" + labelText);
                                 } else {
                                     setApprovalReceipt(request.approvalId, null);
                                     String errMsg = formatInlineApprovalFailure(res);
-                                    status.setText(errMsg);
+                                    setStatusNotice(errMsg);
                                     tell(errMsg);
                                 }
                             }));
@@ -2458,7 +2488,7 @@ final class ProjectRoomDialog {
         if (card == null || project == null) return;
         final Project chosen = project;
         boolean allowed = guardDelegateBeforeLaunch(currentTopicConclusionStale, null, warnMsg -> {
-            status.setText(warnMsg);
+            setStatusNotice(warnMsg);
             showRoomThemedDialog(
                     "原结论已陈旧",
                     warnMsg,
@@ -2504,7 +2534,7 @@ final class ProjectRoomDialog {
                     final long gen = dialogGeneration;
                     final String roomTitle = cleanHumanRoomTitle(chosen);
                     final String roomId = chosen.dir;
-                    status.setText("正在转给电脑执行…");
+                    setStatusNotice("正在转给电脑执行…");
                     AppExecutors.runIo(() -> {
                         ExoRemoteClient.DelegateResult dr = ExoRemoteClient.delegateEngineeringCommandToExo(
                                 app.getApplicationContext(), finalPrompt, roomId, roomTitle);
@@ -2515,15 +2545,15 @@ final class ProjectRoomDialog {
                             }
                             if (dr != null && dr.accepted) {
                                 String okMsg = dr.pending
-                                        ? "已转给电脑排队处理，完成后会在电脑汇报或原会话回信中通知你。"
+                                        ? "已转给电脑排队处理，完成后会在电脑汇报或离线回复中通知你。"
                                         : "电脑已收到并开始处理这项讨论结论。";
-                                status.setText(okMsg);
+                                setStatusNotice(okMsg);
                                 tell(okMsg);
                             } else {
                                 String reason = (dr != null && dr.humanReason != null && !dr.humanReason.trim().isEmpty())
                                         ? dr.humanReason.trim()
                                         : "未能转给电脑执行，请检查电脑连接后重试。";
-                                status.setText(reason);
+                                setStatusNotice(reason);
                                 tell(reason);
                             }
                         });
@@ -2559,7 +2589,7 @@ final class ProjectRoomDialog {
                 buildMemoryProvenanceFromRoomMessage(chosen, msg);
         final int ver = epoch;
         final long gen = dialogGeneration;
-        status.setText("正在沉淀为知识卡…");
+        setStatusNotice("正在存进记忆…");
         AppExecutors.runIo(() -> {
             DualMemoryVault.appendDreamingMemory(
                     app.getApplicationContext(),
@@ -2579,9 +2609,9 @@ final class ProjectRoomDialog {
                     return;
                 }
                 String tip = (res != null && res.synced)
-                        ? "已沉淀为知识卡，并同步到电脑记忆库（已记录来源讨论）。"
-                        : "已沉淀到本机记忆库（已记录来源讨论，联网后可同步电脑）。";
-                status.setText(tip);
+                        ? "已存进记忆，并同步到电脑（已记录来源讨论）。"
+                        : "已存进手机记忆（已记录来源讨论，连上电脑后可同步）。";
+                setStatusNotice(tip);
                 tell(tip);
             });
         });
@@ -2620,7 +2650,7 @@ final class ProjectRoomDialog {
             timeline.removeAllViews();
             timeline.addView(label(
                     initialRoomLoaded
-                            ? "当前群里还没有消息。可以发起群讨论，或邀请已有会话加入。"
+                            ? "当前群里还没有消息。可以直接发言，或点上方「拉助手」加入成员。"
                             : "正在同步最近群消息…",
                     false,
                     14f));
@@ -2637,7 +2667,7 @@ final class ProjectRoomDialog {
         catchupBtn.setEnabled(project != null && !sending && !manualLoading);
         expandAllBtn.setEnabled(project != null && !sending && !manualLoading);
         invite.setEnabled(project != null && !sending && !manualLoading && review.isEmpty());
-        invite.setText(feed.pending.isEmpty() ? "邀请会话" : "邀请 · " + feed.pending.size() + " 待确认");
+        invite.setText(feed.pending.isEmpty() ? "拉助手" : "拉助手(" + feed.pending.size() + ")");
         older.setVisibility(feed.cursor.isEmpty() ? View.GONE : View.VISIBLE);
         older.setEnabled(!manualLoading && !sending);
         editor.setEnabled(project != null && !sending);
@@ -2668,7 +2698,7 @@ final class ProjectRoomDialog {
         send.setText(sending ? "发送中" : uploadingAttachment ? "上传中" : !review.isEmpty() ? "请刷新"
                 : needsRechoose ? "待选人"
                 : !plan.recipientsValid ? "待选人" : missingQuote ? "待核对" : plan.sendButtonText);
-        address.setText(needsRechoose ? "上次对象已离群 · 选择收件人" : plan.addressButtonText);
+        address.setText(needsRechoose ? "上次对象已离开 · 重新 @ 谁" : plan.addressButtonText);
         boolean showAnonChip = (project != null && project.anonymousMode) || anonymousPostEnabled;
         anonymousBtn.setVisibility(showAnonChip ? View.VISIBLE : View.GONE);
         anonymousBtn.setEnabled(project != null && !sending);
@@ -2744,8 +2774,8 @@ final class ProjectRoomDialog {
             pendingVerifyText.setText(formatPendingVerifyBannerText(verifyingPending, confirmedMissing));
             verifyPendingBtn.setVisibility(View.VISIBLE);
             verifyPendingBtn.setEnabled(!verifyingPending && !sending);
-            verifyPendingBtn.setText(verifyingPending ? "核对中" : "核对这一笔");
-            resendPendingBtn.setText("安全补发");
+            verifyPendingBtn.setText(verifyingPending ? "核对中" : "查一下");
+            resendPendingBtn.setText("重新发送");
             resendPendingBtn.setVisibility(confirmedMissing ? View.VISIBLE : View.GONE);
             resendPendingBtn.setEnabled(confirmedMissing && !verifyingPending && !sending);
             discardPendingBtn.setVisibility(confirmedMissing ? View.VISIBLE : View.GONE);
@@ -2811,7 +2841,7 @@ final class ProjectRoomDialog {
     private void chooseProject(boolean initial) {
         if (manualLoading || sending) return;
         async(client::loadProjects, projects -> {
-            if (projects.isEmpty()) { status.setText("电脑当前没有可打开的群聊。"); return; }
+            if (projects.isEmpty()) { setStatusNotice("电脑当前没有可打开的群聊。"); return; }
             if (initial && !initialProjectDir.isEmpty()) {
                 for (Project p : projects) {
                     if (initialProjectDir.equals(p.dir)) {
@@ -2823,7 +2853,7 @@ final class ProjectRoomDialog {
             if (initial && projectOnly) {
                 Project current = null;
                 for (Project p : projects) if (!"@all".equals(p.dir) && (p.active || current == null)) current = p;
-                if (current == null) { status.setText("电脑没有可打开的项目群，请点上方切换总群。"); return; }
+                if (current == null) { setStatusNotice("电脑没有可打开的项目群，请点上方切换总群。"); return; }
                 open(current);
                 return;
             }
@@ -2908,13 +2938,13 @@ final class ProjectRoomDialog {
         box.addView(titleInput, tlp);
 
         CheckBox cbAnon = new CheckBox(app);
-        cbAnon.setText("匿名讨论（揭盲前隐藏成员真实身份）");
+        cbAnon.setText("匿名讨论（公布前隐藏各自名字）");
         cbAnon.setTextColor(color(theme.textPrimary));
         cbAnon.setTextSize(13f);
         box.addView(cbAnon);
 
         CheckBox cbBlind = new CheckBox(app);
-        cbBlind.setText("首轮独立（首轮各自独立作答，互不可见他人内容）");
+        cbBlind.setText("首轮各自独立回答，互不干扰");
         cbBlind.setTextColor(color(theme.textPrimary));
         cbBlind.setTextSize(13f);
         box.addView(cbBlind);
@@ -2944,7 +2974,7 @@ final class ProjectRoomDialog {
                     boolean blindFirst = cbBlind.isChecked();
                     String reqId = UUID.randomUUID().toString();
                     String originRoomId = currentRoomSpaceId();
-                    status.setText(anonMode ? "正在创建匿名讨论话题…" : "正在创建自由话题帖…");
+                    setStatusNotice(anonMode ? "正在创建匿名讨论话题…" : "正在创建自由话题帖…");
                     async(() -> {
                         try {
                             return client.createTopicGroup(
@@ -3078,13 +3108,13 @@ final class ProjectRoomDialog {
             applyStickyRosterValidation(false);
             renderDualSpeedTimeline();
             restorePosition(next);
-            status.setText("已秒开上次记录，正在同步最新消息…");
+            setStatusNotice("正在同步最新消息…");
             load(false, false);
         } else {
             timeline.setVisibility(View.VISIBLE);
             timeline.removeAllViews();
             timeline.addView(label("正在同步最近群消息…", false, 14f));
-            status.setText("正在加载群消息…");
+            setStatusNotice("正在加载群消息…");
             load(false, true);
         }
         refreshThoughtConclusionStaleQuietly(next);
@@ -3103,7 +3133,7 @@ final class ProjectRoomDialog {
         }
         final Project chosen = project;
         final String cursor = olderPage ? feed.cursor : "";
-        if (manual) status.setText(olderPage ? "正在加载更早消息…" : "正在刷新群聊…");
+        if (manual) setStatusNotice(olderPage ? "正在加载更早消息…" : "正在刷新群聊…");
         async(() -> client.history(chosen, cursor), page -> {
             // 必须在任何 feed.merge() 与 renderDualSpeedTimeline() 之前先计算 wasAtBottom 与旧消息集
             boolean initial = feed.messages.isEmpty();
@@ -3179,15 +3209,12 @@ final class ProjectRoomDialog {
                         changed ? System.currentTimeMillis() : 0L);
             }
 
-            int active = 0;
-            for (Person p : feed.people.values()) if (p.active) active++;
-            String normal = feed.people.size() + " 个会话 · " + active + " 个活跃  ·  "
-                    + java.time.LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm:ss")) + " 已更新";
-            status.setText(!review.isEmpty() ? review
-                    : !delta.isEmpty() ? delta + "。请重新核对收件人。"
+            String statusMsg = !review.isEmpty() ? review
+                    : !delta.isEmpty() ? delta + "。请重新确认 @ 对象。"
                     : reconciled != null ? "已确认刚才的消息发出成功，未重复发送。"
-                    : pendingSend != null ? "刚才发出的消息待确认，可点下方「核对这一笔」。"
-                    : normal);
+                    : pendingSend != null ? "刚才发出的消息待确认，可点下方「查一下」。"
+                    : "";
+            setStatusNotice(statusMsg);
             if (initial || changed || manual || justSent) {
                 renderDualSpeedTimeline();
                 if (!positionReady && !justSent && !feed.messages.isEmpty()) {
@@ -3237,7 +3264,7 @@ final class ProjectRoomDialog {
         final int ver = epoch;
         final long gen = dialogGeneration;
         verifyingPending = true;
-        status.setText("正在核对刚才发出的消息…");
+        setStatusNotice("正在核对刚才发出的消息…");
         sync();
         AppExecutors.runIo(() -> {
             SentRequestLookupResult result = client.lookupSentRequest(chosen, reqId);
@@ -3252,16 +3279,16 @@ final class ProjectRoomDialog {
                     clearPendingSendIfMatches(reqId);
                     lastFailedDraft = null;
                     renderDualSpeedTimeline();
-                    status.setText("已确认发出，未重复发送。");
+                    setStatusNotice("已确认发出，未重复发送。");
                     tell("已确认发出，未重复发送。");
                 } else if (result.state == SentRequestLookupState.NOT_FOUND) {
                     pendingNotFoundRequestId = reqId;
-                    status.setText("群里还没查到刚才那条消息，可点「安全补发」重发。");
-                    tell("群里还没查到刚才那条消息，可点「安全补发」。");
+                    setStatusNotice("群里还没查到刚才那条消息，可点「重新发送」重试。");
+                    tell("群里还没查到刚才那条消息，可点「重新发送」。");
                 } else {
                     pendingNotFoundRequestId = "";
                     String msg = !result.detail.isEmpty() ? result.detail : "查询暂不可用，已保留刚才的草稿。";
-                    status.setText(msg);
+                    setStatusNotice(msg);
                     tell(msg);
                 }
                 sync();
@@ -3329,7 +3356,7 @@ final class ProjectRoomDialog {
         final Project chosen = project;
         final int ver = epoch;
         final long gen = dialogGeneration;
-        status.setText("正在读取附件「" + displayName + "」…");
+        setStatusNotice("正在读取附件「" + displayName + "」…");
         AppExecutors.runIo(() -> {
             try {
                 byte[] bytes = client.downloadAttachmentBytes(target.attachment);
@@ -3340,11 +3367,11 @@ final class ProjectRoomDialog {
                         return;
                     }
                     if (cached != null && cached.isFile()) {
-                        status.setText("已打开附件：" + displayName);
+                        clearStatusNotice();
                         presentLocalAttachment(cached, target, displayName);
                     } else {
                         String msg = "附件「" + displayName + "」写入本机缓存失败。";
-                        status.setText(msg);
+                        setStatusNotice(msg);
                         tell(msg);
                     }
                 });
@@ -3356,7 +3383,7 @@ final class ProjectRoomDialog {
                             || !isRoomActive() || project != chosen) {
                         return;
                     }
-                    status.setText("附件「" + displayName + "」：" + msg);
+                    setStatusNotice("附件「" + displayName + "」：" + msg);
                     tell("附件「" + displayName + "」：" + msg);
                 });
             }
@@ -3512,7 +3539,7 @@ final class ProjectRoomDialog {
                     return;
                 }
                 uploadingAttachment = true;
-                status.setText("正在上传拍照图片…");
+                setStatusNotice("正在上传拍照图片…");
                 sync();
                 AppExecutors.runIo(() -> {
                     try {
@@ -3534,7 +3561,7 @@ final class ProjectRoomDialog {
                                 return;
                             }
                             draftAttachments.add(finalRa);
-                            status.setText("已上传拍照图片，可直接发送。");
+                            clearStatusNotice();
                             rememberRoom();
                             sync();
                         });
@@ -3547,7 +3574,7 @@ final class ProjectRoomDialog {
                                     || !isRoomActive() || project != chosen) {
                                 return;
                             }
-                            status.setText(msg);
+                            setStatusNotice(msg);
                             tell(msg);
                             sync();
                         });
@@ -3559,7 +3586,7 @@ final class ProjectRoomDialog {
             public void onFailed(String humanReason) {
                 if (ver == epoch && DIALOG_GUARD.isCurrent(gen) && isRoomActive()
                         && humanReason != null && !humanReason.trim().isEmpty()) {
-                    status.setText(humanReason);
+                    setStatusNotice(humanReason);
                 }
             }
         });
@@ -3603,7 +3630,7 @@ final class ProjectRoomDialog {
             return;
         }
         uploadingAttachment = true;
-        status.setText("正在上传群聊附件…");
+        setStatusNotice("正在上传群聊附件…");
         sync();
         AppExecutors.runIo(() -> {
             List<ConversationMaterials.Item> copied = null;
@@ -3634,7 +3661,7 @@ final class ProjectRoomDialog {
                         return;
                     }
                     draftAttachments.addAll(finalUploaded);
-                    status.setText("已上传 " + finalUploaded.size() + " 个附件，可直接发送。");
+                    clearStatusNotice();
                     rememberRoom();
                     sync();
                 });
@@ -3647,7 +3674,7 @@ final class ProjectRoomDialog {
                             || !isRoomActive() || project != chosen) {
                         return;
                     }
-                    status.setText(msg);
+                    setStatusNotice(msg);
                     tell(msg);
                     sync();
                 });
@@ -3674,7 +3701,7 @@ final class ProjectRoomDialog {
     private void openOriginal(String id) {
         Project chosen = project;
         if (chosen == null || sending || manualLoading) return;
-        status.setText("正在核对本群原件…");
+        setStatusNotice("正在核对本群消息…");
         async(()->client.original(chosen,id),entry->{
             if(project!=chosen)return;
             ScrollView scrollback=new ScrollView(app);
@@ -3698,7 +3725,7 @@ final class ProjectRoomDialog {
                 }
             }
             scrollback.addView(content);
-            status.setText("已核对本群消息 · "+time(entry.at));
+            clearStatusNotice();
             LinearLayout wrap = column();
             wrap.addView(scrollback, new LinearLayout.LayoutParams(-1, dp(340)));
             showRoomThemedDialog(
@@ -3722,7 +3749,7 @@ final class ProjectRoomDialog {
         }
         if (!RoomConversationLink.validMember(id) || !feed.people.containsKey(id)) return;
         text.setText(text.getText() + "　›");
-        text.setContentDescription("查看 " + label + " 的原会话");
+        text.setContentDescription("查看 " + label + " 的对话");
         text.setPaintFlags(text.getPaintFlags() | android.graphics.Paint.UNDERLINE_TEXT_FLAG);
         text.setMinHeight(dp(42));
         text.setGravity(Gravity.CENTER_VERTICAL);
@@ -3743,9 +3770,9 @@ final class ProjectRoomDialog {
         if (from == null || manualLoading || sending) { tell("正在同步，请稍后点选会话。"); return; }
         if (!currentMember(from, id)) { tell("请先刷新核对当前群和电脑。"); return; }
         CharSequence summary = status.getText();
-        status.setText("正在核对这位成员的原会话…");
+        setStatusNotice("正在打开这位成员的对话…");
         async(() -> client.conversation(from, id, message.id), link -> {
-            status.setText(summary);
+            setStatusNotice(summary != null ? summary.toString() : "");
             if (!currentMember(from, id)) return;
             RemoteCodexChat.Target t = link.target;
             Runnable open = () -> {
@@ -3780,7 +3807,7 @@ final class ProjectRoomDialog {
                             scroll.scrollTo(0, savedY);
                     });
                     if (activityChats.disposed() || !roomHost.samePair(ExoHostProfileStore.getActiveHost(app))) {
-                        status.setText("电脑已变化，请回到对应电脑重新打开群聊。");
+                        setStatusNotice("电脑已变化，请回到对应电脑重新打开群聊。");
                         return;
                     }
                     boolean global = "@all".equals(from.dir);
@@ -3789,10 +3816,10 @@ final class ProjectRoomDialog {
                 }).open(t.hostId, t);
             };
             if (link.differentWorkspace || link.projectOnly) {
-                String note = (link.differentWorkspace ? "\n原会话的工作区和当前群不同。" : "")
+                String note = (link.differentWorkspace ? "\n该助手所在的项目和当前群不同。" : "")
                         + (link.projectOnly ? "\n仅确认本项目有该成员的往来，尚未确认当前在线。" : "");
                 showRoomThemedDialog(
-                        "查看原会话",
+                        "查看对话",
                         t.hostName() + " · " + t.title + "\n" + t.workspace + note
                                 + "\n\n打开只读取记录。发给这里的消息不会发布到群里。",
                         null,
@@ -3863,7 +3890,7 @@ final class ProjectRoomDialog {
         }
         if(!m.recordLabel().isEmpty()) {
             String nameOfAction="summary".equals(m.origin)?"查看历史摘要":"excerpt".equals(m.origin)?"查看原文节选":
-                    "查看原件";
+                    "查看原文";
             Button more=button(nameOfAction,false);
             more.setOnClickListener(v->openOriginal(m.id));
             card.addView(more);
@@ -3927,7 +3954,7 @@ final class ProjectRoomDialog {
         ArrayList<Person> choices = new ArrayList<>();
         for (Person participant : feed.people.values()) if (participant.canSend) choices.add(participant);
         if (choices.isEmpty()) {
-            tell("目前没有可以定向选择的会话，可先邀请会话加入。");
+            tell("目前还没有可以 @ 的助手，可以先点「拉助手」加入。");
             return;
         }
         boolean[] selected = new boolean[choices.size()];
@@ -4030,7 +4057,7 @@ final class ProjectRoomDialog {
             detail = "将发给选中的 " + candidate.targets.size() + " 个会话：" + names;
         }
         if (pendingSend != null && !candidate.reusingRequest) {
-            detail += "\n上一笔发送尚未核对。内容或收件人已变化，继续将另发一条（建议先点「核对这一笔」）。";
+            detail += "\n上一笔发送尚未核对。内容或收件人已变化，继续将另发一条（建议先点「查一下」）。";
         }
         String previewBody = !candidate.text.isEmpty()
                 ? candidate.text
@@ -4099,7 +4126,7 @@ final class ProjectRoomDialog {
         scrollToBottomNow();
 
         final ReplySelectionState sentSelectionSnapshot = currentReplySelectionState();
-        status.setText("正在发送…");
+        setStatusNotice("正在发送…");
         async(() -> client.send(draft), sendRes -> {
             StickyRecipientResolution postSend = resolvePostSendDestinations(sentSelectionSnapshot, feed);
             binding = true;
@@ -4137,7 +4164,7 @@ final class ProjectRoomDialog {
             }
             forceScrollToBottomPending = true;
             String feedback = buildSendFeedback(sendRes);
-            status.setText(feedback);
+            setStatusNotice(feedback);
             tell(feedback);
             load(false, true);
         }, true, false, err -> {
@@ -4159,7 +4186,7 @@ final class ProjectRoomDialog {
 
     static String buildSendFeedback(SendResult sendRes) {
         if (sendRes == null) {
-            return "已提交，点消息下方的已读人数可查每个会话的回执。";
+            return "已发出，点消息下方的已读人数可查看各助手状态。";
         }
         if (!sendRes.deliveryNote.isEmpty()) {
             return sendRes.deliveryNote;
@@ -4170,18 +4197,18 @@ final class ProjectRoomDialog {
                 String cleanWaitName = cleanHumanParticipantName(w.displayName(), w.id, null);
                 if (!cleanWaitName.isEmpty()) names.add(cleanWaitName);
             }
-            return "已发到群里，以下对象尚未接入后台接收，请先在电脑轻触或开启后台接收："
+            return "已发到群里，以下助手目前未开启自动收消息，请在电脑上点开它："
                     + String.join("、", names);
         }
         if (sendRes.silentNoWake) {
-            return "已发到群讨论（仅记录，未提醒会话）。";
+            return "已发到群讨论（仅记录，未提醒助手）。";
         }
-        return "已提交，点消息下方的已读人数可查每个会话的回执。";
+        return "已发出，点消息下方的已读人数可查看各助手状态。";
     }
 
     private void inviteDialog() {
         if (project == null || sending) return;
-        if(feed.candidates.isEmpty() && feed.pending.isEmpty()) {tell("暂时没有其他可邀请会话，请刷新群聊。");return;}
+        if(feed.candidates.isEmpty() && feed.pending.isEmpty()) {tell("暂时没有其他可拉入的助手，请刷新群聊。");return;}
         final Project room = project;
         LinearLayout box = column();
         box.setPadding(dp(14), dp(8), dp(14), dp(8));
@@ -4200,7 +4227,7 @@ final class ProjectRoomDialog {
                 String cleanPendingLabel = cleanHumanParticipantName(person.label, person.id, feed);
                 if(!cleanPendingLabel.toLowerCase(Locale.ROOT).contains(needle)
                         && !person.label.toLowerCase(Locale.ROOT).contains(needle))continue;
-                TextView pending=label(cleanPendingLabel+" · 邀请待确认，查看原件  ›",true,14);
+                TextView pending=label(cleanPendingLabel+" · 邀请待确认，查看详情  ›",true,14);
                 pending.setOnClickListener(v->{
                     if (selectRef[0] != null) selectRef[0].dismiss();
                     openOriginal(person.invitationId);
@@ -4219,7 +4246,7 @@ final class ProjectRoomDialog {
                     if (selectRef[0] != null) selectRef[0].dismiss();
                     showRoomThemedDialog(
                             "邀请到「" + cleanHumanRoomTitle(room) + "」？",
-                            cleanCandLabel + "\n\n对方原会话将被触发并获得本群上下文，可能使用相应额度。",
+                            cleanCandLabel + "\n\n拉入后对方会收到本群讨论内容并参与回答，可能会消耗额度。",
                             null,
                             "确认邀请",
                             () -> {
@@ -4230,10 +4257,10 @@ final class ProjectRoomDialog {
                                 String inviteKey=room.dir+"\n"+person.id;
                                 final String requestId=invitations.computeIfAbsent(inviteKey,k->UUID.randomUUID().toString());
                                 root.removeCallbacks(poll);
-                                status.setText("正在提交邀请…");
+                                setStatusNotice("正在提交邀请…");
                                 async(() -> client.invite(room, person.id, requestId, feed), message -> {
                                     invitations.remove(inviteKey);
-                                    tell(message.isEmpty() ? "邀请已提交，请在群里核对对方回执。" : message);
+                                    tell(message.isEmpty() ? "邀请已发出，可在群里查看对方是否收到。" : message);
                                     load(false, true);
                                 }, true);
                             },
@@ -4245,7 +4272,7 @@ final class ProjectRoomDialog {
                 });
                 list.addView(line);
             }
-            if (list.getChildCount() == 0) list.addView(label("没有匹配的会话。", false, 13f));
+            if (list.getChildCount() == 0) list.addView(label("没有匹配的助手。", false, 13f));
         };
         query.addTextChangedListener(new TextWatcher() {
             public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
@@ -4254,7 +4281,7 @@ final class ProjectRoomDialog {
         });
         redraw.run();
         selectRef[0] = showRoomThemedDialog(
-                "邀请会话 · 含闲置会话",
+                "拉助手进群",
                 "",
                 box,
                 null,

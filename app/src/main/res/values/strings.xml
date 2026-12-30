@@ -3,7 +3,7 @@
     <string name="app_name">ShellMind</string>
     <string name="shortcut_voice_short">语音指令</string>
     <string name="shortcut_voice_long">打开悬浮语音小窗直接说话</string>
-    <string name="shortcut_shield_short">隐私与隐身</string>
+    <string name="shortcut_shield_short">隐私隐身</string>
     <string name="shortcut_shield_long">一键隐藏辅助与调试开关，保护银行与游戏场景隐私</string>
     <string name="shortcut_doctor_short">设备状态体检</string>
     <string name="shortcut_doctor_long">打开 ShellMind 执行 6 项核心能力体检</string>

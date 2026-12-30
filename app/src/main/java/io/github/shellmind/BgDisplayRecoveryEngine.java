@@ -560,18 +560,33 @@ public final class BgDisplayRecoveryEngine {
 
     /** 调用方只能在后台工作线程使用此适配器。它没有申请授权、修改设置或主屏回退入口。 */
     public static ProbeAdapter forDevice(Context ctx) {
+        return forDevice(ctx, false, false);
+    }
+
+    /**
+     * 按需静默自动恢复适配器：在非隐身、非锁屏且已备好前置授权与密钥时，
+     * 允许 {@link Stage#SERVICE_ALIVE} 经由 {@link SelfAdbReviver#ensureHubReadyOnDemand(Context, boolean)}
+     * 执行单飞、原值守恒、可瞬时取消的按需恢复；仍严禁强切主屏。
+     */
+    public static ProbeAdapter forDevice(Context ctx, boolean allowOnDemandAutoResume, boolean userExplicitRetry) {
         if (ctx == null) return null;
         Context app = ctx.getApplicationContext();
-        return new DeviceProbe(app == null ? ctx : app);
+        return new DeviceProbe(app == null ? ctx : app, allowOnDemandAutoResume, userExplicitRetry);
     }
 
     /** 真实宿主入口。避免不同请求并发修改唯一副屏。只保留最近八条脱敏失败记录。 */
     public static RecoveryOutcome recoverOnDevice(Context ctx, String targetPackage) {
+        return recoverOnDevice(ctx, targetPackage, false, false);
+    }
+
+    public static RecoveryOutcome recoverOnDevice(
+            Context ctx, String targetPackage, boolean allowOnDemandAutoResume, boolean userExplicitRetry) {
         if (ctx == null) return attemptOfflineRecovery(null, targetPackage);
         if (onMainThread()) return unavailable(targetPackage, Failure.WRONG_THREAD);
         if (!DEVICE_RECOVERY.compareAndSet(false, true)) return unavailable(targetPackage, Failure.RECOVERY_BUSY);
         try {
-            RecoveryOutcome result = attemptOfflineRecovery(forDevice(ctx), targetPackage);
+            RecoveryOutcome result = attemptOfflineRecovery(
+                    forDevice(ctx, allowOnDemandAutoResume, userExplicitRetry), targetPackage);
             if (!result.ready) saveLocalFailure(ctx, result);
             return result;
         } finally {
@@ -591,13 +606,17 @@ public final class BgDisplayRecoveryEngine {
 
     private static final class DeviceProbe implements ProbeAdapter {
         private final Context app;
+        private final boolean allowOnDemandAutoResume;
+        private final boolean userExplicitRetry;
         private final ExecutionGuard.ExecutionContext turn;
         private final FrameEvidence frameEvidence = new FrameEvidence();
         private String foregroundPkg = "";
         private int foregroundDisplay = -1;
 
-        DeviceProbe(Context app) {
+        DeviceProbe(Context app, boolean allowOnDemandAutoResume, boolean userExplicitRetry) {
             this.app = app;
+            this.allowOnDemandAutoResume = allowOnDemandAutoResume;
+            this.userExplicitRetry = userExplicitRetry;
             this.turn = ExecutionGuard.getCurrentOrActiveTurn();
         }
 
@@ -646,10 +665,22 @@ public final class BgDisplayRecoveryEngine {
         }
 
         @Override public boolean tryReconnectDaemonService() {
-            // 只重接已经获准的本机服务。离机服务真正停机时由用户决定如何重新激活。
-            if (!isDaemonServiceAlive() || !isPermissionGranted()) return false;
+            if (!isDaemonServiceAlive()) {
+                if (!allowOnDemandAutoResume) {
+                    return false;
+                }
+                if (AutoStealthGuard.isAnyStealthActive(app)) {
+                    return false;
+                }
+                SelfAdbReviver.ReviveResult rev =
+                        SelfAdbReviver.ensureHubReadyOnDemand(app, userExplicitRetry);
+                if (rev == null || !rev.hubAlive) {
+                    return false;
+                }
+            }
+            if (!isPermissionGranted()) return false;
             PrivilegeExecutor.ensureUserServiceAsync();
-            return true;
+            return BgVirtualDisplayManager.awaitShizukuServiceReady(app, 1800L);
         }
 
         @Override public boolean tryRefreshPermissionBinding() {
@@ -900,6 +931,40 @@ public final class BgDisplayRecoveryEngine {
             boolean hasContent = hasFrameContent(pixels);
             freshnessUnknown = hasContent && changed < 2;
             return hasContent && !freshnessUnknown;
+        }
+    }
+
+    /**
+     * 校验单帧 Base64 JPEG 是否为非空、非纯黑、非单色空白的有效渲染画面。
+     */
+    static boolean hasValidNonBlackFrameBase64(String base64) {
+        if (base64 == null || base64.length() < 32 || base64.length() > 2_097_152) {
+            return false;
+        }
+        Bitmap bitmap = null;
+        try {
+            byte[] bytes = Base64.decode(base64, Base64.DEFAULT);
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.length, opts);
+            if (opts.outWidth < 8 || opts.outHeight < 8 || opts.outWidth > 2048 || opts.outHeight > 2048) {
+                return false;
+            }
+            opts.inJustDecodeBounds = false;
+            opts.inSampleSize = 1;
+            while (Math.max(opts.outWidth, opts.outHeight) / opts.inSampleSize > 160) opts.inSampleSize *= 2;
+            bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, opts);
+            if (bitmap == null) return false;
+            int w = bitmap.getWidth();
+            int h = bitmap.getHeight();
+            if (w < 4 || h < 4 || w > 320 || h > 320) return false;
+            int[] pixels = new int[w * h];
+            bitmap.getPixels(pixels, 0, w, 0, 0, w, h);
+            return hasFrameContent(pixels);
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            if (bitmap != null) bitmap.recycle();
         }
     }
 

@@ -228,8 +228,8 @@ public class HarnessV2LiveWiringTest {
         // 大白话权限档位标签绝不暴露内部英文枚举
         String stdLabel = MainActivity.formatAccessModePlainLabel(AccessMode.STANDARD);
         String fullLabel = MainActivity.formatAccessModePlainLabel(AccessMode.FULL_ACCESS);
-        assertEquals("标准模式（高危先问我）", stdLabel);
-        assertEquals("完全访问（免逐条确认）", fullLabel);
+        assertEquals("高危先问我", stdLabel);
+        assertEquals("直接放行", fullLabel);
         assertFalse(stdLabel.contains("STANDARD"));
         assertFalse(fullLabel.contains("FULL_ACCESS"));
 
@@ -670,7 +670,7 @@ public class HarnessV2LiveWiringTest {
         String aid = res.request.approvalId;
         DualSpeedGroupTimelineView.ApprovalLedger ledger = new DualSpeedGroupTimelineView.ApprovalLedger();
         assertTrue(ledger.submit(aid, ApprovalDecision.ALLOW_ONCE));
-        assertEquals("等待处理回执", ledger.receipt(aid));
+        assertEquals("等待确认", ledger.receipt(aid));
         shell.dispatchInlineApproval(aid, ApprovalDecision.ALLOW_ONCE);
         assertEquals(ApprovalDecision.ALLOW_ONCE, AccessPolicyManager.getRecordedDecision(aid));
         ledger.confirm(aid, ApprovalDecision.ALLOW_ONCE);
@@ -697,8 +697,8 @@ public class HarnessV2LiveWiringTest {
         assertTrue(mainSrc.contains("harnessShellController.release()"));
         assertTrue(mainSrc.contains("AccessPolicyManager.getAccessMode"));
         assertTrue(mainSrc.contains("AccessPolicyManager.trySetAccessMode"));
-        assertTrue(mainSrc.contains("标准模式（高危先问我）"));
-        assertTrue(mainSrc.contains("完全访问（免逐条确认）"));
+        assertTrue(mainSrc.contains("\"高危先问我\""));
+        assertTrue(mainSrc.contains("\"直接放行\""));
         assertTrue(mainSrc.contains("LocalUtilityToolPack.readLocalDocument"));
 
         // 统一侧栏与双速度群聊正式接线锚点（含防递归弹窗守卫）

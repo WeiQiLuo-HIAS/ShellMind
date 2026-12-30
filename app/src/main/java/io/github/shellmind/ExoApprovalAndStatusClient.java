@@ -868,7 +868,7 @@ final class ExoApprovalAndStatusClient {
                 null, host.token, ExoHostProfileStore.CHANNEL_USB, 700, 2000);
         if (r.status == 401 || r.status == 403) return "已连到电脑，但配对校验未通过。请检查是否选对电脑。";
         if (!r.ok || !r.data.optBoolean("ok", false)) {
-            return "USB 暂未连上。请检查数据线及 USB 授权，在电脑的外骨骼项目目录执行以下命令，再点“只测 USB”。\nnode bin/exo.mjs usb --device-port " + port + " --read-only";
+            return "USB 暂未连上。请检查数据线是否插稳、手机是否已允许 USB 调试，并确认电脑端软件已打开后再试一次。";
         }
         if (!host.hostId.equals(r.data.optString("hostId", ""))) return "USB 连接的电脑和所选电脑不一致，已停止。";
         return "USB 已连通，电脑身份已核对。仅检测了数据线，没有尝试其他网络。";

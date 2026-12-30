@@ -392,7 +392,7 @@ public class ShellMindV420NativeEngineTest {
                         .build()
         );
         assertEquals(ConnectionStateEngine.RouteTier.LAN_WIFI, hotspotOnline.activeRouteTier);
-        assertEquals("热点直连", hotspotOnline.engineChannelLabel);
+        assertEquals("热点已连", hotspotOnline.engineChannelLabel);
         assertEquals("热点直连 · DSH", hotspotOnline.topPillText);
 
         // 6c. 顶栏去重：彻底消灭「远程通道 · 远程通道」重复拼接

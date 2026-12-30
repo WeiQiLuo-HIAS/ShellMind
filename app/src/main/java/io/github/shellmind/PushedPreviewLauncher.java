@@ -157,7 +157,7 @@ final class PushedPreviewLauncher {
                 pblp.setMarginEnd(dp(uiCtx, 10));
                 row.addView(pb, pblp);
                 TextView tv = new TextView(uiCtx);
-                tv.setText("正在通过加密通道加载：" + clipLabel(safeTitle, 28));
+                tv.setText("正在加载：" + clipLabel(safeTitle, 28));
                 tv.setTextColor(c(t.textSecondary));
                 tv.setTextSize(13f);
                 row.addView(tv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -1001,7 +1001,8 @@ final class PushedPreviewLauncher {
             chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
             ctx.startActivity(chooser);
         } catch (Throwable err) {
-            toastLongOnMain(ctx, "手机暂未找到可处理该文件的应用");
+            ExoRemoteClient.logWarn("PushedPreview", "shareExternally", err);
+            toastLongOnMain(ctx, "手机里暂时没有能打开这个文件的应用");
         }
     }
 

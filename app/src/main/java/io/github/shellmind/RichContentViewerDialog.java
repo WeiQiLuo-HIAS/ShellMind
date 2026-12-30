@@ -1730,7 +1730,7 @@ public final class RichContentViewerDialog {
         box.setPadding(dp(ctx, 16), dp(ctx, 14), dp(ctx, 16), dp(ctx, 24));
 
         TextView tip = new TextView(ctx);
-        tip.setText("离线精排视图未能初始化，以下为文本摘要：");
+        tip.setText("排版加载失败，先为你显示纯文字内容：");
         tip.setTextColor(textSub);
         tip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         tip.setPadding(0, 0, 0, dp(ctx, 10));

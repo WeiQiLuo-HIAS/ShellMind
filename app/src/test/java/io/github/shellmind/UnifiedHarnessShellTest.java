@@ -654,7 +654,7 @@ public class UnifiedHarnessShellTest {
         DualSpeedGroupTimelineView.ApprovalLedger ledger = new DualSpeedGroupTimelineView.ApprovalLedger();
         assertTrue(ledger.submit("same", HarnessV2Contracts.ApprovalDecision.ALLOW_ONCE));
         assertFalse(ledger.submit("same", HarnessV2Contracts.ApprovalDecision.DENY));
-        assertEquals("等待处理回执", ledger.receipt("same"));
+        assertEquals("等待确认", ledger.receipt("same"));
         ledger.retry("same");
         assertTrue(ledger.submit("same", HarnessV2Contracts.ApprovalDecision.DENY));
         ledger.confirm("same", HarnessV2Contracts.ApprovalDecision.DENY);

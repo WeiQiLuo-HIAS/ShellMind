@@ -83,21 +83,21 @@ public class DeveloperModeAndMultimodalChatTest {
         assertTrue(cfgSrc.contains("getBoolean(\"developer_mode_enabled\", false)"));
 
         String viewsSrc = readRepoFile("app/src/main/java/io/github/shellmind/MobileRedesignViews.java");
-        assertEquals("软件更新、备份与体检", MobileRedesignViews.ME_CARD_TITLES[3]);
+        assertEquals("更新、备份与检查", MobileRedesignViews.ME_CARD_TITLES[3]);
         assertFalse("Me card must no longer expose engineering jargon 免线双轨更新",
                 viewsSrc.contains("免线双轨更新"));
         assertFalse("Me card must no longer present paired remote update as default primary button",
                 viewsSrc.contains("从电脑远程检查更新（支持云端静默安装）"));
         assertTrue(viewsSrc.contains("makePillButton(ctx, t, \"检查更新\", true)"));
         assertTrue(viewsSrc.contains("if (st.developerModeEnabled)"));
-        assertTrue(viewsSrc.contains("从配对电脑热推开发版（开发者）"));
+        assertTrue(viewsSrc.contains("从电脑安装测试版"));
         assertTrue(viewsSrc.contains("addMeActionRow(ctx, t, rowsBox, \"开发者选项\""));
 
         String mainSrc = readRepoFile("app/src/main/java/io/github/shellmind/MainActivity.java");
         assertTrue(mainSrc.contains("ProductTruthRegistry.BTN_CHECK_RELEASE_UPDATE"));
-        assertTrue(mainSrc.contains("开发者专属 · 从配对电脑接收测试包（云端静默安装）"));
+        assertTrue(mainSrc.contains("开发者专属 · 从电脑安装测试版"));
         assertTrue(mainSrc.contains("开发者选项（连点版本号 5 次或点此开启）"));
-        assertTrue(mainSrc.contains("启用开发者模式（解锁电脑开发包热推）"));
+        assertTrue(mainSrc.contains("启用开发者模式（从电脑安装测试版）"));
         assertTrue(mainSrc.contains("verTapCount[0] >= 5"));
         assertTrue(mainSrc.contains("!force && !ConfigManager.isDeveloperModeEnabled(getApplicationContext())"));
         assertTrue(mainSrc.contains("st.developerModeEnabled = ConfigManager.isDeveloperModeEnabled(this)"));

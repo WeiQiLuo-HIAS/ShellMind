@@ -378,7 +378,7 @@ public final class UnifiedHarnessShellController {
         inboxLp.setMarginEnd(dp(activity, 7));
         footer.addView(btnInbox, inboxLp);
 
-        TextView btnNewLocal = buildDrawerFooterChip(activity, t, MonoIcons.Icon.NEW_CHAT, "新建随身", true);
+        TextView btnNewLocal = buildDrawerFooterChip(activity, t, MonoIcons.Icon.NEW_CHAT, "新对话", true);
         btnNewLocal.setOnClickListener(v -> {
             dlg.dismiss();
             if (cb != null) cb.onNewLocalChat();
@@ -1967,7 +1967,7 @@ public final class UnifiedHarnessShellController {
                 LinearLayout choices = row(ctx);
                 choices.addView(button(ctx, showAll ? "收起讨论" : "按时间看全部", palette.accentTextHex(),
                         palette.accentSoftHex(), palette, v -> { closeDetails(); showAllMessages(!showAll); }), weight());
-                choices.addView(button(ctx, "离屏速览", palette.textPrimary, palette.inputBg, palette, v -> {
+                choices.addView(button(ctx, "消息速览", palette.textPrimary, palette.inputBg, palette, v -> {
                     closeDetails();
                     dispatchRequestCatchup(anchorId);
                 }), weight());
@@ -2005,7 +2005,7 @@ public final class UnifiedHarnessShellController {
             title.setTypeface(Typeface.DEFAULT_BOLD);
             title.setPaddingRelative(dp(ctx, 6), 0, 0, 0);
             head.addView(title, weight());
-            head.addView(iconButton(ctx, MonoIcons.Icon.NEW_CHAT, "新建随身对话", palette.accentTextHex(),
+            head.addView(iconButton(ctx, MonoIcons.Icon.NEW_CHAT, "新对话", palette.accentTextHex(),
                     v -> onNewLocalChatRequested()));
             drawer.addView(head);
 
@@ -2202,10 +2202,11 @@ public final class UnifiedHarnessShellController {
         @Override public void onMemberSelected(DualSpeedMessage m) {
             closeDetails();
             LinearLayout member = row(ctx);
-            TextView name = single(label(ctx, m.actor + " · " + m.sessionId, 14, palette.textPrimary, palette));
+            String cleanMemberName = DualSpeedGroupTimelineView.resolveDisplaySenderName(m);
+            TextView name = single(label(ctx, cleanMemberName, 14, palette.textPrimary, palette));
             name.setPaddingRelative(dp(ctx, 12), 0, 0, 0);
             member.addView(name, weight());
-            member.addView(button(ctx, "进入原会话", palette.accentTextHex(), palette.accentSoftHex(), palette, v -> {
+            member.addView(button(ctx, "查看对话", palette.accentTextHex(), palette.accentSoftHex(), palette, v -> {
                 closeDetails();
                 if (callbacks != null && activeSession != null) callbacks.onOpenMemberSession(activeSession.id, m.actor, m.sessionId);
             }), WRAP, WRAP);

@@ -477,6 +477,7 @@ final class RemoteConversationPane {
     private final RemoteCodexChat client;
     private final RemoteConversationState state;
     private final RemoteAttachmentStore attachmentStore;
+    private final Set<String> inFlightFileDownloads = Collections.synchronizedSet(new java.util.HashSet<>());
     private final RecentSpacesStore recentSpaces;
     private final String pairKey;
     private final ThemeManager theme;
@@ -543,11 +544,21 @@ final class RemoteConversationPane {
     private String lastServerMessageTailId = "";
     private Consumer<String> returnToRoom;
     private String roomDestination = "";
+    private LinearLayout readyUpdateBannerHost;
     private LinearLayout pushedPreviewStripHost;
     private int previewLoadEpoch = 0;
     private boolean pushedPreviewGlobalMode = false;
     private final ExoStreamHub.SessionUpdateListener sessionUpdateListener = this::onSessionUpdatePush;
     private final ExoStreamHub.PreviewUpdateListener previewUpdateListener = this::onPreviewUpdatePush;
+    private final SelfUpdateOrchestrator.BannerListener readyUpdateBannerListener = this::onReadyUpdateBannerChanged;
+
+    private void onReadyUpdateBannerChanged(SelfUpdateOrchestrator.ReadyUpdateSnapshot snapshot) {
+        if (app == null || app.isFinishing() || app.isDestroyed()) return;
+        app.runOnUiThread(() -> {
+            if (!active() || readyUpdateBannerHost == null) return;
+            SelfUpdateOrchestrator.renderReadyUpdateBanner(app, readyUpdateBannerHost, theme);
+        });
+    }
 
     private void onPreviewUpdatePush(String wsDir, String versionId, String label, String kind) {
         if (app == null || app.isFinishing() || app.isDestroyed()) return;
@@ -860,7 +871,7 @@ final class RemoteConversationPane {
 
         FrameLayout moreBtn = new FrameLayout(app);
         moreBtn.setBackground(cardFill(theme.bg, theme.border, 10));
-        moreBtn.setContentDescription("更多操作：会话列表、刷新、回执");
+        moreBtn.setContentDescription("更多操作：会话列表、刷新、发送记录");
         TextView moreDots = new TextView(app);
         moreDots.setText("···");
         moreDots.setTextSize(17f);
@@ -884,6 +895,11 @@ final class RemoteConversationPane {
 
         root.addView(heading);
         root.addView(dividerLine());
+
+        readyUpdateBannerHost = col();
+        readyUpdateBannerHost.setPadding(dp(10), dp(6), dp(10), dp(4));
+        readyUpdateBannerHost.setVisibility(View.GONE);
+        root.addView(readyUpdateBannerHost, new LinearLayout.LayoutParams(-1, -2));
 
         pushedPreviewStripHost = col();
         pushedPreviewStripHost.setVisibility(View.GONE);
@@ -1010,7 +1026,7 @@ final class RemoteConversationPane {
         attachBoxLp.setMarginEnd(dp(8));
         composer.addView(attach, attachBoxLp);
 
-        input = field("先选择原会话");
+        input = field("先选一条对话");
         input.setMaxLines(5);
         bind(input, textVal -> {
             state.edit(textVal);
@@ -1066,7 +1082,7 @@ final class RemoteConversationPane {
         again.setOnClickListener(v -> fetchList());
         footer.addView(again, flex());
 
-        Button replies = button("回信", false);
+        Button replies = button("离线回复", false);
         replies.setOnClickListener(v -> {
             if (sameComputer()) app.startActivity(TurnReplyAlerts.open(app, ""));
         });
@@ -1347,6 +1363,8 @@ final class RemoteConversationPane {
         history.getViewTreeObserver().addOnScrollChangedListener(scrollWatcher);
         ExoStreamHub.addSessionUpdateListener(sessionUpdateListener);
         ExoStreamHub.addPreviewUpdateListener(previewUpdateListener);
+        SelfUpdateOrchestrator.renderReadyUpdateBanner(app, readyUpdateBannerHost, theme);
+        SelfUpdateOrchestrator.addBannerListener(readyUpdateBannerListener);
 
         Target resolvedTarget = (target != null && target.ready() && hostId.equals(target.hostId))
                 ? target
@@ -1367,6 +1385,7 @@ final class RemoteConversationPane {
         TurnReplyAlerts.focus(root, computer, null);
         ExoStreamHub.removeSessionUpdateListener(sessionUpdateListener);
         ExoStreamHub.removePreviewUpdateListener(previewUpdateListener);
+        SelfUpdateOrchestrator.removeBannerListener(readyUpdateBannerListener);
         mainHandler.removeCallbacks(tick);
         stopThinkingPulse();
         try {
@@ -1433,13 +1452,16 @@ final class RemoteConversationPane {
         history.getViewTreeObserver().addOnScrollChangedListener(scrollWatcher);
         ExoStreamHub.addSessionUpdateListener(sessionUpdateListener);
         ExoStreamHub.addPreviewUpdateListener(previewUpdateListener);
+        SelfUpdateOrchestrator.renderReadyUpdateBanner(app, readyUpdateBannerHost, theme);
+        SelfUpdateOrchestrator.addBannerListener(readyUpdateBannerListener);
         screen.setOnDismissListener(d -> {
             persistCurrentSessionSnapshot();
             hostResumed = false;
             windowHasFocus = false;
             TurnReplyAlerts.focus(root, computer, null);
             ExoStreamHub.removeSessionUpdateListener(sessionUpdateListener);
-        ExoStreamHub.removePreviewUpdateListener(previewUpdateListener);
+            ExoStreamHub.removePreviewUpdateListener(previewUpdateListener);
+            SelfUpdateOrchestrator.removeBannerListener(readyUpdateBannerListener);
             mainHandler.removeCallbacks(tick);
             stopThinkingPulse();
             try {
@@ -1479,7 +1501,11 @@ final class RemoteConversationPane {
     }
 
     private void syncReplyFocus() {
-        TurnReplyAlerts.focus(root, computer, wide || drawer.getVisibility() != View.VISIBLE ? state.current : null);
+        Target visibleTarget = (wide || drawer.getVisibility() != View.VISIBLE) ? state.current : null;
+        TurnReplyAlerts.focus(root, computer, visibleTarget);
+        if (visibleTarget != null && visibleTarget.ready() && root.isShown()) {
+            TurnReplyAlerts.markTargetSeen(app, computer, visibleTarget);
+        }
     }
 
     private void drawerVisible(boolean open) {
@@ -1733,7 +1759,7 @@ final class RemoteConversationPane {
         } finally {
             applyingDraftToInput = false;
         }
-        input.setHint("先选择原会话");
+        input.setHint("先选一条对话");
         input.setEnabled(false);
         send.setEnabled(false);
         attach.setEnabled(false);
@@ -1790,7 +1816,7 @@ final class RemoteConversationPane {
         if (last != null) {
             state.uncertain(target, last.unconfirmed());
             if (last.unconfirmed()) {
-                showBanner("上一条投递状态待核实，点此查看回执或先刷新确认。", "warn", true);
+                showBanner("上一条消息状态待确认，点此查看发送记录或先刷新。", "warn", true);
             }
         }
 
@@ -1864,13 +1890,13 @@ final class RemoteConversationPane {
         if (cur != null) {
             String receiptSub = cachedTurnCount > 0
                     ? ("共 " + cachedTurnCount + " 条" + (cachedPendingTurnCount > 0 ? " · " + cachedPendingTurnCount + " 条待确认" : ""))
-                    : "查看投递与签收状态";
-            addMoreMenuRow(list, MonoIcons.Icon.CHECK, "查看本会话回执", receiptSub, () -> {
+                    : "查看发送记录";
+            addMoreMenuRow(list, MonoIcons.Icon.CHECK, "查看发送记录", receiptSub, () -> {
                 if (dlgRef[0] != null) dlgRef[0].dismiss();
                 showTurns();
             });
         }
-        addMoreMenuRow(list, MonoIcons.Icon.BELL, "原会话回信", "查看离开页面后收到的电脑回复", () -> {
+        addMoreMenuRow(list, MonoIcons.Icon.BELL, "离线回复", "查看离开页面后收到的电脑回复", () -> {
             if (dlgRef[0] != null) dlgRef[0].dismiss();
             if (sameComputer()) app.startActivity(TurnReplyAlerts.open(app, ""));
         });
@@ -2546,6 +2572,13 @@ final class RemoteConversationPane {
                     statusLabel.setTextColor(color(theme.textMuted));
                 }
                 metaBar.addView(statusLabel);
+                if (opt.status == RemoteConversationState.OptimisticStatus.FAILED) {
+                    TextView deleteLink = text("删除", 11f, false);
+                    deleteLink.setTextColor(color(theme.redTextHex()));
+                    deleteLink.setPadding(dp(10), dp(2), dp(2), dp(2));
+                    deleteLink.setOnClickListener(v -> deleteFailedOptimistic(t, opt));
+                    metaBar.addView(deleteLink);
+                }
             }
         }
 
@@ -2560,7 +2593,7 @@ final class RemoteConversationPane {
         if (self && serverReceiptSupported && item.fromServer) {
             Receipt route = RemoteTurnStore.exact(routes, message);
             if (route != null) {
-                TextView lookupLink = text("查看回执", 11f, false);
+                TextView lookupLink = text("查看进度", 11f, false);
                 lookupLink.setTextColor(color(theme.accentTextHex()));
                 lookupLink.setPadding(dp(8), dp(2), dp(2), dp(2));
                 lookupLink.setOnClickListener(v -> {
@@ -2635,9 +2668,152 @@ final class RemoteConversationPane {
                 textCol.addView(sz);
             }
             fileCard.addView(textCol, flex());
+            boolean cachedOrLocal = resolveExistingFile(fileAtt) != null;
+            boolean hasRemote = !cleanText(fileAtt.mediaToken).isEmpty();
+            TextView actionLbl = text(cachedOrLocal || hasRemote ? "打开" : "", 12f, true);
+            actionLbl.setTextColor(color(theme.accentTextHex()));
+            actionLbl.setPadding(dp(8), dp(2), dp(2), dp(2));
+            if (cachedOrLocal || hasRemote) {
+                fileCard.addView(actionLbl);
+                fileCard.setClickable(true);
+                fileCard.setOnClickListener(v -> openFileAttachment(fileAtt, target, actionLbl));
+                if (!cachedOrLocal && hasRemote
+                        && (fileAtt.sizeBytes <= 0 || fileAtt.sizeBytes <= RemoteCodexChat.MAX_MEDIA_DOWNLOAD_BYTES)) {
+                    prefetchFileAttachment(fileAtt, target);
+                }
+            }
             container.addView(fileCard);
         }
         return container;
+    }
+
+    private void prefetchFileAttachment(Attachment att, Target target) {
+        if (att == null || target == null || mediaPool.isShutdown()) return;
+        String token = cleanText(att.mediaToken);
+        if (token.isEmpty() || attachmentStore.getCachedMediaFile(token) != null) return;
+        if (!inFlightFileDownloads.add(token)) return;
+        mediaPool.execute(() -> {
+            try {
+                MediaPayload payload = client.fetchSessionMedia(target, token);
+                attachmentStore.saveDownloadedMediaWithName(
+                        token,
+                        payload.name.isEmpty() ? att.name : payload.name,
+                        payload.mimeType,
+                        payload.bytes);
+            } catch (Throwable ignored) {
+                // 静默预下载失败不影响用户点击时手动下载重试
+            } finally {
+                inFlightFileDownloads.remove(token);
+            }
+        });
+    }
+
+    private void openFileAttachment(Attachment att, Target target, TextView actionLabel) {
+        if (att == null) return;
+        File existing = resolveExistingFile(att);
+        if (existing != null && existing.isFile()) {
+            launchLocalFileView(existing, att.name, "");
+            return;
+        }
+        String token = cleanText(att.mediaToken);
+        if (token.isEmpty() || target == null || mediaPool.isShutdown()) {
+            Toast.makeText(app, "该文件暂不支持直接打开", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (actionLabel != null) actionLabel.setText("下载中…");
+        mediaPool.execute(() -> {
+            File file = attachmentStore.getCachedMediaFile(token);
+            String mime = "";
+            String finalName = att.name;
+            String err = "";
+            if (file == null || !file.isFile()) {
+                try {
+                    MediaPayload payload = client.fetchSessionMedia(target, token);
+                    mime = payload.mimeType;
+                    if (!payload.name.isEmpty()) finalName = payload.name;
+                    file = attachmentStore.saveDownloadedMediaWithName(token, finalName, mime, payload.bytes);
+                } catch (Exception e) {
+                    err = error(e);
+                }
+            }
+            final File readyFile = file;
+            final String readyMime = mime;
+            final String readyName = finalName;
+            final String failMsg = err;
+            mainHandler.post(() -> {
+                if (actionLabel != null) actionLabel.setText("打开");
+                if (!active()) return;
+                if (readyFile != null && readyFile.isFile()) {
+                    launchLocalFileView(readyFile, readyName, readyMime);
+                } else {
+                    Toast.makeText(app, failMsg.isEmpty() ? "文件下载失败，请稍后重试" : failMsg, Toast.LENGTH_SHORT).show();
+                }
+            });
+        });
+    }
+
+    private void launchLocalFileView(File file, String displayName, String mimeHint) {
+        if (file == null || !file.isFile()) return;
+        String safeName = cleanText(displayName).isEmpty() ? file.getName() : displayName.trim();
+        String mime = (!cleanText(mimeHint).isEmpty() && !"application/octet-stream".equalsIgnoreCase(mimeHint.trim()))
+                ? mimeHint.trim()
+                : CameraCaptureProvider.inferMimeForName(safeName);
+        mediaPool.execute(() -> {
+            byte[] bytes = null;
+            try (java.io.FileInputStream fis = new java.io.FileInputStream(file)) {
+                java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream((int) Math.min(file.length(), 1024 * 1024));
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = fis.read(buf)) > 0) bos.write(buf, 0, n);
+                bytes = bos.toByteArray();
+            } catch (Throwable ignored) {}
+            final byte[] data = bytes;
+            if (data == null || data.length == 0) {
+                mainHandler.post(() -> Toast.makeText(app, "无法读取文件内容", Toast.LENGTH_SHORT).show());
+                return;
+            }
+            android.net.Uri sharedUri = null;
+            try {
+                sharedUri = CameraCaptureProvider.saveAndCreateSharedFileUri(
+                        app.getApplicationContext(), safeName, data);
+            } catch (Throwable ignored) {}
+            final android.net.Uri uri = sharedUri;
+            mainHandler.post(() -> {
+                if (!active()) return;
+                if (uri != null) {
+                    try {
+                        Intent view = new Intent(Intent.ACTION_VIEW);
+                        view.setDataAndType(uri, mime);
+                        view.setClipData(android.content.ClipData.newRawUri("", uri));
+                        view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                        app.startActivity(view);
+                        return;
+                    } catch (Throwable ignored) {
+                        // Fall through to chooser or built-in text reader
+                    }
+                    try {
+                        Intent view = new Intent(Intent.ACTION_VIEW);
+                        view.setDataAndType(uri, mime);
+                        view.setClipData(android.content.ClipData.newRawUri("", uri));
+                        view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                        Intent chooser = Intent.createChooser(view, "选择应用打开文件");
+                        chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                        app.startActivity(chooser);
+                        return;
+                    } catch (Throwable ignored) {}
+                }
+                if (mime.startsWith("text/") || mime.contains("json") || mime.contains("xml")) {
+                    String previewText = new String(data, 0, Math.min(data.length, 256 * 1024), java.nio.charset.StandardCharsets.UTF_8);
+                    TextView tv = text(previewText, 13f, false);
+                    tv.setTextIsSelectable(true);
+                    ScrollView sv = new ScrollView(app);
+                    sv.addView(tv);
+                    showThemedDialog(safeName, "", sv, "复制内容", () -> copyToClipboard(previewText), "关闭", null);
+                } else {
+                    Toast.makeText(app, "手机里暂时没有能打开这类文件的应用", Toast.LENGTH_SHORT).show();
+                }
+            });
+        });
     }
 
     private FrameLayout buildSingleImageTile(
@@ -3099,7 +3275,7 @@ final class RemoteConversationPane {
         ScrollView sv = new ScrollView(app);
         sv.addView(body);
         showThemedDialog(
-                "投递与回执状态",
+                "发送状态",
                 state.current != null ? computer.shortLabel() + " · " + state.current.hostName() : "",
                 sv,
                 "刷新核对",
@@ -3172,16 +3348,16 @@ final class RemoteConversationPane {
         int rev = state.revision();
         if (!client.canLookup(t)) {
             String hint = client.known(t)
-                    ? "这台电脑尚未支持按请求查收。请直接回看原会话记录，不会把查询发成新消息。"
-                    : "暂时无法确认这台电脑的支持范围。请刷新原会话。";
+                    ? "这台电脑暂不支持查询单条发送记录。请直接刷新对话查看，不会重复发送。"
+                    : "暂时无法确认这台电脑的支持范围，请刷新对话。";
             TextView msg = text(hint, 13.5f, false);
             msg.setTextColor(color(theme.textPrimary));
-            showThemedDialog("本会话回执", null, msg, "知道了", null, null, null);
+            showThemedDialog("发送记录", null, msg, "知道了", null, null, null);
             return;
         }
         List<RemoteTurnStore.Entry> list = routes(t);
         if (list.isEmpty()) {
-            Toast.makeText(app, "本机还没有这条会话的可查投递。", Toast.LENGTH_SHORT).show();
+            Toast.makeText(app, "这条对话还没有从手机发出的记录", Toast.LENGTH_SHORT).show();
             return;
         }
         for (Message msg : messages.values()) {
@@ -3224,8 +3400,8 @@ final class RemoteConversationPane {
         }
 
         sheetRef[0] = showThemedDialog(
-                "本会话回执 · " + list.size() + " 条",
-                computer.shortLabel() + " · " + t.hostName() + " · 点击一条核对原请求，不会再次发信",
+                "发送记录 · " + list.size() + " 条",
+                computer.shortLabel() + " · " + t.hostName() + " · 点一条即可查看进度，不会重复发送",
                 scroll,
                 null,
                 null,
@@ -3265,7 +3441,7 @@ final class RemoteConversationPane {
             ScrollView scroll = new ScrollView(app);
             scroll.addView(fullBox);
             popup = showThemedDialog(
-                    "原消息回执",
+                    "发送详情",
                     computer.shortLabel() + " · " + t.hostName() + " · " + t.scopeName(),
                     scroll,
                     "刷新",
@@ -3286,7 +3462,7 @@ final class RemoteConversationPane {
             Receipt received = null;
             String failure = "";
             try { received = client.exchange(t, route, null); }
-            catch (Exception e) { failure = error(e) + "\n未重新投递。"; }
+            catch (Exception e) { failure = error(e) + "\n未重复发送。"; }
             final Receipt result = received;
             final String problem = failure;
             app.runOnUiThread(() -> {
@@ -3338,10 +3514,11 @@ final class RemoteConversationPane {
         String materials = state.accepted(result.requestId);
         return (materials.isEmpty() ? "" : materials + "\n")
                 + result.title() + " · "
-                + (result.deliveryId.isEmpty() ? "请求号 " + result.requestId : "投递号 " + result.deliveryId)
-                + ("accepted".equals(result.wake) ? "\n提醒已受理" :
+                + (result.deliveryId.isEmpty() ? "编号 " + result.requestId : "记录号 " + result.deliveryId)
+                + ("accepted".equals(result.wake) ? "\n提醒已收到" :
                 "failed".equals(result.wake) || "rejected".equals(result.wake) ? "\n提醒未成功" : "")
-                + (result.readConfirmed && !result.title().contains("已签收") && !materials.contains("已签收") ? "\n原会话已签收" : "")
+                + (result.readConfirmed && !result.title().contains("已收到") && !result.title().contains("已签收")
+                        && !materials.contains("已收到") && !materials.contains("已签收") ? "\n对方已收到" : "")
                 + (result.reply.isEmpty() ? "" : "\n\n" + result.reply);
     }
 
@@ -3415,7 +3592,7 @@ final class RemoteConversationPane {
             @Override
             public void onCaptured(AdaptiveCameraLauncher.CameraResult result) {
                 if (!current(rev, t) || !sameComputer()) {
-                    if (active()) Toast.makeText(app, "原会话已变化，未添加本次拍照资料。", Toast.LENGTH_LONG).show();
+                    if (active()) Toast.makeText(app, "当前对话已切换，未添加本次拍照资料。", Toast.LENGTH_LONG).show();
                     return;
                 }
                 if (result == null || result.imageFile == null || !result.imageFile.isFile()) {
@@ -3507,7 +3684,7 @@ final class RemoteConversationPane {
 
     private void importPickedIntentToDraft(Target t, int rev, Intent data) {
         if (!current(rev, t) || !sameComputer()) {
-            if (active()) Toast.makeText(app, "原会话已变化，未添加本次资料。", Toast.LENGTH_LONG).show();
+            if (active()) Toast.makeText(app, "当前对话已切换，未添加本次资料。", Toast.LENGTH_LONG).show();
             return;
         }
         ConversationMaterials.Draft draft = state.materials(t);
@@ -3578,7 +3755,7 @@ final class RemoteConversationPane {
         }
         int rev = state.revision();
         if (state.uncertain(t)) {
-            TextView msg = text("上一条投递状态尚未核实。另发一封会创建新的投递，可能重复使用额度。", 13.5f, false);
+            TextView msg = text("上一条消息还在确认中。另发一条会重新提交，可能重复消耗额度。", 13.5f, false);
             msg.setTextColor(color(theme.textPrimary));
             showThemedDialog(
                     "上一条消息待核实",
@@ -3622,7 +3799,7 @@ final class RemoteConversationPane {
                     return;
                 }
             }
-            showBanner("原投递状态待核实，请先在回执中查收。未重新发送。", "warn", true);
+            showBanner("上一条消息还在确认中，请先查看发送记录，未重复发送。", "warn", true);
             return;
         }
         int rev = state.revision();
@@ -3706,8 +3883,8 @@ final class RemoteConversationPane {
                 confirmed = true;
             } catch (Exception problem) {
                 message = error(problem) + (request.posted
-                        ? "\n资料已暂存，投递待核实。请先刷新，不会自动重发。"
-                        : "\n资料和草稿已保留，本次尚未投递。");
+                        ? "\n资料已暂存，发送状态待确认。请先刷新，不会自动重发。"
+                        : "\n资料和草稿已保留，本次未发出。");
             }
             final String update = message;
             final boolean ok = confirmed;
@@ -3724,7 +3901,7 @@ final class RemoteConversationPane {
                 } else if (request.posted) {
                     state.await(t, request.requestId, body);
                     state.markOptimisticUncertain(t, opt.localId, request.requestId, update);
-                    showBanner("资料已暂存，投递待核实，点此查看回执。", "warn", true);
+                    showBanner("资料已暂存，状态待确认，点此查看发送记录。", "warn", true);
                 } else {
                     state.markOptimisticFailed(t, opt.localId, update);
                     showBanner(update, "error", false);
@@ -3806,7 +3983,7 @@ final class RemoteConversationPane {
                     hideBanner();
                 } else if (deliveredEnded) {
                     state.markOptimisticEnded(t, opt.localId, sentId, sentDelivery, stopTitle);
-                    showBanner(stopTitle + "，点此查看回执。", "warn", true);
+                    showBanner(stopTitle + "，点此查看发送记录。", "warn", true);
                 } else if (unknown) {
                     state.await(t, sentId, body);
                     state.markOptimisticUncertain(t, opt.localId, sentId, update);
@@ -3824,6 +4001,17 @@ final class RemoteConversationPane {
                 else if (deliveredEnded) load(false, false);
             });
         });
+    }
+
+    private void deleteFailedOptimistic(Target t, RemoteConversationState.OptimisticTurn opt) {
+        if (t == null || opt == null) return;
+        boolean removed = state.dismissFailedOptimistic(t, opt.localId);
+        if (!removed) return;
+        hideBanner();
+        if (!active() || state.current == null || !state.current.key().equals(t.key())) return;
+        controls();
+        renderTimeline(t, false, false);
+        Toast.makeText(app, "已删除发送失败的消息", Toast.LENGTH_SHORT).show();
     }
 
     private void retryFailedOptimistic(Target t, RemoteConversationState.OptimisticTurn opt) {
@@ -3849,7 +4037,7 @@ final class RemoteConversationPane {
                 }
             }
             if (restorable.isEmpty()) {
-                Toast.makeText(app, "原待发资料的本地缓存已不存在，请重新选择后再发送。", Toast.LENGTH_SHORT).show();
+                Toast.makeText(app, "原待发资料的本地缓存已不存在，可点旁边的「删除」移除后重新选图发送。", Toast.LENGTH_SHORT).show();
                 return;
             }
             final int rev = state.revision();

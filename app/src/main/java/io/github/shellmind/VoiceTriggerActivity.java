@@ -44,13 +44,18 @@ public class VoiceTriggerActivity extends Activity {
         if (requestCode == REQ_OVERLAY_RECORD_AUDIO) {
             boolean granted = grantResults != null && grantResults.length > 0
                     && grantResults[0] == PackageManager.PERMISSION_GRANTED;
-            if (granted && !AutoStealthGuard.isTrueStealthActive(getApplicationContext())) {
-                HudForegroundService.ensureStarted(getApplicationContext(), true);
-                OverlayHudManager.showInspector(this, true);
-            } else if (!granted) {
-                Toast.makeText(getApplicationContext(),
-                        "尚未授予麦克风权限，可先用右上角「⌨ 键盘」文字输入",
-                        Toast.LENGTH_SHORT).show();
+            if (!AutoStealthGuard.isTrueStealthActive(getApplicationContext())) {
+                if (granted) {
+                    HudForegroundService.ensureStarted(getApplicationContext(), true);
+                    OverlayHudManager.showInspector(this, true);
+                } else if (UniversalVoiceEngine.canUseImeWithoutRecordAudio(getApplicationContext(), true)) {
+                    HudForegroundService.ensureStarted(getApplicationContext(), false);
+                    OverlayHudManager.showInspector(this, true);
+                } else {
+                    Toast.makeText(getApplicationContext(),
+                            "尚未授予麦克风权限，可先用右上角「键盘」打字或输入法语音输入",
+                            Toast.LENGTH_SHORT).show();
+                }
             }
         }
         finish();
@@ -93,16 +98,17 @@ public class VoiceTriggerActivity extends Activity {
         }
 
         boolean requestMicIfMissing = intent != null && intent.getBooleanExtra("request_mic_if_missing", false);
-        if (requestMicIfMissing
-                && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+        boolean micGranted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+        if (requestMicIfMissing && !micGranted
+                && !UniversalVoiceEngine.canUseImeWithoutRecordAudio(getApplicationContext(), true)) {
             awaitingPermissionResult = true;
             requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_OVERLAY_RECORD_AUDIO);
             return;
         }
 
-        // 默认：语音唤醒入口（处于顶层 Activity 瞬间将 FGS 提权为 MICROPHONE，100% 解锁 Android 15 后台悬浮窗收音！）
+        // 默认：语音唤醒入口（有麦克风权限时瞬间将 FGS 提权为 MICROPHONE；无麦克风权限走输入法听写时不强制提权）
         FeedbackController.pulseListen(this);
-        HudForegroundService.ensureStarted(getApplicationContext(), true);
+        HudForegroundService.ensureStarted(getApplicationContext(), micGranted);
         new Thread(() -> DeviceAssetCard.ensureLoaded(getApplicationContext())).start();
         OverlayHudManager.showInspector(this, true);
     }

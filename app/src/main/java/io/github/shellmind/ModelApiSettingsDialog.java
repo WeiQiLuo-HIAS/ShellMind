@@ -310,7 +310,8 @@ final class ModelApiSettingsDialog {
                                 .setNegativeButton("取消", null));
                     });
                 } catch (Throwable err) {
-                    host.runOnUiThread(() -> host.toastLong("拉取失败: " + err.getMessage()));
+                    SelfDiagnostics.log("MODEL_API", "fetchRemoteModels err: " + err.getMessage());
+                    host.runOnUiThread(() -> host.toastLong("获取模型列表失败，请检查服务地址、API 密钥和网络连接后重试"));
                 }
             });
         });

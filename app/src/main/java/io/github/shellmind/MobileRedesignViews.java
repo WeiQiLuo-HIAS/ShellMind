@@ -58,26 +58,26 @@ final class MobileRedesignViews {
     static final String ROOMS_SEG_GROUPS = "groups";
     static final String ROOMS_SEG_DIRECT = "direct";
     static final String ROOMS_SEG_GROUPS_LABEL = "大群与项目小群";
-    static final String ROOMS_SEG_DIRECT_LABEL = "电脑原会话直聊";
+    static final String ROOMS_SEG_DIRECT_LABEL = "电脑对话直聊";
     static final String ROOMS_ALL_GROUP_TITLE = "全员活跃大群";
-    static final String ROOMS_OFFLINE_HINT = "连上电脑即可把 Codex / 反重力 / DSH 拉进大群，也可先用本地助理聊";
+    static final String ROOMS_OFFLINE_HINT = "连上电脑后可同步电脑对话和群聊，平时直接用「随身助理」就能聊";
 
     static final String[] DIRECT_HOST_IDS = {"codex", "antigravity", "dsh"};
     static final String[] DIRECT_HOST_LABELS = {"Codex", "反重力", "DSH"};
     static final int DEFAULT_DIRECT_TARGETS_COLLAPSED = 12;
 
     static final String[] ASSISTANT_QUICK_CHIPS = {
-            "离线拍照识字",
+            "拍照识字",
             "取件码备忘",
             "隐私隐身",
             "照上次的来"
     };
 
     static final String[] TOOLBOX_PHONE_TITLES = {
-            "后台隐身副屏",
-            "悬浮随叫胶囊",
-            "离线中文识字",
-            "隐私隐身护盾",
+            "后台小窗",
+            "悬浮球",
+            "拍照识字",
+            "隐私隐身",
             "取件码与备忘",
             "习惯与「照上次」"
     };
@@ -89,15 +89,15 @@ final class MobileRedesignViews {
 
     static final String[] TOOLBOX_PC_BONUS_TITLES = {
             "电脑文件与 PDF 直看",
-            "电脑进度汇报与原会话回信",
-            "扫码连接电脑 / 远程中转"
+            "电脑进度汇报与离线回复",
+            "扫码连接电脑 / 远程连接"
     };
 
     static final String[] ME_CARD_TITLES = {
-            "手机独立大脑与模型",
-            "后台副屏与无线唤醒",
-            "电脑外骨骼连接（加分项）",
-            "软件更新、备份与体检"
+            "手机自带 AI 与语音",
+            "后台帮我操作手机",
+            "连接我的电脑",
+            "更新、备份与检查"
     };
 
     static final String ROUTE_LOCAL_ONLY = "local_only";
@@ -333,10 +333,10 @@ final class MobileRedesignViews {
 
     static String formatTtsModeLabel(String raw) {
         String norm = raw == null ? ConfigManager.TTS_OFF : raw.trim().toUpperCase(Locale.ROOT);
-        if (ConfigManager.TTS_HEADSET_ONLY.equals(norm)) return "仅耳机播报";
-        if (ConfigManager.TTS_VOICE_WAKE_ONLY.equals(norm)) return "语音唤醒时";
-        if (ConfigManager.TTS_ALWAYS.equals(norm)) return "始终播报";
-        return "关闭";
+        if (ConfigManager.TTS_HEADSET_ONLY.equals(norm)) return "仅耳机";
+        if (ConfigManager.TTS_VOICE_WAKE_ONLY.equals(norm)) return "唤醒时";
+        if (ConfigManager.TTS_ALWAYS.equals(norm)) return "始终";
+        return "关";
     }
 
     static boolean isTtsEnabledMode(String raw) {
@@ -372,7 +372,7 @@ final class MobileRedesignViews {
     }
 
     static String buildBgStealthTitle(boolean bgTaskActive) {
-        return bgTaskActive ? "后台隐身副屏执行中（纯 4G · 不抢主屏）" : "后台隐身副屏运行中（纯 4G · 不抢主屏）";
+        return bgTaskActive ? "后台小窗执行中（纯 4G · 不抢主屏）" : "后台小窗运行中（纯 4G · 不抢主屏）";
     }
 
     static String resolveDirectHostLabel(String hostId) {
@@ -424,6 +424,7 @@ final class MobileRedesignViews {
         String messagesFilter = QuickSpaceSwitcherSheet.FILTER_ALL;
         String messagesSearchQuery = "";
         boolean messagesSyncing;
+        int unreadOfflineReplyCount;
         List<RecentSpacesStore.SpaceEntry> unifiedSpaces = Collections.emptyList();
     }
 
@@ -579,6 +580,7 @@ final class MobileRedesignViews {
                 .append(st.bgVirtualDisplayCreated).append('|')
                 .append(st.bgTaskActive).append('|')
                 .append(st.developerModeEnabled).append('|')
+                .append(st.unreadOfflineReplyCount).append('|')
                 .append(updateId).append('|');
         if (st.unifiedSpaces != null) {
             sb.append('S').append(st.unifiedSpaces.size()).append(':');
@@ -785,7 +787,7 @@ final class MobileRedesignViews {
 
     static String buildPairedUpdateBannerTitle(PairedUpdate.Manifest update) {
         if (update == null) return "";
-        return "电脑已发布开发版 v" + update.name + " · 点此热推静默升级";
+        return "电脑有新测试版 v" + update.name + " · 点此直接升级";
     }
 
     static LinearLayout buildPairedUpdateBannerCard(
@@ -1216,7 +1218,7 @@ final class MobileRedesignViews {
             searchRow.addView(searchBox, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
             TextView btnNew = new TextView(ctx);
-            btnNew.setText("+ 新建");
+            btnNew.setText("新对话");
             btnNew.setTextSize(12.6f);
             btnNew.setTypeface(null, Typeface.BOLD);
             btnNew.setTextColor(c(t.primaryBtnFg));
@@ -1334,7 +1336,7 @@ final class MobileRedesignViews {
                     ? "没有找到包含「" + st.messagesSearchQuery.trim() + "」的对话或群聊"
                     : (!st.pcConnected && !QuickSpaceSwitcherSheet.FILTER_LOCAL.equals(curFilter)
                             ? ROOMS_OFFLINE_HINT
-                            : "这里还没有对话记录，点右上角「+ 新建」即可开始");
+                            : "这里还没有对话记录，点右上角「新对话」即可开始");
             emptyCard.addView(text(ctx, emptyMsg, 13f, false, t.textSecondary));
             LinearLayout actRow = hRow(ctx);
             actRow.setPadding(0, dp(ctx, 12), 0, 0);
@@ -1378,23 +1380,25 @@ final class MobileRedesignViews {
             }
         }
 
-        // 4. 底部轻量快捷栏（已连电脑看回信/汇报/刷新；未配对电脑温和引导连接）
+        // 4. 底部轻量快捷栏（平时仅保留电脑汇报/刷新，有未读离线回复时再浮出「离线回复」避免重复入口）
         if (st.pcConnected || st.hasSavedPc) {
             LinearLayout quickBar = hRow(ctx);
             quickBar.setPadding(dp(ctx, 2), dp(ctx, 10), dp(ctx, 2), dp(ctx, 4));
-            Button btnReplies = makePillButton(ctx, t, "原会话回信", false);
-            btnReplies.setTextSize(12f);
-            btnReplies.setOnClickListener(v -> {
-                Callbacks cur = activeHolder.cbSlot.current;
-                if (cur != null) cur.onOpenTurnReplyInbox();
-            });
-            quickBar.addView(btnReplies);
+            if (st.unreadOfflineReplyCount > 0) {
+                Button btnReplies = makePillButton(ctx, t, "离线回复（" + st.unreadOfflineReplyCount + "）", true);
+                btnReplies.setTextSize(12f);
+                btnReplies.setOnClickListener(v -> {
+                    Callbacks cur = activeHolder.cbSlot.current;
+                    if (cur != null) cur.onOpenTurnReplyInbox();
+                });
+                quickBar.addView(btnReplies);
+            }
 
             Button btnReports = makePillButton(ctx, t, "电脑汇报", false);
             btnReports.setTextSize(12f);
             LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            lp2.setMarginStart(dp(ctx, 8));
+            if (quickBar.getChildCount() > 0) lp2.setMarginStart(dp(ctx, 8));
             btnReports.setOnClickListener(v -> {
                 Callbacks cur = activeHolder.cbSlot.current;
                 if (cur != null) cur.onOpenDesktopReports();
@@ -1944,7 +1948,7 @@ final class MobileRedesignViews {
                 Button btnConn = makePillButton(ctx, t, "去连接电脑", true);
                 btnConn.setOnClickListener(v -> { if (cb != null) cb.onOpenPairConnect(); });
                 actRow.addView(btnConn);
-                Button btnLocal = makePillButton(ctx, t, "先用本地助理", false);
+                Button btnLocal = makePillButton(ctx, t, "先用随身助理", false);
                 LinearLayout.LayoutParams lLp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
                 lLp.setMarginStart(dp(ctx, 8));
@@ -1980,7 +1984,7 @@ final class MobileRedesignViews {
         btnConnect.setOnClickListener(v -> { if (cb != null) cb.onOpenPairConnect(); });
         btnRow.addView(btnConnect);
 
-        Button btnAssistant = makePillButton(ctx, t, "回到本地助理", false);
+        Button btnAssistant = makePillButton(ctx, t, "回到随身助理", false);
         LinearLayout.LayoutParams aLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         aLp.setMarginStart(dp(ctx, 8));
@@ -2014,8 +2018,8 @@ final class MobileRedesignViews {
 
         LinearLayout inboxText = vCol(ctx);
         inboxText.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        inboxText.addView(text(ctx, "原会话回信箱", 14.2f, true, t.textPrimary));
-        TextView tvInboxSub = text(ctx, "离开聊天页后按原编号自动查收近 48 小时正式回复", 11.8f, false, t.textSecondary);
+        inboxText.addView(text(ctx, "离线回复", 14.2f, true, t.textPrimary));
+        TextView tvInboxSub = text(ctx, "离开聊天页后自动查收近 48 小时电脑离线回复", 11.8f, false, t.textSecondary);
         tvInboxSub.setPadding(0, dp(ctx, 2), 0, 0);
         inboxText.addView(tvInboxSub);
         inboxRow.addView(inboxText);
@@ -2227,7 +2231,7 @@ final class MobileRedesignViews {
 
         String capsuleBadge = st.overlayShowing
                 ? "已开启 · 贴边随点随说"
-                : (st.overlayPermGranted ? "点击开启 · 随时呼出语音和识屏" : "去授权开启悬浮随叫球");
+                : (st.overlayPermGranted ? "点击开启 · 随时呼出语音和识屏" : "去授权开启悬浮球");
         String capsuleDot = st.overlayShowing ? ThemeManager.SEMANTIC_GREEN : t.textMuted;
 
         String stealthBadge = st.manualStealthActive
@@ -2333,7 +2337,7 @@ final class MobileRedesignViews {
         Button btnReports = makePillButton(ctx, t, "电脑汇报", true);
         btnReports.setOnClickListener(v -> { if (cb != null) cb.onOpenDesktopReports(); });
         repBtns.addView(btnReports);
-        Button btnReplies = makePillButton(ctx, t, "原会话回信", false);
+        Button btnReplies = makePillButton(ctx, t, "离线回复", false);
         LinearLayout.LayoutParams r2Lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         r2Lp.setMarginStart(dp(ctx, 8));
@@ -2428,22 +2432,22 @@ final class MobileRedesignViews {
             container.addView(buildPairedUpdateBannerCard(ctx, t, st.availablePairedUpdate, cb));
         }
 
-        // 卡片 1：手机独立大脑与模型（诚实展示密钥状态：未配密钥绝不亮绿色「独立运行」）
+        // 卡片 1：手机自带 AI 与语音（右侧状态胶囊最多 4 字，400dp 绝不挤压折行）
         LinearLayout card1 = makeCardBox(ctx, t, t.surface, t.border, 16);
         if (!t.isDark) card1.setElevation(dp(ctx, 1));
         LinearLayout c1Head = hRow(ctx);
         c1Head.addView(text(ctx, ME_CARD_TITLES[0], 14.5f, true, t.textPrimary),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         c1Head.addView(makeMiniPill(ctx,
-                st.localModelConfigured ? "独立运行" : "待配置密钥 · 仅基础离线能力",
+                st.localModelConfigured ? "已就绪" : "未填密钥",
                 st.localModelConfigured ? t.accentSoftHex() : t.amberSoftHex(),
                 st.localModelConfigured ? t.accentTextHex() : t.amberTextHex(),
                 null));
         card1.addView(c1Head);
         TextView c1Desc = text(ctx,
                 st.localModelConfigured
-                        ? ("当前模型：" + st.localModelLabel + "（密钥仅保存在本机，断连电脑也能完整对话）")
-                        : "当前可直接使用离线识字、备忘和隐私护盾；填入任意模型密钥后，无需电脑也能完整对话。",
+                        ? ("当前模型：" + st.localModelLabel + "（API 密钥仅保存在手机，断连电脑也能对话）")
+                        : "当前可直接使用拍照识字、备忘和隐私隐身；填入任意 API 密钥后，不连电脑也能完整对话。",
                 12.2f, false, t.textSecondary);
         c1Desc.setPadding(0, dp(ctx, 5), 0, dp(ctx, 10));
         card1.addView(c1Desc);
@@ -2477,11 +2481,11 @@ final class MobileRedesignViews {
 
         String routeHint;
         if (ROUTE_LOCAL_ONLY.equals(curRoute)) {
-            routeHint = "当前：仅用手机，所有对话固定在手机本地处理，不发往电脑。";
+            routeHint = "当前：仅用手机，所有对话固定在手机处理，不发往电脑。";
         } else if (ROUTE_PREFER_EXO.equals(curRoute)) {
             routeHint = "当前：优先电脑，电脑在线时优先由电脑端 AI 处理。";
         } else {
-            routeHint = "当前：智能协同（优先手机），优先使用手机本地模型，需要协同或无本机密钥时自动转电脑。";
+            routeHint = "当前：智能协同（优先手机），优先用手机模型，需要协同或未填密钥时自动转电脑。";
         }
         TextView tvRouteDesc = text(ctx, routeHint, 11.6f, false, t.textSecondary);
         tvRouteDesc.setPadding(0, dp(ctx, 4), 0, dp(ctx, 8));
@@ -2504,7 +2508,7 @@ final class MobileRedesignViews {
         }
         card1.addView(routeCol);
 
-        // 语音播报（TTS）开关与档位
+        // 语音播报开关与档位（4 颗短标签在 400dp 单行零折行）
         View ttsDiv = new View(ctx);
         ttsDiv.setBackgroundColor(c(t.border));
         LinearLayout.LayoutParams tDivLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1);
@@ -2515,7 +2519,7 @@ final class MobileRedesignViews {
         String curTts = st.ttsMode != null ? st.ttsMode.trim().toUpperCase(Locale.ROOT) : ConfigManager.TTS_OFF;
         boolean ttsOn = isTtsEnabledMode(curTts);
         LinearLayout ttsHead = hRow(ctx);
-        ttsHead.addView(text(ctx, "语音播报（TTS）", 13.5f, true, t.textPrimary),
+        ttsHead.addView(text(ctx, "语音播报", 13.5f, true, t.textPrimary),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         ttsHead.addView(makeMiniPill(ctx, formatTtsModeLabel(curTts),
                 ttsOn ? t.accentSoftHex() : t.inputBg,
@@ -2525,24 +2529,25 @@ final class MobileRedesignViews {
 
         TextView tvTtsDesc = text(ctx,
                 ttsOn ? "收到回复后按所选场景自动朗读，可随时切回静默关闭。"
-                        : "当前为静默关闭，点下方可开启仅耳机或始终语音播报。",
+                        : "当前为静默关闭，点下方可开启仅耳机、唤醒时或始终播报。",
                 11.6f, false, t.textSecondary);
         tvTtsDesc.setPadding(0, dp(ctx, 4), 0, dp(ctx, 8));
         card1.addView(tvTtsDesc);
 
         String[][] ttsChoices = {
-                {ConfigManager.TTS_OFF, "关闭"},
+                {ConfigManager.TTS_OFF, "关"},
                 {ConfigManager.TTS_HEADSET_ONLY, "仅耳机"},
-                {ConfigManager.TTS_VOICE_WAKE_ONLY, "语音唤醒时"},
-                {ConfigManager.TTS_ALWAYS, "始终播报"}
+                {ConfigManager.TTS_VOICE_WAKE_ONLY, "唤醒时"},
+                {ConfigManager.TTS_ALWAYS, "始终"}
         };
         LinearLayout ttsRow = hRow(ctx);
         for (int i = 0; i < ttsChoices.length; i++) {
             final String ttsKey = ttsChoices[i][0];
             boolean sel = ttsKey.equals(curTts);
             Button btnTts = makePillButton(ctx, t, ttsChoices[i][1], sel);
-            btnTts.setTextSize(11.2f);
-            btnTts.setPadding(dp(ctx, 6), dp(ctx, 6), dp(ctx, 6), dp(ctx, 6));
+            btnTts.setSingleLine(true);
+            btnTts.setTextSize(11.4f);
+            btnTts.setPadding(dp(ctx, 4), dp(ctx, 6), dp(ctx, 4), dp(ctx, 6));
             btnTts.setOnClickListener(v -> {
                 if (cb != null) cb.onSelectTtsMode(ttsKey);
             });
@@ -2553,7 +2558,7 @@ final class MobileRedesignViews {
         card1.addView(ttsRow);
         container.addView(card1);
 
-        // 卡片 2：后台副屏与无线唤醒
+        // 卡片 2：后台帮我操作手机
         boolean bgRunning = st.bgVirtualDisplayCreated || st.bgTaskActive;
         boolean bgReady = bgRunning || st.hubAlive || (st.connSnap != null && st.connSnap.bgDisplayReady);
         LinearLayout card2 = makeCardBox(ctx, t, t.surface, t.border, 16);
@@ -2562,16 +2567,16 @@ final class MobileRedesignViews {
         c2Head.addView(text(ctx, ME_CARD_TITLES[1], 14.5f, true, t.textPrimary),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         c2Head.addView(makeMiniPill(ctx,
-                bgRunning ? "运行中 · 离线可用" : (bgReady ? "已就绪 · 待启动" : "尚未启动"),
+                bgRunning ? "运行中" : (bgReady ? "已就绪" : "未开启"),
                 bgRunning ? t.accentSoftHex() : (bgReady ? t.inputBg : t.amberSoftHex()),
                 bgRunning ? t.accentTextHex() : (bgReady ? t.textSecondary : t.amberTextHex()),
                 null));
         card2.addView(c2Head);
         TextView c2Desc = text(ctx,
                 bgRunning
-                        ? "后台隐身副屏正在运行，拔掉数据线或切 4G/5G 也能帮你在后台查软件，不打断主屏。"
+                        ? "后台小窗正在运行，拔掉数据线或用 4G/5G 流量也能帮你在后台查软件，不打断主屏。"
                         : (bgReady
-                                ? "后台副屏已准备就绪，需要跨软件跑腿时自动启动，平时不占后台资源。"
+                                ? "后台小窗已准备就绪，需要跨软件跑腿时自动启动，平时不占后台资源。"
                                 : "开启后可在后台帮你翻软件查信息、不抢主屏，遇到登录和付款会自动停手交给你。"),
                 12.2f, false, t.textSecondary);
         c2Desc.setPadding(0, dp(ctx, 5), 0, dp(ctx, 10));
@@ -2600,7 +2605,7 @@ final class MobileRedesignViews {
         accessHead.addView(text(ctx, "操作确认模式", 13.5f, true, t.textPrimary),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         accessHead.addView(makeMiniPill(ctx,
-                st.fullAccessModeEnabled ? "完全访问" : "标准模式",
+                st.fullAccessModeEnabled ? "直接放行" : "高危先问",
                 st.fullAccessModeEnabled ? t.amberSoftHex() : t.accentSoftHex(),
                 st.fullAccessModeEnabled ? t.amberTextHex() : t.accentTextHex(),
                 null));
@@ -2608,36 +2613,38 @@ final class MobileRedesignViews {
 
         TextView accessDesc = text(ctx,
                 st.fullAccessModeEnabled
-                        ? "当前为「完全访问（免逐条确认）」：本机操作直接放行不弹窗；若要求仅本机处理仍严守隐私红线。"
-                        : "当前为「标准模式（高危先问我）」：常规操作直通，改系统设置或删除等高危操作在消息内确认后执行。",
+                        ? "当前为「直接放行」：本机操作直接执行不弹窗；若要求仅本机处理仍严守隐私红线。"
+                        : "当前为「高危先问我」：常规操作直接执行，改系统设置或删除等高危操作会先问你确认。",
                 11.8f, false, t.textSecondary);
         accessDesc.setPadding(0, dp(ctx, 4), 0, dp(ctx, 8));
         card2.addView(accessDesc);
 
         LinearLayout modeRow = hRow(ctx);
         Button btnStd = makePillButton(ctx, t, MainActivity.ACCESS_MODE_LABEL_STANDARD, !st.fullAccessModeEnabled);
-        btnStd.setTextSize(11.6f);
+        btnStd.setSingleLine(true);
+        btnStd.setTextSize(11.8f);
         btnStd.setOnClickListener(v -> { if (cb != null) cb.onToggleAccessMode(false); });
         LinearLayout.LayoutParams stdLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         stdLp.setMarginEnd(dp(ctx, 6));
         modeRow.addView(btnStd, stdLp);
 
         Button btnFull = makePillButton(ctx, t, MainActivity.ACCESS_MODE_LABEL_FULL, st.fullAccessModeEnabled);
-        btnFull.setTextSize(11.6f);
+        btnFull.setSingleLine(true);
+        btnFull.setTextSize(11.8f);
         btnFull.setOnClickListener(v -> { if (cb != null) cb.onToggleAccessMode(true); });
         modeRow.addView(btnFull, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         card2.addView(modeRow);
 
         container.addView(card2);
 
-        // 卡片 3：电脑外骨骼连接（加分项）
+        // 卡片 3：连接我的电脑（移除无关的「外部网页书签」，保持卡片职责单一）
         LinearLayout card3 = makeCardBox(ctx, t, t.surface, t.border, 16);
         if (!t.isDark) card3.setElevation(dp(ctx, 1));
         LinearLayout c3Head = hRow(ctx);
         c3Head.addView(text(ctx, ME_CARD_TITLES[2], 14.5f, true, t.textPrimary),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         c3Head.addView(makeMiniPill(ctx,
-                st.pcConnected ? "电脑在线" : (st.hasSavedPc ? "已保存" : "独立模式"),
+                st.pcConnected ? "电脑在线" : (st.hasSavedPc ? "电脑离线" : "仅手机"),
                 st.pcConnected ? t.accentSoftHex() : t.inputBg,
                 st.pcConnected ? t.accentTextHex() : t.textSecondary,
                 null));
@@ -2647,7 +2654,7 @@ final class MobileRedesignViews {
                 ? ("当前在线电脑：" + cleanPcMe + (st.pcChannelLabel.isEmpty() ? "" : (" · " + st.pcChannelLabel)))
                 : (st.hasSavedPc
                         ? ("已记住电脑：" + sanitizePcDisplayName(ctx, st.pcDisplayName, "已配对电脑") + "（暂未在线，点下方随时重连或切换）")
-                        : "无需电脑即可完整使用手机助理；连上电脑后额外解锁多助手群聊与电脑文件浏览。");
+                        : "无需电脑即可完整使用随身助理；连上电脑后额外解锁多助手群聊与电脑文件浏览。");
         TextView c3Desc = text(ctx, pcDetail, 12.2f, false, t.textSecondary);
         c3Desc.setPadding(0, dp(ctx, 5), 0, dp(ctx, 10));
         card3.addView(c3Desc);
@@ -2655,16 +2662,10 @@ final class MobileRedesignViews {
         Button btnPc = makePillButton(ctx, t, st.pcConnected ? "管理 / 换电脑" : "配对连接电脑", true);
         btnPc.setOnClickListener(v -> { if (cb != null) cb.onOpenPairConnect(); });
         c3Btns.addView(btnPc);
-        Button btnWeb = makePillButton(ctx, t, "外部网页书签", false);
-        LinearLayout.LayoutParams wLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        wLp.setMarginStart(dp(ctx, 8));
-        btnWeb.setOnClickListener(v -> { if (cb != null) cb.onOpenExternalWebBookmark(); });
-        c3Btns.addView(btnWeb, wLp);
         card3.addView(c3Btns);
         container.addView(card3);
 
-        // 卡片 4：软件更新、备份与体检
+        // 卡片 4：更新、备份与检查
         LinearLayout card4 = makeCardBox(ctx, t, t.surface, t.border, 16);
         if (!t.isDark) card4.setElevation(dp(ctx, 1));
         LinearLayout c4Head = hRow(ctx);
@@ -2675,8 +2676,8 @@ final class MobileRedesignViews {
 
         TextView c4Desc = text(ctx,
                 st.developerModeEnabled
-                        ? "检查官方正式版更新，或使用开发者通道从配对电脑接收测试版本。"
-                        : "检查官方正式版更新、备份聊天与习惯记忆，或一键检查手机权限。",
+                        ? "检查新版并安全升级，或从已配对电脑直接安装测试版。"
+                        : "检查新版并安全升级、备份聊天与习惯记忆，或一键检查手机权限。",
                 12f, false, t.textSecondary);
         c4Desc.setPadding(0, dp(ctx, 5), 0, dp(ctx, 10));
         card4.addView(c4Desc);
@@ -2696,8 +2697,8 @@ final class MobileRedesignViews {
         if (st.developerModeEnabled) {
             boolean hasDevBuild = st.availablePairedUpdate != null && st.availablePairedUpdate.newer();
             String devBtnLabel = hasDevBuild
-                    ? ("从配对电脑热推开发版（开发者 · v" + st.availablePairedUpdate.name + "）")
-                    : "从配对电脑热推开发版（开发者）";
+                    ? ("从电脑安装测试版 · v" + st.availablePairedUpdate.name)
+                    : "从电脑安装测试版";
             Button btnDevPairedPush = makePillButton(ctx, t, devBtnLabel, false);
             btnDevPairedPush.setMinHeight(dp(ctx, 40));
             btnDevPairedPush.setMinimumHeight(dp(ctx, 40));

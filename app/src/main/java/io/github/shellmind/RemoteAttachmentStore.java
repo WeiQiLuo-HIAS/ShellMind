@@ -38,7 +38,7 @@ final class RemoteAttachmentStore {
     private static final int MIN_PROTECTED_SHORT_EDGE_PX = 96;
     private static final int MAX_RECORDS_PER_SESSION = 60;
     private static final int MAX_TOTAL_RECORDS = 300;
-    private static final int MAX_RAW_FALLBACK_BYTES = 10 * 1024 * 1024;
+    private static final int MAX_RAW_FALLBACK_BYTES = 25 * 1024 * 1024;
     private static final String INDEX_FILE = "index.json";
     private static final Object LOCK = new Object();
 
@@ -293,6 +293,13 @@ final class RemoteAttachmentStore {
         return Collections.emptyList();
     }
 
+    private static final String[] CACHED_MEDIA_EXTS = {
+            ".jpg", ".png", ".webp", ".gif", ".pdf",
+            ".pptx", ".ppt", ".docx", ".doc", ".xlsx", ".xls",
+            ".csv", ".md", ".txt", ".html", ".json", ".xml",
+            ".cdxml", ".cdx", ".mnova", ".zip", ".bin"
+    };
+
     /**
      * 查找已下载缓存的 mediaToken 媒体文件（未命中返回 null）。
      */
@@ -300,23 +307,32 @@ final class RemoteAttachmentStore {
         String token = clean(mediaToken);
         if (token.isEmpty() || rootDir == null || !rootDir.isDirectory()) return null;
         String base = "dl_" + sha256Hex(token.getBytes(StandardCharsets.UTF_8)).substring(0, 28);
-        for (String ext : new String[]{".jpg", ".png", ".webp", ".bin"}) {
+        for (String ext : CACHED_MEDIA_EXTS) {
             File f = new File(rootDir, base + ext);
             if (f.isFile() && f.length() > 0) return f;
         }
         return null;
     }
 
+    private static String extractSafeExt(String fileName) {
+        String cleanName = clean(fileName);
+        int dot = cleanName.lastIndexOf('.');
+        if (dot <= 0 || dot >= cleanName.length() - 1) return "";
+        String ext = cleanName.substring(dot).toLowerCase(Locale.ROOT);
+        return ext.matches("\\.[a-z0-9]{1,8}") ? ext : "";
+    }
+
     /**
-     * 原子落盘保存从电脑 session-media 下载的媒体字节并返回缓存文件。
+     * 原子落盘保存从电脑 session-media 下载的媒体字节并返回缓存文件（优先保留原始文件后缀）。
      */
-    File saveDownloadedMedia(String mediaToken, String mimeType, byte[] bytes) {
+    File saveDownloadedMediaWithName(String mediaToken, String fileName, String mimeType, byte[] bytes) {
         String token = clean(mediaToken);
         if (token.isEmpty() || bytes == null || bytes.length == 0 || bytes.length > MAX_RAW_FALLBACK_BYTES) {
             return null;
         }
         ensureDir();
-        String ext = extensionForMime(mimeType);
+        String ext = extractSafeExt(fileName);
+        if (ext.isEmpty()) ext = extensionForMime(mimeType);
         String base = "dl_" + sha256Hex(token.getBytes(StandardCharsets.UTF_8)).substring(0, 28);
         File target = new File(rootDir, base + ext);
         File tmp = new File(rootDir, base + ".tmp." + UUID.randomUUID().toString().substring(0, 8));
@@ -341,6 +357,13 @@ final class RemoteAttachmentStore {
             tmp.delete();
             return null;
         }
+    }
+
+    /**
+     * 原子落盘保存从电脑 session-media 下载的媒体字节并返回缓存文件。
+     */
+    File saveDownloadedMedia(String mediaToken, String mimeType, byte[] bytes) {
+        return saveDownloadedMediaWithName(mediaToken, "", mimeType, bytes);
     }
 
     private File persistImageCopy(File source, String mimeType, String sha256) {
@@ -597,7 +620,7 @@ final class RemoteAttachmentStore {
 
     private static byte[] readAllBytes(File file) throws Exception {
         try (FileInputStream in = new FileInputStream(file)) {
-            byte[] buf = new byte[(int) Math.min(file.length(), 4 * 1024 * 1024)];
+            byte[] buf = new byte[(int) Math.min(file.length(), MAX_RAW_FALLBACK_BYTES)];
             int offset = 0;
             while (offset < buf.length) {
                 int n = in.read(buf, offset, buf.length - offset);

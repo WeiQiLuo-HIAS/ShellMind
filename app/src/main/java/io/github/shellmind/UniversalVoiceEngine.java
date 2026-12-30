@@ -47,6 +47,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 /**
  * 全机型跨输入法 4 级自适应「唤起即直听」引擎 (UniversalVoiceEngine v2.2)：
@@ -63,6 +66,90 @@ public class UniversalVoiceEngine {
     public static final String MODE_IME_PANEL = "IME_AUTO_VOICE";
     public static final String MODE_CLOUD_VAD = "CLOUD_MIC_VAD";
 
+    public enum ImeVoiceOutcome {
+        CLICKED,
+        KEYBOARD_OPEN_MANUAL_VOICE,
+        IME_WINDOW_NOT_VISIBLE,
+        CANCELLED
+    }
+
+    public enum VoiceRouteAction {
+        EXTERNAL_RECOGNIZER,
+        IFLYTEK_BINDER,
+        IME_VOICE_PANEL,
+        CLOUD_VAD,
+        NEED_RECORD_AUDIO_PERMISSION,
+        ERROR_NO_LOCAL_SPEECH
+    }
+
+    /**
+     * 语音路由输入快照（纯 Java 数据类，便于对纯文本模型、无麦克风权限与无输入框场景做全量单测）。
+     */
+    public static final class VoiceRouteInput {
+        public final String configuredMode;
+        public final boolean hasRecordAudioPermission;
+        public final boolean hasIflytekSpeechService;
+        public final boolean hasExternalRecognitionService;
+        public final boolean hasApiKey;
+        public final String effectiveAudioMode;
+        public final boolean exoReady;
+        public final boolean keyguardLocked;
+        public final boolean screenOff;
+        public final boolean headsetEyesFree;
+        public final boolean supportsImeDictation;
+        public final boolean preferExoRoute;
+
+        public VoiceRouteInput(
+                String configuredMode,
+                boolean hasRecordAudioPermission,
+                boolean hasIflytekSpeechService,
+                boolean hasExternalRecognitionService,
+                boolean hasApiKey,
+                String effectiveAudioMode,
+                boolean exoReady,
+                boolean keyguardLocked,
+                boolean screenOff,
+                boolean headsetEyesFree,
+                boolean supportsImeDictation,
+                boolean preferExoRoute
+        ) {
+            this.configuredMode = configuredMode != null ? configuredMode : MODE_AUTO;
+            this.hasRecordAudioPermission = hasRecordAudioPermission;
+            this.hasIflytekSpeechService = hasIflytekSpeechService;
+            this.hasExternalRecognitionService = hasExternalRecognitionService;
+            this.hasApiKey = hasApiKey;
+            this.effectiveAudioMode = effectiveAudioMode != null ? effectiveAudioMode : "unsupported";
+            this.exoReady = exoReady;
+            this.keyguardLocked = keyguardLocked;
+            this.screenOff = screenOff;
+            this.headsetEyesFree = headsetEyesFree;
+            this.supportsImeDictation = supportsImeDictation;
+            this.preferExoRoute = preferExoRoute;
+        }
+    }
+
+    /**
+     * 语音路由决策计划：有序动作链（主选 + 降级链），严禁在前台带输入框时因纯文本模型或缺少本应用麦克风权限而阻断输入法语音听写。
+     */
+    public static final class VoiceRoutePlan {
+        public final VoiceRouteAction primary;
+        public final VoiceRouteAction secondary;
+        public final VoiceRouteAction tertiary;
+        public final boolean requiresShellMindRecordAudio;
+
+        public VoiceRoutePlan(
+                VoiceRouteAction primary,
+                VoiceRouteAction secondary,
+                VoiceRouteAction tertiary,
+                boolean requiresShellMindRecordAudio
+        ) {
+            this.primary = primary;
+            this.secondary = secondary;
+            this.tertiary = tertiary;
+            this.requiresShellMindRecordAudio = requiresShellMindRecordAudio;
+        }
+    }
+
     public interface VoiceCallback {
         void onListeningStarted(String engineBadge);
         void onVolumeLevel(int level0To100);
@@ -70,13 +157,19 @@ public class UniversalVoiceEngine {
         void onFinalTranscript(String finalText, String engineBadge);
         default void onRawAudioReadyForOnePass(byte[] wavBytes, String engineBadge) {}
         void onSwitchToImeAutoVoice();
+        default boolean isImeTargetEditTextFocused() { return true; }
+        default void onImeAutoVoiceResult(ImeVoiceOutcome outcome, String honestHint) {}
         void onVoiceError(String errorMsg);
     }
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    static final long IME_POLL_INTERVAL_MS = 80L;
+    static final long IME_POLL_TIMEOUT_MS = 900L;
 
     private static volatile boolean listening = false;
     private static volatile boolean userCancelled = false;
+    private static final AtomicLong imeTakeoverTokenSeq = new AtomicLong(0L);
+    private static volatile long activeImeTakeoverToken = 0L;
     private static volatile ISpeechRecognizer iflyBoundService;
     private static volatile ServiceConnection iflyConn;
     private static volatile Context iflyBoundCtx;
@@ -122,6 +215,15 @@ public class UniversalVoiceEngine {
     static final String NO_LOCAL_SPEECH_HINT =
             "当前手机未启用系统语音识别，请点输入框直接用输入法语音键说话";
 
+    static final String RECORD_AUDIO_NEEDED_HINT =
+            "还没开启麦克风权限，点下方「说话」即可授权";
+
+    static final String IME_KEYBOARD_OPEN_HONEST_HINT =
+            "已打开键盘，请直接点输入法上的语音键说话，说完点发送";
+
+    static final String IME_VOICE_CLICKED_HONEST_HINT =
+            "已打开输入法语音，说完确认文字后点发送";
+
     static boolean shouldAttemptOpenAiWhisper(
             String baseUrl,
             String model,
@@ -133,18 +235,158 @@ public class UniversalVoiceEngine {
                 baseUrl, model, wireProtocol, audioCapability, asrModel);
     }
 
-    public static void startDirectListening(Context ctx, VoiceCallback cb) {
-        if (ctx == null || cb == null) return;
-        final Context app = ctx.getApplicationContext();
-        stopListening(app);
+    /**
+     * 取消任何尚未完成的输入法语音键自动接管任务（例如用户切会话、手动打字、离页或点击取消）。
+     */
+    public static void cancelPendingImeVoiceTakeover(String reason) {
+        long prev = activeImeTakeoverToken;
+        if (prev != 0L) {
+            activeImeTakeoverToken = 0L;
+            SelfDiagnostics.log("VOICE", "Cancelled pending IME voice takeover token=" + prev + " reason=" + reason);
+        }
+    }
 
-        if (app.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            SelfDiagnostics.log("VOICE", "RECORD_AUDIO permission missing");
-            cb.onVoiceError("还没开启麦克风权限，点下方「说话」即可授权");
-            return;
+    static long beginImeVoiceTakeoverToken() {
+        long token = imeTakeoverTokenSeq.incrementAndGet();
+        activeImeTakeoverToken = token;
+        return token;
+    }
+
+    static boolean isImeVoiceTakeoverTokenActive(long token) {
+        return token != 0L && activeImeTakeoverToken == token && !userCancelled;
+    }
+
+    /**
+     * 纯 Java 语音路由决策状态机：
+     * 1. 前台且具备 EditText（foregroundForIme）时，纯文本模型（如 DeepSeek, effectiveAudioMode == "unsupported"）
+     *    在无外部语音识别/讯飞直连时一律无缝降级到 IME_VOICE_PANEL（端侧输入法语音转文字填入输入框），绝不误报 NO_LOCAL_SPEECH_HINT；
+     * 2. 绝不在委派输入法语音前要求 ShellMind 自身的麦克风权限：未授麦克风权限且前台可用输入法语音时，直接路由 IME_VOICE_PANEL；
+     * 3. 仅在真正需要本应用直录麦克风或无法使用输入法（如 ShellMindRecognitionService 无输入框、锁屏、熄屏、纯耳机、显式强锁 VAD）
+     *    且缺少麦克风权限时，才返回 NEED_RECORD_AUDIO_PERMISSION。
+     */
+    public static VoiceRoutePlan planVoiceRoute(VoiceRouteInput in) {
+        if (in == null) {
+            return new VoiceRoutePlan(VoiceRouteAction.ERROR_NO_LOCAL_SPEECH, null, null, false);
+        }
+        String mode = in.configuredMode;
+        boolean canUseVad = in.exoReady || (in.hasApiKey && !"unsupported".equals(in.effectiveAudioMode));
+        boolean foregroundForIme = in.supportsImeDictation && !in.keyguardLocked && !in.screenOff && !in.headsetEyesFree;
+
+        if (MODE_IME_PANEL.equals(mode)) {
+            if (in.supportsImeDictation) {
+                return new VoiceRoutePlan(VoiceRouteAction.IME_VOICE_PANEL, null, null, false);
+            }
+            return new VoiceRoutePlan(VoiceRouteAction.ERROR_NO_LOCAL_SPEECH, null, null, false);
         }
 
+        if (MODE_CLOUD_VAD.equals(mode)) {
+            if (!canUseVad) {
+                if (foregroundForIme) {
+                    return new VoiceRoutePlan(VoiceRouteAction.IME_VOICE_PANEL, null, null, false);
+                }
+                return new VoiceRoutePlan(VoiceRouteAction.ERROR_NO_LOCAL_SPEECH, null, null, false);
+            }
+            if (!in.hasRecordAudioPermission) {
+                return new VoiceRoutePlan(VoiceRouteAction.NEED_RECORD_AUDIO_PERMISSION, null, null, true);
+            }
+            return new VoiceRoutePlan(VoiceRouteAction.CLOUD_VAD, null, null, true);
+        }
+
+        VoiceRouteAction afterDirectFallback;
+        if (foregroundForIme) {
+            boolean preferImeOverVad = !in.hasRecordAudioPermission
+                    || !canUseVad
+                    || in.preferExoRoute
+                    || !in.hasApiKey;
+            if (preferImeOverVad) {
+                afterDirectFallback = VoiceRouteAction.IME_VOICE_PANEL;
+            } else {
+                afterDirectFallback = VoiceRouteAction.CLOUD_VAD;
+            }
+        } else {
+            if (canUseVad) {
+                afterDirectFallback = in.hasRecordAudioPermission
+                        ? VoiceRouteAction.CLOUD_VAD
+                        : VoiceRouteAction.NEED_RECORD_AUDIO_PERMISSION;
+            } else {
+                afterDirectFallback = VoiceRouteAction.ERROR_NO_LOCAL_SPEECH;
+            }
+        }
+
+        VoiceRouteAction secondaryAfterIme = (afterDirectFallback == VoiceRouteAction.IME_VOICE_PANEL
+                && canUseVad && in.hasRecordAudioPermission)
+                ? VoiceRouteAction.CLOUD_VAD
+                : null;
+
+        if (MODE_IFLYTEK.equals(mode)) {
+            if (in.hasIflytekSpeechService && (in.hasRecordAudioPermission || !foregroundForIme)) {
+                if (!in.hasRecordAudioPermission && !foregroundForIme) {
+                    return new VoiceRoutePlan(VoiceRouteAction.NEED_RECORD_AUDIO_PERMISSION, null, null, true);
+                }
+                VoiceRouteAction fb = (canUseVad && in.hasRecordAudioPermission)
+                        ? VoiceRouteAction.CLOUD_VAD : afterDirectFallback;
+                return new VoiceRoutePlan(VoiceRouteAction.IFLYTEK_BINDER, fb,
+                        fb == VoiceRouteAction.IME_VOICE_PANEL ? null : (foregroundForIme ? VoiceRouteAction.IME_VOICE_PANEL : null),
+                        in.hasRecordAudioPermission);
+            }
+            if (foregroundForIme) {
+                return new VoiceRoutePlan(VoiceRouteAction.IME_VOICE_PANEL, secondaryAfterIme, null, false);
+            }
+            return new VoiceRoutePlan(afterDirectFallback, null, null,
+                    afterDirectFallback == VoiceRouteAction.CLOUD_VAD
+                            || afterDirectFallback == VoiceRouteAction.NEED_RECORD_AUDIO_PERMISSION);
+        }
+
+        if (MODE_SYSTEM.equals(mode)) {
+            if (in.hasExternalRecognitionService) {
+                if (!in.hasRecordAudioPermission) {
+                    return foregroundForIme
+                            ? new VoiceRoutePlan(VoiceRouteAction.IME_VOICE_PANEL, null, null, false)
+                            : new VoiceRoutePlan(VoiceRouteAction.NEED_RECORD_AUDIO_PERMISSION, null, null, true);
+                }
+                VoiceRouteAction fb = (canUseVad && in.hasRecordAudioPermission)
+                        ? VoiceRouteAction.CLOUD_VAD : afterDirectFallback;
+                return new VoiceRoutePlan(VoiceRouteAction.EXTERNAL_RECOGNIZER, fb,
+                        foregroundForIme && fb != VoiceRouteAction.IME_VOICE_PANEL ? VoiceRouteAction.IME_VOICE_PANEL : null,
+                        true);
+            }
+            if (foregroundForIme) {
+                return new VoiceRoutePlan(VoiceRouteAction.IME_VOICE_PANEL, secondaryAfterIme, null, false);
+            }
+            return new VoiceRoutePlan(afterDirectFallback, null, null,
+                    afterDirectFallback == VoiceRouteAction.CLOUD_VAD
+                            || afterDirectFallback == VoiceRouteAction.NEED_RECORD_AUDIO_PERMISSION);
+        }
+
+        // AUTO 模式：
+        // 若未授 ShellMind 自身麦克风权限：前台直接无缝委派 IME_VOICE_PANEL（绝不卡死在权限弹窗）；非前台才索要权限。
+        if (!in.hasRecordAudioPermission) {
+            if (foregroundForIme) {
+                return new VoiceRoutePlan(VoiceRouteAction.IME_VOICE_PANEL, null, null, false);
+            }
+            return new VoiceRoutePlan(VoiceRouteAction.NEED_RECORD_AUDIO_PERMISSION, null, null, true);
+        }
+
+        if (in.hasExternalRecognitionService) {
+            VoiceRouteAction second = in.hasIflytekSpeechService ? VoiceRouteAction.IFLYTEK_BINDER : afterDirectFallback;
+            VoiceRouteAction third = in.hasIflytekSpeechService ? afterDirectFallback : secondaryAfterIme;
+            return new VoiceRoutePlan(VoiceRouteAction.EXTERNAL_RECOGNIZER, second, third, true);
+        }
+        if (in.hasIflytekSpeechService) {
+            return new VoiceRoutePlan(VoiceRouteAction.IFLYTEK_BINDER, afterDirectFallback, secondaryAfterIme, true);
+        }
+        return new VoiceRoutePlan(
+                afterDirectFallback,
+                secondaryAfterIme,
+                null,
+                afterDirectFallback == VoiceRouteAction.CLOUD_VAD
+                        || afterDirectFallback == VoiceRouteAction.NEED_RECORD_AUDIO_PERMISSION);
+    }
+
+    private static VoiceRouteInput buildRouteInputFromContext(Context app, boolean supportsImeDictation) {
         String mode = ConfigManager.prefs(app).getString("voice_engine_mode", MODE_AUTO);
+        boolean hasRecordPerm = app.checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                == PackageManager.PERMISSION_GRANTED;
         String defaultIme = Settings.Secure.getString(app.getContentResolver(), Settings.Secure.DEFAULT_INPUT_METHOD);
         boolean iflyAvailable = hasIflytekSpeechService(app);
         ComponentName extRec = findExternalRecognitionService(app, defaultIme);
@@ -153,90 +395,117 @@ public class UniversalVoiceEngine {
         boolean hasApiKey = !primaryKey.isEmpty() || !helperKey.isEmpty();
         boolean exoReady = ConfigManager.isExoPaired(app) || ConfigManager.hasUsableHubConfig(app);
         String effectiveAudioMode = hasApiKey ? ModelProfileManager.getEffectiveAudioMode(app) : "unsupported";
-        boolean textOnlyModelWithoutCloudAsr = hasApiKey && "unsupported".equals(effectiveAudioMode) && !exoReady;
-        boolean canUseVad = exoReady || (hasApiKey && !"unsupported".equals(effectiveAudioMode));
-
         KeyguardManager km = (KeyguardManager) app.getSystemService(Context.KEYGUARD_SERVICE);
         PowerManager pm = (PowerManager) app.getSystemService(Context.POWER_SERVICE);
         boolean keyguardLocked = km != null && km.isKeyguardLocked();
         boolean screenOff = pm != null && !pm.isInteractive();
         boolean headsetEyesFree = findHeadsetInputDevice(app) != null;
+        boolean preferExo = "prefer_exo".equals(ConfigManager.getExoRouteMode(app));
 
-        SelfDiagnostics.log("VOICE", "startDirectListening mode=" + mode
-                + " ime=" + defaultIme + " ifly=" + iflyAvailable + " hasKey=" + hasApiKey
-                + " audioMode=" + effectiveAudioMode + " exo=" + exoReady
-                + " locked=" + keyguardLocked + " screenOff=" + screenOff + " headset=" + headsetEyesFree
-                + " extRec=" + (extRec != null ? extRec.flattenToShortString() : "none"));
+        return new VoiceRouteInput(
+                mode,
+                hasRecordPerm,
+                iflyAvailable,
+                extRec != null,
+                hasApiKey,
+                effectiveAudioMode,
+                exoReady,
+                keyguardLocked,
+                screenOff,
+                headsetEyesFree,
+                supportsImeDictation,
+                preferExo);
+    }
 
-        final Runnable noSpeechFallback = textOnlyModelWithoutCloudAsr
-                ? () -> MAIN.post(() -> cb.onVoiceError(NO_LOCAL_SPEECH_HINT))
-                : () -> triggerImeAutoVoicePanel(app, cb, null);
+    /**
+     * 判断当前无麦克风权限时是否可直接委派给键盘输入法语音听写，无需提前向用户强制索要本应用麦克风权限。
+     */
+    public static boolean canUseImeWithoutRecordAudio(Context ctx, boolean supportsImeDictation) {
+        if (ctx == null || !supportsImeDictation) return false;
+        Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        VoiceRoutePlan plan = planVoiceRoute(buildRouteInputFromContext(app, true));
+        return plan.primary == VoiceRouteAction.IME_VOICE_PANEL && !plan.requiresShellMindRecordAudio;
+    }
 
-        if (MODE_IME_PANEL.equals(mode)) {
-            triggerImeAutoVoicePanel(app, cb, null);
+    public static void startDirectListening(Context ctx, VoiceCallback cb) {
+        startDirectListening(ctx, true, cb);
+    }
+
+    public static void startDirectListening(Context ctx, boolean supportsImeDictation, VoiceCallback cb) {
+        if (ctx == null || cb == null) return;
+        final Context app = ctx.getApplicationContext();
+        stopListening(app);
+        userCancelled = false;
+
+        String defaultIme = Settings.Secure.getString(app.getContentResolver(), Settings.Secure.DEFAULT_INPUT_METHOD);
+        ComponentName extRec = findExternalRecognitionService(app, defaultIme);
+        VoiceRouteInput routeIn = buildRouteInputFromContext(app, supportsImeDictation);
+        VoiceRoutePlan plan = planVoiceRoute(routeIn);
+
+        SelfDiagnostics.log("VOICE", "startDirectListening mode=" + routeIn.configuredMode
+                + " ime=" + defaultIme + " ifly=" + routeIn.hasIflytekSpeechService
+                + " hasKey=" + routeIn.hasApiKey + " audioMode=" + routeIn.effectiveAudioMode
+                + " exo=" + routeIn.exoReady + " micPerm=" + routeIn.hasRecordAudioPermission
+                + " supportsIme=" + supportsImeDictation
+                + " locked=" + routeIn.keyguardLocked + " screenOff=" + routeIn.screenOff
+                + " headset=" + routeIn.headsetEyesFree
+                + " extRec=" + (extRec != null ? extRec.flattenToShortString() : "none")
+                + " plan=" + plan.primary + "->" + plan.secondary + "->" + plan.tertiary);
+
+        executeVoiceAction(app, extRec, cb, plan.primary, plan.secondary, plan.tertiary);
+    }
+
+    private static void executeVoiceAction(
+            Context app,
+            ComponentName extRec,
+            VoiceCallback cb,
+            VoiceRouteAction action,
+            VoiceRouteAction next1,
+            VoiceRouteAction next2
+    ) {
+        if (action == null) {
+            MAIN.post(() -> cb.onVoiceError(NO_LOCAL_SPEECH_HINT));
             return;
         }
-        if (MODE_CLOUD_VAD.equals(mode)) {
-            if (!canUseVad) {
+        Runnable nextRunnable = next1 != null
+                ? () -> executeVoiceAction(app, extRec, cb, next1, next2, null)
+                : null;
+
+        switch (action) {
+            case NEED_RECORD_AUDIO_PERMISSION:
+                SelfDiagnostics.log("VOICE", "Microphone permission required for non-IME route");
+                MAIN.post(() -> cb.onVoiceError(RECORD_AUDIO_NEEDED_HINT));
+                return;
+            case ERROR_NO_LOCAL_SPEECH:
                 MAIN.post(() -> cb.onVoiceError(NO_LOCAL_SPEECH_HINT));
                 return;
-            }
-            startCloudMicVad(app, cb);
-            return;
+            case IME_VOICE_PANEL:
+                triggerImeAutoVoicePanel(app, cb, nextRunnable);
+                return;
+            case CLOUD_VAD:
+                startCloudMicVad(app, cb);
+                return;
+            case IFLYTEK_BINDER:
+                startIflytekDirectBinder(app, cb, nextRunnable != null
+                        ? nextRunnable
+                        : () -> MAIN.post(() -> cb.onVoiceError(NO_LOCAL_SPEECH_HINT)));
+                return;
+            case EXTERNAL_RECOGNIZER:
+                if (extRec != null) {
+                    startExternalSystemRecognizer(app, extRec, cb, nextRunnable != null
+                            ? nextRunnable
+                            : () -> MAIN.post(() -> cb.onVoiceError(NO_LOCAL_SPEECH_HINT)));
+                } else if (nextRunnable != null) {
+                    nextRunnable.run();
+                } else {
+                    MAIN.post(() -> cb.onVoiceError(NO_LOCAL_SPEECH_HINT));
+                }
+                return;
         }
-        if (MODE_IFLYTEK.equals(mode) && iflyAvailable) {
-            startIflytekDirectBinder(app, cb, canUseVad ? () -> startCloudMicVad(app, cb) : noSpeechFallback);
-            return;
-        }
-        if (MODE_SYSTEM.equals(mode) && extRec != null) {
-            startExternalSystemRecognizer(app, extRec, cb, canUseVad ? () -> startCloudMicVad(app, cb) : noSpeechFallback);
-            return;
-        }
-
-        // AUTO 直听策略：
-        // 1. 优先不弹键盘的系统级 RecognitionService（先把语音转文字，兼容 DeepSeek 等纯文本模型）
-        // 2. 其次本机讯飞直连 ASR；若均不可用，纯文本模型绝不乱撞云端 /audio/transcriptions 404，直接诚实提示用输入法语音键
-        boolean foregroundForIme = !keyguardLocked && !screenOff && !headsetEyesFree;
-        boolean preferImeOverVad = foregroundForIme
-                && ("prefer_exo".equals(ConfigManager.getExoRouteMode(app))
-                        || (primaryKey.isEmpty() && helperKey.isEmpty()));
-        final Runnable afterDirectAsrFallback = textOnlyModelWithoutCloudAsr
-                ? noSpeechFallback
-                : (preferImeOverVad
-                    ? () -> triggerImeAutoVoicePanel(app, cb, () -> { if (canUseVad) startCloudMicVad(app, cb); })
-                    : (canUseVad ? () -> startCloudMicVad(app, cb) : noSpeechFallback));
-
-        if (extRec != null) {
-            Runnable extFallback = iflyAvailable
-                    ? () -> startIflytekDirectBinder(app, cb, afterDirectAsrFallback)
-                    : afterDirectAsrFallback;
-            startExternalSystemRecognizer(app, extRec, cb, extFallback);
-            return;
-        }
-        // 2. 优先本机讯飞直连 ASR（0.2s 本地/端云直出中文文本，不走海外模型节点）
-        if (iflyAvailable) {
-            startIflytekDirectBinder(app, cb, afterDirectAsrFallback);
-            return;
-        }
-        // 3. 纯文本模型且无本机系统语音识别时，直接诚实告知，不瞎录音再撞 404
-        if (textOnlyModelWithoutCloudAsr) {
-            noSpeechFallback.run();
-            return;
-        }
-        // 4. 前台无 Key 或 prefer_exo 时优先输入法语音面板直转中文，找不到语音键再自动回落 VAD
-        if (preferImeOverVad) {
-            triggerImeAutoVoicePanel(app, cb, () -> { if (canUseVad) startCloudMicVad(app, cb); });
-            return;
-        }
-        // 5. 有支持语音的本地模型 Key 或已配对电脑联动时，0ms 启动本进程原生麦克风 / 蓝牙 VAD 直听
-        if (canUseVad) {
-            startCloudMicVad(app, cb);
-            return;
-        }
-        triggerImeAutoVoicePanel(app, cb, null);
     }
 
     public static void finishAndCommitNow(Context ctx) {
+        cancelPendingImeVoiceTakeover("finish_commit");
         activeVadStopToken.set(true);
         try {
             ISpeechRecognizer ifly = iflyBoundService;
@@ -252,6 +521,7 @@ public class UniversalVoiceEngine {
     public static void stopListening(Context ctx) {
         listening = false;
         userCancelled = true;
+        cancelPendingImeVoiceTakeover("stop_listening");
         activeVadStopToken.set(true);
         try {
             ISpeechRecognizer ifly = iflyBoundService;
@@ -582,34 +852,130 @@ public class UniversalVoiceEngine {
         });
     }
 
-    // ==================== Tier 3: 搜狗/百度/微信输入法软键盘语音面板毫秒自点亮 ====================
+    // ==================== Tier 3: 讯飞/搜狗/百度/微信/Gboard 软键盘语音面板安全动态接管 ====================
+
+    interface SleepFn {
+        void sleep(long millis) throws InterruptedException;
+    }
+
+    /**
+     * 纯 Java 可单测的动态轮询器（替代固定 Thread.sleep(360)）：
+     * 每 80ms 轮询等待可见 TYPE_INPUT_METHOD 窗口，最多约 900ms；
+     * 若期间令牌失效（取消/切会话/手动打字）或目标输入框失焦，立即中止返回 CANCELLED，绝不点击；
+     * 若始终无可见 IME 窗口，返回 IME_WINDOW_NOT_VISIBLE，绝不盲点历史缓存坐标；
+     * 若 IME 窗口已出现但未匹配到已验证语音按钮（多观察 2 轮防延迟渲染），返回 KEYBOARD_OPEN_MANUAL_VOICE。
+     */
+    static ImeVoiceOutcome runImeAutoVoicePollingLoop(
+            BooleanSupplier isTokenAndFocusStillValid,
+            Supplier<ShellMindAccessibilityService.ImeClickResult> attemptClickOnce,
+            long pollIntervalMs,
+            long maxWaitMs,
+            SleepFn sleeper
+    ) {
+        long interval = Math.max(10L, pollIntervalMs);
+        long timeout = Math.max(interval, maxWaitMs);
+        int maxRounds = Math.max(1, (int) Math.ceil((double) timeout / interval));
+        int visibleWithoutButtonStreak = 0;
+
+        for (int round = 0; round < maxRounds; round++) {
+            if (isTokenAndFocusStillValid == null || !isTokenAndFocusStillValid.getAsBoolean()) {
+                return ImeVoiceOutcome.CANCELLED;
+            }
+            ShellMindAccessibilityService.ImeClickResult res =
+                    attemptClickOnce != null ? attemptClickOnce.get() : ShellMindAccessibilityService.ImeClickResult.NO_IME_WINDOW;
+            if (res == ShellMindAccessibilityService.ImeClickResult.CANCELLED) {
+                return ImeVoiceOutcome.CANCELLED;
+            }
+            if (res == ShellMindAccessibilityService.ImeClickResult.CLICKED) {
+                return ImeVoiceOutcome.CLICKED;
+            }
+            if (res == ShellMindAccessibilityService.ImeClickResult.NO_VOICE_BUTTON) {
+                visibleWithoutButtonStreak++;
+                if (visibleWithoutButtonStreak >= 3) {
+                    return ImeVoiceOutcome.KEYBOARD_OPEN_MANUAL_VOICE;
+                }
+            } else {
+                visibleWithoutButtonStreak = 0;
+            }
+            if (round + 1 < maxRounds) {
+                try {
+                    if (sleeper != null) {
+                        sleeper.sleep(interval);
+                    } else {
+                        Thread.sleep(interval);
+                    }
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return ImeVoiceOutcome.CANCELLED;
+                }
+            }
+        }
+        if (isTokenAndFocusStillValid == null || !isTokenAndFocusStillValid.getAsBoolean()) {
+            return ImeVoiceOutcome.CANCELLED;
+        }
+        return visibleWithoutButtonStreak > 0
+                ? ImeVoiceOutcome.KEYBOARD_OPEN_MANUAL_VOICE
+                : ImeVoiceOutcome.IME_WINDOW_NOT_VISIBLE;
+    }
 
     private static void triggerImeAutoVoicePanel(Context app, VoiceCallback cb) {
         triggerImeAutoVoicePanel(app, cb, null);
     }
 
     private static void triggerImeAutoVoicePanel(Context app, VoiceCallback cb, Runnable onFallbackIfNoButton) {
-        SelfDiagnostics.log("VOICE", "Activating IME_AUTO_VOICE panel (IME-First)");
+        final long token = beginImeVoiceTakeoverToken();
+        SelfDiagnostics.log("VOICE", "Activating IME_AUTO_VOICE panel (token=" + token + ")");
         MAIN.post(cb::onSwitchToImeAutoVoice);
-        if (PrivilegeSeedManager.hasWriteSecureSettings(app)) {
-            new Thread(() -> {
-                try {
-                    Thread.sleep(360);
-                    boolean clicked = PrivilegeSeedManager.withAccessibilityPulse(app, 950,
-                            ShellMindAccessibilityService::autoTriggerImeVoiceButton);
-                    SelfDiagnostics.log("VOICE", "IME voice button auto-clicked=" + clicked);
-                    if (!clicked && onFallbackIfNoButton != null) {
-                        SelfDiagnostics.log("VOICE", "IME voice button missing -> fallback to VAD");
-                        MAIN.post(onFallbackIfNoButton);
-                    }
-                } catch (Throwable e) {
-                    SelfDiagnostics.log("VOICE", "IME auto-click err: " + e.getMessage());
-                    if (onFallbackIfNoButton != null) {
-                        MAIN.post(onFallbackIfNoButton);
-                    }
+
+        if (!PrivilegeSeedManager.hasWriteSecureSettings(app)
+                || AutoStealthGuard.isAnyStealthActive(app)) {
+            // 无自动点按条件时：诚实保持键盘打开，提示用户直接点输入法语音键，不发假成功提示
+            MAIN.postDelayed(() -> {
+                if (isImeVoiceTakeoverTokenActive(token)) {
+                    cb.onImeAutoVoiceResult(ImeVoiceOutcome.KEYBOARD_OPEN_MANUAL_VOICE, IME_KEYBOARD_OPEN_HONEST_HINT);
                 }
-            }).start();
+            }, 160L);
+            return;
         }
+
+        new Thread(() -> {
+            final BooleanSupplier stillValid = () -> isImeVoiceTakeoverTokenActive(token)
+                    && !AutoStealthGuard.isAnyStealthActive(app)
+                    && cb.isImeTargetEditTextFocused();
+            ImeVoiceOutcome outcome = ImeVoiceOutcome.IME_WINDOW_NOT_VISIBLE;
+            try {
+                outcome = PrivilegeSeedManager.withAccessibilityPulse(app, 1200, svc ->
+                        runImeAutoVoicePollingLoop(
+                                stillValid,
+                                () -> svc.autoTriggerImeVoiceButtonWithStatus(stillValid),
+                                IME_POLL_INTERVAL_MS,
+                                IME_POLL_TIMEOUT_MS,
+                                Thread::sleep));
+            } catch (Throwable e) {
+                SelfDiagnostics.log("VOICE", "IME auto-click err: " + e.getMessage());
+                outcome = stillValid.getAsBoolean()
+                        ? ImeVoiceOutcome.KEYBOARD_OPEN_MANUAL_VOICE
+                        : ImeVoiceOutcome.CANCELLED;
+            }
+            final ImeVoiceOutcome finalOutcome = outcome;
+            SelfDiagnostics.log("VOICE", "IME voice takeover token=" + token + " outcome=" + finalOutcome);
+            if (finalOutcome == ImeVoiceOutcome.CANCELLED || !isImeVoiceTakeoverTokenActive(token)) {
+                return;
+            }
+            if (activeImeTakeoverToken == token) {
+                activeImeTakeoverToken = 0L;
+            }
+            if (finalOutcome == ImeVoiceOutcome.CLICKED) {
+                MAIN.post(() -> cb.onImeAutoVoiceResult(ImeVoiceOutcome.CLICKED, IME_VOICE_CLICKED_HONEST_HINT));
+                return;
+            }
+            if (onFallbackIfNoButton != null) {
+                SelfDiagnostics.log("VOICE", "IME voice button unavailable -> fallback to next voice route");
+                MAIN.post(onFallbackIfNoButton);
+                return;
+            }
+            MAIN.post(() -> cb.onImeAutoVoiceResult(finalOutcome, IME_KEYBOARD_OPEN_HONEST_HINT));
+        }, "sm-ime-voice-poll").start();
     }
 
     // ==================== Tier 4: 全机型原生麦克风 / 蓝牙耳机 VAD 直听 + 3 模型容灾秒转写 ====================

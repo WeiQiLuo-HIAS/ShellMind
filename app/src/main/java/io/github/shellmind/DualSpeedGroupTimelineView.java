@@ -118,7 +118,7 @@ public final class DualSpeedGroupTimelineView extends LinearLayout {
     static final int BODY_COLLAPSE_TECH_CHAR_THRESHOLD = 240;
     static final int BODY_PREVIEW_MAX_LINES = 5;
     static final int BODY_PREVIEW_MAX_CHARS = 260;
-    public static final String ANONYMOUS_JUMP_BLOCKED_HINT = "当前为匿名讨论，揭盲后可查看原会话";
+    public static final String ANONYMOUS_JUMP_BLOCKED_HINT = "当前为匿名讨论，公布后可查看成员";
 
     /** 时间线渲染块类型。 */
     public enum BlockKind {
@@ -338,14 +338,14 @@ public final class DualSpeedGroupTimelineView extends LinearLayout {
             case "idle":
                 return "空闲";
             case "claimed":
-                return "已认领";
+                return "处理中";
             case "released":
-                return "已交还";
+                return "已完成";
             case "handoff":
-                return "已交接";
+                return "已转交";
             case "skipped":
             case "muted":
-                return "已静音跳过";
+                return "已跳过";
             default:
                 return s;
         }
@@ -384,7 +384,7 @@ public final class DualSpeedGroupTimelineView extends LinearLayout {
 
     /** 将折叠后的纯机器过程日志格式化为极轻单行提示（隐藏工单号与系统编号）。 */
     public static String formatProcessLogSummary(List<HarnessV2Contracts.DualSpeedMessage> logs) {
-        if (logs == null || logs.isEmpty()) return "协作流转提示";
+        if (logs == null || logs.isEmpty()) return "进度记录";
         if (logs.size() == 1) {
             HarnessV2Contracts.DualSpeedMessage only = logs.get(0);
             String actor = cleanHumanParticipantName(only != null ? only.actor : "");
@@ -393,7 +393,7 @@ public final class DualSpeedGroupTimelineView extends LinearLayout {
                 return actor + " " + action;
             }
             if (!action.isEmpty()) return action;
-            return "1 条系统流转提示";
+            return "1 条进度记录";
         }
         Set<String> actors = new LinkedHashSet<>();
         for (HarnessV2Contracts.DualSpeedMessage m : logs) {
@@ -402,7 +402,7 @@ public final class DualSpeedGroupTimelineView extends LinearLayout {
             if (!a.isEmpty()) actors.add(a);
         }
         String whoPrefix = actors.isEmpty() ? "" : (String.join("、", actors) + " · ");
-        return whoPrefix + logs.size() + " 条协作流转提示";
+        return whoPrefix + logs.size() + " 条进度记录";
     }
 
     private static String summarizeSingleProcessLogAction(String rawText) {
@@ -414,16 +414,16 @@ public final class DualSpeedGroupTimelineView extends LinearLayout {
             return "自动已读";
         }
         if (s.contains("认领") || s.contains("领取") || s.contains("接手") || low.startsWith("claim")) {
-            return "已认领任务";
+            return "处理中";
         }
         if (s.contains("交还") || s.contains("归还") || s.contains("释放") || low.startsWith("release")) {
-            return "已交还任务";
+            return "已完成";
         }
         if (s.contains("移交") || s.contains("交接") || low.startsWith("handoff")) {
-            return "已交接任务";
+            return "已转交";
         }
         if (s.contains("签收") || low.startsWith("ack")) {
-            return "已签收";
+            return "已收到";
         }
         if (s.contains("送达") || s.contains("投递") || low.startsWith("deliver")) {
             return "已送达";
@@ -433,7 +433,7 @@ public final class DualSpeedGroupTimelineView extends LinearLayout {
         }
         if (s.contains("加入")) return "已加入群聊";
         if (s.contains("离开")) return "已离开群聊";
-        if (s.contains("心跳") || low.startsWith("heartbeat")) return "心跳正常";
+        if (s.contains("心跳") || low.startsWith("heartbeat")) return "在线";
         if (s.contains("排队") || low.startsWith("queued")) return "排队等待中";
         return "状态更新";
     }
@@ -1459,7 +1459,7 @@ public final class DualSpeedGroupTimelineView extends LinearLayout {
                         ? s.topicLabel : formatProcessLogSummary(block.threadMessages);
                 strip.addView(single(label(ctx, summaryText, 12, t.textSecondary, t)), weight());
                 strip.addView(label(ctx, procExpanded ? "收起" : "展开", 12, t.accentTextHex(), t), WRAP, WRAP);
-                strip.setContentDescription(summaryText + (procExpanded ? "，收起流转记录" : "，展开流转记录"));
+                strip.setContentDescription(summaryText + (procExpanded ? "，收起进度记录" : "，展开进度记录"));
                 clickable(strip, v -> { if (cb != null) cb.onToggleThread(block.threadId, !procExpanded); });
                 return strip;
             }
@@ -1529,7 +1529,7 @@ public final class DualSpeedGroupTimelineView extends LinearLayout {
                     entry.addView(label(c, "更新时间  " + timeText, 12, t.textSecondary, t));
                 }
                 if (!target.ackSummary.isEmpty() && !isSystemGeneratedCode(target.ackSummary)) {
-                    entry.addView(label(c, "回执摘要  " + target.ackSummary, 13, t.textSecondary, t));
+                    entry.addView(label(c, "处理说明  " + target.ackSummary, 13, t.textSecondary, t));
                 }
                 if (!target.reply.isEmpty()) {
                     TextView heading = label(c, "原回复", 12, t.accentTextHex(), t);
@@ -1627,7 +1627,7 @@ public final class DualSpeedGroupTimelineView extends LinearLayout {
             moreActions.setGravity(Gravity.CENTER);
             moreActions.setMinimumWidth(dp(c, 34));
             moreActions.setPaddingRelative(dp(c, 4), 0, 0, 0);
-            moreActions.setContentDescription("更多消息操作：转给电脑执行或沉淀为知识卡");
+            moreActions.setContentDescription("更多消息操作：转给电脑执行或存进记忆");
             clickable(moreActions, v -> showMessageQuickActionsDialog(c, m, card, t, cb));
             meta.addView(moreActions, WRAP, WRAP);
         }
@@ -2084,7 +2084,7 @@ public final class DualSpeedGroupTimelineView extends LinearLayout {
 
         public String receipt(String id) {
             if (!locked(id)) return "";
-            if (!confirmed.contains(id)) return "等待处理回执";
+            if (!confirmed.contains(id)) return "等待确认";
             return submitted.get(id) == ApprovalDecision.ALLOW_ONCE ? "已允许本次" : "已拒绝";
         }
     }

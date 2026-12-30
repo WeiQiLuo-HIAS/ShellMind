@@ -5,17 +5,20 @@ import android.content.SharedPreferences;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.File;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Predicate;
 
 import static io.github.shellmind.RemoteCodexChat.*;
 
@@ -25,6 +28,7 @@ final class RemoteConversationState {
     static final long POLL_FAST_MS = 2500L;
     static final long POLL_IDLE_MS = 6500L;
     static final long FAST_POLL_MAX_WINDOW_MS = 600_000L;
+    static final long STALE_FAILED_PRUNE_MS = 30L * 60L * 1000L;
     static final int MESSAGE_CACHE_MAX_SESSIONS = 8;
     static final int PERSISTED_PAGE_CACHE_MAX_SESSIONS = 12;
     private static final int PERSISTED_PAGE_MAX_MESSAGES = 40;
@@ -875,6 +879,94 @@ final class RemoteConversationState {
         return removed;
     }
 
+    /**
+     * 手动删除一条发送失败的本地气泡：立即从内存队列与磁盘持久化状态中清除。
+     */
+    boolean dismissFailedOptimistic(Target target, String localId) {
+        return removeOptimistic(target, localId);
+    }
+
+    private static final Predicate<String> DEFAULT_LOCAL_FILE_EXISTS = path -> {
+        if (path == null || path.trim().isEmpty()) return false;
+        try {
+            File f = new File(path.trim());
+            return f.isFile() && f.length() > 0L;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    };
+
+    static boolean hasNewerServerActivityAfterTurn(List<Message> serverList, OptimisticTurn turn) {
+        if (serverList == null || serverList.isEmpty() || turn == null) return false;
+        if (!turn.baselineLastServerId.isEmpty()) {
+            int anchorIdx = findExactBaselineAnchorIndex(serverList, turn);
+            if (anchorIdx >= 0) {
+                return anchorIdx < serverList.size() - 1;
+            }
+            // 原发送基线消息已被更新的服务端历史顶出当前最新窗口
+            return true;
+        }
+        return serverList.size() > turn.baselineServerCount;
+    }
+
+    static boolean areLocalMaterialAttachmentsExpired(OptimisticTurn turn, Predicate<String> fileExistsCheck) {
+        if (turn == null || !turn.hasMaterials) return false;
+        Predicate<String> check = fileExistsCheck != null ? fileExistsCheck : DEFAULT_LOCAL_FILE_EXISTS;
+        if (turn.attachments == null || turn.attachments.isEmpty()) {
+            return true;
+        }
+        for (Attachment att : turn.attachments) {
+            if (att != null && att.localPath != null && !att.localPath.trim().isEmpty()
+                    && check.test(att.localPath.trim())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    int pruneStaleFailedTurns(Target target, List<Message> serverList, long nowMs) {
+        return pruneStaleFailedTurns(target, serverList, nowMs, DEFAULT_LOCAL_FILE_EXISTS);
+    }
+
+    /**
+     * 自动清理陈旧或已无法重试的本地 FAILED 气泡：
+     * 1. 距今 >= 30 分钟且同一会话已有更新的服务端成功消息；
+     * 2. 或待发本地附件已全部失效/不存在且无法重试（且当前草稿箱未附着新文件）；
+     * 刚刚失败（< 30 分钟）且附件完好（或纯文本）的新失败气泡保留供用户点重试或手动删除。
+     */
+    int pruneStaleFailedTurns(
+            Target target,
+            List<Message> serverList,
+            long nowMs,
+            Predicate<String> fileExistsCheck
+    ) {
+        if (target == null) return 0;
+        List<OptimisticTurn> list = optimisticByTarget.get(target.key());
+        if (list == null || list.isEmpty()) return 0;
+        boolean draftAttached = attached(target);
+        int pruned = 0;
+        Iterator<OptimisticTurn> it = list.iterator();
+        while (it.hasNext()) {
+            OptimisticTurn turn = it.next();
+            if (turn == null || turn.status != OptimisticStatus.FAILED) continue;
+            long ageMs = (nowMs > 0L && turn.createdAtMs > 0L && nowMs >= turn.createdAtMs)
+                    ? (nowMs - turn.createdAtMs)
+                    : 0L;
+            boolean staleWithNewerMessages = ageMs >= STALE_FAILED_PRUNE_MS
+                    && hasNewerServerActivityAfterTurn(serverList, turn);
+            boolean expiredAttachments = !draftAttached
+                    && areLocalMaterialAttachmentsExpired(turn, fileExistsCheck);
+            if (staleWithNewerMessages || expiredAttachments) {
+                it.remove();
+                pruned++;
+            }
+        }
+        if (pruned > 0) {
+            persistState();
+        }
+        return pruned;
+    }
+
     List<OptimisticTurn> optimisticTurns(Target target) {
         if (target == null) return Collections.emptyList();
         List<OptimisticTurn> list = optimisticByTarget.get(target.key());
@@ -1178,6 +1270,9 @@ final class RemoteConversationState {
             }
         }
         List<Message> serverList = collapseSamePagePendingDuplicates(new ArrayList<>(dedupedServer.values()));
+        if (target != null && !serverList.isEmpty()) {
+            pruneStaleFailedTurns(target, serverList, nowMs, DEFAULT_LOCAL_FILE_EXISTS);
+        }
         List<OptimisticTurn> turns = target == null
                 ? Collections.emptyList()
                 : optimisticByTarget.getOrDefault(target.key(), Collections.emptyList());

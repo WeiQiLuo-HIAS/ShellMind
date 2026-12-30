@@ -28,6 +28,7 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.regex.Pattern;
 
 /**
@@ -1698,79 +1699,303 @@ public class ShellMindAccessibilityService extends AccessibilityService {
         return null;
     }
 
-    /**
-     * 跨输入法通用适配：
-     * 在 TYPE_INPUT_METHOD 软键盘窗口内毫秒级定位「语音输入 / 麦克风」按钮并自动触发直听，同时缓存坐标供下次秒点。
-     */
-    public boolean autoTriggerImeVoiceButton() {
-        List<AccessibilityWindowInfo> windows = getWindows();
-        if (windows != null) {
-            String[] voiceLabels = {"语音输入", "语音", "麦克风", "长按说话", "点击说话", "Voice input", "Voice"};
-            for (AccessibilityWindowInfo win : windows) {
-                if (win == null || win.getType() != AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue;
-                AccessibilityNodeInfo root = win.getRoot();
-                if (root == null) continue;
-                AccessibilityNodeInfo hit = null;
-                AccessibilityNodeInfo parent = null;
-                try {
-                    hit = findVoiceNodeInIme(root, voiceLabels);
-                    if (hit != null) {
-                        Rect r = new Rect();
-                        hit.getBoundsInScreen(r);
-                        if (r.centerX() > 0 && r.centerY() > 0) {
-                            ConfigManager.prefs(this).edit()
-                                    .putInt("learned_ime_mic_x", r.centerX())
-                                    .putInt("learned_ime_mic_y", r.centerY())
-                                    .apply();
-                        }
-                        if (hit.isClickable() && hit.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                            return true;
-                        }
-                        parent = hit.getParent();
-                        if (parent != null && parent.isClickable() && parent.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                            return true;
-                        }
-                        if (r.width() > 0 && r.height() > 0) {
-                            return dispatchTap(r.centerX(), r.centerY(), r, "开启输入法语音", "");
-                        }
-                    }
-                } finally {
-                    if (parent != null && parent != hit && parent != root) recycleNodeQuietly(parent);
-                    if (hit != null && hit != root) recycleNodeQuietly(hit);
-                    recycleNodeQuietly(root);
-                }
-            }
-        }
-        int savedX = ConfigManager.prefs(this).getInt("learned_ime_mic_x", -1);
-        int savedY = ConfigManager.prefs(this).getInt("learned_ime_mic_y", -1);
-        if (savedX > 0 && savedY > 0) {
-            return dispatchTap(savedX, savedY, null, "开启输入法语音", "");
-        }
-        return false;
+    public enum ImeClickResult {
+        CLICKED,
+        NO_IME_WINDOW,
+        NO_VOICE_BUTTON,
+        CANCELLED
     }
 
-    private AccessibilityNodeInfo findVoiceNodeInIme(AccessibilityNodeInfo node, String[] labels) {
-        if (node == null || !node.isVisibleToUser()) return null;
+    /**
+     * 可见输入法窗口矩形边界（纯 Java 数据类，便于 JVM 单测）。
+     */
+    public static final class ImeBounds {
+        public final int left;
+        public final int top;
+        public final int right;
+        public final int bottom;
+
+        public ImeBounds(int left, int top, int right, int bottom) {
+            this.left = left;
+            this.top = top;
+            this.right = right;
+            this.bottom = bottom;
+        }
+
+        public int width() {
+            return right - left;
+        }
+
+        public int height() {
+            return bottom - top;
+        }
+
+        public boolean isValid() {
+            return width() >= 100 && height() >= 80 && right > 0 && bottom > 0;
+        }
+
+        public boolean containsBounds(int l, int t, int r, int b) {
+            if (!isValid() || r <= l || b <= t) return false;
+            int cx = (l + r) / 2;
+            int cy = (t + b) / 2;
+            return cx >= left - 4 && cx <= right + 4 && cy >= top - 4 && cy <= bottom + 4;
+        }
+    }
+
+    /**
+     * 输入法窗口内候选控件快照（纯 Java 数据类，跨讯飞/搜狗/百度/微信/Gboard 通用语义匹配）。
+     */
+    public static final class ImeNodeCandidate {
+        public final String text;
+        public final String contentDescription;
+        public final String tooltipText;
+        public final String viewIdResourceName;
+        public final boolean visibleToUser;
+        public final boolean clickable;
+        public final boolean enabled;
+        public final int left;
+        public final int top;
+        public final int right;
+        public final int bottom;
+
+        public ImeNodeCandidate(
+                String text,
+                String contentDescription,
+                String tooltipText,
+                String viewIdResourceName,
+                boolean visibleToUser,
+                boolean clickable,
+                boolean enabled,
+                int left,
+                int top,
+                int right,
+                int bottom
+        ) {
+            this.text = text != null ? text : "";
+            this.contentDescription = contentDescription != null ? contentDescription : "";
+            this.tooltipText = tooltipText != null ? tooltipText : "";
+            this.viewIdResourceName = viewIdResourceName != null ? viewIdResourceName : "";
+            this.visibleToUser = visibleToUser;
+            this.clickable = clickable;
+            this.enabled = enabled;
+            this.left = left;
+            this.top = top;
+            this.right = right;
+            this.bottom = bottom;
+        }
+
+        public int centerX() {
+            return (left + right) / 2;
+        }
+
+        public int centerY() {
+            return (top + bottom) / 2;
+        }
+    }
+
+    /**
+     * 跨主流中文输入法（讯飞 / 搜狗 / 百度 / 微信输入法 / Gboard）安全语义语音键匹配器：
+     * - 仅在可见且尺寸有效的 TYPE_INPUT_METHOD 窗口内工作，绝不盲点历史缓存坐标；
+     * - 同时核对 contentDescription / text / tooltipText / viewIdResourceName；
+     * - 严格排除设置、表情、清除、关闭、收起、语音包、播报等误匹配按钮。
+     */
+    public static final class ImeVoiceNodeMatcher {
+        private static final String[] STRONG_VOICE_PHRASES = {
+                "语音输入", "语音转文字", "长按说话", "点击说话", "按住说话",
+                "voice input", "voice typing", "speech input", "dictation"
+        };
+        private static final String[] GENERAL_VOICE_TOKENS = {
+                "语音", "麦克风", "话筒", "voice", "speech", "microphone", "mic", "audio", "asr"
+        };
+        private static final String[] EXCLUDED_TOKENS = {
+                "设置", "语音设置", "键盘设置", "皮肤", "主题", "表情", "颜文字", "斗图", "贴纸",
+                "清除", "清空", "删除", "退格", "关闭", "收起", "取消", "返回",
+                "语音包", "变声", "播报", "朗读", "中/英", "符号", "剪贴板", "商店",
+                "settings", "setting", "config", "pref", "emoji", "sticker", "gif",
+                "clear", "delete", "backspace", "close", "dismiss", "cancel", "back",
+                "tts", "read_aloud", "voice_pack", "voice_setting", "audio_play",
+                "clipboard", "symbol", "globe", "theme", "skin"
+        };
+
+        public static boolean isExcludedLabel(String combinedLower, String viewIdLower) {
+            for (String ex : EXCLUDED_TOKENS) {
+                if (combinedLower.contains(ex) || viewIdLower.contains(ex)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public static int scoreCandidate(ImeNodeCandidate node, ImeBounds imeWindowBounds) {
+            if (node == null || imeWindowBounds == null || !imeWindowBounds.isValid()) return 0;
+            if (!node.visibleToUser || !node.enabled) return 0;
+            if (!imeWindowBounds.containsBounds(node.left, node.top, node.right, node.bottom)) return 0;
+
+            String descLow = node.contentDescription.trim().toLowerCase(Locale.ROOT);
+            String txtLow = node.text.trim().toLowerCase(Locale.ROOT);
+            String tipLow = node.tooltipText.trim().toLowerCase(Locale.ROOT);
+            String vidLow = node.viewIdResourceName.trim().toLowerCase(Locale.ROOT);
+            String combinedLabels = (descLow + " " + txtLow + " " + tipLow).trim();
+
+            if (combinedLabels.isEmpty() && vidLow.isEmpty()) return 0;
+            if (isExcludedLabel(combinedLabels, vidLow)) return 0;
+
+            // 过长纯文案（如候选词条或引导长句）不作为语音键点击
+            if (txtLow.length() > 14 && descLow.isEmpty() && tipLow.isEmpty()) return 0;
+
+            int score = 0;
+            for (String strong : STRONG_VOICE_PHRASES) {
+                if (descLow.contains(strong) || tipLow.contains(strong) || txtLow.contains(strong)) {
+                    score = Math.max(score, 100);
+                    break;
+                }
+            }
+            if (score == 0) {
+                for (String tok : GENERAL_VOICE_TOKENS) {
+                    if (descLow.contains(tok) || tipLow.contains(tok)
+                            || txtLow.equals(tok) || (txtLow.length() <= 6 && txtLow.contains(tok))) {
+                        score = Math.max(score, 80);
+                        break;
+                    }
+                }
+            }
+            if (score == 0 && !vidLow.isEmpty()) {
+                int slash = vidLow.lastIndexOf('/');
+                String idTail = slash >= 0 ? vidLow.substring(slash + 1) : vidLow;
+                if (idTail.contains("voice") || idTail.contains("speech") || idTail.contains("mic")
+                        || idTail.contains("audio") || idTail.contains("asr") || idTail.contains("dictat")) {
+                    score = 60;
+                }
+            }
+            if (score > 0 && node.clickable) {
+                score += 10;
+            }
+            return score;
+        }
+
+        public static int selectBestIndex(List<ImeNodeCandidate> candidates, ImeBounds imeWindowBounds) {
+            if (candidates == null || candidates.isEmpty() || imeWindowBounds == null || !imeWindowBounds.isValid()) {
+                return -1;
+            }
+            int bestIdx = -1;
+            int bestScore = 0;
+            for (int i = 0; i < candidates.size(); i++) {
+                int s = scoreCandidate(candidates.get(i), imeWindowBounds);
+                if (s > bestScore) {
+                    bestScore = s;
+                    bestIdx = i;
+                }
+            }
+            return bestIdx;
+        }
+    }
+
+    /**
+     * 跨输入法安全语义触发：
+     * - 仅当存在可见且有效的 TYPE_INPUT_METHOD 窗口且请求令牌仍然有效时工作；
+     * - 严禁在无可见输入法窗口时盲点历史缓存坐标；
+     * - 仅当语义核验命中且真实点击成功才返回 true。
+     */
+    public boolean autoTriggerImeVoiceButton() {
+        return autoTriggerImeVoiceButtonWithStatus(null) == ImeClickResult.CLICKED;
+    }
+
+    public ImeClickResult autoTriggerImeVoiceButtonWithStatus(BooleanSupplier stillValid) {
+        if (stillValid != null && !stillValid.getAsBoolean()) {
+            return ImeClickResult.CANCELLED;
+        }
+        List<AccessibilityWindowInfo> windows = getWindows();
+        if (windows == null || windows.isEmpty()) {
+            return ImeClickResult.NO_IME_WINDOW;
+        }
+        boolean foundVisibleImeWindow = false;
+        for (AccessibilityWindowInfo win : windows) {
+            if (stillValid != null && !stillValid.getAsBoolean()) {
+                return ImeClickResult.CANCELLED;
+            }
+            if (win == null || win.getType() != AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue;
+            Rect winRect = new Rect();
+            win.getBoundsInScreen(winRect);
+            ImeBounds imeBounds = new ImeBounds(winRect.left, winRect.top, winRect.right, winRect.bottom);
+            if (!imeBounds.isValid()) continue;
+
+            AccessibilityNodeInfo root = win.getRoot();
+            if (root == null) continue;
+            foundVisibleImeWindow = true;
+
+            List<AccessibilityNodeInfo> collectedNodes = new ArrayList<>();
+            List<ImeNodeCandidate> candidates = new ArrayList<>();
+            AccessibilityNodeInfo parent = null;
+            try {
+                collectImeCandidates(root, collectedNodes, candidates, 0);
+                int bestIdx = ImeVoiceNodeMatcher.selectBestIndex(candidates, imeBounds);
+                if (bestIdx >= 0 && bestIdx < collectedNodes.size()) {
+                    if (stillValid != null && !stillValid.getAsBoolean()) {
+                        return ImeClickResult.CANCELLED;
+                    }
+                    AccessibilityNodeInfo hit = collectedNodes.get(bestIdx);
+                    ImeNodeCandidate cand = candidates.get(bestIdx);
+                    if (hit.isClickable() && hit.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                        return ImeClickResult.CLICKED;
+                    }
+                    parent = hit.getParent();
+                    if (parent != null && parent.isClickable()
+                            && parent.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                        return ImeClickResult.CLICKED;
+                    }
+                    Rect hitRect = new Rect(cand.left, cand.top, cand.right, cand.bottom);
+                    if (hitRect.width() > 0 && hitRect.height() > 0
+                            && imeBounds.containsBounds(hitRect.left, hitRect.top, hitRect.right, hitRect.bottom)) {
+                        if (stillValid != null && !stillValid.getAsBoolean()) {
+                            return ImeClickResult.CANCELLED;
+                        }
+                        if (dispatchTap(hitRect.centerX(), hitRect.centerY(), hitRect, "开启输入法语音", "")) {
+                            return ImeClickResult.CLICKED;
+                        }
+                    }
+                }
+            } finally {
+                if (parent != null && parent != root) recycleNodeQuietly(parent);
+                for (AccessibilityNodeInfo n : collectedNodes) {
+                    if (n != null && n != root) recycleNodeQuietly(n);
+                }
+                recycleNodeQuietly(root);
+            }
+        }
+        return foundVisibleImeWindow ? ImeClickResult.NO_VOICE_BUTTON : ImeClickResult.NO_IME_WINDOW;
+    }
+
+    private void collectImeCandidates(
+            AccessibilityNodeInfo node,
+            List<AccessibilityNodeInfo> outNodes,
+            List<ImeNodeCandidate> outCandidates,
+            int depth
+    ) {
+        if (node == null || depth > 14 || outNodes.size() >= 180) return;
+        Rect r = new Rect();
+        node.getBoundsInScreen(r);
         String txt = node.getText() != null ? node.getText().toString() : "";
         String desc = node.getContentDescription() != null ? node.getContentDescription().toString() : "";
-        String vid = node.getViewIdResourceName() != null ? node.getViewIdResourceName().toLowerCase(Locale.ROOT) : "";
-        for (String kw : labels) {
-            if (desc.contains(kw) || txt.equals(kw)) return node;
+        String tip = "";
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && node.getTooltipText() != null) {
+            tip = node.getTooltipText().toString();
         }
-        if (vid.contains("voice") || vid.contains("speech") || vid.contains("mic")) {
-            return node;
-        }
-        for (int i = 0; i < node.getChildCount(); i++) {
+        String vid = node.getViewIdResourceName() != null ? node.getViewIdResourceName() : "";
+        outNodes.add(node);
+        outCandidates.add(new ImeNodeCandidate(
+                txt, desc, tip, vid,
+                node.isVisibleToUser(),
+                node.isClickable(),
+                node.isEnabled(),
+                r.left, r.top, r.right, r.bottom));
+
+        int childCount = node.getChildCount();
+        for (int i = 0; i < childCount && outNodes.size() < 180; i++) {
             AccessibilityNodeInfo child = node.getChild(i);
-            if (child == null) continue;
-            AccessibilityNodeInfo c = findVoiceNodeInIme(child, labels);
-            if (c != null) {
-                if (c != child) recycleNodeQuietly(child);
-                return c;
+            if (child != null) {
+                collectImeCandidates(child, outNodes, outCandidates, depth + 1);
             }
-            recycleNodeQuietly(child);
         }
-        return null;
     }
 
     private Handler ensureGestureCallbackHandler() {

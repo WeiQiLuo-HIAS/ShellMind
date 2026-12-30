@@ -313,7 +313,13 @@ final class QuickScenesDialogController {
                         host.refreshRedesignChromeAndPages();
                         showQuickScenesDialog();
                     } catch (Throwable err) {
-                        host.toast(err.getMessage() != null ? err.getMessage() : "保存失败");
+                        SelfDiagnostics.log("QUICK_SCENE", "addScene err: " + err.getMessage());
+                        String msg = err instanceof IllegalArgumentException && err.getMessage() != null
+                                && err.getMessage().trim().length() <= 32
+                                && !err.getMessage().matches(".*[A-Za-z]{4,}.*")
+                                ? err.getMessage().trim()
+                                : "保存失败，请检查标题和内容是否填写完整";
+                        host.toast(msg);
                     }
                 })
                 .setNegativeButton("取消", null));

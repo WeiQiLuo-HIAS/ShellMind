@@ -308,7 +308,7 @@ public class ExoStreamHubIntegrationTest {
             assertTrue("Must emit real streaming delta progression",
                     streamedDeltas.contains("已查看你拍的图片，")
                             && streamedDeltas.contains("已查看你拍的图片，测试全部通过。"));
-            assertTrue("Must emit dispatched stage note", streamedStages.contains("已派发至电脑宿主处理"));
+            assertTrue("Must emit dispatched stage note", streamedStages.contains("已发给电脑助手处理"));
 
             // 校验服务端收到的 session.send 精确包含 inputMode=voice 和 dataB64 附件
             JSONObject sentFrame = findFrameByType(serverReceivedC2s, "session.send");
@@ -329,7 +329,7 @@ public class ExoStreamHubIntegrationTest {
             assertTrue(queued.receipt.queued);
             assertEquals("d-1", queued.receipt.deliveryId);
             assertTrue(queued.reply.contains("等待原对话签收"));
-            assertTrue(streamedStages.contains("投递回执"));
+            assertTrue(streamedStages.contains("已发送"));
 
             ExoStreamHub.StreamSendResult untargeted = engine.sendSessionMessageAndWait(
                     "host_alpha", "", "", "default", "text", null, "fixture", 5_000L);
@@ -643,8 +643,8 @@ public class ExoStreamHubIntegrationTest {
                         .remoteTransportLabel("阿里云 frp")
                         .fullDuplexStreamActive(true)
                         .build());
-        assertEquals("阿里云 frp 全双工加密直连", aliyunWs.activeLinkDisplayLabel);
-        assertEquals("阿里云 frp 全双工加密直连", aliyunWs.topPillText);
+        assertEquals("远程已连", aliyunWs.activeLinkDisplayLabel);
+        assertEquals("远程已连", aliyunWs.topPillText);
         assertTrue(aliyunWs.fullDuplexStreamActive);
         assertFalse(aliyunWs.relayPollingActive);
 
@@ -658,8 +658,8 @@ public class ExoStreamHubIntegrationTest {
                         .fullDuplexStreamActive(false)
                         .relayPollingActive(true)
                         .build());
-        assertEquals("阿里云 frp 加密轮询中", aliyunPoll.activeLinkDisplayLabel);
-        assertEquals("阿里云 frp 加密轮询中", aliyunPoll.topPillText);
+        assertEquals("远程连接中", aliyunPoll.activeLinkDisplayLabel);
+        assertEquals("远程连接中", aliyunPoll.topPillText);
         assertFalse(aliyunPoll.fullDuplexStreamActive);
         assertTrue(aliyunPoll.relayPollingActive);
 
@@ -671,7 +671,7 @@ public class ExoStreamHubIntegrationTest {
                         .desktopOnline(true)
                         .fullDuplexStreamActive(true)
                         .build());
-        assertEquals("Wi-Fi 全双工直连", wifiWs.activeLinkDisplayLabel);
+        assertEquals("Wi-Fi 已连", wifiWs.activeLinkDisplayLabel);
         assertTrue(wifiWs.fullDuplexStreamActive);
 
         // 5d. 零假绿灯铁律：未实测连通时，即便误传 fullDuplexStreamActive=true 也必须诚实显示「离线」！

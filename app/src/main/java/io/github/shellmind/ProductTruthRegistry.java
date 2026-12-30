@@ -47,8 +47,8 @@ public final class ProductTruthRegistry {
     public static final String TAB_REPORTS = "汇报";
     public static final String PANE_BTN_SESSIONS = "会话";
     public static final String PANE_BTN_ATTACH = "资料";
-    public static final String PANE_BTN_REPLIES = "回信";
-    public static final String PANE_BTN_RECEIPTS = "回执";
+    public static final String PANE_BTN_REPLIES = "离线回复";
+    public static final String PANE_BTN_RECEIPTS = "发送记录";
 
     // 1.3 电脑汇报页（DesktopReportActivity.java）
     public static final String REPORT_PAGE_TITLE = "电脑汇报";
@@ -56,14 +56,14 @@ public final class ProductTruthRegistry {
     public static final String REPORT_BTN_BACK_TO_SESSION = "回到原会话";
 
     // 1.4 项目群聊页（ProjectRoomDialog.java）
-    public static final String ROOM_BTN_INVITE = "邀请会话";
-    public static final String ROOM_BTN_PICK_TARGETS = "选择收件人";
+    public static final String ROOM_BTN_INVITE = "拉助手";
+    public static final String ROOM_BTN_PICK_TARGETS = "@ 谁";
     public static final String ROOM_ACTION_QUOTE = "引用回复";
 
     // 1.5 离开聊天页正式回信收件箱（TurnReplyActivity.java）
-    public static final String REPLY_INBOX_TITLE = "原会话回信";
-    public static final String REPLY_BTN_ONLY_CHECK = "只查原件";
-    public static final String REPLY_BTN_OPEN_SESSION = "进入原会话";
+    public static final String REPLY_INBOX_TITLE = "离线回复";
+    public static final String REPLY_BTN_ONLY_CHECK = "重新核对";
+    public static final String REPLY_BTN_OPEN_SESSION = "打开对话";
 
     // ===== 2. 面向新手与 Agent 的标准路径描述 =====
     public static final String PATH_MODEL_KEY =

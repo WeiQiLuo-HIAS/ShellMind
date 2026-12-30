@@ -717,8 +717,9 @@ public class WirelessAdbPairer {
 
             byte[] exportedKeyMaterial = exportKeyingMaterial(sslSocket);
             if (exportedKeyMaterial == null || exportedKeyMaterial.length != EXPORTED_KEY_SIZE) {
+                SelfDiagnostics.log("ADB_PAIR", "Failed to export TLS keying material");
                 return new PairResult(false, targetHost, port,
-                        "TLS 1.3 密钥导出失败（无法提取 adb-label Keying Material）。", null);
+                        "无线调试校验失败，请关闭再重开系统「无线调试」后重试。", null);
             }
 
             byte[] codeBytes = code.getBytes(StandardCharsets.UTF_8);
@@ -736,8 +737,9 @@ public class WirelessAdbPairer {
 
             PairingPacketHeader theirSpakeHdr = readPairingHeader(in);
             if (theirSpakeHdr.type != PACKET_TYPE_SPAKE2_MSG) {
+                SelfDiagnostics.log("ADB_PAIR", "Unexpected pairing packet type=" + theirSpakeHdr.type);
                 return new PairResult(false, targetHost, port,
-                        "服务端返回了非预期的握手帧类型：" + theirSpakeHdr.type, null);
+                        "系统配对响应异常，请重新打开 6 位配对码后再试。", null);
             }
             byte[] theirSpakeMsg = new byte[theirSpakeHdr.payloadLength];
             in.readFully(theirSpakeMsg);
@@ -753,8 +755,9 @@ public class WirelessAdbPairer {
 
             PairingPacketHeader theirInfoHdr = readPairingHeader(in);
             if (theirInfoHdr.type != PACKET_TYPE_PEER_INFO) {
+                SelfDiagnostics.log("ADB_PAIR", "Missing peer info packet type=" + theirInfoHdr.type);
                 return new PairResult(false, targetHost, port,
-                        "服务端未返回 PeerInfo 帧（type=" + theirInfoHdr.type + "）。", null);
+                        "系统配对响应不完整，请重新打开 6 位配对码后再试。", null);
             }
             byte[] theirEncPeerInfo = new byte[theirInfoHdr.payloadLength];
             in.readFully(theirEncPeerInfo);
@@ -766,8 +769,9 @@ public class WirelessAdbPairer {
                 return new PairResult(false, targetHost, port,
                         "配对码错误或校验失败，请核对屏幕上最新的 6 位数字配对码后重试。", null);
             } catch (GeneralSecurityException gse) {
+                SelfDiagnostics.log("ADB_PAIR", "Pairing decrypt failed: " + gse.getMessage());
                 return new PairResult(false, targetHost, port,
-                        "配对密钥解密失败（可能配对码输入有误）：" + gse.getMessage(), null);
+                        "配对码不对或已过期，请核对屏幕上最新 6 位数字后重试。", null);
             }
 
             PeerInfo peerInfo = parsePeerInfoPacket(decryptedPeerInfo);
@@ -775,12 +779,12 @@ public class WirelessAdbPairer {
             SelfDiagnostics.log("ADB_PAIR", "Pairing succeeded host=" + targetHost + " port=" + port
                     + " peerType=" + peerInfo.type + " guid=" + peerInfo.textValue);
             return new PairResult(true, targetHost, port,
-                    "无线调试配对成功！本机密钥已写入系统信任列表。", peerInfo);
+                    "无线调试配对成功。", peerInfo);
         } catch (Throwable t) {
             SelfDiagnostics.log("ADB_PAIR", "Pairing error host=" + targetHost + " port=" + port
                     + " err=" + t.getClass().getSimpleName() + ": " + t.getMessage());
             return new PairResult(false, targetHost, port,
-                    "配对连接失败（" + targetHost + ":" + port + "）：" + t.getMessage(), null);
+                    "连接无线调试失败，请确认屏幕上的 6 位配对码弹窗没有关闭。", null);
         } finally {
             try { if (sslSocket != null) sslSocket.close(); } catch (Throwable ignored) {}
             try { if (plain != null) plain.close(); } catch (Throwable ignored) {}
@@ -1297,12 +1301,12 @@ public class WirelessAdbPairer {
                 }
 
                 stopPairingDiscovery();
-                notifyPairProgress(cb, "配对已通过，正在唤醒后台副屏…");
+                notifyPairProgress(cb, "配对已通过，正在开启后台小窗…");
                 if (hasNotificationPermission(app)) {
                     postPairingStatusNotification(
                             app,
                             "无线调试配对成功",
-                            "正在启动后台小屏幕与权限共享服务…",
+                            "正在开启后台小窗…",
                             true);
                 }
 
@@ -1322,8 +1326,8 @@ public class WirelessAdbPairer {
         String connectHost = connectEp != null ? connectEp.host : "127.0.0.1";
 
         if (connectPort <= 0) {
-            String detail = "配对已完成，但未能自动探测到无线调试连接端口（请确认系统「无线调试」总开关仍保持开启）。";
-            postPairingStatusNotification(app, "无线调试配对完成 · 待连接端口", detail, false);
+            String detail = "配对已完成，但暂未找到无线调试连接端口，请确认系统「无线调试」开关仍保持开启。";
+            postPairingStatusNotification(app, "配对完成 · 待连接无线调试", detail, false);
             return new WakeOutcome(false, -1, detail, detail);
         }
 
@@ -1335,12 +1339,12 @@ public class WirelessAdbPairer {
         String summary;
         if (hubAlive) {
             SelfAdbReviver.ensurePermissionsAutoGrantedViaHub(app);
-            summary = "本机密钥已授信，后台副屏已就绪（端口 " + connectPort + "），可以回到助理继续使用。";
-            postPairingStatusNotification(app, "无线调试配对与后台唤醒全部完成", summary, false);
+            summary = "后台小窗已开启，拔线也能继续用，可以回到随身助理继续使用。";
+            postPairingStatusNotification(app, "后台小窗已开启", summary, false);
         } else {
-            String reason = !rawDetail.isEmpty() ? rawDetail : "连接无线调试端口未能唤醒后台服务";
-            summary = "配对已完成，但本机连接无线调试端口 " + connectPort + " 失败：" + reason;
-            postPairingStatusNotification(app, "无线调试配对完成 · 后台唤醒未就绪", summary, false);
+            String reason = !rawDetail.isEmpty() ? rawDetail : "暂时未能启动后台小窗";
+            summary = "配对已完成，但暂未连上无线调试：" + reason;
+            postPairingStatusNotification(app, "配对完成 · 后台小窗待开启", summary, false);
         }
         return new WakeOutcome(hubAlive, connectPort, summary, rawDetail.isEmpty() ? summary : rawDetail);
     }

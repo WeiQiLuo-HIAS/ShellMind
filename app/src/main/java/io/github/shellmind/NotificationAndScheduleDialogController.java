@@ -173,7 +173,7 @@ final class NotificationAndScheduleDialogController {
 
         // 3. 通知聚合中枢（6 类结构化卡片 + 简报 + 3 选 1 Smart Reply 后台秒回）
         TextView tvNotifHead = new TextView(host);
-        tvNotifHead.setText("通知聚合中枢（6 类提取卡片 / 未读秒回）");
+        tvNotifHead.setText("重要通知与未读回复");
         tvNotifHead.setTextColor(textPrimary);
         tvNotifHead.setTextSize(13f);
         tvNotifHead.setTypeface(null, Typeface.BOLD);
@@ -251,7 +251,7 @@ final class NotificationAndScheduleDialogController {
                 cAct.setOrientation(LinearLayout.HORIZONTAL);
                 cAct.setBaselineAligned(false);
                 if (cardItem.primaryCode != null && !cardItem.primaryCode.isEmpty()) {
-                    host.addFlexBtnHelper(cAct, "复制主码", theme.bg, theme.textPrimary, v -> {
+                    host.addFlexBtnHelper(cAct, "复制号码", theme.bg, theme.textPrimary, v -> {
                         copyTextToClipboard(cardItem.primaryCode);
                         host.toast("已复制：" + cardItem.primaryCode);
                     });

@@ -254,10 +254,24 @@ public final class AutoStealthGuard {
     }
 
     /**
+     * 手动隐身状态别名（与 {@link #isTrueStealthActive(Context)} 保持单一真值）。
+     */
+    public static boolean isManualStealthActive(Context ctx) {
+        return isLevel1ManualStealthActive(ctx);
+    }
+
+    /**
      * 统一真隐身状态判定（与 1 级手动真隐身保持单一真值）。
      */
     public static boolean isTrueStealthActive(Context ctx) {
         return isLevel1ManualStealthActive(ctx);
+    }
+
+    /**
+     * 统一检查是否处于任意隐私护盾状态（1 级手动真隐身 OR 2 级隐私应用自动隐身）。
+     */
+    public static boolean isAnyStealthActive(Context ctx) {
+        return isTrueStealthActive(ctx) || isAutoStealthCurrentlyActive();
     }
 
     public static final class StealthToggleResult {
@@ -378,6 +392,7 @@ public final class AutoStealthGuard {
             return "未能进入隐身模式：上下文无效。";
         }
         Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        SelfAdbReviver.cancelActiveAutoResume("manual_stealth");
         savePreStealthSnapshot(app);
         UsageStatsForegroundWatcher.stop();
         syncManualStealthOverride(true);
@@ -930,6 +945,7 @@ public final class AutoStealthGuard {
                         && !"sensitive_control".equals(decision.category))) {
                 return;
             }
+            SelfAdbReviver.cancelActiveAutoResume("auto_stealth_" + decision.category);
             savePreStealthSnapshot(app);
             PrivilegeSeedManager.forceDisableOwnAccessibility(app);
             PrivilegeExecutor.releaseBgDisplay();

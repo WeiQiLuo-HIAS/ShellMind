@@ -1121,7 +1121,7 @@ public final class ExoStreamHub {
                     }
 
                     String accumulatedNow;
-                    String actorLabel = sel.hostName.isEmpty() ? "电脑外骨骼" : sel.hostName;
+                    String actorLabel = sel.hostName.isEmpty() ? "电脑助手" : sel.hostName;
                     if (turn != null) {
                         if (!turn.actorLabel.isEmpty()) actorLabel = turn.actorLabel;
                         if (!stageNote.isEmpty()) turn.lastStage = stageNote;
@@ -1161,7 +1161,7 @@ public final class ExoStreamHub {
                     if (!isCurrentSelection() || frame == null) return;
                     String reqId = clean(frame.optString("requestId", ""));
                     PendingSendTurn turn = !reqId.isEmpty() ? pendingSends.get(reqId) : null;
-                    String actorLabel = sel.hostName.isEmpty() ? "电脑外骨骼" : sel.hostName;
+                    String actorLabel = sel.hostName.isEmpty() ? "电脑助手" : sel.hostName;
                     if (turn == null) {
                         // 超出宽限或迟到的补帧 ack 绝不静默丢弃：交由 OrphanReplayListener 与 observer 落盘刷新
                         String hostId = clean(frame.optString("hostId", ""));
@@ -1170,7 +1170,7 @@ public final class ExoStreamHub {
                         boolean accepted = frame.optBoolean("ok", false);
                         boolean ok = accepted && orphanReceipt.validationError.isEmpty();
                         String reply = cleanHuman(ok ? orphanReceipt.displayText(frame.optString("reply", "")) : "");
-                        String err = clean(accepted ? orphanReceipt.validationError : frame.optString("error", "电脑未确认投递"));
+                        String err = clean(accepted ? orphanReceipt.validationError : frame.optString("error", "电脑暂未确认收到"));
                         String delId = orphanReceipt.deliveryId;
                         for (OrphanReplayListener l : orphanReplayListeners) {
                             safeCall(() -> l.onOrphanSessionSendAck(reqId, hostId, sid, delId, ok, reply, err, frame));
@@ -1188,7 +1188,7 @@ public final class ExoStreamHub {
                     boolean accepted = frame.optBoolean("ok", false);
                     boolean ok = accepted && receipt.validationError.isEmpty();
                     String reply = ok ? receipt.displayText(frame.optString("reply", "")) : "";
-                    String err = accepted ? receipt.validationError : frame.optString("error", "电脑未确认投递");
+                    String err = accepted ? receipt.validationError : frame.optString("error", "电脑暂未确认收到");
                     String hostId = frame.optString("hostId", "");
                     String sid = frame.optString("sessionId", "");
 
@@ -1209,7 +1209,7 @@ public final class ExoStreamHub {
                     final String fText = finalText;
                     if (ok && receipt.queued) {
                         // A queue-only acknowledgement may be the first and only frame.
-                        safeCall(() -> observer.onAssistantDelta(reqId, fActor, fText, "投递回执", null));
+                        safeCall(() -> observer.onAssistantDelta(reqId, fActor, fText, "已发送", null));
                     }
                     safeCall(() -> observer.onAssistantDone(reqId, fActor, fText, ok, clean(err)));
                     turn.latch.countDown();
@@ -2004,11 +2004,11 @@ public final class ExoStreamHub {
                 frame.optString("step", ""));
         if (!summary.isEmpty()) return cleanHuman(summary);
         String stage = clean(frame.optString("stage", "")).toLowerCase(Locale.ROOT);
-        if ("dispatched".equals(stage)) return "已派发至电脑宿主处理";
-        if ("thinking".equals(stage) || "reasoning".equals(stage)) return "电脑宿主正在思考";
-        if ("tool".equals(stage) || "executing".equals(stage)) return "电脑正在执行工具操作";
-        if ("streaming".equals(stage) || "reply".equals(stage)) return "正在实时回传回答";
-        if ("done".equals(stage) || "completed".equals(stage)) return "电脑处理已完成";
+        if ("dispatched".equals(stage)) return "已发给电脑助手处理";
+        if ("thinking".equals(stage) || "reasoning".equals(stage)) return "电脑助手正在思考";
+        if ("tool".equals(stage) || "executing".equals(stage)) return "电脑正在执行操作";
+        if ("streaming".equals(stage) || "reply".equals(stage)) return "正在回复";
+        if ("done".equals(stage) || "completed".equals(stage)) return "电脑已处理完成";
         return cleanHuman(stage);
     }
 
@@ -2029,14 +2029,14 @@ public final class ExoStreamHub {
 
     public static String formatDefaultControlSuccessMessage(String action) {
         String a = clean(action).toLowerCase(Locale.ROOT);
-        if (ACTION_SWITCH_WORKSPACE.equals(a)) return "已切换电脑活跃工作区";
-        if (ACTION_BLUEPRINT_ADOPT.equals(a)) return "已采纳蓝图草稿";
-        if (ACTION_BLUEPRINT_DISCARD.equals(a)) return "已放弃蓝图草稿";
+        if (ACTION_SWITCH_WORKSPACE.equals(a)) return "已切换电脑当前项目";
+        if (ACTION_BLUEPRINT_ADOPT.equals(a)) return "已采纳方案草稿";
+        if (ACTION_BLUEPRINT_DISCARD.equals(a)) return "已放弃方案草稿";
         if (ACTION_EMERGENCY_STOP.equals(a)) return "已向电脑发出急停指令";
         if (ACTION_EMERGENCY_RESUME.equals(a)) return "已恢复电脑执行状态";
-        if (ACTION_UNDO_SNAPSHOT.equals(a)) return "已触发电脑安全快照撤回";
-        if (ACTION_USB_IGNITE_BG_DISPLAY.equals(a)) return "已通过电脑 USB 点亮后台副屏";
-        return "电脑控制指令已执行";
+        if (ACTION_UNDO_SNAPSHOT.equals(a)) return "已撤回电脑上一步改动";
+        if (ACTION_USB_IGNITE_BG_DISPLAY.equals(a)) return "已通过有线点亮后台副屏";
+        return "电脑指令已执行";
     }
 
     // ==================== Android 全局单例门面 ====================
@@ -2228,7 +2228,7 @@ public final class ExoStreamHub {
                     } catch (Throwable ignored) {}
                     String msg = !event.summary.isEmpty()
                             ? event.summary
-                            : (!event.projectName.isEmpty() ? (event.projectName + " 已生成交接摘要") : "电脑任务交接已就绪");
+                            : (!event.projectName.isEmpty() ? (event.projectName + " 已整理好进度摘要") : "电脑进度摘要已就绪");
                     CommandCoordinator.notifyStreamControlAck("task.handoff_ready", true, msg, raw);
                 }
             };

@@ -218,7 +218,7 @@ final class PairedUpdate {
             throw error;
         }
         if (!AppSelfUpdater.verifyAndFinalizeApk(temp, manifest.digest).ok) {
-            throw new IllegalStateException("SHA-256 校验未通过，已清理本次下载。");
+            throw new IllegalStateException("安装包完整性校验未通过，已自动清理。");
         }
         if (!temp.renameTo(saved)) throw new IllegalStateException("无法保存已校验的更新包。");
         return saved;
@@ -350,11 +350,11 @@ final class PairedUpdate {
         android.widget.ScrollView scroll = new android.widget.ScrollView(activity);
         scroll.addView(status);
         String title = autoInstall
-                ? "远程静默升级"
-                : (offer == null ? "从电脑远程检查更新" : "本条汇报的更新");
+                ? "安装新版更新"
+                : (offer == null ? "从电脑安装测试版" : "本条汇报的更新");
         String posLabel = autoInstall
                 ? "正在升级…"
-                : (offer == null ? "检查更新" : "下载并自动升级");
+                : (offer == null ? "检查更新" : "下载并安装");
         dialog = new AlertDialog.Builder(activity)
                 .setTitle(title)
                 .setView(scroll).setNegativeButton("关闭", null)
@@ -440,9 +440,22 @@ final class PairedUpdate {
 
     private String resolveReadyButtonLabel(PairedSilentInstaller.RouteDecision decision) {
         if (decision != null && decision.track == PairedSilentInstaller.Track.SILENT_HUB) {
-            return "静默覆盖并重启新版";
+            return "直接安装并重启新版";
         }
         return "打开系统安装页";
+    }
+
+    private static String sanitizeUpdateError(Throwable error) {
+        if (error != null) {
+            SelfDiagnostics.log("PAIRED_UPDATE", "Update error: " + error.getClass().getSimpleName() + ": " + error.getMessage());
+        }
+        if (error instanceof IllegalStateException) {
+            String msg = error.getMessage() != null ? error.getMessage().trim() : "";
+            if (!msg.isEmpty() && !msg.contains("SHA-256") && !msg.contains("Exception") && !msg.contains("HTTP")) {
+                return msg;
+            }
+        }
+        return "更新未完成，请检查网络和存储空间后重试。";
     }
 
     private void launchDualTrackInstall(Manifest selected, File file) {
@@ -458,7 +471,7 @@ final class PairedUpdate {
     private void runTrackASilentInstall(Manifest selected, File file) {
         silentInstalling = true;
         action.setEnabled(false);
-        status.setText("正在经本地后台高权限服务执行独立进程静默覆盖安装…\n安装成功后将自动重新打开新版 ShellMind 并重启后台服务。");
+        status.setText("校验通过，正在安装更新…\n安装完成后会自动重新打开新版 ShellMind。");
         new Thread(() -> {
             PairedSilentInstaller.SilentOutcome outcome =
                     PairedSilentInstaller.executeSilentTrackA(app, file, selected.digest);
@@ -470,7 +483,7 @@ final class PairedUpdate {
                     try {
                         runTrackBSystemInstall(file, outcome.userMessage);
                     } catch (IllegalStateException error) {
-                        status.setText(outcome.userMessage + "\n\n" + error.getMessage());
+                        status.setText(outcome.userMessage + "\n\n" + sanitizeUpdateError(error));
                         action.setText("打开系统安装页");
                         action.setEnabled(true);
                     }
@@ -513,7 +526,7 @@ final class PairedUpdate {
                                 try {
                                     launchActionViewFallback(file, prefix);
                                 } catch (IllegalStateException viewErr) {
-                                    status.setText(prefix + viewErr.getMessage());
+                                    status.setText(prefix + sanitizeUpdateError(viewErr));
                                     action.setText("再次打开安装页");
                                     action.setEnabled(true);
                                 }
@@ -525,7 +538,7 @@ final class PairedUpdate {
                             try {
                                 launchActionViewFallback(file, prefix + outcome.userMessage + "\n\n");
                             } catch (IllegalStateException viewErr) {
-                                status.setText(prefix + outcome.userMessage + "\n\n" + viewErr.getMessage());
+                                status.setText(prefix + outcome.userMessage + "\n\n" + sanitizeUpdateError(viewErr));
                                 action.setText("再次打开安装页");
                                 action.setEnabled(true);
                             }
@@ -595,16 +608,18 @@ final class PairedUpdate {
                         PairedSilentInstaller.RouteDecision previewDecision =
                                 PairedSilentInstaller.decideLiveTrack(app, silentRejected);
                         String modeTip = shouldAutoTriggerSilentInstall(previewDecision)
-                                ? "已就绪：下载校验完成后将自动静默覆盖并重启新版"
-                                : "下载校验完成后将打开系统安装页一次确认";
-                        status.setText(host.identityLabel()+"\n"+actual.summary()+"\n"+modeTip+"\n支持断点续传与弱网自动重试\n\n"+actual.notes+"\n\nSHA-256\n"+actual.digest);
-                        action.setText(shouldAutoTriggerSilentInstall(previewDecision) ? "下载并静默升级" : "下载并校验");
+                                ? "校验通过后将直接完成升级，聊天记录和配置都会保留。"
+                                : "下载校验通过后将打开系统安装页确认，聊天记录和配置都会保留。";
+                        String notesBlock = (actual.notes != null && !actual.notes.trim().isEmpty())
+                                ? ("\n\n" + actual.notes.trim()) : "";
+                        status.setText(host.identityLabel() + "\n" + actual.summary() + "\n" + modeTip + notesBlock);
+                        action.setText(shouldAutoTriggerSilentInstall(previewDecision) ? "下载并升级" : "下载并安装");
                     });
                 } else {
                     if(!selected.newer())throw new IllegalStateException(selected.installedLabel());
                     File file=verified!=null?verified:downloadInternal(UpdateApkProvider.getUpdateDir(app),selected,this::call,done->
                         owner.runOnUiThread(()->{
-                            if(visible())status.setText("正在经加密通道下载 v"+selected.name+" · "+done*100/selected.size+"%\n支持断点续传与弱网自动重试。");
+                            if(visible())status.setText("正在下载并校验安装包 v"+selected.name+" · "+done*100/selected.size+"%");
                         }),DesktopReports.pair(host), DEFAULT_CHUNK_RETRIES, DEFAULT_RETRY_BACKOFF_MS);
                     if(cancelled)return;
                     checkComputer();
@@ -618,24 +633,24 @@ final class PairedUpdate {
                             apk=file;
                             action.setText(resolveReadyButtonLabel(decision));
                             if (shouldAutoTriggerSilentInstall(decision)) {
-                                // 轨道 A（sm_shz_hub）在线且三重校验已通过：直接自动静默覆盖并拉起新版，免二次点确认！
+                                // 轨道 A（sm_shz_hub）在线且三重校验已通过：直接自动安装并拉起新版
                                 runTrackASilentInstall(selected, file);
                             } else if (verified != null || autoInstallRequested) {
                                 // 轨道 A 离线或主动点击顶部一键升级卡片：直接走轨道 B（系统安装会话 / 系统安装页一次确认）
                                 runTrackBSystemInstall(file, "");
                             } else {
                                 status.setText(host.identityLabel()+"\n"+selected.summary()
-                                        +"\n\n包名、签名、版本和 SHA-256 均已通过校验。\n"
+                                        +"\n\n校验通过，准备安装更新。聊天记录和配置都会保留。\n"
                                         +decision.reason);
                             }
-                        } catch(IllegalStateException error){status.setText(error.getMessage());}
+                        } catch(IllegalStateException error){status.setText(sanitizeUpdateError(error));}
                     });
                 }
             } catch(Exception error) {
                 owner.runOnUiThread(()->{
                     if(!visible())return;
-                    status.setText(error instanceof IllegalStateException ? error.getMessage() : "更新未完成，请检查网络和存储空间后重试。");
-                    if(verified!=null && !verified.isFile()){apk=null;action.setText("重新下载并校验");}
+                    status.setText(sanitizeUpdateError(error));
+                    if(verified!=null && !verified.isFile()){apk=null;action.setText("重新下载");}
                 });
             } finally {
                 inFlight.set(false);

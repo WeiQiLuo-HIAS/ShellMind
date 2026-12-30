@@ -642,29 +642,13 @@ public final class ConnectionStateEngine {
             boolean fullDuplexStreamActive,
             boolean relayPollingActive
     ) {
-        String cleanTag = cleanText(remoteTransportLabel);
-        String lowTag = cleanTag.toLowerCase(java.util.Locale.ROOT);
-        boolean isAliyun = lowTag.contains("aliyun") || cleanTag.contains("阿里云");
-        boolean isFrp = isAliyun || "frp".equals(lowTag) || lowTag.contains("frp")
-                || ExoE2eeCrypto.isFrpPublicEndpoint(remoteEndpointUrl);
-
         if (fullDuplexStreamActive) {
-            if (isAliyun) return "阿里云 frp 全双工加密直连";
-            if (isFrp) return "公网 frp 全双工加密直连";
-            return "远程全双工加密直连";
+            return "远程已连";
         }
         if (relayPollingActive) {
-            if (isAliyun) return "阿里云 frp 加密轮询中";
-            if (isFrp) return "公网 frp 加密轮询中";
-            return "加密轮询中";
+            return "远程连接中";
         }
-        if (isAliyun) {
-            return "阿里云 frp 加密直连";
-        }
-        if (isFrp) {
-            return "公网 frp 加密直连";
-        }
-        return "远程加密直连";
+        return "远程已连";
     }
 
     public static boolean isFrpRemoteTransport(String remoteEndpointUrl, String remoteTransportLabel) {
@@ -728,12 +712,12 @@ public final class ConnectionStateEngine {
             lanPairingGate = CapabilityGate.locked("需连 Wi-Fi · 不影响 USB 与远程直连", "去连 Wi-Fi");
         }
 
-        // 3. 外骨骼远程加密直连门控（4G/5G/Wi-Fi 全场景永远 READY，绝不受无 Wi-Fi 锁死）
+        // 3. 远程连接门控（4G/5G/Wi-Fi 全场景永远 READY，绝不受无 Wi-Fi 锁死）
         CapabilityGate remoteEngineGate = (raw.remoteEngineOnline || raw.remoteEngineConfigured)
                 ? CapabilityGate.ready(raw.remoteEngineOnline
-                        ? "远程加密直连在线，4G/5G 原生对话可用"
-                        : "已配置远程加密地址，4G/5G 下可直接连接")
-                : CapabilityGate.ready("支持 4G/5G 远程加密直连，不依赖 Wi-Fi");
+                        ? "远程已连，4G/5G 也能直接对话"
+                        : "已配好远程连接，4G/5G 下可直接连上")
+                : CapabilityGate.ready("支持 4G/5G 远程连接，不依赖 Wi-Fi");
 
         // 3.5 旧版远程网页书签通道兼容门控（保留兼容以不破坏既有单测）
         CapabilityGate remoteChannelGate = raw.remoteChannelConfigured
@@ -784,17 +768,13 @@ public final class ConnectionStateEngine {
                 raw.remoteEndpointUrl, raw.remoteTransportLabel, effectiveFullDuplex, effectivePolling);
         if (raw.usbTunnelReady) {
             routeTier = RouteTier.USB_DIRECT;
-            channelLabel = effectiveFullDuplex ? "USB 全双工" : "USB 有线";
+            channelLabel = effectiveFullDuplex ? "USB 已连" : "USB 有线";
         } else if (raw.desktopOnline && lanCapable) {
             routeTier = RouteTier.LAN_WIFI;
-            if (effectiveFullDuplex) {
-                channelLabel = hotspotOnlyLan ? "热点全双工直连" : "Wi-Fi 全双工直连";
-            } else {
-                channelLabel = hotspotOnlyLan ? "热点直连" : "局域网直连";
-            }
+            channelLabel = hotspotOnlyLan ? "热点已连" : "Wi-Fi 已连";
         } else if (raw.desktopOnline && !raw.remoteEngineOnline && !raw.remoteEngineConfigured) {
             routeTier = RouteTier.LAN_WIFI;
-            channelLabel = effectiveFullDuplex ? "Wi-Fi 全双工直连" : "局域网直连";
+            channelLabel = "Wi-Fi 已连";
         } else if (raw.remoteEngineOnline || raw.remoteEngineConfigured) {
             routeTier = RouteTier.REMOTE_TUNNEL;
             channelLabel = resolvedRemoteLabel;
@@ -812,15 +792,9 @@ public final class ConnectionStateEngine {
         // 面向连接状态条的诚实物理链路标签（绝不假绿灯，未实测连上统一呈报「离线」）
         String activeLinkDisplayLabel;
         if (raw.usbTunnelReady && (raw.desktopOnline || raw.remoteEngineOnline)) {
-            activeLinkDisplayLabel = effectiveFullDuplex ? "USB 全双工直连" : "USB 有线直连";
+            activeLinkDisplayLabel = "USB 已连";
         } else if (raw.desktopOnline) {
-            if (effectiveFullDuplex) {
-                activeLinkDisplayLabel = hotspotOnlyLan ? "热点全双工直连" : "Wi-Fi 全双工直连";
-            } else if (effectivePolling) {
-                activeLinkDisplayLabel = hotspotOnlyLan ? "热点直连 · 加密轮询中" : "Wi-Fi 直连 · 加密轮询中";
-            } else {
-                activeLinkDisplayLabel = hotspotOnlyLan ? "热点局域网直连" : "Wi-Fi 局域网直连";
-            }
+            activeLinkDisplayLabel = hotspotOnlyLan ? "热点已连" : "Wi-Fi 已连";
         } else if (raw.remoteEngineOnline) {
             activeLinkDisplayLabel = resolvedRemoteLabel;
         } else {
@@ -873,7 +847,7 @@ public final class ConnectionStateEngine {
             } else {
                 String tail = !agentLabel.isEmpty()
                         ? agentLabel
-                        : (!raw.activeHostName.isEmpty() ? raw.activeHostName : "远程加密");
+                        : (!raw.activeHostName.isEmpty() ? raw.activeHostName : "远程已连");
                 topPillText = formatDedupedPill("已连电脑", tail);
             }
             dotColorHex = ThemeManager.SEMANTIC_GREEN;
@@ -888,7 +862,7 @@ public final class ConnectionStateEngine {
             showBorder = true;
         } else if (raw.remoteEngineConfigured) {
             String hostTail = !raw.activeHostName.isEmpty() ? raw.activeHostName : "点此连接";
-            topPillText = formatDedupedPill(frpRemote ? "公网中转待连" : "远程引擎", hostTail);
+            topPillText = formatDedupedPill(frpRemote ? "远程待连" : "电脑助手", hostTail);
             dotColorHex = ThemeManager.SEMANTIC_AMBER;
             showBorder = true;
         } else if (!lanDirectGate.isReady() && raw.remoteChannelConfigured) {

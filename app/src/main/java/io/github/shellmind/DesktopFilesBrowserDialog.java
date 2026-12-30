@@ -277,7 +277,7 @@ final class DesktopFilesBrowserDialog {
             }
             final String kindReq = currentKind[0];
             if ("pushed".equals(kindReq)) {
-                tvStatus.setText("正在经加密通道聚合读取全机电脑推送成品…");
+                tvStatus.setText("正在读取电脑推送…");
                 listBox.removeAllViews();
                 AppExecutors.runIo(() -> {
                     ExoMobileFilesClient.PushedPreviewsResult pvRes =
@@ -374,7 +374,7 @@ final class DesktopFilesBrowserDialog {
                 });
                 return;
             }
-            tvStatus.setText("正在经加密通道读取电脑文件列表…");
+            tvStatus.setText("正在读取电脑文件…");
             listBox.removeAllViews();
             AppExecutors.runIo(() -> {
                 ExoRemoteClient.DesktopFileListResult res =
@@ -504,7 +504,7 @@ final class DesktopFilesBrowserDialog {
             host.toastLong("配对电脑已切换，请重新打开电脑文件列表");
             return;
         }
-        host.toast("正在加密下载：" + entry.name);
+        host.toast("正在下载：" + entry.name);
         AppExecutors.runIo(() -> {
             ExoRemoteClient.DesktopFileDownloadResult dl =
                     ExoRemoteClient.downloadDesktopFile(host.getApplicationContext(), freshHost, entry.fileId);
@@ -771,7 +771,8 @@ final class DesktopFilesBrowserDialog {
             chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
             host.startActivity(chooser);
         } catch (Throwable t) {
-            host.toastLong("手机暂未找到可处理该文件的应用：" + t.getMessage());
+            ExoRemoteClient.logWarn("DesktopFiles", "shareSharedFileExternally", t);
+            host.toastLong("手机里暂时没有能打开这个文件的应用");
         }
     }
 

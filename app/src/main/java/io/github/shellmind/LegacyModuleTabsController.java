@@ -334,7 +334,7 @@ final class LegacyModuleTabsController {
         recipeCard.addView(headerRow);
 
         TextView tvSub = new TextView(host);
-        tvSub.setText("在后台副屏查过新应用后会自动记下直达路径，下次直接 2 秒打开，也可手动添加或修改。");
+        tvSub.setText("在后台小窗查过新应用后会自动记下直达路径，下次直接 2 秒打开，也可手动添加或修改。");
         tvSub.setTextColor(ThemeManager.parseColorSafe(theme.textSecondary, Color.GRAY));
         tvSub.setTextSize(11.5f);
         tvSub.setPadding(0, host.dp(4), 0, host.dp(6));
@@ -507,7 +507,8 @@ final class LegacyModuleTabsController {
                             host.renderActiveTabPanel();
                         }
                     } catch (Throwable t) {
-                        Toast.makeText(host.getApplicationContext(), "保存异常: " + t.getMessage(), Toast.LENGTH_SHORT).show();
+                        SelfDiagnostics.log("RECIPE", "saveRecipe err: " + t.getMessage());
+                        Toast.makeText(host.getApplicationContext(), "保存失败，请检查填写内容后重试", Toast.LENGTH_SHORT).show();
                     }
                 })
                 .setNegativeButton("取消", null));
@@ -797,6 +798,11 @@ final class LegacyModuleTabsController {
                     + " · 应用状态读取：" + (usage ? "已开启" : "待开启")
                     + " · 平时无障碍自动关闭：" + (zeroRest ? "正常" : "需关闭");
         }
+        if ("seam-4:stock-assistant".equals(id)) {
+            if (rawDetail == null || rawDetail.trim().isEmpty()) {
+                return "仅使用本机内置能力";
+            }
+        }
         if ("seam-5:notif-memory".equals(id)) {
             boolean notifAllowed = PrivilegeSeedManager.isNotificationListenerEnabled(host);
             return "通知读取权限：" + (notifAllowed ? "已开启" : "待开启（可选）") + " · 本地备忘搜索：已开启";
@@ -827,6 +833,8 @@ final class LegacyModuleTabsController {
                 .replace("FTS4", "本地搜索")
                 .replace("μs", "微秒")
                 .replace("桌面外骨骼", "电脑联动")
+                .replace("随身外骨骼", "ShellMind")
+                .replace("后台副屏", "后台小窗")
                 .trim();
     }
 }

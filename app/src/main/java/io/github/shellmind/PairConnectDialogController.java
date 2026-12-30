@@ -226,25 +226,25 @@ final class PairConnectDialogController {
     static String explainInvalidPairInput(String rawInput, ExoE2eeCrypto.PairPayload parsed) {
         String s = rawInput == null ? "" : rawInput.trim();
         if (s.isEmpty()) {
-            return "请先粘贴电脑端复制的配对链接（以 exo://pair? 开头）或远程地址。";
+            return "请先粘贴电脑复制的配对口令或链接。";
         }
         String low = s.toLowerCase(Locale.ROOT);
         if (low.startsWith("exo://pair") || low.contains("exo://pair")) {
             if (!s.contains("?") || s.endsWith("?") || s.endsWith("=")) {
-                return "这条 exo://pair 链接不完整，看起来被截断了。请回到电脑端重新点「复制配对链接」后完整粘贴。";
+                return "这条配对链接不完整，请回到电脑端重新复制后再粘贴。";
             }
             if (parsed != null && !parsed.error.isEmpty()) {
-                return "配对链接校验未通过：" + parsed.error + "。请核对是否漏复制了首尾字符。";
+                return "配对链接校验未通过，请核对是否漏复制了首尾字符。";
             }
-            return "配对链接格式有误或内容损坏，请重新从电脑端复制完整的 exo://pair 链接。";
+            return "配对链接格式有误，请重新从电脑端复制完整的配对链接。";
         }
         if (s.startsWith("{") && !s.endsWith("}")) {
-            return "粘贴的配对信息末尾似乎少了一截（缺少结尾花括号），请重新完整复制后再试。";
+            return "粘贴的配对内容不完整，请重新完整复制后再试。";
         }
         if (parsed != null && !parsed.error.isEmpty()) {
             return parsed.error + "。请修改后重试，不会丢失当前内容。";
         }
-        return "未识别到有效的配对链接或远程地址。请粘贴完整的 exo://pair?... 链接、6 位数字码或 https:// 地址。";
+        return "未识别到有效的配对口令或链接，请粘贴电脑复制的配对链接、6 位数字码或远程地址。";
     }
 
     void startDirectionBApprovalFlow(String targetUrlHint) {
@@ -365,7 +365,7 @@ final class PairConnectDialogController {
         box.setPadding(host.dp(20), host.dp(12), host.dp(20), host.dp(6));
 
         TextView tvHint = new TextView(host);
-        tvHint.setText("输入电脑上的 6 位数字配对码（输满自动并发探测 USB、局域网与公网中继，不限 Wi-Fi）：");
+        tvHint.setText("输入电脑上的 6 位数字配对码（输满后自动尝试数据线、局域网和远程连接）：");
         tvHint.setTextColor(ThemeManager.parseColorSafe(theme.textSecondary, Color.GRAY));
         tvHint.setTextSize(12f);
         tvHint.setPadding(0, 0, 0, host.dp(8));
@@ -439,7 +439,7 @@ final class PairConnectDialogController {
     }
 
     void submitDesktopSixDigitCodeAsync(String targetUrlHint, String sixDigitCode) {
-        host.toast("正在并发探测 USB / 局域网 / 公网通道并校验 6 位码…");
+        host.toast("正在寻找电脑并核验 6 位码…");
         final Context appCtx = host.getApplicationContext();
         AppExecutors.runIo(() -> {
             // 立即重置当前网络熔断，防止 3 分钟熔断阻挡 UDP 8956 / 局域网探测
@@ -456,13 +456,13 @@ final class PairConnectDialogController {
                 }
             }
             if (targets.isEmpty()) {
-                final String guidance = "已并发探测数据线（127.0.0.1:18956）、局域网和已保存远程中继，均未连上电脑。\n\n"
+                final String guidance = "没找到电脑（数据线、局域网和远程都试过了）。\n\n"
                         + ExoRemoteClient.buildScanNotFoundGuidance(ExoRemoteClient.isMobileHotspotActive(appCtx))
-                        + "\n如不在同一局域网且未配过远程地址，可直接让电脑复制 exo://pair 配对链接粘贴导入。";
+                        + "\n如不在同一 Wi-Fi 且未配过远程地址，也可以让电脑复制配对链接粘贴导入。";
                 host.runOnUiThread(() -> {
                     if (!host.isFinishing() && !host.isDestroyed()) {
                         host.showThemedDialog(host.createThemedDialogBuilder()
-                                .setTitle("暂未探测到可达的电脑通道")
+                                .setTitle("没找到电脑")
                                 .setMessage(guidance)
                                 .setPositiveButton("粘贴配对链接", (d, w) -> showPasteExoPairDialog())
                                 .setNegativeButton("知道了", null)
@@ -565,7 +565,7 @@ final class PairConnectDialogController {
         box.setPadding(host.dp(18), host.dp(14), host.dp(18), host.dp(8));
 
         TextView tvTip = new TextView(host);
-        tvTip.setText("粘贴电脑端复制的 exo://pair?... 配对链接、配置 JSON 或远程地址。格式有误时会直接提示原因并保留原内容。");
+        tvTip.setText("粘贴电脑复制的配对口令或链接。格式有误时会直接提示原因并保留原内容。");
         tvTip.setTextColor(ThemeManager.parseColorSafe(theme.textSecondary, Color.GRAY));
         tvTip.setTextSize(12f);
         tvTip.setLineSpacing(host.dp(2), 1.0f);
@@ -574,7 +574,7 @@ final class PairConnectDialogController {
 
         String prefillClip = host.readClipboardPlainText();
         String initialText = containsExoPairLink(prefillClip) ? prefillClip.trim() : "";
-        final EditText et = host.makeStyledEdit(initialText, "exo://pair?v=1&d=... 或 https://...", false);
+        final EditText et = host.makeStyledEdit(initialText, "粘贴电脑复制的配对口令或链接", false);
         et.setSingleLine(false);
         et.setMinLines(3);
         et.setMaxLines(6);
@@ -663,7 +663,7 @@ final class PairConnectDialogController {
         box.addView(tvTitle);
 
         TextView tvDesc = new TextView(host);
-        tvDesc.setText("填入你自己的远程中转地址（如个人服务器地址、Tailscale 或 IPv6 地址）。如果电脑已配对过，直接填地址就会自动加密连接。");
+        tvDesc.setText("填入你自己的远程访问地址（如个人服务器域名、Tailscale 或 IPv6 地址）。如果电脑已配对过，直接填地址就会自动加密连接。");
         tvDesc.setTextColor(textSub);
         tvDesc.setTextSize(12f);
         tvDesc.setPadding(0, host.dp(4), 0, host.dp(10));
@@ -675,21 +675,21 @@ final class PairConnectDialogController {
                 "电脑名称（如：书房主机）", false);
         final EditText etRemoteUrl = host.makeStyledEdit(
                 existingActive != null ? existingActive.primaryFrpUrl() : "",
-                "公网中转地址（如 http://公网IP:端口 或 https://域名）", false);
+                "远程地址（如 https://你的域名）", false);
         final EditText etToken = host.makeStyledEdit("",
                 existingActive != null && existingActive.hasToken()
-                        ? "访问令牌（留空则复用已配对令牌）"
-                        : "访问令牌 Token",
+                        ? "访问口令（留空沿用已有配对）"
+                        : "访问口令（选填）",
                 false);
         final EditText etE2eeKey = host.makeStyledEdit("",
                 existingActive != null && existingActive.hasE2ee()
-                        ? "端到端密钥（留空则复用已配对密钥）"
-                        : "端到端密钥 Base64（推荐由配对链接导入）",
+                        ? "加密密钥（留空沿用已有配对）"
+                        : "加密密钥（推荐直接粘贴配对链接）",
                 false);
         final EditText etKeyId = host.makeStyledEdit("",
                 existingActive != null && existingActive.hasE2ee()
-                        ? "密钥 ID（留空则复用已配对密钥 ID）"
-                        : "密钥 ID（8 位十六进制，选填）",
+                        ? "密钥编号（留空沿用已有配对）"
+                        : "密钥编号（选填）",
                 false);
 
         LinearLayout.LayoutParams fieldLp = new LinearLayout.LayoutParams(
@@ -707,7 +707,7 @@ final class PairConnectDialogController {
                     String rawUrl = etRemoteUrl.getText().toString().trim();
                     String safeUrl = ExoE2eeCrypto.normalizeFrpRemoteOriginOrBase(rawUrl);
                     if (safeUrl.isEmpty()) {
-                        host.toastLong("请输入有效的公网中转地址（http://公网IP:端口 或 https://域名）或局域网地址");
+                        host.toastLong("请输入有效的远程地址或局域网地址");
                         return;
                     }
                     String inputName = etName.getText().toString().trim();
@@ -725,16 +725,16 @@ final class PairConnectDialogController {
                         }
                     }
                     if (!keyB64.isEmpty() && !ExoE2eeCrypto.isValidKeyBase64(keyB64)) {
-                        host.toastLong("端到端密钥格式无效（需 32 字节 Base64）");
+                        host.toastLong("加密密钥格式无效，请重新从电脑端复制配对链接");
                         return;
                     }
                     if (!keyId.isEmpty() && !ExoE2eeCrypto.isValidKeyId(keyId)) {
-                        host.toastLong("密钥 ID 格式无效（需 8 位十六进制）");
+                        host.toastLong("密钥编号格式无效，请核对后重试");
                         return;
                     }
                     boolean hasValidE2ee = ExoE2eeCrypto.isValidKeyBase64(keyB64) && ExoE2eeCrypto.isValidKeyId(keyId);
                     if (ExoE2eeCrypto.isPublicPlainHttpUrl(safeUrl) && !hasValidE2ee) {
-                        host.toastLong("公网 http:// 中转地址必须配合端到端加密密钥使用，请先粘贴配对链接完成一次配对");
+                        host.toastLong("普通 http 远程地址需要先配对加密密钥，请先粘贴配对链接完成一次配对");
                         return;
                     }
                     if (shouldUseCustomFrpOnlyShortcut(
@@ -745,7 +745,7 @@ final class PairConnectDialogController {
                             activatePairedBackgroundServices();
                             host.updateTopConnectionPill();
                             host.refreshDrawerData();
-                            host.toast("已更新「" + updated.hostName + "」公网中转地址，正在加密测通…");
+                            host.toast("已更新「" + updated.hostName + "」远程地址，正在测试连接…");
                             testHostConnectionAsync(updated, true);
                             return;
                         }
@@ -878,12 +878,12 @@ final class PairConnectDialogController {
                     if (diag != null && diag.hasIssue() && !diag.detail.isEmpty()) {
                         errTip = diag.detail;
                     } else if (st.status == 401 || st.status == 403) {
-                        errTip = "电脑身份或密钥校验未通过（401 keyId），请在电脑外骨骼重新生成配对码并扫码配对。";
+                        errTip = "电脑配对已失效，请在电脑端重新扫码或输 6 位码。";
                     } else if (st.error != null && !st.error.trim().isEmpty()
                             && !st.error.startsWith("http_") && !"unreachable".equals(st.error)) {
                         errTip = st.error;
                     } else {
-                        errTip = "暂未连上「" + targetHost.identityLabel() + "」，请在电脑外骨骼检查服务与中转状态。";
+                        errTip = "暂未连上「" + targetHost.identityLabel() + "」，请确认电脑开机且电脑端软件正在运行。";
                     }
                     host.toastLong(errTip);
                 }
@@ -1134,7 +1134,7 @@ final class PairConnectDialogController {
             btnReprobe.setSingleLine(true);
             host.applyBtnHeightSpec(btnReprobe, 30, 10, 4);
             btnReprobe.setOnClickListener(v -> {
-                host.toast("已重置通道缓存，正在并发重探 USB / 局域网 / 公网…");
+                host.toast("正在重新寻找电脑…");
                 testHostConnectionAsync(activeHostForReprobe, false);
             });
             hostsHeadRow.addView(btnReprobe, new LinearLayout.LayoutParams(
@@ -1297,24 +1297,6 @@ final class PairConnectDialogController {
                             .setNegativeButton("取消", null));
                 });
                 itemCard.addView(actRow);
-                Button usbCheck = host.makeActionBtn("只测 USB", theme.bg, theme.textPrimary);
-                usbCheck.setOnClickListener(v -> {
-                    usbCheck.setEnabled(false);
-                    usbCheck.setText("正在核对数据线…");
-                    AppExecutors.runIo(() -> {
-                        String result = ExoRemoteClient.checkPairedUsb(host.getApplicationContext(), savedHost);
-                        host.runOnUiThread(() -> {
-                            if (host.isFinishing() || host.isDestroyed()) return;
-                            usbCheck.setEnabled(true);
-                            usbCheck.setText("只测 USB");
-                            host.showThemedDialog(host.createThemedDialogBuilder()
-                                    .setTitle("USB 连接检查").setMessage(result).setPositiveButton("知道了", null));
-                        });
-                    });
-                });
-                itemCard.addView(usbCheck);
-                itemCard.addView(host.remoteCodexButton(savedHost));
-                itemCard.addView(host.projectRoomButton(savedHost));
                 hostsCard.addView(itemCard);
             }
         }
@@ -1409,8 +1391,8 @@ final class PairConnectDialogController {
         TextView tvFrpToggle = new TextView(host);
         String savedFrpPreview = activeHost != null ? activeHost.primaryFrpUrl() : "";
         tvFrpToggle.setText(savedFrpPreview.isEmpty()
-                ? "更多连接方式（局域网 / 高级远程地址）"
-                : "更多连接方式（已配置远程中转）");
+                ? "高级 / 手动连接"
+                : "高级 / 手动连接（已配远程地址）");
         tvFrpToggle.setTextColor(textSub);
         tvFrpToggle.setTextSize(13f);
         tvFrpToggle.setTypeface(null, Typeface.BOLD);
@@ -1441,14 +1423,14 @@ final class PairConnectDialogController {
         });
 
         TextView tvFrpHead = new TextView(host);
-        tvFrpHead.setText("自定义远程中转地址（可选）");
+        tvFrpHead.setText("自定义远程地址（可选）");
         tvFrpHead.setTextColor(textPrimary);
         tvFrpHead.setTextSize(14.5f);
         tvFrpHead.setTypeface(null, Typeface.BOLD);
         frpCard.addView(tvFrpHead);
 
         TextView tvFrpSub = new TextView(host);
-        tvFrpSub.setText("连着同一 Wi-Fi 自动走局域网，出门切 4G/5G 自动走这里填的远程地址，全程加密传输。");
+        tvFrpSub.setText("连着同一 Wi-Fi 自动走局域网，出门用流量自动走这里填的远程地址，全程加密。");
         tvFrpSub.setTextColor(textSub);
         tvFrpSub.setTextSize(12f);
         tvFrpSub.setLineSpacing(host.dp(2), 1.0f);
@@ -1467,7 +1449,7 @@ final class PairConnectDialogController {
         }
         final EditText etCustomFrp = host.makeStyledEdit(
                 initialFrpInput,
-                "http://公网IP:端口 或 https://你的域名",
+                "远程地址（如 https://你的域名）",
                 false);
         etCustomFrp.setSingleLine(true);
         frpCard.addView(etCustomFrp);
@@ -1477,13 +1459,13 @@ final class PairConnectDialogController {
         final TextView tvFrpProbeStatus = new TextView(host);
         activeFrpStatusRef = new WeakReference<>(tvFrpProbeStatus);
         if (activeHost == null || !activeHost.hasE2ee()) {
-            tvFrpProbeStatus.setText("提示：先通过配对链接配对一次电脑获取加密密钥，即可加密直连公网中转。");
+            tvFrpProbeStatus.setText("提示：先粘贴电脑配对链接完成一次配对，就能启用加密远程连接。");
             tvFrpProbeStatus.setTextColor(amberText);
         } else if (!currentFrpPrefill.isEmpty()) {
-            tvFrpProbeStatus.setText("已保存远程地址，可点「实测连通」验证当前网络");
+            tvFrpProbeStatus.setText("已保存远程地址，可点「测试连通」验证当前网络");
             tvFrpProbeStatus.setTextColor(textMuted);
         } else {
-            tvFrpProbeStatus.setText("已配对密钥就绪，填入公网地址即可 4G/5G 双向加密控制。");
+            tvFrpProbeStatus.setText("已配对加密就绪，填入远程地址即可出门用流量连接电脑。");
             tvFrpProbeStatus.setTextColor(textMuted);
         }
         tvFrpProbeStatus.setTextSize(11.5f);
@@ -1497,15 +1479,15 @@ final class PairConnectDialogController {
         frpBtnRow.setLayoutParams(new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        host.addFlexBtnHelper(frpBtnRow, "实测连通", theme.surface, theme.textPrimary, v -> {
+        host.addFlexBtnHelper(frpBtnRow, "测试连通", theme.surface, theme.textPrimary, v -> {
             final String inputFrp = etCustomFrp.getText().toString().trim();
             final ExoHostProfileStore.HostProfile targetHost = ExoHostProfileStore.getActiveHost(host);
             if (inputFrp.isEmpty()) {
-                tvFrpProbeStatus.setText("请先输入公网中转地址（如 http://公网IP:端口 或 https://域名）");
+                tvFrpProbeStatus.setText("请先输入远程地址");
                 tvFrpProbeStatus.setTextColor(amberText);
                 return;
             }
-            tvFrpProbeStatus.setText("正在通过端到端加密网关实测连通性…");
+            tvFrpProbeStatus.setText("正在测试远程连接…");
             tvFrpProbeStatus.setTextColor(textSub);
             AppExecutors.runIo(() -> {
                 ExoRemoteClient.FrpProbeResult pr = ExoRemoteClient.testFrpRemoteEndpoint(
@@ -1517,7 +1499,7 @@ final class PairConnectDialogController {
                         tvFrpProbeStatus.setText("已加密连通 · 延迟 " + pr.latencyMs + "ms" + hostTag);
                         tvFrpProbeStatus.setTextColor(greenText);
                     } else {
-                        tvFrpProbeStatus.setText("测通失败：" + pr.error);
+                        tvFrpProbeStatus.setText("连接测试未通过，请核对远程地址与电脑状态。");
                         tvFrpProbeStatus.setTextColor(ThemeManager.parseColorSafe(theme.redTextHex(), Color.RED));
                     }
                 });
@@ -1535,19 +1517,19 @@ final class PairConnectDialogController {
                 ExoHostProfileStore.updateHostCustomFrpUrl(host, targetHost.hostId, "");
                 RemoteRelayCommandPoller.ensureSyncedWithHostState(host.getApplicationContext());
                 ExoStreamHub.ensureSyncedWithHostState(host.getApplicationContext());
-                tvFrpProbeStatus.setText("已清除自建公网中转地址");
+                tvFrpProbeStatus.setText("已清除自定义远程地址");
                 tvFrpProbeStatus.setTextColor(textMuted);
                 host.updateTopConnectionPill();
                 return;
             }
             if (!targetHost.hasE2ee()) {
-                tvFrpProbeStatus.setText("缺少端到端加密密钥，请先通过配对链接配对电脑后再启用公网中转");
+                tvFrpProbeStatus.setText("请先通过配对链接配对电脑后再启用远程地址");
                 tvFrpProbeStatus.setTextColor(amberText);
                 return;
             }
             String norm = ExoE2eeCrypto.normalizeFrpRemoteOriginOrBase(inputFrp);
             if (norm.isEmpty() || ConfigManager.isUsbLoopbackUrl(norm)) {
-                tvFrpProbeStatus.setText("地址格式有误，请输入 http://公网IP:端口 或 https://域名");
+                tvFrpProbeStatus.setText("地址格式有误，请核对后重试");
                 tvFrpProbeStatus.setTextColor(amberText);
                 return;
             }
@@ -1557,7 +1539,7 @@ final class PairConnectDialogController {
                 RemoteRelayCommandPoller.ensureSyncedWithHostState(host.getApplicationContext());
                 ExoStreamHub.ensureSyncedWithHostState(host.getApplicationContext());
                 host.updateTopConnectionPill();
-                host.toast("已保存公网中转地址，正在检测连接…");
+                host.toast("已保存远程地址，正在检测连接…");
                 testHostConnectionAsync(updated, true);
             }
         });
@@ -1574,6 +1556,31 @@ final class PairConnectDialogController {
             showRemoteEngineManualDialog();
         });
         frpCard.addView(btnManualRemote, mrLp);
+
+        if (activeHost != null) {
+            final ExoHostProfileStore.HostProfile usbCheckTarget = activeHost;
+            Button btnOnlyUsbCheck = host.makeActionBtn("只测 USB", theme.surface, theme.textSecondary);
+            btnOnlyUsbCheck.setSingleLine(true);
+            host.applyBtnHeightSpec(btnOnlyUsbCheck, 36, 12, 6);
+            LinearLayout.LayoutParams ucLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            ucLp.topMargin = host.dp(8);
+            btnOnlyUsbCheck.setOnClickListener(v -> {
+                btnOnlyUsbCheck.setEnabled(false);
+                btnOnlyUsbCheck.setText("正在检查数据线…");
+                AppExecutors.runIo(() -> {
+                    String result = ExoRemoteClient.checkPairedUsb(host.getApplicationContext(), usbCheckTarget);
+                    host.runOnUiThread(() -> {
+                        if (host.isFinishing() || host.isDestroyed()) return;
+                        btnOnlyUsbCheck.setEnabled(true);
+                        btnOnlyUsbCheck.setText("只测 USB");
+                        host.showThemedDialog(host.createThemedDialogBuilder()
+                                .setTitle("USB 连接检查").setMessage(result).setPositiveButton("知道了", null));
+                    });
+                });
+            });
+            frpCard.addView(btnOnlyUsbCheck, ucLp);
+        }
         advancedContainer.addView(frpCard);
 
         // 同局域网 / 个人热点快速配对（折叠归入高级区）
@@ -1751,7 +1758,7 @@ final class PairConnectDialogController {
         btnOneTap.setSingleLine(true);
 
         Button btnScanLan = host.addFlexBtnRet(lanBtnRow, "刷新发现", theme.surface, theme.textPrimary, v -> {
-            host.toast("已重置局域网缓存，正在重新搜寻电脑…");
+            host.toast("正在重新寻找电脑…");
             AppExecutors.runIo(() -> {
                 ExoConnectionResilienceEngine.global().resetCircuitForManualReprobe(
                         ExoConnectionResilienceEngine.resolveCurrentNetworkKey(host.getApplicationContext()));

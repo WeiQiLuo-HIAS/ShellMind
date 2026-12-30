@@ -22,6 +22,7 @@ import org.json.JSONObject;
 
 import java.io.File;
 import java.util.Locale;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -139,7 +140,8 @@ public final class SelfUpdateOrchestrator {
 
     private static final AtomicBoolean preDownloadInFlight = new AtomicBoolean(false);
     private static volatile ReadyUpdateSnapshot readySnapshot = null;
-    private static volatile BannerListener bannerListener = null;
+    private static final CopyOnWriteArrayList<BannerListener> bannerListeners = new CopyOnWriteArrayList<>();
+    private static volatile BannerListener legacyBannerListener = null;
     private static volatile long lastAutoPollMs = 0L;
     private static volatile String lastAutoInstallAttemptedSha = "";
 
@@ -161,14 +163,53 @@ public final class SelfUpdateOrchestrator {
         }
     }
 
+    /**
+     * 兼容旧版单槽位接口：替换旧的单槽位监听者，不覆盖也不清除通过 {@link #addBannerListener(BannerListener)} 注册的其他页面监听者。
+     */
     public static void setBannerListener(BannerListener listener) {
-        bannerListener = listener;
+        BannerListener prev = legacyBannerListener;
+        if (prev != null && prev != listener) {
+            bannerListeners.remove(prev);
+        }
+        legacyBannerListener = listener;
+        if (listener != null) {
+            addBannerListener(listener);
+        }
+    }
+
+    /** 注册线程安全横幅监听者（支持首页、聊天详情页、关于弹窗等多页面同时接收新版就绪广播）。 */
+    public static void addBannerListener(BannerListener listener) {
+        if (listener == null) return;
+        bannerListeners.addIfAbsent(listener);
         ReadyUpdateSnapshot cur = getReadyUpdate();
-        if (listener != null && cur != null) {
+        if (cur != null) {
             runOnMain(() -> {
                 try { listener.onReadyUpdateChanged(cur); } catch (Throwable ignored) {}
             });
         }
+    }
+
+    /** 移除横幅监听者，页面销毁或 detach 时调用以防泄漏。 */
+    public static void removeBannerListener(BannerListener listener) {
+        if (listener == null) return;
+        bannerListeners.remove(listener);
+        if (legacyBannerListener == listener) {
+            legacyBannerListener = null;
+        }
+    }
+
+    static void publishReadyUpdateForTest(ReadyUpdateSnapshot snapshot) {
+        readySnapshot = snapshot;
+        notifyBannerListeners(snapshot);
+    }
+
+    static void resetForTest() {
+        bannerListeners.clear();
+        legacyBannerListener = null;
+        readySnapshot = null;
+        lastAutoPollMs = 0L;
+        lastAutoInstallAttemptedSha = "";
+        preDownloadInFlight.set(false);
     }
 
     public static ReadyUpdateSnapshot getReadyUpdate() {
@@ -635,10 +676,14 @@ public final class SelfUpdateOrchestrator {
     }
 
     private static void notifyBannerListeners(ReadyUpdateSnapshot snapshot) {
-        BannerListener l = bannerListener;
-        if (l == null) return;
+        if (bannerListeners.isEmpty()) return;
         runOnMain(() -> {
-            try { l.onReadyUpdateChanged(snapshot); } catch (Throwable ignored) {}
+            for (BannerListener l : bannerListeners) {
+                if (l == null) continue;
+                try {
+                    l.onReadyUpdateChanged(snapshot);
+                } catch (Throwable ignored) {}
+            }
         });
     }
 
@@ -652,7 +697,11 @@ public final class SelfUpdateOrchestrator {
     private static void runOnMain(Runnable task) {
         if (task == null) return;
         Looper main = Looper.getMainLooper();
-        if (main == null) return;
+        if (main == null) {
+            // 纯 JVM 单元测试环境下无 Android 主线程 Looper，直接同步回调
+            task.run();
+            return;
+        }
         if (Looper.myLooper() == main) task.run();
         else new Handler(main).post(task);
     }

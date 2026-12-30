@@ -179,9 +179,10 @@ public class ShellMindFiveFixesTest {
                 + "\"Missing reasoning_content field in the assistant message at message index 2.\","
                 + "\"type\":\"invalid_request_error\"}}";
         String msg = AiRouterClient.humanizeApiError(new RuntimeException(deepSeek400));
-        assertTrue("Expected HTTP 400 prefix, got: " + msg, msg.contains("HTTP 400"));
-        assertTrue("Expected real server error message, got: " + msg,
-                msg.contains("Missing reasoning_content field"));
+        assertTrue("Expected plain Chinese 400 guidance, got: " + msg,
+                msg.contains("当前请求参数或附件格式不被该模型支持"));
+        assertFalse("Must not leak raw HTTP 400 or English stack to user: " + msg,
+                msg.contains("HTTP 400") || msg.contains("Missing reasoning_content"));
         assertFalse("Must not contain raw JSON braces", msg.contains("{") || msg.contains("}"));
 
         // Secret redaction + length cap (<= 120 chars detail)
@@ -194,6 +195,9 @@ public class ShellMindFiveFixesTest {
         assertFalse("Must redact Bearer token", redacted.contains("tok_demo_987654"));
         assertFalse("Must redact api_key value", redacted.contains("DEMO_SECRET_VAL"));
         String summaryOnly = AiRouterClient.extractConciseHttpErrorSummary(secret400, 120);
+        assertFalse("Summary helper must redact sk- key", summaryOnly.contains(fakeKey));
+        assertFalse("Summary helper must redact Bearer token", summaryOnly.contains("tok_demo_987654"));
+        assertFalse("Summary helper must redact api_key value", summaryOnly.contains("DEMO_SECRET_VAL"));
         assertTrue("Extracted summary must be <= 120 chars, actual=" + summaryOnly.length(),
                 summaryOnly.length() <= 120);
     }

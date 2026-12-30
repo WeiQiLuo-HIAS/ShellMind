@@ -44,8 +44,8 @@ public class MobileRedesignV43Test {
 
     @Test
     public void versionIsBumpedTo438And51() {
-        assertEquals(61, BuildConfig.VERSION_CODE);
-        assertEquals("4.7.2", BuildConfig.VERSION_NAME);
+        assertEquals(64, BuildConfig.VERSION_CODE);
+        assertEquals("4.7.5", BuildConfig.VERSION_NAME);
     }
 
     @Test
@@ -108,10 +108,10 @@ public class MobileRedesignV43Test {
         assertEquals(MobileRedesignViews.TAB_ME, MobileRedesignViews.normalizeNavTab("me"));
 
         // 助理底栏 4 颗快捷胶囊
-        assertEquals(Arrays.asList("离线拍照识字", "取件码备忘", "隐私隐身", "照上次的来"),
+        assertEquals(Arrays.asList("拍照识字", "取件码备忘", "隐私隐身", "照上次的来"),
                 Arrays.asList(MobileRedesignViews.ASSISTANT_QUICK_CHIPS));
 
-        // 后台隐身副屏微卡仅在虚拟副屏确实已创建或有真实后台副屏任务在跑时显示；仅权限/通道就绪不虚报运行中
+        // 后台小窗微卡仅在虚拟副屏确实已创建或有真实后台任务在跑时显示；仅权限/通道就绪不虚报运行中
         assertFalse(MobileRedesignViews.shouldShowBgStealthMicroCard(false, false));
         assertTrue(MobileRedesignViews.shouldShowBgStealthMicroCard(true, false));
         assertTrue(MobileRedesignViews.shouldShowBgStealthMicroCard(false, true));
@@ -124,30 +124,30 @@ public class MobileRedesignV43Test {
 
         // 群聊三层分层
         assertEquals("大群与项目小群", MobileRedesignViews.ROOMS_SEG_GROUPS_LABEL);
-        assertEquals("电脑原会话直聊", MobileRedesignViews.ROOMS_SEG_DIRECT_LABEL);
+        assertEquals("电脑对话直聊", MobileRedesignViews.ROOMS_SEG_DIRECT_LABEL);
         assertEquals("全员活跃大群", MobileRedesignViews.ROOMS_ALL_GROUP_TITLE);
         assertEquals(Arrays.asList("Codex", "反重力", "DSH"),
                 Arrays.asList(MobileRedesignViews.DIRECT_HOST_LABELS));
-        assertTrue(MobileRedesignViews.ROOMS_OFFLINE_HINT.contains("也可先用本地助理聊"));
+        assertTrue(MobileRedesignViews.ROOMS_OFFLINE_HINT.contains("随身助理"));
 
         // 百宝箱：6 项手机独立能力 + 3 项电脑加分项
         assertEquals(6, MobileRedesignViews.TOOLBOX_PHONE_TITLES.length);
         assertEquals(Arrays.asList(
-                "后台隐身副屏", "悬浮随叫胶囊", "离线中文识字",
-                "隐私隐身护盾", "取件码与备忘", "习惯与「照上次」"),
+                "后台小窗", "悬浮球", "拍照识字",
+                "隐私隐身", "取件码与备忘", "习惯与「照上次」"),
                 Arrays.asList(MobileRedesignViews.TOOLBOX_PHONE_TITLES));
         assertEquals(3, MobileRedesignViews.TOOLBOX_PC_BONUS_TITLES.length);
         assertEquals(Arrays.asList(
-                "电脑文件与 PDF 直看", "电脑进度汇报与原会话回信", "扫码连接电脑 / 远程中转"),
+                "电脑文件与 PDF 直看", "电脑进度汇报与离线回复", "扫码连接电脑 / 远程连接"),
                 Arrays.asList(MobileRedesignViews.TOOLBOX_PC_BONUS_TITLES));
 
         // 「我的」4 张圆角设置卡片
         assertEquals(4, MobileRedesignViews.ME_CARD_TITLES.length);
         assertEquals(Arrays.asList(
-                "手机独立大脑与模型",
-                "后台副屏与无线唤醒",
-                "电脑外骨骼连接（加分项）",
-                "软件更新、备份与体检"),
+                "手机自带 AI 与语音",
+                "后台帮我操作手机",
+                "连接我的电脑",
+                "更新、备份与检查"),
                 Arrays.asList(MobileRedesignViews.ME_CARD_TITLES));
     }
 

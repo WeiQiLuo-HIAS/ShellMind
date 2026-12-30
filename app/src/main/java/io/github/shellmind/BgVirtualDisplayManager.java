@@ -28,6 +28,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -83,20 +85,223 @@ public class BgVirtualDisplayManager {
         return succeededSteps > 0;
     }
 
-    private static int ensureBgDisplayWithAutoRevive(Context app, int w, int h, int dpi) {
+    /**
+     * 后台副屏按需分配结果（包含真实 displayId 与按需自动恢复回执，避免丢失引导与失败原因）。
+     */
+    static final class DisplayEnsureResult {
+        final int displayId;
+        final SelfAdbReviver.ReviveResult reviveResult;
+        final boolean blockedByStealth;
+
+        DisplayEnsureResult(int displayId, SelfAdbReviver.ReviveResult reviveResult, boolean blockedByStealth) {
+            this.displayId = displayId;
+            this.reviveResult = reviveResult;
+            this.blockedByStealth = blockedByStealth;
+        }
+    }
+
+    /**
+     * 五阶段诚实就绪与按需恢复统一回执（用于 CommandCoordinator / BgVirtualDisplayManager 与纯 JVM 单测）。
+     */
+    public static final class FiveStageEnsureOutcome {
+        public final boolean ready;
+        public final int displayId;
+        public final boolean blockedByStealth;
+        public final SelfAdbReviver.ReviveResult reviveResult;
+        public final BgDisplayRecoveryEngine.RecoveryOutcome recoveryOutcome;
+        public final String userGuidance;
+
+        public FiveStageEnsureOutcome(
+                boolean ready,
+                int displayId,
+                boolean blockedByStealth,
+                SelfAdbReviver.ReviveResult reviveResult,
+                BgDisplayRecoveryEngine.RecoveryOutcome recoveryOutcome,
+                String userGuidance
+        ) {
+            this.ready = ready && !blockedByStealth && displayId > 0
+                    && recoveryOutcome != null && recoveryOutcome.isReady()
+                    && recoveryOutcome.displayId == displayId;
+            this.displayId = this.ready ? displayId : -1;
+            this.blockedByStealth = blockedByStealth;
+            this.reviveResult = reviveResult;
+            this.recoveryOutcome = recoveryOutcome;
+            this.userGuidance = userGuidance != null ? userGuidance : "";
+        }
+    }
+
+    /**
+     * 单次可安全恢复重放的原操作结果封装：
+     * 仅在未执行过不可逆动作（{@code irreversibleActionRan == false}）且因 hub 断连失败时允许自动恢复并重放一次。
+     */
+    static final class ResumableOpOutcome<T> {
+        final boolean ok;
+        final boolean retryableHubDisconnected;
+        final boolean irreversibleActionRan;
+        final T payload;
+
+        ResumableOpOutcome(boolean ok, boolean retryableHubDisconnected, boolean irreversibleActionRan, T payload) {
+            this.ok = ok;
+            this.retryableHubDisconnected = retryableHubDisconnected;
+            this.irreversibleActionRan = irreversibleActionRan;
+            this.payload = payload;
+        }
+    }
+
+    static <T> ResumableOpOutcome<T> executeWithSingleAutoResume(
+            Supplier<ResumableOpOutcome<T>> operation,
+            BooleanSupplier onDemandResumeOnce
+    ) {
+        if (operation == null) {
+            return new ResumableOpOutcome<>(false, false, false, null);
+        }
+        ResumableOpOutcome<T> first = operation.get();
+        if (first == null || first.ok || !first.retryableHubDisconnected || first.irreversibleActionRan) {
+            return first;
+        }
+        if (onDemandResumeOnce == null || !onDemandResumeOnce.getAsBoolean()) {
+            return first;
+        }
+        return operation.get();
+    }
+
+    /**
+     * 纯 Java 五阶段诚实就绪判定入口：绝不以 displayId > 0 代替完整五阶段核验，
+     * 必须通过 SERVICE_ALIVE -> PERMISSION_GRANTED -> DISPLAY_ALLOCATED -> TARGET_APP_FOREGROUND -> FIRST_FRAME_VALID。
+     */
+    static FiveStageEnsureOutcome verifyFiveStageReadiness(
+            BgDisplayRecoveryEngine.ProbeAdapter adapter,
+            String targetPackage,
+            SelfAdbReviver.ReviveResult reviveResult
+    ) {
+        BgDisplayRecoveryEngine.RecoveryOutcome outcome =
+                BgDisplayRecoveryEngine.attemptOfflineRecovery(adapter, targetPackage);
+        boolean ready = outcome != null && outcome.isReady() && outcome.displayId > 0;
+        String guidance = "";
+        if (!ready) {
+            if (reviveResult != null && !reviveResult.hubAlive && !reviveResult.detail.isEmpty()) {
+                guidance = reviveResult.detail;
+            } else if (outcome != null && !outcome.userActionHint.isEmpty()) {
+                guidance = outcome.userActionHint;
+            } else {
+                guidance = "后台副屏五阶段就绪核验未通过，请查看本地诊断后重试。";
+            }
+        }
+        return new FiveStageEnsureOutcome(
+                ready,
+                ready ? outcome.displayId : -1,
+                false,
+                reviveResult,
+                outcome,
+                guidance);
+    }
+
+    /**
+     * 轮询等待守护服务授权与 UserService 绑定就绪（彻底替代固定 300ms/350ms 盲睡，支持隐身/中断瞬时退出）。
+     */
+    static boolean awaitShizukuServiceReady(Context app, long maxWaitMs) {
+        long deadline = System.currentTimeMillis() + Math.max(100L, maxWaitMs);
+        while (System.currentTimeMillis() < deadline) {
+            if (Thread.currentThread().isInterrupted()
+                    || (app != null && AutoStealthGuard.isAnyStealthActive(app))) {
+                return false;
+            }
+            if (ShizukuCompatHub.isHubAlive() && PrivilegeExecutor.isShizukuGranted()) {
+                PrivilegeExecutor.ensureUserServiceAsync();
+                if (PrivilegeExecutor.getActiveBgDisplayId() > 0) {
+                    return true;
+                }
+                // UserService 响应探测（轻量非盲等）
+                int probeDid = PrivilegeExecutor.ensureBgDisplay(720, 1600, 320);
+                if (probeDid > 0) {
+                    return true;
+                }
+            }
+            try {
+                Thread.sleep(60L);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return ShizukuCompatHub.isHubAlive() && PrivilegeExecutor.isShizukuGranted();
+    }
+
+    /**
+     * 真实设备端按需静默恢复 + 五阶段诚实就绪入口（供 CommandCoordinator revive_bg_display 等统一调用）。
+     * 绝不在隐身期触碰无线调试；绝不因 displayId > 0 或盲睡 300ms/350ms 就谎报 ready=true。
+     */
+    public static FiveStageEnsureOutcome ensureBgDisplayReadyFiveStages(
+            Context app, String targetPackage, boolean userExplicitRetry) {
+        if (app == null) {
+            BgDisplayRecoveryEngine.RecoveryOutcome nullOut =
+                    BgDisplayRecoveryEngine.recoverOnDevice(null, targetPackage);
+            return new FiveStageEnsureOutcome(false, -1, false, null, nullOut, "上下文无效。");
+        }
+        if (AutoStealthGuard.isAnyStealthActive(app)) {
+            BgDisplayRecoveryEngine.RecoveryOutcome stealthOut =
+                    BgDisplayRecoveryEngine.recoverOnDevice(app, targetPackage);
+            return new FiveStageEnsureOutcome(
+                    false, -1, true, null, stealthOut,
+                    "当前处于隐私隐身护盾状态，已跳过后台副屏唤醒与探测。");
+        }
         ensureSecondaryDisplayResizeability(app);
-        int resolvedDisplayId = PrivilegeExecutor.isShizukuGranted()
+        SelfAdbReviver.ReviveResult rev = null;
+        if (!ShizukuCompatHub.isHubAlive()) {
+            rev = SelfAdbReviver.ensureHubReadyOnDemand(app, userExplicitRetry);
+            if (rev != null && rev.hubAlive) {
+                awaitShizukuServiceReady(app, 2400L);
+            }
+        } else if (PrivilegeExecutor.isShizukuGranted()) {
+            awaitShizukuServiceReady(app, 1200L);
+        }
+
+        String probePkg = (targetPackage != null && !targetPackage.trim().isEmpty())
+                ? targetPackage.trim()
+                : app.getPackageName();
+        BgDisplayRecoveryEngine.RecoveryOutcome outcome =
+                BgDisplayRecoveryEngine.recoverOnDevice(app, probePkg, true, userExplicitRetry);
+        boolean ready = outcome != null && outcome.isReady() && outcome.displayId > 0;
+        String guidance = "";
+        if (!ready) {
+            if (rev != null && !rev.hubAlive && !rev.detail.isEmpty()) {
+                guidance = rev.detail;
+            } else if (outcome != null && !outcome.userActionHint.isEmpty()) {
+                guidance = outcome.userActionHint;
+            }
+        }
+        return new FiveStageEnsureOutcome(ready, ready ? outcome.displayId : -1, false, rev, outcome, guidance);
+    }
+
+    private static DisplayEnsureResult ensureBgDisplayWithAutoReviveDetailed(Context app, int w, int h, int dpi) {
+        if (app == null) {
+            return new DisplayEnsureResult(-1, null, false);
+        }
+        if (AutoStealthGuard.isAnyStealthActive(app)) {
+            return new DisplayEnsureResult(-1, null, true);
+        }
+        ensureSecondaryDisplayResizeability(app);
+        int resolvedDisplayId = (ShizukuCompatHub.isHubAlive() && PrivilegeExecutor.isShizukuGranted())
                 ? PrivilegeExecutor.ensureBgDisplay(w, h, dpi)
                 : -1;
+        SelfAdbReviver.ReviveResult rev = null;
         if (resolvedDisplayId <= 0) {
-            SelfAdbReviver.autoEnsureShizukuHub(app, false);
-            if (PrivilegeExecutor.isShizukuGranted()) {
-                PrivilegeExecutor.ensureUserServiceAsync();
-                try { Thread.sleep(350); } catch (InterruptedException ignored) {}
+            if (!ShizukuCompatHub.isHubAlive()) {
+                rev = SelfAdbReviver.ensureHubReadyOnDemand(app, false);
             }
-            resolvedDisplayId = PrivilegeExecutor.ensureBgDisplay(w, h, dpi);
+            if (AutoStealthGuard.isAnyStealthActive(app)) {
+                return new DisplayEnsureResult(-1, rev, true);
+            }
+            if ((rev == null || rev.hubAlive || ShizukuCompatHub.isHubAlive())
+                    && awaitShizukuServiceReady(app, 2400L)) {
+                resolvedDisplayId = PrivilegeExecutor.ensureBgDisplay(w, h, dpi);
+            }
         }
-        return resolvedDisplayId;
+        return new DisplayEnsureResult(resolvedDisplayId, rev, false);
+    }
+
+    private static int ensureBgDisplayWithAutoRevive(Context app, int w, int h, int dpi) {
+        return ensureBgDisplayWithAutoReviveDetailed(app, w, h, dpi).displayId;
     }
 
     private static int autoBootBgDisplayForOp(Context app, JSONObject safeArgs, String pkg) throws Exception {
@@ -1222,6 +1427,20 @@ public class BgVirtualDisplayManager {
         JSONObject safeArgs = args != null ? args : new JSONObject();
 
         try {
+            boolean isDisplayMutatingOp = "bg_open".equals(op)
+                    || "bg_search".equals(op)
+                    || "bg_snapshot".equals(op)
+                    || "bg_act_batch".equals(op)
+                    || "bg_scroll_collect".equals(op);
+            if (isDisplayMutatingOp && AutoStealthGuard.isAnyStealthActive(app)) {
+                out.put("ok", false);
+                out.put("virtualDisplayReady", false);
+                out.put("error", "stealth_blocked");
+                out.put("mainDisplayTouched", false);
+                out.put("message", "当前处于隐私隐身护盾状态，已跳过后台副屏操作与自动恢复。");
+                return out;
+            }
+
             if ("bg_open".equals(op) || "bg_search".equals(op)) {
                 boolean isSearch = "bg_search".equals(op);
                 String rawApp = firstNonEmptyArg(safeArgs, "pkg", "package", "packageName", "package_name", "app", "recipeId");
@@ -1242,8 +1461,21 @@ public class BgVirtualDisplayManager {
                 int w = safeArgs.optInt("width", 720);
                 int h = safeArgs.optInt("height", 1600);
                 int dpi = safeArgs.optInt("dpi", 320);
-                int ensuredDid = ensureBgDisplayWithAutoRevive(app, w, h, dpi);
+                DisplayEnsureResult ensureRes = ensureBgDisplayWithAutoReviveDetailed(app, w, h, dpi);
+                if (ensureRes.blockedByStealth) {
+                    out.put("ok", false);
+                    out.put("virtualDisplayReady", false);
+                    out.put("error", "stealth_blocked");
+                    out.put("mainDisplayTouched", false);
+                    out.put("message", "当前处于隐私隐身护盾状态，已跳过后台副屏自动恢复。");
+                    return out;
+                }
+                int ensuredDid = ensureRes.displayId;
                 if (ensuredDid <= 0) {
+                    if (ensureRes.reviveResult != null && !ensureRes.reviveResult.detail.isEmpty()) {
+                        out.put("message", ensureRes.reviveResult.detail);
+                        out.put("reviveOutcome", ensureRes.reviveResult.outcomeCode.name());
+                    }
                     ensuredDid = recoverBgDisplayOrAttachDiagnostic(app, pkg, out);
                 }
                 final int displayId = ensuredDid;
@@ -1400,6 +1632,28 @@ public class BgVirtualDisplayManager {
                         }
                     }
                     maybeAttachScreenshotOrVisionFallback(out, effectiveSnap, safeArgs);
+                    // 诚实首帧就绪校验：若 0 可读节点且截帧为空或纯黑画面，绝不仅凭 displayId > 0 谎报就绪
+                    String attachedImg = out.optString("imageJpegB64", "").trim();
+                    if (needsVisionFallback(effectiveSnap)
+                            && (attachedImg.isEmpty() || !BgDisplayRecoveryEngine.hasValidNonBlackFrameBase64(attachedImg))) {
+                        BgDisplayRecoveryEngine.RecoveryOutcome verifyOut =
+                                BgDisplayRecoveryEngine.recoverOnDevice(app, pkg);
+                        boolean verifiedReady = verifyOut != null && verifyOut.isReady() && verifyOut.displayId > 0;
+                        if (!verifiedReady) {
+                            out.put("ok", false);
+                            out.put("virtualDisplayReady", false);
+                            out.put("error", "first_frame_black_or_unready");
+                            if (verifyOut != null) {
+                                out.put("recoveryStatus", verifyOut.status.name());
+                                out.put("failedStage", verifyOut.failedStage != null ? verifyOut.failedStage.name() : "FIRST_FRAME_VALID");
+                                out.put("mainDisplayTouched", verifyOut.mainDisplayTouched);
+                                out.put("recoveryDiagnostic", BgDisplayRecoveryEngine.buildLocalFailureDiagnostic(verifyOut));
+                                out.put("message", !verifyOut.userActionHint.isEmpty()
+                                        ? verifyOut.userActionHint
+                                        : "后台副屏尚未渲染出有效非黑首帧，暂未就绪。");
+                            }
+                        }
+                    }
                     if (!out.has("guardState") || out.optString("guardState", "").trim().isEmpty()) {
                         out.put("guardState", "normal");
                     }

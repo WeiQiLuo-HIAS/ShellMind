@@ -113,7 +113,7 @@ public class HudForegroundService extends Service {
             NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
             if (nm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 NotificationChannel ch = new NotificationChannel(
-                        CHANNEL_ID, "ShellMind 灵动悬浮球", NotificationManager.IMPORTANCE_LOW);
+                        CHANNEL_ID, "ShellMind 悬浮球", NotificationManager.IMPORTANCE_LOW);
                 ch.setSound(null, null);
                 ch.enableVibration(false);
                 nm.createNotificationChannel(ch);
@@ -134,11 +134,11 @@ public class HudForegroundService extends Service {
                     : new Notification.Builder(this);
 
             Notification n = b.setSmallIcon(R.drawable.ic_tile_mic)
-                    .setContentTitle("ShellMind 侧边悬浮球运行中")
-                    .setContentText("点一下直接语音控机 · 平时不挂着无障碍")
+                    .setContentTitle("ShellMind 悬浮球运行中")
+                    .setContentText("轻点直接语音提问，平时零后台打扰")
                     .setContentIntent(piVoice)
                     .setOngoing(true)
-                    .addAction(new Notification.Action.Builder(null, "游戏隐藏模式", piShield).build())
+                    .addAction(new Notification.Action.Builder(null, "隐私隐身", piShield).build())
                     .build();
 
             if (Build.VERSION.SDK_INT >= 34) {

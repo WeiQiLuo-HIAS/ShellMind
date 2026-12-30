@@ -600,7 +600,7 @@ public class ConnectionResilienceExtremeTest {
         DiagnosticReport at10s = timer.evaluate(true, true, false, 60_000L, relayDown);
         assertTrue(at10s.hasIssue());
         assertEquals(DiagnosticHop.HOP_3_REMOTE_RELAY_UNREACHABLE, at10s.hop);
-        assertTrue(at10s.detail.contains("中转"));
+        assertTrue(at10s.detail.contains("远程") || at10s.detail.contains("中转"));
 
         // 连上后立即清零
         DiagnosticReport recovered = timer.evaluate(true, true, true, 61_000L, DiagnosticReport.none());
@@ -616,36 +616,36 @@ public class ConnectionResilienceExtremeTest {
         assertEquals(DiagnosticHop.HOP_1_NO_NETWORK_OR_PORTAL, hop1Portal.hop);
         assertTrue(hop1Portal.detail.contains("认证"));
 
-        // Hop 2: Wi-Fi 隔离局域网（自动切远程 / 无远程提示伴侣端口）
+        // Hop 2: Wi-Fi 隔离局域网（自动切远程 / 无远程提示配置远程）
         DiagnosticReport hop2AutoRemote = diagnoseFailure(true, true, true, true,
                 Collections.singletonList(ProbeOutcome.verified(
                         new CandidateEndpoint("http://203.0.113.10:18957", ExoHostProfileStore.CHANNEL_REMOTE, true, true),
                         200, true, "pc-1", KEY_ID, new JSONObject(), 40L)));
         assertEquals(DiagnosticHop.HOP_2_LAN_ISOLATED_OR_PORT_CLOSED, hop2AutoRemote.hop);
         assertTrue(hop2AutoRemote.autoSwitchedToRemote);
-        assertTrue(hop2AutoRemote.detail.contains("远程中转"));
+        assertTrue(hop2AutoRemote.detail.contains("远程"));
 
         DiagnosticReport hop2NoRemote = diagnoseFailure(true, true, false, false,
                 Collections.singletonList(ProbeOutcome.failed(
                         new CandidateEndpoint("http://192.168.1.8:18956", ExoHostProfileStore.CHANNEL_LAN, true, false),
                         0, true, ProbeFailureKind.LAN_TIMEOUT_OR_REFUSED, "refused", 120L)));
         assertEquals(DiagnosticHop.HOP_2_LAN_ISOLATED_OR_PORT_CLOSED, hop2NoRemote.hop);
-        assertTrue(hop2NoRemote.detail.contains("隔离") || hop2NoRemote.detail.contains("端口"));
+        assertTrue(hop2NoRemote.detail.contains("无法直连电脑") || hop2NoRemote.detail.contains("远程"));
 
-        // Hop 4: 401 keyId 与 400 clock skew
+        // Hop 4: keyId 失效（不暴露 401 等技术码）与 clock skew
         DiagnosticReport hop4Key = diagnoseFailure(true, true, true, false,
                 Collections.singletonList(ProbeOutcome.failed(
                         new CandidateEndpoint("http://203.0.113.10:18957", ExoHostProfileStore.CHANNEL_REMOTE, true, true),
                         401, true, ProbeFailureKind.AUTH_KEY_MISMATCH, "keyId_mismatch", 30L)));
         assertEquals(DiagnosticHop.HOP_4_AUTH_OR_CLOCK_SKEW, hop4Key.hop);
-        assertTrue(hop4Key.detail.contains("401") && hop4Key.detail.contains("扫码配对"));
+        assertTrue(hop4Key.detail.contains("配对已失效") && hop4Key.detail.contains("重新扫码"));
 
         DiagnosticReport hop4Skew = diagnoseFailure(true, true, true, false,
                 Collections.singletonList(ProbeOutcome.failed(
                         new CandidateEndpoint("http://203.0.113.10:18957", ExoHostProfileStore.CHANNEL_REMOTE, true, true),
                         400, true, ProbeFailureKind.CLOCK_SKEW, "clock_skew", 30L)));
         assertEquals(DiagnosticHop.HOP_4_AUTH_OR_CLOCK_SKEW, hop4Skew.hop);
-        assertTrue(hop4Skew.detail.contains("时间偏差") && hop4Skew.detail.contains("校准时间"));
+        assertTrue(hop4Skew.detail.contains("时间不准") && hop4Skew.detail.contains("校准时间"));
     }
 
     // ==================== 8A. 增补隐患 2 对照测试：外层 502 / 200 非 JSON / 写后断链严禁切路重复 POST；未出站 ConnectException 允许切路 ====================

@@ -180,7 +180,7 @@ public class ShellMindRecognitionService extends RecognitionService {
         activeSession = session;
         SelfDiagnostics.log("REC_SVC", "onStartListening -> UniversalVoiceEngine");
 
-        UniversalVoiceEngine.startDirectListening(app, new UniversalVoiceEngine.VoiceCallback() {
+        UniversalVoiceEngine.startDirectListening(app, false, new UniversalVoiceEngine.VoiceCallback() {
             @Override
             public void onListeningStarted(String engineBadge) {
                 session.ensureReadyForSpeech();

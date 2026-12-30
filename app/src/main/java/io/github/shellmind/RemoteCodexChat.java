@@ -1396,12 +1396,14 @@ final class RemoteCodexChat {
         }
     }
 
+    static final int MAX_MEDIA_DOWNLOAD_BYTES = 25 * 1024 * 1024;
+
     static JSONObject sessionMediaBody(Target target, String mediaToken) throws Exception {
         String token = cleanText(mediaToken);
         if (target == null || !target.ready() || token.isEmpty()) {
             throw new IllegalStateException("媒体令牌或会话目标无效。");
         }
-        return new JSONObject().put("mediaToken", token);
+        return new JSONObject().put("mediaToken", token).put("maxBytes", MAX_MEDIA_DOWNLOAD_BYTES);
     }
 
     static MediaPayload parseSessionMedia(JSONObject data) {
@@ -1419,7 +1421,7 @@ final class RemoteCodexChat {
         } catch (IllegalArgumentException bad) {
             throw new IllegalStateException("媒体编码格式无效。");
         }
-        if (decoded.length == 0 || decoded.length > ConversationMaterials.TOTAL) {
+        if (decoded.length == 0 || decoded.length > MAX_MEDIA_DOWNLOAD_BYTES) {
             throw new IllegalStateException("媒体大小超出安全范围。");
         }
         String mime = cleanText(data.optString("mimeType",

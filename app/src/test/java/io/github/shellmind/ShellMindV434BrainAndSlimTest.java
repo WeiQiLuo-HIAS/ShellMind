@@ -40,14 +40,14 @@ public class ShellMindV434BrainAndSlimTest {
 
     @Test
     public void versionIs438AndCode51() {
-        assertEquals(61, BuildConfig.VERSION_CODE);
-        assertEquals("4.7.2", BuildConfig.VERSION_NAME);
+        assertEquals(64, BuildConfig.VERSION_CODE);
+        assertEquals("4.7.5", BuildConfig.VERSION_NAME);
     }
 
     @Test
     public void plusSheetAlwaysKeepsLocalPhoneBrainFirstRegardlessOfPcState() {
         List<String> expectedTitles = Arrays.asList(
-                "拍照识图", "从相册选图", "后台小屏办事", "记条备忘",
+                "拍照识图", "从相册选图", "后台小窗办事", "记条备忘",
                 "传图/文件给电脑", "遥控电脑会话"
         );
         List<String> expectedIds = Arrays.asList(

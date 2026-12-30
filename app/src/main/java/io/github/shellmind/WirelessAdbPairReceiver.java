@@ -75,7 +75,7 @@ public class WirelessAdbPairReceiver extends BroadcastReceiver {
         final PendingResult pendingResult = goAsync();
         WirelessAdbPairer.postPairingStatusNotification(
                 appCtx, "正在连接无线调试配对服务…",
-                "正在通过 TLS 1.3 + SPAKE2 与本机 adbd 核验配对码…", true);
+                "正在核验 6 位配对码…", true);
 
         PAIR_EXECUTOR.execute(() -> {
             try {
@@ -110,7 +110,7 @@ public class WirelessAdbPairReceiver extends BroadcastReceiver {
                 WirelessAdbPairer.postPairingStatusNotification(
                         appCtx,
                         "无线调试配对成功",
-                        "正在启动后台小屏幕与权限共享服务…",
+                        "正在开启后台小窗…",
                         true);
 
                 WirelessAdbPairer.WakeOutcome wake = WirelessAdbPairer.wakeWirelessHubAfterPairing(appCtx);
@@ -118,7 +118,7 @@ public class WirelessAdbPairReceiver extends BroadcastReceiver {
             } catch (Throwable t) {
                 SelfDiagnostics.log("ADB_PAIR", "Receiver error: " + t.getMessage());
                 WirelessAdbPairer.postPairingInputNotification(
-                        appCtx, "配对过程异常：" + t.getMessage() + "，请重新输入配对码重试。");
+                        appCtx, "配对暂时失败，请核对最新 6 位数字后重试。");
             } finally {
                 if (pendingResult != null) {
                     pendingResult.finish();

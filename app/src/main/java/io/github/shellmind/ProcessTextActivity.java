@@ -301,7 +301,7 @@ public final class ProcessTextActivity extends Activity {
         header.setGravity(Gravity.CENTER_VERTICAL);
 
         TextView tvTitle = new TextView(this);
-        tvTitle.setText("ShellMind 划词快处");
+        tvTitle.setText("ShellMind 快捷处理");
         tvTitle.setTextColor(textPrimary);
         tvTitle.setTextSize(16f);
         tvTitle.setTypeface(null, Typeface.BOLD);
@@ -579,7 +579,7 @@ public final class ProcessTextActivity extends Activity {
                         }
                     } catch (ExecutionGuard.LocalOnlyBlockedException blocked) {
                         output = blocked.getMessage();
-                        statusMsg = "已留在手机本地";
+                        statusMsg = "已留在手机";
                     } catch (Throwable err) {
                         output = AiRouterClient.humanizeApiError(err);
                         statusMsg = "请求未完成";

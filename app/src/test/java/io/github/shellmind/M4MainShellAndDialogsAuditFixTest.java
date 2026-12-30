@@ -129,12 +129,12 @@ public class M4MainShellAndDialogsAuditFixTest {
         assertEquals("local_only", MainActivity.resolveRouteModeAfterSavingLocalKey("local_only", true));
 
         // TTS 文案与开关判定
-        assertEquals("关闭", MobileRedesignViews.formatTtsModeLabel(ConfigManager.TTS_OFF));
+        assertEquals("关", MobileRedesignViews.formatTtsModeLabel(ConfigManager.TTS_OFF));
         assertFalse(MobileRedesignViews.isTtsEnabledMode(ConfigManager.TTS_OFF));
-        assertEquals("仅耳机播报", MobileRedesignViews.formatTtsModeLabel(ConfigManager.TTS_HEADSET_ONLY));
+        assertEquals("仅耳机", MobileRedesignViews.formatTtsModeLabel(ConfigManager.TTS_HEADSET_ONLY));
         assertTrue(MobileRedesignViews.isTtsEnabledMode(ConfigManager.TTS_HEADSET_ONLY));
-        assertEquals("语音唤醒时", MobileRedesignViews.formatTtsModeLabel(ConfigManager.TTS_VOICE_WAKE_ONLY));
-        assertEquals("始终播报", MobileRedesignViews.formatTtsModeLabel(ConfigManager.TTS_ALWAYS));
+        assertEquals("唤醒时", MobileRedesignViews.formatTtsModeLabel(ConfigManager.TTS_VOICE_WAKE_ONLY));
+        assertEquals("始终", MobileRedesignViews.formatTtsModeLabel(ConfigManager.TTS_ALWAYS));
     }
 
     @Test
@@ -447,6 +447,6 @@ public class M4MainShellAndDialogsAuditFixTest {
         assertTrue(viewsSrc.contains("BgStealthCardHolder"));
         assertTrue(viewsSrc.contains("QuickChipsHolder"));
         assertTrue(viewsSrc.contains("回答优先路线"));
-        assertTrue(viewsSrc.contains("语音播报（TTS）"));
+        assertTrue(viewsSrc.contains("\"语音播报\""));
     }
 }

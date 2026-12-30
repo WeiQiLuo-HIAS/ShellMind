@@ -517,9 +517,9 @@ public class PlanBSingleCanvasNavigationTest {
 
         // 输入框提示语单行防折行 & 电脑自动态自然表达
         assertEquals("接入 AI，或直接试试离线功能…", MainActivity.INPUT_HINT_NEED_AI_OR_OFFLINE);
-        assertEquals("向随身外骨骼发消息…", MainActivity.formatDesktopRouteInputHint("自动"));
-        assertEquals("向随身外骨骼发消息…", MainActivity.formatDesktopRouteInputHint("自动分派"));
-        assertEquals("向随身外骨骼发消息…", MainActivity.formatDesktopRouteInputHint(""));
+        assertEquals("给电脑助手发消息…", MainActivity.formatDesktopRouteInputHint("自动"));
+        assertEquals("给电脑助手发消息…", MainActivity.formatDesktopRouteInputHint("自动分派"));
+        assertEquals("给电脑助手发消息…", MainActivity.formatDesktopRouteInputHint(""));
         assertEquals("给 反重力 发消息…", MainActivity.formatDesktopRouteInputHint("反重力"));
     }
 

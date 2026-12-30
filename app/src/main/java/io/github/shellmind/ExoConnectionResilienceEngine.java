@@ -545,8 +545,8 @@ public final class ExoConnectionResilienceEngine {
                     if (sawLanFail && ExoHostProfileStore.CHANNEL_REMOTE.equals(o.candidate.channel)) {
                         return new DiagnosticReport(
                                 DiagnosticHop.HOP_2_LAN_ISOLATED_OR_PORT_CLOSED,
-                                "已自动切到远程中转连接电脑",
-                                "当前 Wi-Fi 隔离了局域网设备，已自动切到远程中转继续连接电脑。",
+                                "已自动切到远程连接电脑",
+                                "当前 Wi-Fi 无法直连局域网电脑，已自动切到远程继续连接。",
                                 true);
                     }
                     return DiagnosticReport.none();
@@ -594,21 +594,21 @@ public final class ExoConnectionResilienceEngine {
             return new DiagnosticReport(
                     DiagnosticHop.HOP_4_AUTH_OR_CLOCK_SKEW,
                     "手机与电脑时间偏差过大",
-                    "手机或电脑的系统时间偏差过大（400 clock skew），加密校验未通过，请开启自动校准时间后重试。",
+                    "手机或电脑的系统时间不准，请在系统设置开启自动校准时间后重试。",
                     false);
         }
         if (sawWrongHost) {
             return new DiagnosticReport(
                     DiagnosticHop.HOP_4_AUTH_OR_CLOCK_SKEW,
                     "电脑身份不匹配",
-                    "当前响应的不是之前配对的那台电脑，已自动拦截。请确认选对了电脑，或在电脑外骨骼重新扫码配对。",
+                    "当前连到的不是之前配对的那台电脑，已自动拦截。请确认选对了电脑，或在电脑端重新扫码配对。",
                     false);
         }
         if (sawAuthMismatch) {
             return new DiagnosticReport(
                     DiagnosticHop.HOP_4_AUTH_OR_CLOCK_SKEW,
-                    "电脑配对密钥不匹配",
-                    "电脑身份或密钥校验未通过（401 keyId），请在电脑外骨骼重新生成配对码并扫码配对。",
+                    "电脑配对已失效",
+                    "电脑配对已失效，请在电脑端重新扫码或输 6 位码。",
                     false);
         }
 
@@ -621,23 +621,23 @@ public final class ExoConnectionResilienceEngine {
                     false);
         }
 
-        // 第 3 跳：远程中转 / 公网隧道未连通
+        // 第 3 跳：远程连接未连通
         if (sawRemoteFail || (!wifiOrHotspotActive && hostHasRemote)) {
             String detail = sawLanFail
-                    ? "当前 Wi-Fi 隔离了局域网，且远程中转暂未连通。请在电脑外骨骼检查公网中转状态是否在线。"
-                    : "远程中转或公网隧道暂未连通，请在电脑外骨骼检查中转状态和电脑是否处于开机运行中。";
+                    ? "当前 Wi-Fi 无法直连电脑，远程连接也暂未连通。请确认电脑端软件正在运行且网络正常。"
+                    : "当前暂未通过远程连接联系到电脑，请确认电脑端软件正在运行且网络正常。";
             return new DiagnosticReport(
                     DiagnosticHop.HOP_3_REMOTE_RELAY_UNREACHABLE,
-                    "远程中转暂未连通电脑",
+                    "暂未连上电脑",
                     detail,
                     false);
         }
 
-        // 第 2 跳：当前 Wi-Fi 隔离了局域网或电脑伴侣端口未开
+        // 第 2 跳：当前 Wi-Fi 无法直连局域网设备
         if (sawLanFail || wifiOrHotspotActive) {
             String detail = hostHasRemote
-                    ? "当前 Wi-Fi 隔离了局域网设备或电脑伴侣端口未开，正在尝试通过远程中转连接。"
-                    : "当前 Wi-Fi 可能隔离了局域网设备，或电脑伴侣端口未开启。请确认电脑外骨骼已打开，或配置远程中转。";
+                    ? "当前 Wi-Fi 无法直连电脑，正在尝试通过远程连接。"
+                    : "当前 Wi-Fi 无法直连电脑，请确认电脑端软件已打开，或配置远程连接。";
             return new DiagnosticReport(
                     DiagnosticHop.HOP_2_LAN_ISOLATED_OR_PORT_CLOSED,
                     "局域网暂不可达",
@@ -647,8 +647,8 @@ public final class ExoConnectionResilienceEngine {
 
         return new DiagnosticReport(
                 DiagnosticHop.HOP_3_REMOTE_RELAY_UNREACHABLE,
-                "远程中转暂未连通电脑",
-                "请在电脑外骨骼检查中转状态或确认电脑已开机运行。",
+                "暂未连上电脑",
+                "请确认电脑已开机且电脑端软件正在运行。",
                 false);
     }
 
@@ -706,8 +706,8 @@ public final class ExoConnectionResilienceEngine {
                         ? latestFailureReport
                         : new DiagnosticReport(
                                 DiagnosticHop.HOP_3_REMOTE_RELAY_UNREACHABLE,
-                                "远程中转暂未连通电脑",
-                                "已等待超过 10 秒仍未连上电脑，请在电脑外骨骼检查中转与服务状态。",
+                                "暂未连上电脑",
+                                "已等待超过 10 秒仍未连上电脑，请确认电脑端软件正在运行且网络正常。",
                                 false);
                 return lastReport;
             }

@@ -1200,7 +1200,7 @@ public final class LocalUtilityToolPack {
     private static DelegateResult historyResult(DelegateResult prior, boolean lookupFailed) {
         String reason = prior.failureReason;
         if (lookupFailed) {
-            String before = prior.readConfirmed ? "上次已签收" : "accepted".equals(prior.status) ? "上次已受理"
+            String before = prior.readConfirmed ? "上次已查看" : "accepted".equals(prior.status) ? "上次已受理"
                     : "queued".equals(prior.status) ? "上次已排队" : "仅保留上次核实的状态";
             reason = before + "，本次查询未更新。请按原编号只读查回执，不要重发。";
         }
@@ -1888,20 +1888,20 @@ public final class LocalUtilityToolPack {
             if (base.isEmpty()) {
                 base = question.replaceAll("[\\r\\n\\t]+", " ").trim();
             }
-            String prefix = anonymous ? "匿名讨论：" : "自由议题：";
+            String prefix = anonymous ? "匿名讨论：" : "话题讨论：";
             if (base.isEmpty()) {
-                return anonymous ? "匿名自由讨论" : "多脑自由议题";
+                return anonymous ? "匿名讨论" : "群聊讨论";
             }
             return clip(prefix + base, 48);
         }
 
         public String buildFirstPostText() {
             StringBuilder sb = new StringBuilder();
-            sb.append(anonymous ? "【匿名多脑讨论】" : "【多脑自由议题】");
+            sb.append(anonymous ? "【匿名讨论】" : "【群聊讨论】");
             if (anonymous) {
                 sb.append("请各位助手先独立匿名作答、给出不同视角与判断，再交叉互评。");
             } else {
-                sb.append("免绑定项目发起讨论，请各位在线助手从各自角度给出判断与建议。");
+                sb.append("发起群聊话题，请各位在线助手从各自角度给出判断与建议。");
             }
             if (!preferredModels.isEmpty()) {
                 sb.append("\n优先关注视角：").append(String.join("、", preferredModels));
@@ -2285,8 +2285,8 @@ public final class LocalUtilityToolPack {
                     false, true, "offline_single_brain", req.requestId, "", "", topicTitle, "",
                     req.anonymous, req.isProjectFree(), Collections.emptyList(), req.preferredModels,
                     Collections.emptyList(), "", "",
-                    "当前仅手机单脑在线，电脑未连接，无法拉起多台电脑模型一起讨论。",
-                    "可先记为本机待讨论议题（临时备忘），或先由手机单脑整理一版初稿；连上电脑后再一键拉群发起多脑讨论。",
+                    "电脑未连接，暂时只能由手机助手单独回答。",
+                    "可先记为待讨论话题，或先由手机助手整理一版初稿；连上电脑后再一键拉群讨论。",
                     "offline_local"
             );
         }
@@ -2354,8 +2354,8 @@ public final class LocalUtilityToolPack {
                         false, true, "offline_single_brain", req.requestId, "", "", topicTitle, "",
                         req.anonymous, req.isProjectFree(), Collections.emptyList(), req.preferredModels,
                         Collections.emptyList(), "", "",
-                        "当前未能连上电脑，仅手机单脑在线，暂时无法拉起多台电脑助手一起讨论。",
-                        "可先记为本机待讨论议题，或先由手机单脑整理一版初稿，待电脑重新在线后再一键拉群。",
+                        "电脑未连接，暂时只能由手机助手单独回答。",
+                        "可先记为待讨论话题，或先由手机助手整理一版初稿，等电脑上线后再一键拉群讨论。",
                         "offline_io_fallback"
                 );
             }
@@ -2378,8 +2378,8 @@ public final class LocalUtilityToolPack {
                                     false, false, "anonymous_unsupported", req.requestId, "", req.workspaceDir, topicTitle, "",
                                     true, req.isProjectFree(), Collections.emptyList(), req.preferredModels,
                                     thoughtAvailableLabels, "", "",
-                                    "当前电脑端暂未开启匿名通道，已暂停发送以免暴露身份。",
-                                    "请先在电脑端升级并开启匿名隔离通道，或改用实名方式发起多脑讨论。",
+                                    "当前电脑端暂未开启匿名讨论，已暂停发送以免暴露身份。",
+                                    "请先在电脑端升级并开启匿名讨论，或改用普通群聊方式发起讨论。",
                                     ROUTE_THOUGHT
                             );
                         }
@@ -2394,16 +2394,16 @@ public final class LocalUtilityToolPack {
                         if (!roomId.isEmpty()) {
                             entry = "底部「" + ProductTruthRegistry.NAV_TAB_ROOMS + "」打开「" + savedTitle + "」";
                         } else if (!openUrl.isEmpty()) {
-                            entry = "电脑端统一议题页「" + savedTitle + "」（" + openUrl + "）";
+                            entry = "电脑端讨论页「" + savedTitle + "」（" + openUrl + "）";
                         } else {
-                            entry = "统一多脑议题「" + savedTitle + "」";
+                            entry = "群聊讨论「" + savedTitle + "」";
                         }
                         String desc = !invited.isEmpty()
-                                ? ("已通过统一议题通道开帖落盘，已安排 " + invited.size() + " 位参与方进行"
+                                ? ("已创建讨论话题，已安排 " + invited.size() + " 位助手进行"
                                         + (req.anonymous ? "匿名" : "") + "讨论。")
                                 : (isPairPreset
-                                        ? "已通过统一议题通道一键发起双脑首轮盲评讨论。"
-                                        : "已通过统一议题通道开帖落盘（尚未自动调用模型，待选定阵容后开跑）。");
+                                        ? "已一键发起双助手首轮独立匿名讨论。"
+                                        : "已创建讨论话题，选定参与助手后即可开始。");
                         return new MultiBrainTopicResult(
                                 true, false, serverStatus.isEmpty() ? "created" : serverStatus,
                                 req.requestId, topicId.isEmpty() ? req.requestId : topicId, roomId,
@@ -2423,8 +2423,8 @@ public final class LocalUtilityToolPack {
                                 false, false, "anonymous_unsupported", req.requestId, "", req.workspaceDir, topicTitle, "",
                                 true, req.isProjectFree(), Collections.emptyList(), req.preferredModels,
                                 thoughtAvailableLabels, "", "",
-                                "当前电脑端暂未开启匿名通道，已暂停发送以免暴露身份。",
-                                "请先在电脑端升级并开启匿名隔离通道，或改用实名方式发起多脑讨论。",
+                                "当前电脑端暂未开启匿名讨论，已暂停发送以免暴露身份。",
+                                "请先在电脑端升级并开启匿名讨论，或改用普通群聊方式发起讨论。",
                                 ROUTE_THOUGHT
                         );
                     }
@@ -2467,8 +2467,8 @@ public final class LocalUtilityToolPack {
                     false, false, "anonymous_unsupported", req.requestId, "", req.workspaceDir, topicTitle, "",
                     true, req.isProjectFree(), Collections.emptyList(), req.preferredModels,
                     Collections.emptyList(), "", "",
-                    "当前电脑端暂未开启匿名通道，已暂停发送以免暴露身份。",
-                    "请先升级电脑端以支持统一匿名议题通道，或改用实名方式发起多脑讨论。",
+                    "当前电脑端暂未开启匿名讨论，已暂停发送以免暴露身份。",
+                    "请先升级电脑端以支持匿名讨论，或改用普通群聊方式发起讨论。",
                     ROUTE_THOUGHT
             );
         }
@@ -2493,8 +2493,8 @@ public final class LocalUtilityToolPack {
                     false, true, "offline_single_brain", req.requestId, "", "", topicTitle, "",
                     req.anonymous, req.isProjectFree(), Collections.emptyList(), req.preferredModels,
                     Collections.emptyList(), "", "",
-                    "当前未能连上电脑，仅手机单脑在线，暂时无法拉起多台电脑助手一起讨论。",
-                    "可先记为本机待讨论议题，或先由手机单脑整理一版初稿，待电脑重新在线后再一键拉群。",
+                    "电脑未连接，暂时只能由手机助手单独回答。",
+                    "可先记为待讨论话题，或先由手机助手整理一版初稿，等电脑上线后再一键拉群讨论。",
                     "offline_io_fallback"
             );
         }
@@ -2505,8 +2505,8 @@ public final class LocalUtilityToolPack {
                     false, false, "anonymous_unsupported", req.requestId, "", req.workspaceDir, topicTitle, "",
                     true, req.isProjectFree(), Collections.emptyList(), req.preferredModels,
                     discovery.availableLabels(), "", "",
-                    "当前电脑端暂未开启匿名通道，已暂停发送以免暴露身份。",
-                    "请先在电脑端升级并开启匿名隔离通道，或改用实名方式发起多脑讨论。",
+                    "当前电脑端暂未开启匿名讨论，已暂停发送以免暴露身份。",
+                    "请先在电脑端升级并开启匿名讨论，或改用普通群聊方式发起讨论。",
                     ROUTE_MOBILE_ROOM
             );
         }
@@ -2673,13 +2673,13 @@ public final class LocalUtilityToolPack {
                     String rid = safe(surfaceJson.optString("roomId", surfaceJson.optString("workspaceDir", "")));
                     String entry = !rid.isEmpty()
                             ? ("底部「" + ProductTruthRegistry.NAV_TAB_ROOMS + "」打开「" + topicTitle + "」")
-                            : "电脑端外骨骼工作台「" + topicTitle + "」议题进度卡";
+                            : "电脑端「" + topicTitle + "」讨论卡片";
                     return new MultiBrainTopicResult(
                             true, false, "surface_assembled", req.requestId, tid, rid, topicTitle, "",
                             req.anonymous, true, targetMemberIds, req.preferredModels, discovery.availableLabels(),
                             entry,
-                            "已通过电脑扩展接口挂起免项目多脑议题「" + topicTitle + "」。",
-                            "可在" + entry + "跟进多助手讨论进展。",
+                            "已创建群聊讨论「" + topicTitle + "」。",
+                            "可在" + entry + "跟进讨论进展。",
                             ROUTE_SURFACE_ASSEMBLE
                     );
                 }
@@ -2687,11 +2687,11 @@ public final class LocalUtilityToolPack {
 
             String errDetail = (createReply != null && !createReply.error.isEmpty())
                     ? createReply.error
-                    : "电脑暂未确认创建自由议题";
+                    : "电脑暂未确认创建群聊讨论";
             return new MultiBrainTopicResult(
                     false, false, "failed", createReqId, "", "", topicTitle, "",
                     req.anonymous, true, Collections.emptyList(), req.preferredModels, discovery.availableLabels(), "",
-                    "电脑在线但本次未能创建多脑议题：" + errDetail + "。",
+                    "电脑在线但本次未能创建群聊讨论：" + errDetail + "。",
                     "可先在底部「" + ProductTruthRegistry.NAV_TAB_ROOMS + "」确认群聊状态，或稍后重试。",
                     roomRoute
             );
@@ -3008,7 +3008,7 @@ public final class LocalUtilityToolPack {
     public static ThoughtListResult listThoughtTopics(String workspaceDir, DesktopTransportPort transport) {
         if (transport == null) {
             return new ThoughtListResult(false, true, "offline_single_brain", Collections.emptyList(),
-                    "当前仅手机单脑在线，电脑未连接，无法拉取电脑议题列表。");
+                    "电脑未连接，暂时无法读取电脑讨论列表。");
         }
         JSONObject req = new JSONObject();
         putQuiet(req, "action", "list");
@@ -3048,7 +3048,7 @@ public final class LocalUtilityToolPack {
         }
         if (transport == null) {
             return new ThoughtDetailResult(false, true, "offline_single_brain", cleanId, null, null, null, null,
-                    "当前仅手机单脑在线，电脑未连接，无法刷新该议题详情。");
+                    "电脑未连接，暂时无法刷新该话题详情。");
         }
         JSONObject req = new JSONObject();
         putQuiet(req, "action", "read");
@@ -3093,7 +3093,7 @@ public final class LocalUtilityToolPack {
         }
         if (transport == null) {
             return new ThoughtPostResult(false, true, "offline_single_brain", cleanId, cleanReqId, "", anonymous,
-                    "当前仅手机单脑在线，电脑未连接，暂无法向该议题追加新楼。");
+                    "电脑未连接，暂时无法回复该话题。");
         }
         JSONObject body = new JSONObject();
         putQuiet(body, "action", "post");
@@ -3150,7 +3150,7 @@ public final class LocalUtilityToolPack {
         }
         if (transport == null) {
             return new ThoughtPostResult(false, true, "offline_single_brain", cleanId, cleanReqId, "", false,
-                    "当前仅手机单脑在线，电脑未连接，暂无法发起新一轮多脑重审。");
+                    "电脑未连接，暂时无法发起新一轮讨论。");
         }
         JSONObject body = new JSONObject();
         putQuiet(body, "action", "rethink");
@@ -3163,7 +3163,7 @@ public final class LocalUtilityToolPack {
                 String st = safe(data.optString("status", "running"));
                 String floorId = safe(data.optString("floorId", data.optString("roundId", "")));
                 return new ThoughtPostResult(true, false, st.isEmpty() ? "running" : st, cleanId, cleanReqId, floorId, false,
-                        "已发起新一轮多脑重新思考。");
+                        "已发起新一轮群聊讨论。");
             }
             if (rep != null && rep.statusCode >= 400 && rep.statusCode < 500) {
                 String detail = extractReplyError(rep, "HTTP " + rep.statusCode);

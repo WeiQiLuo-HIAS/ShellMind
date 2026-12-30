@@ -659,15 +659,15 @@ public class ShellMindV42FixAuditTest {
     @Test
     public void backupAndOverlayHudCopyAreHonestAndConsistent() throws Exception {
         String mainSrc = readMainJava("MainActivity.java");
-        assertTrue(mainSrc.contains("\"导出脱敏备份到剪贴板（已自动去掉密钥和口令）\""));
+        assertTrue(mainSrc.contains("\"复制配置备份（不含密钥）\""));
         assertTrue(mainSrc.contains("已检测到剪贴板中的配置备份"));
         assertFalse("Must NOT mislead user with 导出加密备份", mainSrc.contains("导出加密备份"));
         assertFalse("Must NOT mislead user with 已检测到加密备份", mainSrc.contains("已检测到加密备份"));
 
         String hudSrc = readMainJava("OverlayHudManager.java");
         assertTrue(hudSrc.contains("\"已关闭悬浮球，可在 抽屉 → 设置 → 隐私与隐身 → 屏幕边缘轻滑唤起 重新开启\""));
-        assertTrue(hudSrc.contains("btnToggleKeyboard.setText(\"⌨ 键盘\")"));
-        assertFalse("Must NOT have inconsistent no-space ⌨键盘 label", hudSrc.contains("\"⌨键盘\""));
+        assertTrue(hudSrc.contains("btnToggleKeyboard.setText(\"键盘\")"));
+        assertFalse("Must NOT have emoji keyboard label", hudSrc.contains("\"⌨ 键盘\"") || hudSrc.contains("\"⌨键盘\""));
     }
 
     // 14. 战场 1 复测闭环：自然口语隐身开关、口语查取件码、取件码去重不重复拼接
@@ -1180,9 +1180,9 @@ public class ShellMindV42FixAuditTest {
         ExoRemoteClient.EngineQuestion q = new ExoRemoteClient.EngineQuestion(
                 "q-merge-1", "是否合并 PR #42？", "测试已全绿", "DeepSeek Harness",
                 java.util.Arrays.asList("用方案 A 直接合并", "先人工复核"));
-        assertEquals("已拍板：用方案 A 直接合并",
+        assertEquals("已确认：用方案 A 直接合并",
                 MainActivity.formatEngineApprovalReceiptNote(q, "用方案 A 直接合并"));
-        assertEquals("已拍板：已确认", MainActivity.formatEngineApprovalReceiptNote(q, "   "));
+        assertEquals("已确认：已确认", MainActivity.formatEngineApprovalReceiptNote(q, "   "));
 
         String mainSrc = readMainJava("MainActivity.java");
         int approveStart = mainSrc.indexOf("private void submitEngineQuestionChoiceAsync(");

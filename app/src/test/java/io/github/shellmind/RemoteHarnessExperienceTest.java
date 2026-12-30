@@ -288,7 +288,8 @@ public class RemoteHarnessExperienceTest {
         JSONObject mediaReq = RemoteCodexChat.sessionMediaBody(t, "tok_img_001");
         assertEquals("/api/exoskeleton/mobile/session-media", RemoteCodexChat.SESSION_MEDIA);
         assertEquals("tok_img_001", mediaReq.getString("mediaToken"));
-        assertEquals(1, mediaReq.length());
+        assertEquals(RemoteCodexChat.MAX_MEDIA_DOWNLOAD_BYTES, mediaReq.getInt("maxBytes"));
+        assertEquals(2, mediaReq.length());
         assertFalse(mediaReq.has("workspaceDir"));
         assertFalse(mediaReq.has("hostId"));
 

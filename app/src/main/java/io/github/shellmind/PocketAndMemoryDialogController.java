@@ -338,7 +338,7 @@ final class PocketAndMemoryDialogController {
         TextView tvSub = new TextView(host);
         tvSub.setText(isDemoOnly
                 ? "以下为演示用的示例记忆出处，点「标为过时」仅在演示中体验，不会改写真实记忆。"
-                : "以下为电脑外置皮层在本次回答中实际引用的记忆条目，若某条已不再适用可一键标为过时。");
+                : "以下为电脑端在本次回答中实际参考的记忆条目，若某条已不再适用可一键标为过时。");
         tvSub.setTextColor(textSub);
         tvSub.setTextSize(12f);
         tvSub.setLineSpacing(host.dp(2), 1.0f);
@@ -443,7 +443,7 @@ final class PocketAndMemoryDialogController {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         Button btnRename = host.makeActionBtn("重命名", theme.surface, theme.textPrimary);
-        Button btnCompact = host.makeActionBtn("精简上下文", theme.surface, theme.textPrimary);
+        Button btnCompact = host.makeActionBtn("精简历史记录", theme.surface, theme.textPrimary);
         Button btnDelete = host.makeActionBtn("删除当前", theme.redSoftHex(), theme.redTextHex());
 
         host.applyBtnHeightSpec(btnRename, 36, 6, 6);
@@ -510,7 +510,7 @@ final class PocketAndMemoryDialogController {
 
         btnCompact.setOnClickListener(v -> {
             if (CommandCoordinator.isAgentLoopRunning()) {
-                Toast.makeText(host.getApplicationContext(), "任务执行中，请稍后再压缩上下文", Toast.LENGTH_SHORT).show();
+                Toast.makeText(host.getApplicationContext(), "任务执行中，请稍后再精简历史记录", Toast.LENGTH_SHORT).show();
                 return;
             }
             int removed = HarnessSessionStore.compactLlmHistory(host, active.id, 8);
@@ -518,7 +518,7 @@ final class PocketAndMemoryDialogController {
             host.renderActiveHarnessTimeline();
             if (dlgHolder[0] != null) dlgHolder[0].dismiss();
             Toast.makeText(host.getApplicationContext(),
-                    removed > 0 ? "已压缩上下文（清理 " + removed + " 条旧消息）" : "当前上下文已足够精简",
+                    removed > 0 ? "已精简历史记录（清理 " + removed + " 条旧消息）" : "当前历史记录已足够精简",
                     Toast.LENGTH_SHORT).show();
         });
 

@@ -519,7 +519,7 @@ public class ZeroHandsAndCompetitorPart1Test {
                 true, "VirtualDisplay displayId=7 created");
         assertFalse(cleanedFeedback.contains("VirtualDisplay"));
         assertFalse(cleanedFeedback.contains("displayId="));
-        assertTrue(cleanedFeedback.contains("后台副屏测试通过"));
+        assertTrue(cleanedFeedback.contains("后台小窗测试通过"));
 
         // 4×1 桌面小组件：4 枚按钮、纯暖纸白/森林青视觉与零彩色 Emoji
         assertEquals(Arrays.asList("语音", "识屏", "边看边问", "记事"),

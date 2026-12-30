@@ -78,7 +78,7 @@ public final class TurnReplyActivity extends Activity {
         selected="";
         visibleRows.clear();
         list.removeAllViews();
-        list.addView(text("无法核对这台电脑的原配对。请退出隐身或选回原电脑，再从会话列表打开回信。",16));
+        list.addView(text("无法核对这台电脑的配对信息。请先退出隐身或切回原电脑，再重新查看离线回复。",16));
     }
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -95,7 +95,7 @@ public final class TurnReplyActivity extends Activity {
         Button backBtn = button("返回",this::back);
         backBtn.setLayoutParams(new LinearLayout.LayoutParams(-2, -2));
         head.addView(backBtn);
-        heading=text("原会话回信",17);
+        heading=text("离线回复",17);
         heading.setTypeface(null, android.graphics.Typeface.BOLD);
         heading.setPadding(dp(12), dp(4), dp(8), dp(4));
         head.addView(heading,new LinearLayout.LayoutParams(0,-2,1));
@@ -212,7 +212,7 @@ public final class TurnReplyActivity extends Activity {
                 return "来源：" + hostName + " 对话";
             }
         }
-        return "来源：原会话回信";
+        return "来源：离线回复";
     }
 
     static String formatCleanComputerLabel(HostProfile host) {
@@ -225,26 +225,26 @@ public final class TurnReplyActivity extends Activity {
         if(!live() || index==null){invalid();return;}
         detailPending=false;
         selected="";
-        beginPage("原会话回信");
+        beginPage("离线回复");
         boolean enabled=index.enabled();
         boolean available=TurnReplyAlerts.available(this);
-        list.addView(text(formatCleanComputerLabel(computer)+" · "+(enabled?"回信提醒已开启":"已暂停自动查收"),17));
-        list.addView(text(enabled ? "连接可用时，自动查收近 48 小时的任务回信。系统暂停连接时会延后。"
-                : "仍可点下面的记录逐条核对，或从原会话查看。",14));
-        list.addView(button(enabled?"暂停这台电脑的回信提醒":"开启这台电脑的回信提醒",()->{
+        list.addView(text(formatCleanComputerLabel(computer)+" · "+(enabled?"回复提醒已开启":"已暂停自动查收"),17));
+        list.addView(text(enabled ? "连上电脑时，自动查收近 48 小时的离线回复。网络断开时会稍后同步。"
+                : "仍可点下面的记录逐条查看，或回到对应对话查看。",14));
+        list.addView(button(enabled?"暂停这台电脑的回复提醒":"开启这台电脑的回复提醒",()->{
             if(!live()){invalid();return;}
             if(!index.enable(!enabled))Toast.makeText(this,"手机未能保存设置。",Toast.LENGTH_SHORT).show();
             else if(enabled)TurnReplyAlerts.clearNotices(this,computer);
             showList();
         }));
         if(enabled && !available) {
-            list.addView(text("系统通知未开放。仍可在这里看回信。",14));
+            list.addView(text("系统通知未开启，仍可在这里查看离线回复。",14));
             list.addView(button("允许系统通知",this::grant));
         }
         try {
             List<Ref> rows=index.all();
-            if(rows.isEmpty())list.addView(text("还没有新记录。向支持查收的原会话发送消息后，就能在这里看到。",15));
-            else list.addView(text("最近 "+rows.size()+" 条 · 最多保留 48 个查收入口",14));
+            if(rows.isEmpty())list.addView(text("还没有新记录。在电脑对话里发消息后，离开页面收到的回复会显示在这里。",15));
+            else list.addView(text("最近 "+rows.size()+" 条 · 最多保留 48 条记录",14));
             RemoteCodexChat client=new RemoteCodexChat(this,computer);
             java.util.Map<String,List<RemoteTurnStore.Entry>> cache=new java.util.HashMap<>();
             for(Ref r:rows) {
@@ -253,7 +253,7 @@ public final class TurnReplyActivity extends Activity {
                 b.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
                 list.addView(b);
             }
-        } catch(RuntimeException e){list.addView(text("查收目录无法读取，请从原会话的回执查看。",15));}
+        } catch(RuntimeException e){list.addView(text("暂时无法读取记录，请回到对话里查看发送记录。",15));}
     }
     private String rowText(Ref r,RemoteCodexChat client,
             java.util.Map<String,List<RemoteTurnStore.Entry>> cache) {
@@ -261,9 +261,9 @@ public final class TurnReplyActivity extends Activity {
         try {
             Receipt receipt=r.original(cache.computeIfAbsent(r.target.key(),k->client.entries(r.target))).route;
             status=receipt.title();
-            if(r.answer && !r.seen)status="有新回信";
+            if(r.answer && !r.seen)status="有新回复";
             else if(!r.closed && r.expired(System.currentTimeMillis()))status+=" · 仅手动";
-        } catch(RuntimeException e){status="待核对原件";}
+        } catch(RuntimeException e){status="待核对";}
         String assocRoomId = resolveAssociatedRoomId(r.target, "", "");
         String cleanSource = formatCleanSourceLabel(r.target, assocRoomId);
         return r.target.hostName()+"  ·  "+status+"\n"+r.target.label()+"\n"
@@ -282,19 +282,19 @@ public final class TurnReplyActivity extends Activity {
                 return;
             }
         } catch(RuntimeException ignored){}
-        row.setText("待核对原件，请返回列表重新查看");
+        row.setText("待核对，请返回列表重新查看");
     }
     private void detail(String id) {
         if(!live()){invalid();return;}
         selected=id;
         detailPending=true;
         if(!resumed)return;
-        beginPage("查收这一次");
+        beginPage("查看回复");
         Ref row;
         try{row=index.get(id);}catch(RuntimeException e){row=null;}
         if(row==null) {
             detailPending=false;
-            list.addView(text("本机没有这条原请求，可能已换电脑、移除配对或记录已过期。未查询其他会话。",16));
+            list.addView(text("本机没有这条记录，可能已换电脑、取消配对或记录已过期。",16));
             return;
         }
         final Ref r=row;
@@ -302,15 +302,15 @@ public final class TurnReplyActivity extends Activity {
         final String sourceLabel = formatCleanSourceLabel(r.target, assocRoomId);
         list.addView(text(formatCleanComputerLabel(computer)+"  ·  "+r.target.hostName()+"\n"+r.target.label()
                 +"\n"+WHEN.format(Instant.ofEpochMilli(r.at))+"  ·  "+sourceLabel,14));
-        final TextView status=text("正在向原电脑核对这次请求…",16);
+        final TextView status=text("正在向电脑核对最新回复…",16);
         final LinearLayout bodyBox=new LinearLayout(this);
         bodyBox.setOrientation(LinearLayout.VERTICAL);
         bodyBox.setPadding(dp(6),dp(8),dp(6),dp(8));
         list.addView(status);
-        Button refresh=button("只查原件",()->detail(id));
+        Button refresh=button("重新核对",()->detail(id));
         refresh.setEnabled(false);
         list.addView(refresh);
-        Button open=button("进入原会话",()->{
+        Button open=button("打开对话",()->{
             if(!live()){invalid();return;}
             startActivity(MainActivity.createOpenDirectSessionIntent(this, r.target));
             finish();
@@ -338,7 +338,7 @@ public final class TurnReplyActivity extends Activity {
                 if(!live()){invalid();return;}
                 refresh.setEnabled(true);
                 if(reply==null) {
-                    status.setText("暂时无法核对这次回信。请检查连接后再查，没有重发任务。");
+                    status.setText("暂时无法获取这次回复。请检查连接后重试，不会重复发送消息。");
                     return;
                 }
                 open.setEnabled(true);

@@ -190,8 +190,7 @@ final class ExoDesktopPanelController {
                                 : ConfigManager.getHubDesktopName(host);
                         String displayPeer = !peerName.isEmpty() ? peerName : "电脑工作台";
                         host.applyCardColors(headerStrip, uiTheme.surface, ThemeManager.SEMANTIC_GREEN);
-                        tvConnected.setText("已连上「" + displayPeer + "」"
-                                + (live.viaReverseRelay ? "（反向通道在线）" : "（实时在线）"));
+                        tvConnected.setText("电脑在线 · " + displayPeer);
                         tvConnected.setTextColor(ThemeManager.parseColorSafe(uiTheme.greenTextHex(), Color.DKGRAY));
                         authRecoveryCard.setVisibility(View.GONE);
                         offlineRecoveryCard.setVisibility(View.GONE);
@@ -204,7 +203,7 @@ final class ExoDesktopPanelController {
                         host.lastExoProbeStatus = ps;
                         String summary = ps != null
                                 ? formatHumanExoDynamics(ps)
-                                : ("" + displayPeer + " 实时在线，随时待命接收指令。");
+                                : ("电脑在线 · " + displayPeer + " 随时待命接收指令。");
                         host.exoLastDynSummary = summary;
                         if (host.activeExoDynSummaryView != null) host.activeExoDynSummaryView.setText(summary);
                         if (host.activeExoPendingQuestionsBox != null) {
@@ -238,7 +237,7 @@ final class ExoDesktopPanelController {
                     } else if (host.remoteEngineOnlineCached || ExoStreamHub.isStreamConnected()) {
                         // 远程 E2EE 或全双工流已经在线时，绝不被仅限局域网的旧探活覆写成「电脑当前未连接」
                         host.applyCardColors(headerStrip, uiTheme.surface, uiTheme.border);
-                        tvConnected.setText("已连上电脑 · 远程加密直连");
+                        tvConnected.setText("电脑在线 · 远程连接");
                         tvConnected.setTextColor(ThemeManager.parseColorSafe(uiTheme.textPrimary, Color.BLACK));
                         authRecoveryCard.setVisibility(View.GONE);
                         offlineRecoveryCard.setVisibility(View.GONE);
@@ -446,7 +445,7 @@ final class ExoDesktopPanelController {
         dynHeader.setGravity(Gravity.CENTER_VERTICAL);
 
         TextView tvDynTitle = new TextView(host);
-        tvDynTitle.setText("电脑当前动态 & 待你拍板");
+        tvDynTitle.setText("电脑当前动态 & 待你确认");
         tvDynTitle.setTextColor(ThemeManager.parseColorSafe(theme.textPrimary, Color.BLACK));
         tvDynTitle.setTextSize(12.5f);
         tvDynTitle.setTypeface(null, Typeface.BOLD);
@@ -554,7 +553,7 @@ final class ExoDesktopPanelController {
         card.addView(host.makeSectionHeader("从电脑指挥这台手机后台查 App"));
 
         TextView tvGuide = new TextView(host);
-        tvGuide.setText("不用碰手机，坐在电脑前对电脑 AI 说下面这类话，这台手机会在后台小屏幕（不打断当前屏幕）打开软件查好并把截图传回电脑：");
+        tvGuide.setText("不用碰手机，坐在电脑前对电脑 AI 说下面这类话，这台手机会在后台小窗（不打断当前屏幕）打开软件查好并把截图传回电脑：");
         tvGuide.setTextColor(ThemeManager.parseColorSafe(theme.textSecondary, Color.GRAY));
         tvGuide.setTextSize(12f);
         tvGuide.setPadding(0, host.dp(4), 0, host.dp(8));
@@ -588,7 +587,7 @@ final class ExoDesktopPanelController {
         boolean bgReady = BgBrowserRelayController.isBgDisplayReady(host);
         if (bgReady) {
             TextView tvReady = new TextView(host);
-            tvReady.setText("本机后台小屏幕已就绪（在后台查软件，不打断当前屏幕）");
+            tvReady.setText("本机后台小窗已就绪（在后台查软件，不打断当前屏幕）");
             tvReady.setTextColor(ThemeManager.parseColorSafe(theme.greenTextHex(), Color.DKGRAY));
             tvReady.setTextSize(12f);
             tvReady.setTypeface(null, Typeface.BOLD);
@@ -637,7 +636,7 @@ final class ExoDesktopPanelController {
     private void renderExoAdvancedDrawer() {
         ThemeManager theme = host.currentTheme();
         Button btnToggleAdv = host.makeActionBtn(
-                (host.exoAdvancedDrawerOpen ? "▴ 收起进阶控制" : "▾ 展开进阶控制：找电脑特定角色单聊 / 算力档位 / 连接设置"),
+                (host.exoAdvancedDrawerOpen ? "▴ 收起更多控制" : "▾ 展开更多控制"),
                 theme.surface, theme.textSecondary);
         btnToggleAdv.setTextSize(11.5f);
         host.applyBtnHeightSpec(btnToggleAdv, 36, 10, 7);
@@ -849,6 +848,7 @@ final class ExoDesktopPanelController {
             if (aid.isEmpty()) continue;
             hasRenderable = true;
             String risk = apr.optString("riskLevel", apr.optString("risk", "")).trim();
+            String riskLabel = OverlayHudManager.formatHumanRiskTag(risk);
             String summary = apr.optString("approvalSummary",
                     apr.optString("summary",
                             apr.optString("command",
@@ -858,7 +858,7 @@ final class ExoDesktopPanelController {
 
             LinearLayout aCard = host.makeCard(theme.surface, ThemeManager.SEMANTIC_RED, 10);
             TextView tvTitle = new TextView(host);
-            tvTitle.setText("待你审批" + (risk.isEmpty() ? "" : " [" + risk + "]") + "：" + summary);
+            tvTitle.setText("待你审批" + (riskLabel.isEmpty() ? "" : "（" + riskLabel + "）") + "：" + summary);
             tvTitle.setTextColor(ThemeManager.parseColorSafe(theme.redTextHex(), Color.RED));
             tvTitle.setTextSize(12.5f);
             tvTitle.setTypeface(null, Typeface.BOLD);
@@ -961,14 +961,14 @@ final class ExoDesktopPanelController {
             for (JSONObject q : snap.pendingQuestions) {
                 if (q == null) continue;
                 final String qid = q.optString("questionId", q.optString("id", "")).trim();
-                String prompt = q.optString("question", q.optString("title", "电脑端有决策需要你拍板")).trim();
+                String prompt = q.optString("question", q.optString("title", "电脑端有事项需要你确认")).trim();
                 JSONArray opts = q.optJSONArray("options");
                 if (qid.isEmpty() || opts == null || opts.length() == 0) continue;
                 hasRenderable = true;
 
                 LinearLayout qCard = host.makeCard(theme.surface, ThemeManager.SEMANTIC_AMBER, 10);
                 TextView tvQ = new TextView(host);
-                tvQ.setText("待你拍板：" + prompt);
+                tvQ.setText("待你确认：" + prompt);
                 tvQ.setTextColor(ThemeManager.parseColorSafe(theme.amberTextHex(), Color.DKGRAY));
                 tvQ.setTextSize(12.5f);
                 tvQ.setTypeface(null, Typeface.BOLD);
@@ -982,7 +982,7 @@ final class ExoDesktopPanelController {
                             ? ((JSONObject) rawOpt).optString("label",
                                     ((JSONObject) rawOpt).optString("title", "选项 " + oneBased))
                             : String.valueOf(rawOpt);
-                    Button b = host.makeActionBtn("点选拍板：" + oneBased + ". " + optLabel,
+                    Button b = host.makeActionBtn("选择：" + oneBased + ". " + optLabel,
                             theme.primaryBtnBg, theme.primaryBtnFg);
                     b.setTextSize(12f);
                     host.applyBtnHeightSpec(b, 36, 10, 7);
@@ -992,7 +992,7 @@ final class ExoDesktopPanelController {
                     b.setLayoutParams(blp);
                     b.setOnClickListener(v -> {
                         b.setEnabled(false);
-                        b.setText("正在回传拍板...");
+                        b.setText("正在提交选择…");
                         new Thread(() -> {
                             String res = ExoRemoteClient.decideQuestion(host.getApplicationContext(), qid, oneBased);
                             ExoRemoteClient.ProbeStatus nextPs = ExoRemoteClient.probeAndFetchState(host.getApplicationContext(), false);
@@ -1002,7 +1002,7 @@ final class ExoDesktopPanelController {
                                 host.exoLastDynSummary = nextSummary;
                                 tvDynSummary.setText(nextSummary);
                                 renderPendingQuestionsBox(container, nextPs, tvDynSummary);
-                                Toast.makeText(host.getApplicationContext(), "已拍板：" + res, Toast.LENGTH_SHORT).show();
+                                Toast.makeText(host.getApplicationContext(), "已确认：" + res, Toast.LENGTH_SHORT).show();
                             });
                         }).start();
                     });
@@ -1090,7 +1090,8 @@ final class ExoDesktopPanelController {
             btnMic.setTextColor(ThemeManager.parseColorSafe(theme.textPrimary, Color.BLACK));
             return;
         }
-        if (host.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+        if (host.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+                && !UniversalVoiceEngine.canUseImeWithoutRecordAudio(host.getApplicationContext(), true)) {
             host.requestMicrophonePermission();
             return;
         }
@@ -1159,6 +1160,20 @@ final class ExoDesktopPanelController {
                     android.view.inputmethod.InputMethodManager imm =
                             (android.view.inputmethod.InputMethodManager) host.getSystemService(Context.INPUT_METHOD_SERVICE);
                     if (imm != null) imm.showSoftInput(etRemote, 0);
+                    tvStatus.setText("已打开键盘，正在准备输入法语音...");
+                });
+            }
+            @Override public boolean isImeTargetEditTextFocused() {
+                return etRemote != null && etRemote.isFocused() && etRemote.isShown();
+            }
+            @Override public void onImeAutoVoiceResult(UniversalVoiceEngine.ImeVoiceOutcome outcome, String honestHint) {
+                host.runOnUiThread(() -> {
+                    if (outcome == UniversalVoiceEngine.ImeVoiceOutcome.CANCELLED) return;
+                    if (outcome == UniversalVoiceEngine.ImeVoiceOutcome.CLICKED) {
+                        tvStatus.setText("输入法语音已打开，说完确认文字后点发送");
+                    } else {
+                        tvStatus.setText("键盘已打开，请点输入法语音键说话或直接打字后发送");
+                    }
                 });
             }
             @Override public void onVoiceError(String errorMsg) {
@@ -1329,9 +1344,11 @@ final class ExoDesktopPanelController {
             JSONObject retryRes = ExoRemoteClient.sendRoleDialogue(
                     host.getApplicationContext(), "@coordinator", wakePrompt, "", false);
             boolean wakeOk = retryRes != null && retryRes.optBoolean("ok", false);
-            String wakeErr = retryRes != null
-                    ? retryRes.optString("error", retryRes.optString("reply", "HTTP " + retryRes.optInt("httpCode", -1)))
-                    : "未收到唤醒确认";
+            String rawWakeErr = retryRes != null
+                    ? retryRes.optString("error", retryRes.optString("reply", "")).trim()
+                    : "";
+            String wakeErr = (!rawWakeErr.isEmpty() && !rawWakeErr.startsWith("HTTP"))
+                    ? rawWakeErr : "电脑暂时没有回应";
             host.runOnUiThread(() -> {
                 if (wakeOk) {
                     lastFailedPhotoWakePrompt = "";
@@ -1553,7 +1570,7 @@ final class ExoDesktopPanelController {
                 ? (" 已配对电脑端工作台: " + hubUrl)
                 : "";
 
-        return "请连接我的手机 ShellMind：先读取动态说明 " + skillUrl + "（" + authHint + "）了解手机后台副屏与全部操作能力；\n"
+        return "请连接我的手机 ShellMind：先读取动态说明 " + skillUrl + "（" + authHint + "）了解手机后台小窗与全部操作能力；\n"
                 + "请先征得我确认，再将标准 MCP 端点 " + mcpUrl + " 与该说明挂载到你自己的原生 Skill 或 MCP 配置中；\n"
                 + "挂载后直接用自然应用名和紧凑参数安全操作手机，并返回精简摘要或截图。" + workbenchNote;
     }
@@ -1592,18 +1609,18 @@ final class ExoDesktopPanelController {
 
         if (ps != null && ps.statePayload != null) {
             ExoRemoteClient.RemoteStateSnapshot snap = ExoRemoteClient.parseRemoteState(ps.statePayload);
-            sb.append("\n同步序号: seq=").append(snap.latestSeq);
-            if (!snap.workspaceName.isEmpty()) sb.append(" · 项目=").append(snap.workspaceName);
-            sb.append(" · 活跃成员=").append(snap.busyWorkers);
-            sb.append(" · 活跃任务=").append(snap.activeTickets.size());
+            sb.append("\n当前状态：");
+            if (!snap.workspaceName.isEmpty()) sb.append("项目 ").append(snap.workspaceName).append(" · ");
+            sb.append("忙碌助手 ").append(snap.busyWorkers);
+            sb.append(" · 活跃任务 ").append(snap.activeTickets.size());
             if (!snap.pendingApprovals.isEmpty()) {
-                sb.append(" · 待审批=").append(snap.pendingApprovals.size());
+                sb.append(" · 待审批 ").append(snap.pendingApprovals.size());
             }
             if (!snap.pendingQuestions.isEmpty()) {
                 JSONObject firstQ = snap.pendingQuestions.get(0);
                 String qTitle = firstQ.optString("question", firstQ.optString("title", "")).trim();
                 if (!qTitle.isEmpty()) {
-                    sb.append("\n待拍板: ").append(qTitle.length() > 60 ? qTitle.substring(0, 60) + "…" : qTitle);
+                    sb.append("\n待确认: ").append(qTitle.length() > 60 ? qTitle.substring(0, 60) + "…" : qTitle);
                 }
             }
         }

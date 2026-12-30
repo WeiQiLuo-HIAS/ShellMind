@@ -473,8 +473,8 @@ public class UnifiedScreenEngineTest {
 
     @Test
     public void toolSchemasAndSourceHygieneAndVersion438() throws Exception {
-        assertEquals(61, BuildConfig.VERSION_CODE);
-        assertEquals("4.7.2", BuildConfig.VERSION_NAME);
+        assertEquals(64, BuildConfig.VERSION_CODE);
+        assertEquals("4.7.5", BuildConfig.VERSION_NAME);
 
         JSONArray decls = AiRouterClient.buildToolDeclarations(null, false, "帮我操作微信小程序");
         JSONObject queryUi = null;

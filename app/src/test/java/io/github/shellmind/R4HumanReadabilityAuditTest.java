@@ -268,8 +268,8 @@ public class R4HumanReadabilityAuditTest {
         // 3.2 原始英文状态词转人话、系统编码识别覆盖 T-xxxx / SD-xxx / group-xxx / room-xxx / 64 位 sha256
         assertEquals("已送达", DualSpeedGroupTimelineView.humanizeStatusText("delivered"));
         assertEquals("排队中", DualSpeedGroupTimelineView.humanizeStatusText("queued"));
-        assertEquals("已认领", DualSpeedGroupTimelineView.humanizeStatusText("claimed"));
-        assertEquals("已交还", DualSpeedGroupTimelineView.humanizeStatusText("released"));
+        assertEquals("处理中", DualSpeedGroupTimelineView.humanizeStatusText("claimed"));
+        assertEquals("已完成", DualSpeedGroupTimelineView.humanizeStatusText("released"));
         assertEquals("", DualSpeedGroupTimelineView.humanizeStatusText("SD-9081"));
         assertEquals("", DualSpeedGroupTimelineView.humanizeStatusText("a".repeat(64)));
         assertTrue(DualSpeedGroupTimelineView.isSystemGeneratedCode("T-0082"));
@@ -308,7 +308,7 @@ public class R4HumanReadabilityAuditTest {
         assertEquals(DualSpeedGroupTimelineView.BlockKind.COLLAPSED_PROCESS_LOG, collapsed.get(1).kind);
         assertEquals(3, collapsed.get(1).threadMessages.size());
         String procSummary = collapsed.get(1).threadSummary.topicLabel;
-        assertTrue(procSummary.contains("3 条协作流转提示"));
+        assertTrue(procSummary.contains("3 条进度记录"));
         assertFalse("Collapsed process log summary must hide ticket ID", procSummary.contains("T-0082"));
         assertFalse("Collapsed process log summary must hide short UUID", procSummary.contains("11112222"));
         assertEquals(DualSpeedGroupTimelineView.BlockKind.MAIN_MESSAGE, collapsed.get(2).kind);

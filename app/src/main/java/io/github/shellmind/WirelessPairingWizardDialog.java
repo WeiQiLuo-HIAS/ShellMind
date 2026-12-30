@@ -75,8 +75,8 @@ final class WirelessPairingWizardDialog {
     static String sanitizeDiagForUser(String rawDiag) {
         String s = rawDiag == null ? "" : rawDiag.trim();
         if (s.isEmpty()) return "";
-        s = s.replaceAll("(?i)virtual\\s*display", "后台小屏")
-                .replaceAll("(?i)display\\s*id\\s*=\\s*-?\\d+", "后台小屏已分配")
+        s = s.replaceAll("(?i)virtual\\s*display", "后台小窗")
+                .replaceAll("(?i)display\\s*id\\s*=\\s*-?\\d+", "后台小窗已分配")
                 .replaceAll("(?i)uid\\s*=\\s*\\d+", "本机后台授权")
                 .replaceAll("(?i)sm_shz_hub", "后台服务")
                 .replaceAll("\\s{2,}", " ")
@@ -87,7 +87,7 @@ final class WirelessPairingWizardDialog {
     static String formatBgDisplayStatusCard(String rawChannel, int activeScreenNumber, String rawDiag) {
         StringBuilder sb = new StringBuilder();
         sb.append("当前通道：").append(sanitizeChannelLabelForUser(rawChannel));
-        sb.append("\n后台小屏：").append(activeScreenNumber > 0
+        sb.append("\n后台小窗：").append(activeScreenNumber > 0
                 ? "已就绪并运行中"
                 : "待命（需要查软件时自动开启，点下方测试可立即检查）");
         String cleanDiag = sanitizeDiagForUser(rawDiag);
@@ -101,10 +101,10 @@ final class WirelessPairingWizardDialog {
         String cleanDiag = sanitizeDiagForUser(rawDiag);
         if (ok) {
             return cleanDiag.isEmpty()
-                    ? "后台副屏测试通过，后台小屏已就绪，可以静默帮你查软件。"
-                    : ("后台副屏测试通过，后台小屏已就绪（" + cleanDiag + "）。");
+                    ? "后台小窗测试通过，可以静默帮你查软件。"
+                    : ("后台小窗测试通过，已就绪（" + cleanDiag + "）。");
         }
-        return "后台服务已在线，但本次没能开启后台小屏："
+        return "后台服务已在线，但本次没能开启后台小窗："
                 + (cleanDiag.isEmpty() ? "受当前系统限制，请稍后重试" : cleanDiag);
     }
 
@@ -127,14 +127,14 @@ final class WirelessPairingWizardDialog {
         scroll.addView(container);
 
         TextView tvHeader = new TextView(host);
-        tvHeader.setText("后台副屏运行中");
+        tvHeader.setText("后台小窗运行中");
         tvHeader.setTextColor(greenText);
         tvHeader.setTextSize(16f);
         tvHeader.setTypeface(null, Typeface.BOLD);
         container.addView(tvHeader);
 
         TextView tvDesc = new TextView(host);
-        tvDesc.setText("本机后台服务已在线。助手查软件时会在后台不可见小屏里静默完成，不打断你正常使用主屏。");
+        tvDesc.setText("后台服务已在线。助手查软件时会在后台小窗里静默完成，不打断你正常用手机。");
         tvDesc.setTextColor(textSub);
         tvDesc.setTextSize(12.5f);
         tvDesc.setLineSpacing(host.dp(2), 1.0f);
@@ -163,7 +163,7 @@ final class WirelessPairingWizardDialog {
 
         final AlertDialog[] dlgRef = new AlertDialog[1];
 
-        Button btnTest = host.makeActionBtn("测试副屏（立即创建并检查）", t.primaryBtnBg, t.primaryBtnFg);
+        Button btnTest = host.makeActionBtn("测试后台小窗", t.primaryBtnBg, t.primaryBtnFg);
         host.applyBtnHeightSpec(btnTest, 42, 12, 8);
         LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -171,8 +171,8 @@ final class WirelessPairingWizardDialog {
         btnTest.setLayoutParams(tlp);
         btnTest.setOnClickListener(v -> {
             btnTest.setEnabled(false);
-            btnTest.setText("正在创建并检测后台副屏…");
-            tvTestFeedback.setText("正在请系统开启后台小屏并检查连通状态…");
+            btnTest.setText("正在检测后台小窗…");
+            tvTestFeedback.setText("正在检查后台小窗连通状态…");
             tvTestFeedback.setTextColor(textSub);
             tvTestFeedback.setVisibility(View.VISIBLE);
             AppExecutors.runIo(() -> {
@@ -181,7 +181,7 @@ final class WirelessPairingWizardDialog {
                 host.runOnUiThread(() -> {
                     if (host.isFinishing() || host.isDestroyed()) return;
                     btnTest.setEnabled(true);
-                    btnTest.setText("测试副屏（立即创建并检查）");
+                    btnTest.setText("测试后台小窗");
                     tvTestFeedback.setText(formatBgDisplayTestFeedback(did > 0, diag));
                     tvTestFeedback.setTextColor(did > 0 ? greenText : redText);
                     tvDiag.setText(formatBgDisplayStatusCard(
@@ -191,7 +191,7 @@ final class WirelessPairingWizardDialog {
         });
         container.addView(btnTest);
 
-        Button btnStop = host.makeActionBtn("关闭副屏（释放后台小屏与服务）", t.surface, t.redTextHex());
+        Button btnStop = host.makeActionBtn("关闭后台小窗", t.surface, t.redTextHex());
         host.applyBtnHeightSpec(btnStop, 40, 12, 7);
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -199,7 +199,7 @@ final class WirelessPairingWizardDialog {
         btnStop.setLayoutParams(slp);
         btnStop.setOnClickListener(v -> {
             btnStop.setEnabled(false);
-            btnStop.setText("正在关闭后台副屏…");
+            btnStop.setText("正在关闭后台小窗…");
             AppExecutors.runIo(() -> {
                 PrivilegeExecutor.releaseBgDisplay();
                 ShizukuCompatHub.stopHubQuietly();
@@ -207,7 +207,7 @@ final class WirelessPairingWizardDialog {
                     if (host.isFinishing() || host.isDestroyed()) return;
                     host.onPrivilegeHubStateChangedUi();
                     host.refreshDrawerData();
-                    host.toast("后台副屏已关闭");
+                    host.toast("后台小窗已关闭");
                     if (dlgRef[0] != null) dlgRef[0].dismiss();
                 });
             });
@@ -288,7 +288,7 @@ final class WirelessPairingWizardDialog {
             ExoHostProfileStore.HostProfile activeHost = ExoHostProfileStore.getActiveHost(appCtx);
             if (activeHost == null || !activeHost.hasAnyEndpoint()) {
                 return new ExoRemoteClient.UsbIgniteResult(false, 0, "no_host", "", false, 0, false,
-                        "", "尚未连上电脑外骨骼中枢，请先在顶栏连上电脑后再使用免 Wi-Fi USB 激活");
+                        "", "还没连上电脑，请先连上电脑后再用数据线一键开启");
             }
             if (ExoStreamHub.isStreamConnected()) {
                 JSONObject payload = new JSONObject();
@@ -332,17 +332,17 @@ final class WirelessPairingWizardDialog {
         final Runnable onBgDisplayIgnitedSuccessUi = () -> {
             if (usbIgniteActive[0]) {
                 usbIgniteSucceeded[0] = true;
-                usbIgniteStatusText[0] = "后台副屏已激活上线（已开启脱机保活，拔掉 USB 后纯 4G/5G 仍可保持）！";
+                usbIgniteStatusText[0] = "后台小窗已开启，拔线也能继续用。";
             } else {
                 directWakeSucceeded[0] = true;
-                directWakeStatusText[0] = "后台副屏已激活上线！";
+                directWakeStatusText[0] = "后台小窗已开启。";
             }
             boolean autoResumed = host.maybeResumePendingBgRetryTaskIfReady(true);
             host.onPrivilegeHubStateChangedUi();
             host.refreshDrawerData();
             host.updateTopConnectionPill();
             if (!autoResumed) {
-                host.toast("后台副屏已激活");
+                host.toast("后台小窗已开启");
             }
             if (dlgRef[0] != null && dlgRef[0].isShowing()) {
                 dlgRef[0].dismiss();
@@ -355,7 +355,7 @@ final class WirelessPairingWizardDialog {
         final Runnable triggerDesktopUsbIgnite = () -> {
             if (!directWakeRunning.compareAndSet(false, true)) return;
             usbIgniteActive[0] = true;
-            usbIgniteStatusText[0] = "正在请已连电脑通过 USB 免 Wi-Fi 点亮后台副屏（约 3~5 秒）…";
+            usbIgniteStatusText[0] = "正在通过电脑数据线开启后台小窗（约 3~5 秒）…";
             usbIgniteSucceeded[0] = false;
             if (renderStepHolder[0] != null) renderStepHolder[0].run();
             AppExecutors.runIo(() -> {
@@ -414,10 +414,10 @@ final class WirelessPairingWizardDialog {
             ExoHostProfileStore.HostProfile hostNow = ExoHostProfileStore.getActiveHost(host.getApplicationContext());
             boolean canTryDesktopUsb = hostNow != null && hostNow.hasAnyEndpoint();
             directWakeStatusText[0] = explicitPort > 0
-                    ? ("正在直连本机调试端口 " + explicitPort + " 唤醒后台副屏…")
+                    ? ("正在连接调试端口 " + explicitPort + " 开启后台小窗…")
                     : (interactiveKeyBind
-                            ? "正在直连本机调试端口唤醒后台副屏（若弹出「允许 USB 调试吗？」请勾选「一律允许」并确认）…"
-                            : "正在自动探测本机调试端口唤醒后台副屏（免输 6 位码）…");
+                            ? "正在开启后台小窗（若弹出「允许 USB 调试吗？」请勾选「一律允许」并确认）…"
+                            : "正在自动连接开启后台小窗（免输 6 位码）…");
             directWakeSucceeded[0] = false;
             if (renderStepHolder[0] != null) renderStepHolder[0].run();
             AppExecutors.runIo(() -> {
@@ -526,8 +526,8 @@ final class WirelessPairingWizardDialog {
                         activeDirectWakeBtnRef[0].setEnabled(!runningNow);
                         activeDirectWakeBtnRef[0].setAlpha(runningNow ? 0.6f : 1.0f);
                         activeDirectWakeBtnRef[0].setText((runningNow && !usbIgniteActive[0])
-                                ? "正在直接连接唤醒后台副屏…"
-                                : "已开启无线调试？直接连接唤醒（免输 6 位码）");
+                                ? "正在直接重连…"
+                                : "直接重连（免输 6 位码）");
                     }
                     if (activeConnectByPortBtnRef[0] != null) {
                         activeConnectByPortBtnRef[0].setEnabled(!runningNow);
@@ -587,7 +587,7 @@ final class WirelessPairingWizardDialog {
                 boolean hasDesktopHost = activeHostForUsb != null && activeHostForUsb.hasAnyEndpoint();
 
                 TextView tvHeader = new TextView(host);
-                tvHeader.setText("开启后台副屏向导");
+                tvHeader.setText("开启后台小窗向导");
                 tvHeader.setTextColor(textPrimary);
                 tvHeader.setTextSize(16f);
                 tvHeader.setTypeface(null, Typeface.BOLD);
@@ -595,10 +595,10 @@ final class WirelessPairingWizardDialog {
 
                 TextView tvSub = new TextView(host);
                 tvSub.setText((usbCablePlugged && hasDesktopHost && !wifiOk)
-                        ? "检测到已连电脑 USB 线：无需连 Wi-Fi、无需输 6 位码，点下方按钮即可直接点亮后台副屏（拔线后纯 4G/5G 仍有效）。"
+                        ? "检测到已连电脑数据线：无需 Wi-Fi、无需输 6 位码，点下方按钮直接开启后台小窗（拔线也能继续用）。"
                         : (pairedBefore
-                                ? "检测到本机之前已配对过：插电脑 USB 或打开无线调试后可直接一键连接唤醒，无需反复输入 6 位码。"
-                                : "插电脑 USB 可免 Wi-Fi 一键激活；若纯手机无电脑操作，完成下方 3 关前置即可（" + readyCount + " / 3）。"));
+                                ? "之前已配对过：插电脑数据线或打开无线调试后可直接重连，不用再输 6 位码。"
+                                : "插电脑数据线可免 Wi-Fi 直接开启；纯手机操作只需完成下方 3 步准备（" + readyCount + " / 3）。"));
                 tvSub.setTextColor(textSub);
                 tvSub.setTextSize(12.2f);
                 tvSub.setPadding(0, host.dp(4), 0, host.dp(10));
@@ -616,10 +616,8 @@ final class WirelessPairingWizardDialog {
 
                     Button btnUsbIgnite = host.makeActionBtn(
                             (directWakeRunning.get() && usbIgniteActive[0])
-                                    ? "正在通过电脑 USB 激活后台副屏…"
-                                    : (usbCablePlugged
-                                            ? "已插电脑 USB：免 Wi-Fi 一键激活后台副屏"
-                                            : "插着电脑 USB 线？免 Wi-Fi 一键激活后台副屏"),
+                                    ? "正在通过数据线开启…"
+                                    : "用电脑数据线一键开启",
                             emphasizeUsb ? t.primaryBtnBg : t.surface,
                             emphasizeUsb ? t.primaryBtnFg : t.textPrimary);
                     host.applyBtnHeightSpec(btnUsbIgnite, 44, 12, 8);
@@ -632,7 +630,7 @@ final class WirelessPairingWizardDialog {
                     usbIgniteCard.addView(btnUsbIgnite);
 
                     TextView tvUsbHint = new TextView(host);
-                    tvUsbHint.setText("由已连电脑直接通过数据线启动后台服务并开启离线保活，拔线出门用 4G/5G 依然有效。");
+                    tvUsbHint.setText("通过已连电脑的数据线启动后台小窗，拔线出门用流量也能继续用。");
                     tvUsbHint.setTextColor(textMuted);
                     tvUsbHint.setTextSize(11.3f);
                     tvUsbHint.setPadding(0, host.dp(6), 0, 0);
@@ -684,8 +682,8 @@ final class WirelessPairingWizardDialog {
 
                 Button btnDirectWake = host.makeActionBtn(
                         (directWakeRunning.get() && !usbIgniteActive[0])
-                                ? "正在直接连接唤醒后台副屏…"
-                                : "已开启无线调试？直接连接唤醒（免输 6 位码）",
+                                ? "正在直接重连…"
+                                : "直接重连（免输 6 位码）",
                         (!hasDesktopHost && pairedBefore) ? t.primaryBtnBg : t.surface,
                         (!hasDesktopHost && pairedBefore) ? t.primaryBtnFg : t.textPrimary);
                 host.applyBtnHeightSpec(btnDirectWake, 42, 12, 8);
@@ -939,7 +937,7 @@ final class WirelessPairingWizardDialog {
 
                 if (allReady) {
                     TextView btnOptionalHud = new TextView(host);
-                    btnOptionalHud.setText("我已开设置页叠层，同时挂悬浮小卡");
+                    btnOptionalHud.setText("同时挂起填码小窗");
                     btnOptionalHud.setTextColor(textMuted);
                     btnOptionalHud.setTextSize(11.5f);
                     btnOptionalHud.setGravity(Gravity.CENTER);
@@ -1078,8 +1076,8 @@ final class WirelessPairingWizardDialog {
 
                 btnConfirmPair.setEnabled(false);
                 btnConfirmPair.setAlpha(0.55f);
-                btnConfirmPair.setText("配对与唤醒中…");
-                tvPairFeedback.setText("正在核验 6 位配对码并唤醒后台副屏…");
+                btnConfirmPair.setText("配对与开启中…");
+                tvPairFeedback.setText("正在核验 6 位配对码并开启后台小窗…");
                 tvPairFeedback.setTextColor(textSub);
                 tvPairFeedback.setVisibility(View.VISIBLE);
 
@@ -1103,10 +1101,10 @@ final class WirelessPairingWizardDialog {
                                 pairingInFlight.set(false);
                                 if (host.isFinishing() || host.isDestroyed()) return;
                                 if (hubAlive) {
-                                    tvPairFeedback.setText("后台副屏已激活！" + (summary != null && !summary.isEmpty() ? "\n" + summary : ""));
+                                    tvPairFeedback.setText("后台小窗已开启。" + (summary != null && !summary.isEmpty() ? "\n" + summary : ""));
                                     tvPairFeedback.setTextColor(greenText);
                                     tvPairFeedback.setVisibility(View.VISIBLE);
-                                    btnConfirmPair.setText("后台副屏已激活 · 完成");
+                                    btnConfirmPair.setText("后台小窗已开启 · 完成");
                                     btnConfirmPair.setEnabled(true);
                                     btnConfirmPair.setAlpha(1.0f);
                                     btnConfirmPair.setOnClickListener(v -> {
@@ -1120,7 +1118,7 @@ final class WirelessPairingWizardDialog {
                                             dlgRef[0].dismiss();
                                         }
                                     } else {
-                                        host.toast("后台副屏已激活");
+                                        host.toast("后台小窗已开启");
                                     }
                                 } else {
                                     int amberCol = ThemeManager.parseColorSafe(ThemeManager.SEMANTIC_AMBER, 0xFFD97706);
@@ -1130,15 +1128,15 @@ final class WirelessPairingWizardDialog {
                                     tvPairFeedback.setText(honestReason);
                                     tvPairFeedback.setTextColor(amberCol);
                                     tvPairFeedback.setVisibility(View.VISIBLE);
-                                    btnConfirmPair.setText("重试一键连接唤醒");
+                                    btnConfirmPair.setText("重试直接重连");
                                     btnConfirmPair.setEnabled(true);
                                     btnConfirmPair.setAlpha(1.0f);
                                     btnConfirmPair.setOnClickListener(v -> {
                                         if (!pairingInFlight.compareAndSet(false, true)) return;
                                         btnConfirmPair.setEnabled(false);
                                         btnConfirmPair.setAlpha(0.55f);
-                                        btnConfirmPair.setText("正在重试一键连接唤醒…");
-                                        tvPairFeedback.setText("正在直连无线调试端口唤醒后台副屏…");
+                                        btnConfirmPair.setText("正在重试连接…");
+                                        tvPairFeedback.setText("正在连接无线调试开启后台小窗…");
                                         tvPairFeedback.setTextColor(textSub);
                                         AppExecutors.runIo(() -> {
                                             SelfAdbReviver.ReviveResult retryRes = null;
@@ -1155,9 +1153,9 @@ final class WirelessPairingWizardDialog {
                                             host.runOnUiThread(() -> {
                                                 if (host.isFinishing() || host.isDestroyed()) return;
                                                 if (finalRetryRes != null && finalRetryRes.hubAlive) {
-                                                    tvPairFeedback.setText("后台副屏已激活！" + (finalRetryRes.detail != null ? "\n" + finalRetryRes.detail : ""));
+                                                    tvPairFeedback.setText("后台小窗已开启。" + (finalRetryRes.detail != null ? "\n" + finalRetryRes.detail : ""));
                                                     tvPairFeedback.setTextColor(greenText);
-                                                    btnConfirmPair.setText("后台副屏已激活 · 完成");
+                                                    btnConfirmPair.setText("后台小窗已开启 · 完成");
                                                     btnConfirmPair.setEnabled(true);
                                                     btnConfirmPair.setAlpha(1.0f);
                                                     btnConfirmPair.setOnClickListener(v2 -> {
@@ -1171,7 +1169,7 @@ final class WirelessPairingWizardDialog {
                                                             dlgRef[0].dismiss();
                                                         }
                                                     } else {
-                                                        host.toast("后台副屏已激活");
+                                                        host.toast("后台小窗已开启");
                                                     }
                                                 } else {
                                                     String failDetail = (finalRetryRes != null && finalRetryRes.detail != null && !finalRetryRes.detail.trim().isEmpty())
@@ -1179,7 +1177,7 @@ final class WirelessPairingWizardDialog {
                                                             : "仍未连上本机无线调试端口，请确认无线调试开关已打开后重试。";
                                                     tvPairFeedback.setText("配对已完成，但本机连接无线调试端口失败：" + failDetail);
                                                     tvPairFeedback.setTextColor(redText);
-                                                    btnConfirmPair.setText("重试一键连接唤醒");
+                                                    btnConfirmPair.setText("重试直接重连");
                                                     btnConfirmPair.setEnabled(true);
                                                     btnConfirmPair.setAlpha(1.0f);
                                                 }
@@ -1246,7 +1244,7 @@ final class WirelessPairingWizardDialog {
             container.addView(footerUtilRow);
 
             TextView btnOptionalHud = new TextView(host);
-            btnOptionalHud.setText("我已开设置页叠层，同时挂悬浮小卡");
+            btnOptionalHud.setText("同时挂起填码小窗");
             btnOptionalHud.setTextColor(textMuted);
             btnOptionalHud.setTextSize(11.5f);
             btnOptionalHud.setGravity(Gravity.CENTER);

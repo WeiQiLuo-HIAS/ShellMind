@@ -215,7 +215,7 @@ public class ShellMindBatch3Test {
         String lineWithLive = MainActivity.formatPendingActionLine(merged, 0);
         assertTrue(lineWithLive.contains("1 项安全审批"));
         assertFalse("Must hide contradictory 'no pending approvals' copy",
-                lineWithLive.contains("当前没有需要你审批或拍板的卡点"));
+                lineWithLive.contains("当前没有需要你审批或确认的卡点"));
 
         // Duplicate same approvalId in both state and live push must count as 1, not 2
         JSONObject stateApr = new JSONObject().put("approvalId", "apr-live-777").put("summary", "删除旧缓存目录");
@@ -225,7 +225,7 @@ public class ShellMindBatch3Test {
 
         // When truly 0 approvals and 0 questions, normal ready message appears
         String emptyLine = MainActivity.formatPendingActionLine(0, 0);
-        assertTrue(emptyLine.contains("当前没有需要你审批或拍板的卡点"));
+        assertTrue(emptyLine.contains("当前没有需要你审批或确认的卡点"));
     }
 
     @Test

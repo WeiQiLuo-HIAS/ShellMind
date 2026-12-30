@@ -402,7 +402,7 @@ public class VoiceStreamSearchAndDrawerTest {
         assertFalse("Must remove addPlusQuickToolPill helper",
                 mainSrc.contains("addPlusQuickToolPill("));
         assertTrue("Plus sheet must expose standalone local PDF/doc entry",
-                mainSrc.contains("手机 PDF/文档（免连电脑）"));
+                mainSrc.contains("\"发手机文件\""));
         assertTrue("Plus sheet must expose quick scenes entry",
                 mainSrc.contains("一键快捷语"));
 

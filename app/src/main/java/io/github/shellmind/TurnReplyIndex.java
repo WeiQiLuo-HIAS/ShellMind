@@ -198,4 +198,24 @@ final class TurnReplyIndex {
             return null;
         }
     }
+
+    /** Mark all unread answered offline replies belonging to a conversation target as seen. */
+    List<String> markTargetSeen(Target t) {
+        List<String> cleared = new ArrayList<>();
+        if (t == null || !t.ready()) return cleared;
+        String targetKey = t.key();
+        synchronized (LOCK) {
+            List<Ref> rows = restore();
+            boolean dirty = false;
+            for (Ref r : rows) {
+                if (r != null && r.answer && !r.seen && targetKey.equals(r.target.key())) {
+                    r.seen = true;
+                    dirty = true;
+                    cleared.add(r.id);
+                }
+            }
+            if (dirty) save(rows);
+        }
+        return cleared;
+    }
 }

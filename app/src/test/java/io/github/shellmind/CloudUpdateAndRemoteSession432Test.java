@@ -298,14 +298,14 @@ public class CloudUpdateAndRemoteSession432Test {
                 MobileRedesignViews.shouldShowPairedUpdateBanner(false, newer));
         assertTrue("Developer mode must unlock paired dev update banner when newer build exists",
                 MobileRedesignViews.shouldShowPairedUpdateBanner(true, newer));
-        assertEquals("电脑已发布开发版 v4.9.0 · 点此热推静默升级",
+        assertEquals("电脑有新测试版 v4.9.0 · 点此直接升级",
                 MobileRedesignViews.buildPairedUpdateBannerTitle(newer));
 
         String mainSrc = readRepoFile("app/src/main/java/io/github/shellmind/MainActivity.java");
         String viewsSrc = readRepoFile("app/src/main/java/io/github/shellmind/MobileRedesignViews.java");
         assertTrue(mainSrc.contains("ProductTruthRegistry.BTN_CHECK_RELEASE_UPDATE"));
-        assertTrue(mainSrc.contains("开发者专属 · 从配对电脑接收测试包（云端静默安装）"));
-        assertTrue(viewsSrc.contains("从配对电脑热推开发版（开发者）"));
+        assertTrue(mainSrc.contains("开发者专属 · 从电脑安装测试版"));
+        assertTrue(viewsSrc.contains("从电脑安装测试版"));
         assertTrue(viewsSrc.contains("renderPairedUpdateBanner"));
         assertTrue(viewsSrc.contains("shouldShowPairedUpdateBanner("));
     }

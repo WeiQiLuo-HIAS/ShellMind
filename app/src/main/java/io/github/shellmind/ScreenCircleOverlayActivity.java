@@ -127,7 +127,8 @@ public class ScreenCircleOverlayActivity extends Activity {
                 try {
                     app.startActivity(intent);
                 } catch (Throwable err) {
-                    Toast.makeText(app, "无法打开圈选识屏页：" + err.getMessage(), Toast.LENGTH_SHORT).show();
+                    SelfDiagnostics.log("SCREEN_CIRCLE", "launch err: " + err.getMessage());
+                    Toast.makeText(app, "暂时无法打开圈选识屏，请稍后重试", Toast.LENGTH_SHORT).show();
                 }
             });
         });
@@ -375,7 +376,7 @@ public class ScreenCircleOverlayActivity extends Activity {
             public void onSelectionStarted() {
                 hideOcrResultSheet();
                 bottomActionSheet.setVisibility(View.GONE);
-                tvTopHint.setText("继续框选，松手后自动收敛");
+                tvTopHint.setText("继续框选，松手即可选中");
             }
 
             @Override
@@ -525,7 +526,7 @@ public class ScreenCircleOverlayActivity extends Activity {
         card.addView(title);
 
         tvErrorDetail = new TextView(this);
-        tvErrorDetail.setText("开启无障碍服务或后台副屏授权后，可一键截取任意应用画面并圈选提问；若当前页面受隐私保护禁止截屏，也可改用实时相机拍一下。");
+        tvErrorDetail.setText("开启无障碍服务或后台小窗授权后，可一键截取任意应用画面并圈选提问；若当前页面受隐私保护禁止截屏，也可改用实时相机拍一下。");
         tvErrorDetail.setTextColor(Color.parseColor(ThemeManager.LIGHT_TEXT_SUB));
         tvErrorDetail.setTextSize(13f);
         tvErrorDetail.setPadding(0, dp(8), 0, dp(14));
@@ -574,7 +575,7 @@ public class ScreenCircleOverlayActivity extends Activity {
 
         // 轻巧可选补充问句输入框（不填也可直接一键点下方 4 颗胶囊）
         etOptionalQuestion = new EditText(this);
-        etOptionalQuestion.setHint("补充一句你想问的话（可不填，直接点下方胶囊）");
+        etOptionalQuestion.setHint("补充一句你想问的话（可不填，直接点下方功能）");
         etOptionalQuestion.setTextColor(Color.parseColor("#F7F7F5"));
         etOptionalQuestion.setHintTextColor(Color.parseColor("#92A39C"));
         etOptionalQuestion.setTextSize(12.5f);
@@ -796,7 +797,7 @@ public class ScreenCircleOverlayActivity extends Activity {
                 if (finalBmp != null) {
                     applyCapturedBitmap(finalBmp);
                 } else {
-                    showErrorGuide("当前未能抓取到屏幕截图。请确认已开启无障碍服务或后台副屏权限；若目标应用禁止截屏，可点右侧「改用实时相机」。");
+                    showErrorGuide("当前未能抓取到屏幕截图。请确认已开启无障碍服务或后台小窗权限；若目标应用禁止截屏，可点右侧「改用实时相机」。");
                 }
             });
         });

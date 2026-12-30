@@ -52,6 +52,8 @@ public class ScheduledTaskReceiver extends BroadcastReceiver {
                 || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)
                 || Intent.ACTION_TIME_CHANGED.equals(action)
                 || Intent.ACTION_TIMEZONE_CHANGED.equals(action)) {
+            // 开机/包更新后仅被动清空过期的自动恢复失败缓存，绝不主动开启无线调试
+            SelfAdbReviver.invalidateAutoResumeFailureCache(action);
             int reloaded = TaskSchedulerEngine.rescheduleAllActiveTasks(context);
             SelfDiagnostics.log("SCHEDULER", "receiver action=" + action + " reloaded=" + reloaded);
             return;
