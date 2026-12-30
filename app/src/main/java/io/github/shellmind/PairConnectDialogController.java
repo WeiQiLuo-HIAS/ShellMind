@@ -217,13 +217,39 @@ final class PairConnectDialogController {
                 .setNegativeButton("知道了", null));
     }
 
+    static boolean containsExoPairLink(String rawText) {
+        if (rawText == null || rawText.trim().isEmpty()) return false;
+        String lower = rawText.toLowerCase(Locale.ROOT);
+        return lower.contains("exo://pair") || ExoE2eeCrypto.looksLikePairClipboardText(rawText);
+    }
+
+    static String explainInvalidPairInput(String rawInput, ExoE2eeCrypto.PairPayload parsed) {
+        String s = rawInput == null ? "" : rawInput.trim();
+        if (s.isEmpty()) {
+            return "请先粘贴电脑端复制的配对链接（以 exo://pair? 开头）或远程地址。";
+        }
+        String low = s.toLowerCase(Locale.ROOT);
+        if (low.startsWith("exo://pair") || low.contains("exo://pair")) {
+            if (!s.contains("?") || s.endsWith("?") || s.endsWith("=")) {
+                return "这条 exo://pair 链接不完整，看起来被截断了。请回到电脑端重新点「复制配对链接」后完整粘贴。";
+            }
+            if (parsed != null && !parsed.error.isEmpty()) {
+                return "配对链接校验未通过：" + parsed.error + "。请核对是否漏复制了首尾字符。";
+            }
+            return "配对链接格式有误或内容损坏，请重新从电脑端复制完整的 exo://pair 链接。";
+        }
+        if (s.startsWith("{") && !s.endsWith("}")) {
+            return "粘贴的配对信息末尾似乎少了一截（缺少结尾花括号），请重新完整复制后再试。";
+        }
+        if (parsed != null && !parsed.error.isEmpty()) {
+            return parsed.error + "。请修改后重试，不会丢失当前内容。";
+        }
+        return "未识别到有效的配对链接或远程地址。请粘贴完整的 exo://pair?... 链接、6 位数字码或 https:// 地址。";
+    }
+
     void startDirectionBApprovalFlow(String targetUrlHint) {
         if (AutoStealthGuard.isLevel1ManualStealthActive(host)) {
             host.toastLong("当前处于隐私隐身模式，请先退出隐身后再连接电脑");
-            return;
-        }
-        if (!hasLocalLanOrUsbLinkForPairing()) {
-            showNeedWifiForLanPairingDialog();
             return;
         }
         cancelActivePairApprovalPoll();
@@ -236,7 +262,7 @@ final class PairConnectDialogController {
         tvWaitMsg.setTextColor(ThemeManager.parseColorSafe(theme.textPrimary, Color.BLACK));
         tvWaitMsg.setTextSize(13f);
         tvWaitMsg.setPadding(host.dp(20), host.dp(14), host.dp(20), host.dp(10));
-        tvWaitMsg.setText("正在搜寻同网络电脑并发起连接请求…");
+        tvWaitMsg.setText("正在并发探测数据线、局域网与远程通道并向电脑发起确认请求…");
 
         final AlertDialog waitDialog = host.showThemedDialog(host.createThemedDialogBuilder()
                 .setTitle("请求电脑弹窗确认连接")
@@ -247,7 +273,13 @@ final class PairConnectDialogController {
 
         final Context appCtx = host.getApplicationContext();
         AppExecutors.runIo(() -> {
-            String target = host.resolvePreferredDesktopTargetUrl(targetUrlHint);
+            ExoConnectionResilienceEngine.global().resetCircuitForManualReprobe(
+                    ExoConnectionResilienceEngine.resolveCurrentNetworkKey(appCtx));
+            List<String> reachableTargets = ExoPairingDiscoveryClient.discoverAllReachablePairingTargets(
+                    appCtx, host.resolvePreferredDesktopTargetUrl(targetUrlHint));
+            String target = !reachableTargets.isEmpty()
+                    ? reachableTargets.get(0)
+                    : host.resolvePreferredDesktopTargetUrl(targetUrlHint);
             if (target.isEmpty()) {
                 ExoRemoteClient.discoverDesktopExoUrl(appCtx);
                 target = host.resolvePreferredDesktopTargetUrl(targetUrlHint);
@@ -300,12 +332,14 @@ final class PairConnectDialogController {
                         ConfigManager.saveDesktopName(host.getApplicationContext(), res.desktopName);
                     }
                     activatePairedBackgroundServices();
+                    dismissIfShowing();
                     host.desktopConnectedCached = true;
                     host.exoSettingsOpen = false;
                     host.exoSettingsManualOverride = false;
                     host.refreshModelSpinnerBridge();
                     host.updateTopConnectionPill();
                     host.refreshDrawerData();
+                    host.warmupAllSpacesInBackgroundAsync(true);
                     host.toast("已连上「" + peer + "」");
                     host.renderActiveTabPanel();
                     host.maybeTriggerFirstAiConsultantGreeting();
@@ -331,7 +365,7 @@ final class PairConnectDialogController {
         box.setPadding(host.dp(20), host.dp(12), host.dp(20), host.dp(6));
 
         TextView tvHint = new TextView(host);
-        tvHint.setText("请输入电脑屏幕上显示的 6 位限时数字配对码（输满第 6 位自动校验并连接）：");
+        tvHint.setText("输入电脑上的 6 位数字配对码（输满自动并发探测 USB、局域网与公网中继，不限 Wi-Fi）：");
         tvHint.setTextColor(ThemeManager.parseColorSafe(theme.textSecondary, Color.GRAY));
         tvHint.setTextSize(12f);
         tvHint.setPadding(0, 0, 0, host.dp(8));
@@ -366,11 +400,9 @@ final class PairConnectDialogController {
             btnConfirm.setAlpha(0.42f);
             btnConfirm.setOnClickListener(v -> {
                 String rawCode = etCode.getText().toString().replaceAll("[^0-9]", "");
-                if (!rawCode.matches("^\\d{6}$")) return;
-                if (!hasLocalLanOrUsbLinkForPairing()) {
-                    tvCodeProgress.setText("当前未连 Wi-Fi 或数据线，已保留 6 位码；连上后点「立即验证连接」");
-                    tvCodeProgress.setTextColor(ThemeManager.parseColorSafe(theme.amberTextHex(), Color.DKGRAY));
-                    showNeedWifiForLanPairingDialog();
+                if (!rawCode.matches("^\\d{6}$")) {
+                    tvCodeProgress.setText("请输入完整的 6 位数字配对码");
+                    tvCodeProgress.setTextColor(ThemeManager.parseColorSafe(theme.redTextHex(), Color.RED));
                     return;
                 }
                 if (!submitted.compareAndSet(false, true)) return;
@@ -391,13 +423,7 @@ final class PairConnectDialogController {
                     btnConfirm.setAlpha(ready ? 1.0f : 0.42f);
                 }
                 if (ready) {
-                    if (!hasLocalLanOrUsbLinkForPairing()) {
-                        tvCodeProgress.setText("当前未连 Wi-Fi 或数据线，已保留 6 位码；连上后点「立即验证连接」");
-                        tvCodeProgress.setTextColor(ThemeManager.parseColorSafe(theme.amberTextHex(), Color.DKGRAY));
-                        showNeedWifiForLanPairingDialog();
-                        return;
-                    }
-                    tvCodeProgress.setText("已输满 6 位，正在发起校验连接…");
+                    tvCodeProgress.setText("已输满 6 位，正在全通道探测并校验连接…");
                     tvCodeProgress.setTextColor(ThemeManager.parseColorSafe(theme.greenTextHex(), Color.DKGRAY));
                     if (submitted.compareAndSet(false, true)) {
                         if (dlg.isShowing()) dlg.dismiss();
@@ -413,31 +439,62 @@ final class PairConnectDialogController {
     }
 
     void submitDesktopSixDigitCodeAsync(String targetUrlHint, String sixDigitCode) {
-        host.toast("正在验证电脑 6 位限时配对码…");
+        host.toast("正在并发探测 USB / 局域网 / 公网通道并校验 6 位码…");
         final Context appCtx = host.getApplicationContext();
         AppExecutors.runIo(() -> {
-            String target = host.resolvePreferredDesktopTargetUrl(targetUrlHint);
-            if (target.isEmpty()) {
+            // 立即重置当前网络熔断，防止 3 分钟熔断阻挡 UDP 8956 / 局域网探测
+            ExoConnectionResilienceEngine.global().resetCircuitForManualReprobe(
+                    ExoConnectionResilienceEngine.resolveCurrentNetworkKey(appCtx));
+
+            String preferredHint = host.resolvePreferredDesktopTargetUrl(targetUrlHint);
+            List<String> targets = ExoPairingDiscoveryClient.discoverAllReachablePairingTargets(appCtx, preferredHint);
+            if (targets.isEmpty()) {
                 ExoRemoteClient.discoverDesktopExoUrl(appCtx);
-                target = host.resolvePreferredDesktopTargetUrl(targetUrlHint);
+                String fallback = host.resolvePreferredDesktopTargetUrl(targetUrlHint);
+                if (!fallback.isEmpty()) {
+                    targets = Collections.singletonList(fallback);
+                }
             }
-            if (target.isEmpty()) {
-                final String guidance = ExoRemoteClient.buildScanNotFoundGuidance(
-                        ExoRemoteClient.isMobileHotspotActive(appCtx));
+            if (targets.isEmpty()) {
+                final String guidance = "已并发探测数据线（127.0.0.1:18956）、局域网和已保存远程中继，均未连上电脑。\n\n"
+                        + ExoRemoteClient.buildScanNotFoundGuidance(ExoRemoteClient.isMobileHotspotActive(appCtx))
+                        + "\n如不在同一局域网且未配过远程地址，可直接让电脑复制 exo://pair 配对链接粘贴导入。";
                 host.runOnUiThread(() -> {
                     if (!host.isFinishing() && !host.isDestroyed()) {
                         host.showThemedDialog(host.createThemedDialogBuilder()
-                                .setTitle("还没找到电脑")
+                                .setTitle("暂未探测到可达的电脑通道")
                                 .setMessage(guidance)
-                                .setPositiveButton("知道了", null)
+                                .setPositiveButton("粘贴配对链接", (d, w) -> showPasteExoPairDialog())
+                                .setNegativeButton("知道了", null)
                                 .setNeutralButton("怎么连？问 AI", (d, w) -> host.askAiHowToConnectPc()));
                     }
                 });
                 return;
             }
-            host.exoDiscoveredTargetUrl = target;
-            ExoRemoteClient.DesktopPairResult res =
-                    ExoRemoteClient.pairWithDesktopCode(appCtx, target, sixDigitCode);
+
+            ExoRemoteClient.DesktopPairResult finalRes = null;
+            String winningTarget = targets.get(0);
+            for (String candidate : targets) {
+                if (candidate == null || candidate.trim().isEmpty()) continue;
+                ExoRemoteClient.DesktopPairResult res =
+                        ExoRemoteClient.pairWithDesktopCode(appCtx, candidate, sixDigitCode);
+                finalRes = res;
+                winningTarget = candidate;
+                if (res != null && res.ok) {
+                    break;
+                }
+                if (res != null && ("invalid_pairing_code".equalsIgnoreCase(res.error)
+                        || "pairing_code_expired".equalsIgnoreCase(res.error))) {
+                    break;
+                }
+            }
+
+            final ExoRemoteClient.DesktopPairResult res = finalRes != null
+                    ? finalRes
+                    : new ExoRemoteClient.DesktopPairResult(false, "error", "", "", winningTarget, "", "", null, -1, "未收到电脑验证回应");
+            if (res.ok && !winningTarget.isEmpty()) {
+                host.exoDiscoveredTargetUrl = winningTarget;
+            }
             host.runOnUiThread(() -> {
                 if (host.isFinishing() || host.isDestroyed()) return;
                 if (res.ok) {
@@ -446,12 +503,14 @@ final class PairConnectDialogController {
                         ConfigManager.saveDesktopName(host.getApplicationContext(), res.desktopName);
                     }
                     activatePairedBackgroundServices();
+                    dismissIfShowing();
                     host.desktopConnectedCached = true;
                     host.exoSettingsOpen = false;
                     host.exoSettingsManualOverride = false;
                     host.refreshModelSpinnerBridge();
                     host.updateTopConnectionPill();
                     host.refreshDrawerData();
+                    host.warmupAllSpacesInBackgroundAsync(true);
                     host.toast("配对成功，已连上「" + peer + "」");
                     host.renderActiveTabPanel();
                     host.maybeTriggerFirstAiConsultantGreeting();
@@ -500,31 +559,88 @@ final class PairConnectDialogController {
 
     void showPasteExoPairDialog() {
         ThemeManager theme = host.currentTheme();
+        int redText = ThemeManager.parseColorSafe(theme.redTextHex(), Color.RED);
         LinearLayout box = new LinearLayout(host);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(host.dp(18), host.dp(14), host.dp(18), host.dp(8));
 
         TextView tvTip = new TextView(host);
-        tvTip.setText("粘贴电脑端外骨骼引擎复制的 exo://pair?... 配对链接、配置 JSON 或远程引擎地址。");
+        tvTip.setText("粘贴电脑端复制的 exo://pair?... 配对链接、配置 JSON 或远程地址。格式有误时会直接提示原因并保留原内容。");
         tvTip.setTextColor(ThemeManager.parseColorSafe(theme.textSecondary, Color.GRAY));
         tvTip.setTextSize(12f);
+        tvTip.setLineSpacing(host.dp(2), 1.0f);
         tvTip.setPadding(0, 0, 0, host.dp(8));
         box.addView(tvTip);
 
-        final EditText et = host.makeStyledEdit("", "exo://pair?v=1&d=... 或 https://...", false);
+        String prefillClip = host.readClipboardPlainText();
+        String initialText = containsExoPairLink(prefillClip) ? prefillClip.trim() : "";
+        final EditText et = host.makeStyledEdit(initialText, "exo://pair?v=1&d=... 或 https://...", false);
         et.setSingleLine(false);
         et.setMinLines(3);
+        et.setMaxLines(6);
         box.addView(et);
 
-        host.showThemedDialog(host.createThemedDialogBuilder()
+        final TextView tvInlineError = new TextView(host);
+        tvInlineError.setTextColor(redText);
+        tvInlineError.setTextSize(12f);
+        tvInlineError.setLineSpacing(host.dp(2), 1.0f);
+        tvInlineError.setPadding(0, host.dp(8), 0, 0);
+        tvInlineError.setVisibility(View.GONE);
+        box.addView(tvInlineError);
+
+        et.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override
+            public void afterTextChanged(Editable s) {
+                if (tvInlineError.getVisibility() == View.VISIBLE) {
+                    tvInlineError.setVisibility(View.GONE);
+                }
+            }
+        });
+
+        final AlertDialog dlg = host.showThemedDialog(host.createThemedDialogBuilder()
                 .setTitle("粘贴配对链接")
                 .setView(box)
-                .setPositiveButton("导入并连接", (d, w) -> {
-                    if (importExoPairUriAndConnect(et.getText().toString(), true)) {
-                        refreshPairConnectDialogIfNeeded(false);
-                    }
-                })
+                .setPositiveButton("导入并连接", null)
+                .setNeutralButton("重贴剪贴板", null)
                 .setNegativeButton("取消", null));
+
+        Button btnImport = dlg.getButton(AlertDialog.BUTTON_POSITIVE);
+        if (btnImport != null) {
+            btnImport.setOnClickListener(v -> {
+                String rawText = et.getText() != null ? et.getText().toString().trim() : "";
+                ExoE2eeCrypto.PairPayload parsed = ExoE2eeCrypto.parsePairUri(rawText);
+                if (parsed == null || !parsed.ok) {
+                    // 绝不静默关窗退回首页：在弹窗内以清晰红字指出具体原因并保留原输入
+                    tvInlineError.setText(explainInvalidPairInput(rawText, parsed));
+                    tvInlineError.setVisibility(View.VISIBLE);
+                    et.requestFocus();
+                    return;
+                }
+                if (importExoPairUriAndConnect(rawText, true)) {
+                    if (dlg.isShowing()) dlg.dismiss();
+                    refreshPairConnectDialogIfNeeded(false);
+                } else {
+                    tvInlineError.setText("导入电脑配置失败，请核对配对内容后重试。");
+                    tvInlineError.setVisibility(View.VISIBLE);
+                }
+            });
+        }
+        Button btnPasteClip = dlg.getButton(AlertDialog.BUTTON_NEUTRAL);
+        if (btnPasteClip != null) {
+            btnPasteClip.setOnClickListener(v -> {
+                String clip = host.readClipboardPlainText();
+                if (clip == null || clip.trim().isEmpty()) {
+                    tvInlineError.setText("剪贴板当前为空，请先在电脑端点击「复制配对链接」。");
+                    tvInlineError.setVisibility(View.VISIBLE);
+                    return;
+                }
+                et.setText(clip.trim());
+                et.setSelection(et.getText().length());
+                tvInlineError.setVisibility(View.GONE);
+            });
+        }
     }
 
     void showRemoteEngineManualDialog() {
@@ -701,8 +817,16 @@ final class PairConnectDialogController {
     void testHostConnectionAsync(final ExoHostProfileStore.HostProfile targetHost, final boolean reopenConnectDialogOnDone) {
         if (targetHost == null) return;
         AppExecutors.runIo(() -> {
-            ExoRemoteClient.probeUsbDirectEndpoint(host.getApplicationContext(), targetHost);
-            ExoRemoteClient.EngineStatusResult st = ExoRemoteClient.fetchEngineStatus(host.getApplicationContext(), targetHost);
+            // 用户主动测试/重探连接时立即解除 3 分钟 LAN 熔断并三路并发探测（USB / UDP 8956 / 公网）
+            ExoConnectionResilienceEngine.ReprobeSummary summary =
+                    ExoConnectionResilienceEngine.forceResetCircuitAndReprobeAllChannels(
+                            host.getApplicationContext(), targetHost);
+            ExoRemoteClient.EngineStatusResult st = summary.statusResult != null
+                    ? summary.statusResult
+                    : ExoRemoteClient.fetchEngineStatus(host.getApplicationContext(), targetHost);
+            if (!summary.udpDiscoveredHosts.isEmpty()) {
+                host.cachedUdpDiscoveredHosts = summary.udpDiscoveredHosts;
+            }
             boolean online = st.ok;
             boolean viaRemote = online && ExoHostProfileStore.CHANNEL_REMOTE.equals(st.channelUsed);
             final boolean finalOnline = online;
@@ -883,6 +1007,47 @@ final class PairConnectDialogController {
         tvDialogSub.setPadding(0, host.dp(3), 0, host.dp(12));
         box.addView(tvDialogSub);
 
+        // 顶部剪贴板自动嗅探：发现 exo://pair 配对链接时浮现一键连接横条
+        final String clipText = host.readClipboardPlainText();
+        final boolean hasExoPairUri = clipText != null && clipText.toLowerCase(Locale.ROOT).contains("exo://pair");
+        final boolean hasPairClip = hasExoPairUri || ExoE2eeCrypto.looksLikePairClipboardText(clipText);
+        if (hasPairClip) {
+            LinearLayout clipBanner = new LinearLayout(host);
+            clipBanner.setOrientation(LinearLayout.VERTICAL);
+            clipBanner.setPadding(host.dp(12), host.dp(10), host.dp(12), host.dp(10));
+            GradientDrawable cBg = new GradientDrawable();
+            cBg.setColor(ThemeManager.parseColorSafe(theme.accentSoftHex(), surfaceColor));
+            cBg.setStroke(Math.max(1, host.dp(1) / 2), ThemeManager.parseColorSafe(theme.accent, greenColor));
+            cBg.setCornerRadius(host.dp(12));
+            clipBanner.setBackground(cBg);
+
+            TextView tvClipMsg = new TextView(host);
+            tvClipMsg.setText("检测到电脑配对链接，可直接一键完成配对和连接");
+            tvClipMsg.setTextColor(ThemeManager.parseColorSafe(theme.accentTextHex(), greenText));
+            tvClipMsg.setTextSize(12.2f);
+            tvClipMsg.setTypeface(null, Typeface.BOLD);
+            tvClipMsg.setPadding(0, 0, 0, host.dp(8));
+            clipBanner.addView(tvClipMsg);
+
+            Button btnOneTapClip = host.makeActionBtn("检测到电脑配对链接 · 一键连接", theme.primaryBtnBg, theme.primaryBtnFg);
+            host.applyBtnHeightSpec(btnOneTapClip, 38, 12, 6);
+            btnOneTapClip.setOnClickListener(v -> {
+                if (importExoPairUriAndConnect(clipText, true)) {
+                    if (dlgRef[0] != null) dlgRef[0].dismiss();
+                } else {
+                    if (dlgRef[0] != null) dlgRef[0].dismiss();
+                    showPasteExoPairDialog();
+                }
+            });
+            clipBanner.addView(btnOneTapClip, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+            LinearLayout.LayoutParams cbLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            cbLp.bottomMargin = host.dp(10);
+            box.addView(clipBanner, cbLp);
+        }
+
         // 顶部 USB 有线直连高亮条
         if (snap.usbTunnelReady) {
             LinearLayout usbBanner = new LinearLayout(host);
@@ -949,12 +1114,33 @@ final class PairConnectDialogController {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         hostsCard.setLayoutParams(hclp);
 
+        LinearLayout hostsHeadRow = new LinearLayout(host);
+        hostsHeadRow.setOrientation(LinearLayout.HORIZONTAL);
+        hostsHeadRow.setBaselineAligned(false);
+        hostsHeadRow.setGravity(Gravity.CENTER_VERTICAL);
+
         TextView tvHostsHead = new TextView(host);
         tvHostsHead.setText("已连接的电脑");
         tvHostsHead.setTextColor(textPrimary);
         tvHostsHead.setTextSize(14.5f);
         tvHostsHead.setTypeface(null, Typeface.BOLD);
-        hostsCard.addView(tvHostsHead);
+        tvHostsHead.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        hostsHeadRow.addView(tvHostsHead);
+
+        final ExoHostProfileStore.HostProfile activeHostForReprobe = ExoHostProfileStore.getActiveHost(host);
+        if (activeHostForReprobe != null) {
+            Button btnReprobe = host.makeActionBtn("重探连接", theme.surface, theme.textPrimary);
+            btnReprobe.setTextSize(11.5f);
+            btnReprobe.setSingleLine(true);
+            host.applyBtnHeightSpec(btnReprobe, 30, 10, 4);
+            btnReprobe.setOnClickListener(v -> {
+                host.toast("已重置通道缓存，正在并发重探 USB / 局域网 / 公网…");
+                testHostConnectionAsync(activeHostForReprobe, false);
+            });
+            hostsHeadRow.addView(btnReprobe, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        }
+        hostsCard.addView(hostsHeadRow);
 
         List<ExoHostProfileStore.HostProfile> savedHosts = ExoHostProfileStore.listHosts(host);
         ExoHostProfileStore.HostProfile activeHost = ExoHostProfileStore.getActiveHost(host);
@@ -1134,7 +1320,77 @@ final class PairConnectDialogController {
         }
         box.addView(hostsCard);
 
-        // ==================== 区块 1.5：高级网络地址（默认折叠） ====================
+        // ==================== 区块 2：添加新电脑（突出最常用的扫一扫 / 6 位码 / 粘贴链接） ====================
+        LinearLayout addCard = host.makeCard(theme.bg, theme.borderStrong, 14);
+        addCard.setPadding(host.dp(14), host.dp(12), host.dp(14), host.dp(12));
+        LinearLayout.LayoutParams aclp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        aclp.topMargin = host.dp(12);
+        addCard.setLayoutParams(aclp);
+
+        TextView tvAddHead = new TextView(host);
+        tvAddHead.setText("添加新电脑");
+        tvAddHead.setTextColor(textPrimary);
+        tvAddHead.setTextSize(14.5f);
+        tvAddHead.setTypeface(null, Typeface.BOLD);
+        addCard.addView(tvAddHead);
+
+        TextView tvAddSub = new TextView(host);
+        if (hasPairClip) {
+            tvAddSub.setText("已检测到剪贴板配对链接，可直接粘贴导入，或使用扫一扫与 6 位码。");
+            tvAddSub.setTextColor(greenText);
+        } else {
+            tvAddSub.setText("常用三种连接方式：直接粘贴链接、扫一扫或输入 6 位码，USB、局域网与移动网络都能连。");
+            tvAddSub.setTextColor(textSub);
+        }
+        tvAddSub.setTextSize(12f);
+        tvAddSub.setLineSpacing(host.dp(2), 1.0f);
+        tvAddSub.setPadding(0, host.dp(4), 0, host.dp(10));
+        addCard.addView(tvAddSub);
+
+        Button btnPasteLink = host.makeActionBtn("粘贴配对链接", theme.primaryBtnBg, theme.primaryBtnFg);
+        btnPasteLink.setSingleLine(true);
+        host.applyBtnHeightSpec(btnPasteLink, 42, 12, 8);
+        btnPasteLink.setOnClickListener(v -> {
+            String curClip = host.readClipboardPlainText();
+            if (containsExoPairLink(curClip)) {
+                if (importExoPairUriAndConnect(curClip, true)) {
+                    if (dlgRef[0] != null) dlgRef[0].dismiss();
+                    return;
+                }
+            }
+            if (dlgRef[0] != null) dlgRef[0].dismiss();
+            showPasteExoPairDialog();
+        });
+        addCard.addView(btnPasteLink, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout subAddRow = new LinearLayout(host);
+        subAddRow.setOrientation(LinearLayout.HORIZONTAL);
+        subAddRow.setBaselineAligned(false);
+        subAddRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams sarLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        sarLp.topMargin = host.dp(8);
+        subAddRow.setLayoutParams(sarLp);
+
+        final String targetLanUrl = !snap.discoveredLanUrl.isEmpty()
+                ? snap.discoveredLanUrl
+                : host.exoDiscoveredTargetUrl;
+        Button btnScanQr = host.addFlexBtnRet(subAddRow, "扫一扫", theme.surface, theme.textPrimary, v -> {
+            if (dlgRef[0] != null) dlgRef[0].dismiss();
+            host.launchUnifiedCameraEntry(true);
+        });
+        btnScanQr.setSingleLine(true);
+        Button btnSixCode = host.addFlexBtnRet(subAddRow, "输入电脑 6 位码", theme.surface, theme.textPrimary, v -> {
+            if (dlgRef[0] != null) dlgRef[0].dismiss();
+            showEnterDesktopSixDigitCodeDialog(targetLanUrl);
+        });
+        btnSixCode.setSingleLine(true);
+        addCard.addView(subAddRow);
+        box.addView(addCard);
+
+        // ==================== 区块 3：高级连接选项（默认折叠收起，减少主画面入口打架） ====================
         LinearLayout frpToggle = new LinearLayout(host);
         frpToggle.setOrientation(LinearLayout.HORIZONTAL);
         frpToggle.setBaselineAligned(false);
@@ -1153,8 +1409,8 @@ final class PairConnectDialogController {
         TextView tvFrpToggle = new TextView(host);
         String savedFrpPreview = activeHost != null ? activeHost.primaryFrpUrl() : "";
         tvFrpToggle.setText(savedFrpPreview.isEmpty()
-                ? "高级网络地址（出门远程连接）"
-                : "高级网络地址（已配置远程中转）");
+                ? "更多连接方式（局域网 / 高级远程地址）"
+                : "更多连接方式（已配置远程中转）");
         tvFrpToggle.setTextColor(textSub);
         tvFrpToggle.setTextSize(13f);
         tvFrpToggle.setTypeface(null, Typeface.BOLD);
@@ -1167,16 +1423,20 @@ final class PairConnectDialogController {
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         box.addView(frpToggle);
 
+        final LinearLayout advancedContainer = new LinearLayout(host);
+        advancedContainer.setOrientation(LinearLayout.VERTICAL);
+        advancedContainer.setVisibility(View.GONE);
+
         final LinearLayout frpCard = host.makeCard(theme.bg, theme.borderStrong, 14);
         frpCard.setPadding(host.dp(14), host.dp(12), host.dp(14), host.dp(12));
         LinearLayout.LayoutParams frpLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         frpLp.topMargin = host.dp(8);
         frpCard.setLayoutParams(frpLp);
-        frpCard.setVisibility(View.GONE);
+
         frpToggle.setOnClickListener(v -> {
-            boolean open = frpCard.getVisibility() != View.VISIBLE;
-            frpCard.setVisibility(open ? View.VISIBLE : View.GONE);
+            boolean open = advancedContainer.getVisibility() != View.VISIBLE;
+            advancedContainer.setVisibility(open ? View.VISIBLE : View.GONE);
             ivFrpChev.setRotation(open ? 180f : 0f);
         });
 
@@ -1202,7 +1462,7 @@ final class PairConnectDialogController {
         pendingFrpExpanded = false;
         activeCustomFrpInitialText = currentFrpPrefill;
         if (restoreFrpExpanded) {
-            frpCard.setVisibility(View.VISIBLE);
+            advancedContainer.setVisibility(View.VISIBLE);
             ivFrpChev.setRotation(180f);
         }
         final EditText etCustomFrp = host.makeStyledEdit(
@@ -1212,12 +1472,12 @@ final class PairConnectDialogController {
         etCustomFrp.setSingleLine(true);
         frpCard.addView(etCustomFrp);
         activeCustomFrpInputRef = new WeakReference<>(etCustomFrp);
-        activeFrpCardRef = new WeakReference<>(frpCard);
+        activeFrpCardRef = new WeakReference<>(advancedContainer);
 
         final TextView tvFrpProbeStatus = new TextView(host);
         activeFrpStatusRef = new WeakReference<>(tvFrpProbeStatus);
         if (activeHost == null || !activeHost.hasE2ee()) {
-            tvFrpProbeStatus.setText("提示：请先用下方配对链接配对一次电脑，获取端到端加密密钥后即可直接加密连通。");
+            tvFrpProbeStatus.setText("提示：先通过配对链接配对一次电脑获取加密密钥，即可加密直连公网中转。");
             tvFrpProbeStatus.setTextColor(amberText);
         } else if (!currentFrpPrefill.isEmpty()) {
             tvFrpProbeStatus.setText("已保存远程地址，可点「实测连通」验证当前网络");
@@ -1302,78 +1562,21 @@ final class PairConnectDialogController {
             }
         });
         frpCard.addView(frpBtnRow);
-        box.addView(frpCard);
 
-        // ==================== 区块 2：添加新电脑 ====================
-        LinearLayout addCard = host.makeCard(theme.bg, theme.borderStrong, 14);
-        addCard.setPadding(host.dp(14), host.dp(12), host.dp(14), host.dp(12));
-        LinearLayout.LayoutParams aclp = new LinearLayout.LayoutParams(
+        Button btnManualRemote = host.makeActionBtn("远程地址接入", theme.surface, theme.textPrimary);
+        btnManualRemote.setSingleLine(true);
+        host.applyBtnHeightSpec(btnManualRemote, 36, 12, 6);
+        LinearLayout.LayoutParams mrLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        aclp.topMargin = host.dp(12);
-        addCard.setLayoutParams(aclp);
-
-        TextView tvAddHead = new TextView(host);
-        tvAddHead.setText("添加新电脑");
-        tvAddHead.setTextColor(textPrimary);
-        tvAddHead.setTextSize(14.5f);
-        tvAddHead.setTypeface(null, Typeface.BOLD);
-        addCard.addView(tvAddHead);
-
-        final String clipText = host.readClipboardPlainText();
-        final boolean hasPairClip = ExoE2eeCrypto.looksLikePairClipboardText(clipText);
-        TextView tvAddSub = new TextView(host);
-        if (hasPairClip) {
-            tvAddSub.setText("已检测到剪贴板里的配对链接，点下方按钮即可一键导入全部通道与加密密钥。");
-            tvAddSub.setTextColor(greenText);
-        } else {
-            tvAddSub.setText("4G、Wi-Fi、热点与 USB 全场景可用。电脑复制配对链接后，点此一键导入。");
-            tvAddSub.setTextColor(textSub);
-        }
-        tvAddSub.setTextSize(12f);
-        tvAddSub.setLineSpacing(host.dp(2), 1.0f);
-        tvAddSub.setPadding(0, host.dp(4), 0, host.dp(10));
-        addCard.addView(tvAddSub);
-
-        Button btnPasteLink = host.makeActionBtn("粘贴配对链接", theme.primaryBtnBg, theme.primaryBtnFg);
-        host.applyBtnHeightSpec(btnPasteLink, 42, 12, 8);
-        btnPasteLink.setOnClickListener(v -> {
-            String curClip = host.readClipboardPlainText();
-            if (ExoE2eeCrypto.looksLikePairClipboardText(curClip)) {
-                if (importExoPairUriAndConnect(curClip, true)) {
-                    if (dlgRef[0] != null) dlgRef[0].dismiss();
-                }
-            } else {
-                if (dlgRef[0] != null) dlgRef[0].dismiss();
-                showPasteExoPairDialog();
-            }
-        });
-        addCard.addView(btnPasteLink, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-
-        LinearLayout subAddRow = new LinearLayout(host);
-        subAddRow.setOrientation(LinearLayout.HORIZONTAL);
-        subAddRow.setBaselineAligned(false);
-        subAddRow.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams sarLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        sarLp.topMargin = host.dp(8);
-        subAddRow.setLayoutParams(sarLp);
-
-        final String targetLanUrl = !snap.discoveredLanUrl.isEmpty()
-                ? snap.discoveredLanUrl
-                : host.exoDiscoveredTargetUrl;
-        host.addFlexBtnHelper(subAddRow, "输入电脑 6 位码", theme.surface, theme.textPrimary, v -> {
-            if (dlgRef[0] != null) dlgRef[0].dismiss();
-            showEnterDesktopSixDigitCodeDialog(targetLanUrl);
-        });
-        host.addFlexBtnHelper(subAddRow, "远程地址接入", theme.surface, theme.textPrimary, v -> {
+        mrLp.topMargin = host.dp(8);
+        btnManualRemote.setOnClickListener(v -> {
             if (dlgRef[0] != null) dlgRef[0].dismiss();
             showRemoteEngineManualDialog();
         });
-        addCard.addView(subAddRow);
-        box.addView(addCard);
+        frpCard.addView(btnManualRemote, mrLp);
+        advancedContainer.addView(frpCard);
 
-        // ==================== 区块 3：同局域网 / 个人热点快速配对 ====================
+        // 同局域网 / 个人热点快速配对（折叠归入高级区）
         final boolean lanPairReady = snap.lanCapable;
         final boolean hotspotOnlyLan = snap.hotspotActive && !snap.wifiConnected;
 
@@ -1384,7 +1587,7 @@ final class PairConnectDialogController {
         lanCard.setPadding(host.dp(14), host.dp(12), host.dp(14), host.dp(12));
         LinearLayout.LayoutParams lanCardLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lanCardLp.topMargin = host.dp(12);
+        lanCardLp.topMargin = host.dp(10);
         lanCard.setLayoutParams(lanCardLp);
 
         if (hotspotOnlyLan) {
@@ -1432,6 +1635,7 @@ final class PairConnectDialogController {
 
             Button btnGoWifi = host.makeActionBtn("去连 Wi-Fi", theme.bg, theme.textPrimary);
             btnGoWifi.setTextSize(11.2f);
+            btnGoWifi.setSingleLine(true);
             host.applyBtnHeightSpec(btnGoWifi, 30, 10, 4);
             LinearLayout.LayoutParams gwLp = new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -1452,7 +1656,7 @@ final class PairConnectDialogController {
         LinearLayout lanInner = new LinearLayout(host);
         lanInner.setOrientation(LinearLayout.VERTICAL);
         if (!lanPairReady) {
-            lanInner.setAlpha(0.56f);
+            lanInner.setAlpha(0.72f);
         }
 
         TextView tvLanTitle = new TextView(host);
@@ -1463,7 +1667,7 @@ final class PairConnectDialogController {
         lanInner.addView(tvLanTitle);
 
         TextView tvLanDesc = new TextView(host);
-        tvLanDesc.setText("手机与电脑连着同一 Wi-Fi 或个人热点时，把下方 6 位码填入电脑，或直接点发现到的电脑配对。");
+        tvLanDesc.setText("同一 Wi-Fi 或个人热点下，可把下方 6 位码填入电脑，或直接点击搜到的电脑发起确认。");
         tvLanDesc.setTextColor(textSub);
         tvLanDesc.setTextSize(12f);
         tvLanDesc.setLineSpacing(host.dp(2), 1.0f);
@@ -1494,11 +1698,14 @@ final class PairConnectDialogController {
                 tvFoundName.setTextColor(textPrimary);
                 tvFoundName.setTextSize(12.5f);
                 tvFoundName.setTypeface(null, Typeface.BOLD);
+                tvFoundName.setSingleLine(true);
+                tvFoundName.setEllipsize(TextUtils.TruncateAt.END);
                 tvFoundName.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
                 foundRow.addView(tvFoundName);
 
                 Button btnPickFound = host.makeActionBtn("点击配对", theme.primaryBtnBg, theme.primaryBtnFg);
                 btnPickFound.setTextSize(11.2f);
+                btnPickFound.setSingleLine(true);
                 host.applyBtnHeightSpec(btnPickFound, 30, 10, 4);
                 btnPickFound.setOnClickListener(v -> {
                     if (dlgRef[0] != null) dlgRef[0].dismiss();
@@ -1541,19 +1748,22 @@ final class PairConnectDialogController {
             if (dlgRef[0] != null) dlgRef[0].dismiss();
             startDirectionBApprovalFlow(targetLanUrl);
         });
-        btnOneTap.setEnabled(lanPairReady);
-        btnOneTap.setAlpha(lanPairReady ? 1.0f : 0.42f);
+        btnOneTap.setSingleLine(true);
 
         Button btnScanLan = host.addFlexBtnRet(lanBtnRow, "刷新发现", theme.surface, theme.textPrimary, v -> {
-            host.toast("正在搜寻同网与热点电脑…");
-            host.probeDesktopConnectionStatusAsync();
+            host.toast("已重置局域网缓存，正在重新搜寻电脑…");
+            AppExecutors.runIo(() -> {
+                ExoConnectionResilienceEngine.global().resetCircuitForManualReprobe(
+                        ExoConnectionResilienceEngine.resolveCurrentNetworkKey(host.getApplicationContext()));
+                host.runOnUiThread(() -> host.probeDesktopConnectionStatusAsync());
+            });
         });
-        btnScanLan.setEnabled(lanPairReady);
-        btnScanLan.setAlpha(lanPairReady ? 1.0f : 0.42f);
+        btnScanLan.setSingleLine(true);
         lanInner.addView(lanBtnRow);
 
         lanCard.addView(lanInner);
-        box.addView(lanCard);
+        advancedContainer.addView(lanCard);
+        box.addView(advancedContainer);
 
         dlgRef[0] = host.showThemedDialog(host.createThemedDialogBuilder()
                 .setView(scroll)

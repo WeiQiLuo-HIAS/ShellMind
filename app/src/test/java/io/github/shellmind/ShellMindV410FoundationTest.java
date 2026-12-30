@@ -602,17 +602,22 @@ public class ShellMindV410FoundationTest {
         }
     }
 
-    // 13. 验证 BuildConfig.VERSION_NAME == "4.5.0" (versionCode 54) 与文档/Demo/远程剪贴板别名
+    // 13. 验证 BuildConfig.VERSION_NAME == "4.7.0" (versionCode 59) 与文档/Demo/远程剪贴板别名
     @Test
     public void v410VersionAndClipboardExtractorAligned() throws Exception {
-        assertEquals("4.5.0", BuildConfig.VERSION_NAME);
-        assertEquals(54, BuildConfig.VERSION_CODE);
+        assertEquals("4.7.0", BuildConfig.VERSION_NAME);
+        assertEquals(59, BuildConfig.VERSION_CODE);
         assertEquals("https://remote.example.org/desk",
                 RemoteWebChannelManager.extractUrlFromClipboardText("电脑远程链接：https://remote.example.org/desk，复制即用"));
         assertEquals("", RemoteWebChannelManager.extractUrlFromClipboardText("没有链接的普通消息"));
 
         String changelog = readRepoFile("CHANGELOG.md");
         String demoHtml = readRepoFile("docs/demo/index.html");
+        assertTrue(changelog.contains("## v4.7.0") || changelog.contains("## [4.7.0]"));
+        assertTrue(changelog.contains("## v4.6.3") || changelog.contains("## [4.6.3]"));
+        assertTrue(changelog.contains("## v4.6.2") || changelog.contains("## [4.6.2]"));
+        assertTrue(changelog.contains("## v4.6.1") || changelog.contains("## [4.6.1]"));
+        assertTrue(changelog.contains("## v4.6.0") || changelog.contains("## [4.6.0]"));
         assertTrue(changelog.contains("## v4.5.0") || changelog.contains("## [4.5.0]"));
         assertTrue(changelog.contains("## v4.4.0") || changelog.contains("## [4.4.0]"));
         assertTrue(changelog.contains("## v4.3.9") || changelog.contains("## [4.3.9]"));
@@ -626,7 +631,7 @@ public class ShellMindV410FoundationTest {
         assertTrue(changelog.contains("## [4.3.0]"));
         assertTrue(changelog.contains("## [4.2.7]"));
         assertTrue(changelog.contains("## [4.1.0]"));
-        assertTrue(demoHtml.contains("ShellMind v4.5.0"));
+        assertTrue(demoHtml.contains("ShellMind v4.6.1"));
         assertFalse("Demo HTML must remain zero color emoji", MonoIcons.containsColorEmoji(demoHtml));
     }
 

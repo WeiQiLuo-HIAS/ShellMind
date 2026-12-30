@@ -395,14 +395,25 @@ public final class ExoConnectionResilienceEngine {
             this.openDurationMs = Math.max(1_000L, openDurationMs);
         }
 
-        /** 网络切换通知：若切换到了新的网络指纹，清理旧网络的过期记录并让新网络保持闭合状态。 */
+        /** 网络切换通知：清理旧网络的过期记录并确保新网络无残留熔断，立即可重新发起 UDP 8956 / LAN 发现。 */
         public synchronized void onNetworkChanged(String newNetworkKey) {
             String key = normalizeNetworkKey(newNetworkKey);
             if (!key.equals(lastObservedNetworkKey)) {
                 if (!lastObservedNetworkKey.isEmpty()) {
                     entries.remove(lastObservedNetworkKey);
                 }
+                if (!key.isEmpty()) {
+                    entries.remove(key);
+                }
                 lastObservedNetworkKey = key;
+            }
+        }
+
+        /** 手动重探或网络恢复时立即解除指定网络的 LAN 3 分钟熔断。 */
+        public synchronized void resetNetwork(String networkKey) {
+            String key = normalizeNetworkKey(networkKey);
+            if (!key.isEmpty()) {
+                entries.remove(key);
             }
         }
 
@@ -1006,6 +1017,7 @@ public final class ExoConnectionResilienceEngine {
         public void onNetworkChanged(String newNetworkKey) {
             advanceGeneration();
             lanBreaker.onNetworkChanged(newNetworkKey);
+            ExoPairingDiscoveryClient.invalidateHotspotCache();
             String normNew = safe(newNetworkKey);
             synchronized (stateLock) {
                 if (!lastVerifiedNetworkKey.isEmpty() && !normNew.isEmpty() && !lastVerifiedNetworkKey.equals(normNew)) {
@@ -1017,6 +1029,26 @@ public final class ExoConnectionResilienceEngine {
                     lastVerifiedNetworkKey = normNew;
                 }
             }
+        }
+
+        /**
+         * 用户点击零额度「重探连接」或发生网络切换时调用：
+         * 立即重置 LAN 3 分钟熔断（彻底解除对 UDP 8956 重发现的锁死）、清空 10s 诊断计时并推进探测代次。
+         */
+        public long resetCircuitForManualReprobe(String networkKey) {
+            long gen = advanceGeneration();
+            String normKey = safe(networkKey);
+            if (normKey.isEmpty()) {
+                lanBreaker.resetAll();
+            } else {
+                lanBreaker.resetNetwork(normKey);
+            }
+            ExoPairingDiscoveryClient.invalidateHotspotCache();
+            synchronized (stateLock) {
+                noticeTimer.reset();
+                latestDiagnostic = DiagnosticReport.none();
+            }
+            return gen;
         }
 
         public void onHostSwitched(ExoHostProfileStore.HostProfile nextHost) {
@@ -1434,6 +1466,124 @@ public final class ExoConnectionResilienceEngine {
 
     public static Coordinator global() {
         return GLOBAL_COORDINATOR;
+    }
+
+    /**
+     * 零额度「重探连接」并发三路探活结果：
+     * 立即重置当前网络 LAN 熔断并并发探测 USB / UDP 8956 局域网重发现 / 公网中转。
+     */
+    public static final class ReprobeSummary {
+        public final boolean connected;
+        public final String channelUsed;
+        public final String usbOrigin;
+        public final List<ExoRemoteClient.DiscoveredEngineHost> udpDiscoveredHosts;
+        public final ExoRemoteClient.EngineStatusResult statusResult;
+        public final DiagnosticReport diagnostic;
+
+        public ReprobeSummary(
+                boolean connected,
+                String channelUsed,
+                String usbOrigin,
+                List<ExoRemoteClient.DiscoveredEngineHost> udpDiscoveredHosts,
+                ExoRemoteClient.EngineStatusResult statusResult,
+                DiagnosticReport diagnostic
+        ) {
+            this.connected = connected;
+            this.channelUsed = safe(channelUsed);
+            this.usbOrigin = safe(usbOrigin);
+            this.udpDiscoveredHosts = udpDiscoveredHosts != null
+                    ? Collections.unmodifiableList(new ArrayList<>(udpDiscoveredHosts))
+                    : Collections.emptyList();
+            this.statusResult = statusResult;
+            this.diagnostic = diagnostic != null ? diagnostic : DiagnosticReport.none();
+        }
+    }
+
+    /**
+     * 解除 LAN 3 分钟熔断并并发重探 USB / UDP 8956 / 公网中转（供网络切换与用户点「重探连接」使用）：
+     * 1. 立即重置当前网络与全局 LAN 熔断，作废热点缓存，防止旧熔断锁死 UDP 8956 重发现；
+     * 2. 在后台并发起 USB 直连探测与 UDP 8956 广播重发现，将新发现的局域网地址合并写入当前电脑档案；
+     * 3. 通过标准 E2EE 并发竞速获取最新在线态，同时确保不消耗任何模型额度。
+     */
+    public static ReprobeSummary forceResetCircuitAndReprobeAllChannels(
+            Context ctx,
+            ExoHostProfileStore.HostProfile targetHost
+    ) {
+        if (ctx == null) {
+            return new ReprobeSummary(false, ExoHostProfileStore.CHANNEL_OFFLINE, "",
+                    Collections.emptyList(), null, DiagnosticReport.none());
+        }
+        final Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        if (ConfigManager.isCleanShieldStealthActive(app) || AutoStealthGuard.isTrueStealthActive(app)) {
+            return new ReprobeSummary(false, ExoHostProfileStore.CHANNEL_OFFLINE, "",
+                    Collections.emptyList(), null, DiagnosticReport.none());
+        }
+        final ExoHostProfileStore.HostProfile host = targetHost != null
+                ? targetHost : ExoHostProfileStore.getActiveHost(app);
+
+        // 1. 立即重置熔断（网络切换与手动重探绝不被 3 分钟熔断锁死 UDP 8956）
+        String netKey = resolveCurrentNetworkKey(app);
+        GLOBAL_COORDINATOR.resetCircuitForManualReprobe(netKey);
+        GLOBAL_COORDINATOR.getLanBreaker().resetAll();
+
+        // 2. 并发探测 USB 回环 + UDP 8956 局域网发现
+        final AtomicReference<String> usbRef = new AtomicReference<>("");
+        final AtomicReference<List<ExoRemoteClient.DiscoveredEngineHost>> udpRef =
+                new AtomicReference<>(Collections.emptyList());
+        final CountDownLatch parallelLatch = new CountDownLatch(2);
+
+        AppExecutors.runIo(() -> {
+            try {
+                String usb = ExoRemoteClient.probeUsbDirectEndpoint(app, host);
+                if (usb != null && !usb.trim().isEmpty()) {
+                    usbRef.set(usb.trim());
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                parallelLatch.countDown();
+            }
+        });
+
+        AppExecutors.runIo(() -> {
+            try {
+                List<ExoRemoteClient.DiscoveredEngineHost> found =
+                        ExoPairingDiscoveryClient.discoverEnginesViaUdp8956(app, 1100);
+                if (found != null && !found.isEmpty()) {
+                    udpRef.set(found);
+                    for (ExoRemoteClient.DiscoveredEngineHost d : found) {
+                        ExoPairingDiscoveryClient.matchAndMergeDiscoveredHost(app, d);
+                    }
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                parallelLatch.countDown();
+            }
+        });
+
+        try {
+            parallelLatch.await(1500L, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
+
+        // 3. 刷新合并后的目标主机并走 USB / 新发现 LAN / 公网中转并发验签探活
+        ExoHostProfileStore.HostProfile freshHost = host != null
+                ? ExoHostProfileStore.resolveFreshSamePairHost(app, host)
+                : ExoHostProfileStore.getActiveHost(app);
+        if (freshHost == null) freshHost = host;
+        ExoRemoteClient.EngineStatusResult st = freshHost != null
+                ? ExoRemoteClient.fetchEngineStatus(app, freshHost)
+                : null;
+        boolean connected = st != null && st.ok;
+        String ch = connected ? safe(st.channelUsed) : ExoHostProfileStore.CHANNEL_OFFLINE;
+        return new ReprobeSummary(
+                connected,
+                ch,
+                usbRef.get(),
+                udpRef.get(),
+                st,
+                GLOBAL_COORDINATOR.getLatestDiagnostic()
+        );
     }
 
     /**

@@ -1,0 +1,1587 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=6.0, user-scalable=yes">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src file: 'unsafe-inline'; style-src file: 'unsafe-inline'; font-src file: data:; img-src file: data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; media-src 'none';">
+<title>ShellMind 离线精排视图</title>
+<link rel="stylesheet" href="./katex.min.css">
+<style>
+  :root {
+    --bg: #F7F7F5;
+    --surface: #FFFFFF;
+    --card: #FFFFFF;
+    --input-bg: #F1F0EA;
+    --text: #1E201E;
+    --text-sub: #646A65;
+    --text-muted: #8D938E;
+    --border: #E5E4DF;
+    --border-strong: #D6D4CC;
+    --accent: #1F6F5B;
+    --accent-soft: #E5F3EE;
+    --accent-text: #165B4A;
+    --code-bg: #F1F0EA;
+    --code-border: #E2E0D8;
+    --warn-bg: #FEF3C7;
+    --warn-border: #D97706;
+    --warn-text: #92400E;
+    --err-bg: #FEE2E2;
+    --err-border: #DC2626;
+    --err-text: #991B1B;
+    --info-bg: #E5F3EE;
+    --info-border: #1F6F5B;
+    --info-text: #165B4A;
+    --font-scale: 1;
+    --formula-zoom: 1;
+    --radius: 14px;
+    --mono: ui-monospace, "Cascadia Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Noto Sans SC", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Roboto, sans-serif;
+  }
+
+  body.dark {
+    --bg: #141716;
+    --surface: #1D211F;
+    --card: #1D211F;
+    --input-bg: #252B28;
+    --text: #ECEEEB;
+    --text-sub: #99A39E;
+    --text-muted: #707A75;
+    --border: #2E3532;
+    --border-strong: #3C4642;
+    --accent: #3BA387;
+    --accent-soft: #1C352E;
+    --accent-text: #7AD4BC;
+    --code-bg: #191E1C;
+    --code-border: #2E3532;
+    --warn-bg: #332612;
+    --warn-border: #F59E0B;
+    --warn-text: #FCD34D;
+    --err-bg: #36191B;
+    --err-border: #F87171;
+    --err-text: #FCA5A5;
+    --info-bg: #1C352E;
+    --info-border: #3BA387;
+    --info-text: #7AD4BC;
+  }
+
+  * {
+    box-sizing: border-box;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    min-height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: calc(15px * var(--font-scale));
+    line-height: 1.65;
+    -webkit-text-size-adjust: 100%;
+    word-break: break-word;
+  }
+
+  #app {
+    min-height: 100vh;
+    padding: 16px 14px 36px;
+  }
+
+  #app.mode-formula,
+  #app.mode-mermaid,
+  #app.mode-svg {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  /* 通用状态/提示 */
+  .state-empty {
+    padding: 36px 20px;
+    text-align: center;
+    color: var(--text-muted);
+    font-size: 0.92rem;
+  }
+
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow: hidden;
+  }
+
+  .notice {
+    padding: 10px 13px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--input-bg);
+    color: var(--text-sub);
+    font-size: 0.84rem;
+    line-height: 1.5;
+  }
+
+  .notice.error {
+    background: var(--err-bg);
+    border-color: var(--err-border);
+    color: var(--err-text);
+  }
+
+  .notice.warn {
+    background: var(--warn-bg);
+    border-color: var(--warn-border);
+    color: var(--warn-text);
+  }
+
+  /* 工具胶囊栏 */
+  .toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .pill-group {
+    display: inline-flex;
+    align-items: center;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 3px;
+    gap: 2px;
+  }
+
+  .pill-btn {
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: var(--text-sub);
+    font-family: var(--sans);
+    font-size: 0.8rem;
+    font-weight: 500;
+    padding: 5px 11px;
+    border-radius: 999px;
+    cursor: pointer;
+    line-height: 1.2;
+  }
+
+  .pill-btn.active {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    font-weight: 600;
+  }
+
+  .pill-label {
+    font-size: 0.78rem;
+    color: var(--text-muted);
+    padding: 0 6px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .hint-chip {
+    font-size: 0.76rem;
+    color: var(--text-muted);
+  }
+
+  /* 公式展示舞台 */
+  .formula-stage {
+    min-height: 200px;
+    padding: 28px 18px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow-x: auto;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .formula-inner {
+    font-size: calc(1.36rem * var(--formula-zoom));
+    line-height: 1.55;
+    color: var(--text);
+    max-width: none;
+    padding: 6px 4px;
+  }
+
+  .formula-inner .katex-display {
+    margin: 0;
+    overflow: visible;
+  }
+
+  /* 图表与 SVG 舞台 */
+  .diagram-stage {
+    min-height: 240px;
+    padding: 16px;
+    overflow: auto;
+    -webkit-overflow-scrolling: touch;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .diagram-stage.bg-light {
+    background: #FFFFFF;
+    color: #1E201E;
+  }
+
+  .diagram-stage.bg-dark {
+    background: #141716;
+    color: #ECEEEB;
+  }
+
+  .diagram-stage.bg-checker {
+    background-color: #FFFFFF;
+    background-image:
+      linear-gradient(45deg, #ECECE8 25%, transparent 25%),
+      linear-gradient(-45deg, #ECECE8 25%, transparent 25%),
+      linear-gradient(45deg, transparent 75%, #ECECE8 75%),
+      linear-gradient(-45deg, transparent 75%, #ECECE8 75%);
+    background-size: 16px 16px;
+    background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+  }
+
+  body.dark .diagram-stage.bg-checker {
+    background-color: #1A1F1D;
+    background-image:
+      linear-gradient(45deg, #242A27 25%, transparent 25%),
+      linear-gradient(-45deg, #242A27 25%, transparent 25%),
+      linear-gradient(45deg, transparent 75%, #242A27 75%),
+      linear-gradient(-45deg, transparent 75%, #242A27 75%);
+  }
+
+  .diagram-canvas {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transform-origin: center top;
+  }
+
+  .diagram-canvas svg .nodeLabel,
+  .diagram-canvas svg .nodeLabel p,
+  .diagram-canvas svg .nodeLabel span,
+  .diagram-canvas svg .label,
+  .diagram-canvas svg .label div,
+  .diagram-canvas svg .label span,
+  .diagram-canvas svg .edgeLabel,
+  .diagram-canvas svg .edgeLabel p,
+  .diagram-canvas svg .cluster-label span {
+    color: var(--text) !important;
+    fill: var(--text) !important;
+  }
+
+  body.dark .diagram-canvas svg text,
+  body.dark .diagram-canvas svg tspan {
+    fill: var(--text) !important;
+  }
+
+  .diagram-stage.fit-width .diagram-canvas {
+    width: 100%;
+  }
+
+  .diagram-stage.fit-width .diagram-canvas svg {
+    max-width: 100%;
+    height: auto !important;
+  }
+
+  .diagram-stage.natural-size {
+    justify-content: flex-start;
+    align-items: flex-start;
+  }
+
+  .diagram-stage.natural-size .diagram-canvas svg {
+    max-width: none !important;
+  }
+
+  .diagram-canvas svg {
+    display: block;
+    overflow: visible;
+  }
+
+  /* 源码折叠区 */
+  details.source-panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+  }
+
+  details.source-panel > summary {
+    list-style: none;
+    cursor: pointer;
+    padding: 11px 14px;
+    font-size: 0.84rem;
+    font-weight: 500;
+    color: var(--text-sub);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    user-select: none;
+  }
+
+  details.source-panel > summary::-webkit-details-marker {
+    display: none;
+  }
+
+  details.source-panel > summary::after {
+    content: "展开";
+    font-size: 0.76rem;
+    color: var(--accent-text);
+    background: var(--accent-soft);
+    padding: 2px 8px;
+    border-radius: 999px;
+  }
+
+  details.source-panel[open] > summary::after {
+    content: "收起";
+  }
+
+  .source-pre {
+    margin: 0;
+    padding: 12px 14px;
+    border-top: 1px solid var(--border);
+    background: var(--code-bg);
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 0.8rem;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    word-break: break-all;
+    overflow-x: auto;
+  }
+
+  /* 精排长文 rich_markdown 样式 */
+  .md-article {
+    max-width: 780px;
+    margin: 0 auto;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 18px 16px 26px;
+  }
+
+  .md-article > *:first-child {
+    margin-top: 0;
+  }
+
+  .md-article > *:last-child {
+    margin-bottom: 0;
+  }
+
+  .md-article h1,
+  .md-article h2,
+  .md-article h3,
+  .md-article h4,
+  .md-article h5,
+  .md-article h6 {
+    color: var(--text);
+    font-weight: 700;
+    line-height: 1.35;
+    margin: 1.25em 0 0.55em;
+  }
+
+  .md-article h1 {
+    font-size: 1.42rem;
+    padding-bottom: 0.35em;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .md-article h2 {
+    font-size: 1.22rem;
+    padding-bottom: 0.25em;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .md-article h3 { font-size: 1.08rem; }
+  .md-article h4 { font-size: 1rem; }
+  .md-article h5, .md-article h6 { font-size: 0.92rem; color: var(--text-sub); }
+
+  .md-article p {
+    margin: 0.65em 0;
+    line-height: 1.72;
+  }
+
+  .md-article hr {
+    border: none;
+    border-top: 1px solid var(--border);
+    margin: 1.25em 0;
+  }
+
+  .md-article ul,
+  .md-article ol {
+    margin: 0.6em 0;
+    padding-left: 1.45em;
+  }
+
+  .md-article li {
+    margin: 0.3em 0;
+    line-height: 1.68;
+  }
+
+  .md-article li.task-item {
+    list-style: none;
+    margin-left: -1.1em;
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+  }
+
+  .md-article .task-box {
+    flex: 0 0 auto;
+    width: 15px;
+    height: 15px;
+    margin-top: 5px;
+    border-radius: 4px;
+    border: 1.5px solid var(--border-strong);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 10px;
+    line-height: 1;
+    color: #FFFFFF;
+  }
+
+  .md-article .task-box.checked {
+    background: var(--accent);
+    border-color: var(--accent);
+  }
+
+  .md-article blockquote {
+    margin: 0.85em 0;
+    padding: 8px 13px;
+    border-left: 3px solid var(--accent);
+    background: var(--input-bg);
+    border-radius: 0 10px 10px 0;
+    color: var(--text-sub);
+  }
+
+  .md-article blockquote p {
+    margin: 0.35em 0;
+  }
+
+  .md-alert {
+    margin: 0.9em 0;
+    padding: 10px 13px;
+    border-radius: 10px;
+    border: 1px solid var(--info-border);
+    border-left-width: 3.5px;
+    background: var(--info-bg);
+    color: var(--text);
+  }
+
+  .md-alert-title {
+    font-size: 0.82rem;
+    font-weight: 700;
+    margin-bottom: 4px;
+    color: var(--info-text);
+  }
+
+  .md-alert.alert-warn {
+    border-color: var(--warn-border);
+    background: var(--warn-bg);
+  }
+
+  .md-alert.alert-warn .md-alert-title {
+    color: var(--warn-text);
+  }
+
+  .md-alert.alert-err {
+    border-color: var(--err-border);
+    background: var(--err-bg);
+  }
+
+  .md-alert.alert-err .md-alert-title {
+    color: var(--err-text);
+  }
+
+  .md-article code.inline-code {
+    font-family: var(--mono);
+    font-size: 0.86em;
+    background: var(--code-bg);
+    border: 1px solid var(--code-border);
+    padding: 1px 5px;
+    border-radius: 5px;
+    color: var(--accent-text);
+  }
+
+  .md-code-block {
+    margin: 0.9em 0;
+    border: 1px solid var(--code-border);
+    border-radius: 10px;
+    background: var(--code-bg);
+    overflow: hidden;
+  }
+
+  .md-code-head {
+    padding: 5px 11px;
+    font-family: var(--mono);
+    font-size: 0.73rem;
+    color: var(--text-muted);
+    border-bottom: 1px solid var(--code-border);
+    background: var(--input-bg);
+  }
+
+  .md-code-block pre {
+    margin: 0;
+    padding: 11px 12px;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    font-family: var(--mono);
+    font-size: 0.82rem;
+    line-height: 1.55;
+    color: var(--text);
+  }
+
+  .md-table-wrap {
+    margin: 0.9em 0;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+  }
+
+  .md-article table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.88rem;
+    min-width: 320px;
+  }
+
+  .md-article th,
+  .md-article td {
+    padding: 8px 11px;
+    border-bottom: 1px solid var(--border);
+    border-right: 1px solid var(--border);
+    vertical-align: top;
+  }
+
+  .md-article th:last-child,
+  .md-article td:last-child {
+    border-right: none;
+  }
+
+  .md-article tr:last-child td {
+    border-bottom: none;
+  }
+
+  .md-article thead th {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .md-article tbody tr:nth-child(even) {
+    background: var(--bg);
+  }
+
+  .md-math-block {
+    margin: 0.9em 0;
+    padding: 12px 10px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    text-align: center;
+  }
+
+  .md-math-block .katex-display {
+    margin: 0;
+  }
+
+  .md-diagram-card {
+    margin: 0.9em 0;
+    padding: 12px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    text-align: center;
+  }
+
+  .md-diagram-card svg {
+    max-width: 100%;
+    height: auto;
+  }
+
+  .md-article mark {
+    background: var(--warn-bg);
+    color: var(--text);
+    padding: 0 3px;
+    border-radius: 3px;
+  }
+
+  .md-article a {
+    color: var(--accent-text);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .md-article abbr,
+  .md-article span[abbr] {
+    border-bottom: 1px dotted var(--accent);
+    cursor: help;
+  }
+
+  .md-article details {
+    margin: 0.7em 0;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 8px 12px;
+    background: var(--bg);
+  }
+
+  .md-article details summary {
+    cursor: pointer;
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .katex {
+    color: var(--text);
+  }
+
+  .katex-error {
+    font-family: var(--mono);
+    font-size: 0.85em;
+    color: var(--err-text);
+    background: var(--err-bg);
+    padding: 2px 5px;
+    border-radius: 4px;
+  }
+</style>
+</head>
+<body>
+<div id="app">
+  <div class="state-empty">正在准备离线排版视图…</div>
+</div>
+
+<script src="./katex.min.js"></script>
+<script src="./mhchem.min.js"></script>
+<script src="./mermaid.min.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  var appEl = document.getElementById("app");
+  var renderSeq = 0;
+  var currentZoom = 1.0;
+
+  function escapeHtml(str) {
+    if (str == null) return "";
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function applyTheme(payload) {
+    var dark = !!(payload && payload.dark);
+    if (payload && payload.theme && typeof payload.theme.isDark === "boolean") {
+      dark = payload.theme.isDark;
+    }
+    document.body.classList.toggle("dark", dark);
+
+    var root = document.documentElement;
+    var t = (payload && payload.theme) || {};
+    var map = {
+      bg: "--bg",
+      surface: "--surface",
+      card: "--card",
+      inputBg: "--input-bg",
+      textPrimary: "--text",
+      textSecondary: "--text-sub",
+      textMuted: "--text-muted",
+      border: "--border",
+      borderStrong: "--border-strong",
+      accent: "--accent",
+      accentSoft: "--accent-soft",
+      accentText: "--accent-text"
+    };
+    Object.keys(map).forEach(function (k) {
+      if (typeof t[k] === "string" && /^#[0-9a-fA-F]{6,8}$/.test(t[k].trim())) {
+        root.style.setProperty(map[k], t[k].trim());
+      } else {
+        root.style.removeProperty(map[k]);
+      }
+    });
+    if (typeof t.fontScale === "number" && t.fontScale >= 0.8 && t.fontScale <= 1.4) {
+      root.style.setProperty("--font-scale", String(t.fontScale));
+    } else {
+      root.style.setProperty("--font-scale", "1");
+    }
+    return dark;
+  }
+
+  function stripFormulaDelimiters(raw) {
+    var s = String(raw || "").trim();
+    if (!s) return "";
+    // 剥离最外层常见定界符，保留内部 \begin{...} 环境
+    if (s.length >= 4 && s.slice(0, 2) === "$$" && s.slice(-2) === "$$") {
+      return s.slice(2, -2).trim();
+    }
+    if (s.length >= 4 && s.slice(0, 2) === "\\[" && s.slice(-2) === "\\]") {
+      return s.slice(2, -2).trim();
+    }
+    if (s.length >= 4 && s.slice(0, 2) === "\\(" && s.slice(-2) === "\\)") {
+      return s.slice(2, -2).trim();
+    }
+    if (s.length >= 2 && s.charAt(0) === "$" && s.charAt(s.length - 1) === "$" && s.slice(1, -1).indexOf("$") === -1) {
+      return s.slice(1, -1).trim();
+    }
+    return s;
+  }
+
+  function renderKatexToHtml(latex, displayMode) {
+    var cleaned = stripFormulaDelimiters(latex);
+    if (!cleaned) {
+      return { ok: false, html: "", error: "公式内容为空" };
+    }
+    if (!window.katex || typeof window.katex.renderToString !== "function") {
+      return { ok: false, html: "", error: "本地 KaTeX 引擎未就绪" };
+    }
+    try {
+      var html = window.katex.renderToString(cleaned, {
+        displayMode: !!displayMode,
+        throwOnError: false,
+        strict: false,
+        trust: false,
+        output: "htmlAndMathml"
+      });
+      return { ok: true, html: html, error: "" };
+    } catch (err) {
+      return { ok: false, html: "", error: err && err.message ? err.message : String(err) };
+    }
+  }
+
+  function initMermaidForTheme(isDark) {
+    if (!window.mermaid || typeof window.mermaid.initialize !== "function") {
+      return false;
+    }
+    var style = getComputedStyle(document.documentElement);
+    function cssVar(name, fallback) {
+      var v = (style.getPropertyValue(name) || "").trim();
+      return v || fallback;
+    }
+    var bg = cssVar("--bg", isDark ? "#141716" : "#F7F7F5");
+    var surface = cssVar("--surface", isDark ? "#1D211F" : "#FFFFFF");
+    var inputBg = cssVar("--input-bg", isDark ? "#252B28" : "#F1F0EA");
+    var text = cssVar("--text", isDark ? "#ECEEEB" : "#1E201E");
+    var border = cssVar("--border-strong", isDark ? "#3C4642" : "#D6D4CC");
+    var accent = cssVar("--accent", isDark ? "#3BA387" : "#1F6F5B");
+    var accentSoft = cssVar("--accent-soft", isDark ? "#1C352E" : "#E5F3EE");
+
+    window.mermaid.initialize({
+      startOnLoad: false,
+      securityLevel: "strict",
+      theme: "base",
+      themeCSS: isDark
+        ? ".nodeLabel, .nodeLabel p, .nodeLabel span, .edgeLabel, .edgeLabel p, .label, .label span, text, tspan { color: " + text + " !important; fill: " + text + " !important; }"
+        : ".nodeLabel, .nodeLabel p, .nodeLabel span, .edgeLabel, .edgeLabel p, .label, .label span { color: " + text + " !important; fill: " + text + " !important; }",
+      fontFamily: '-apple-system, BlinkMacSystemFont, "Noto Sans SC", "PingFang SC", Roboto, sans-serif',
+      flowchart: {
+        useMaxWidth: false,
+        htmlLabels: true,
+        curve: "basis"
+      },
+      sequence: {
+        useMaxWidth: false
+      },
+      themeVariables: {
+        darkMode: isDark,
+        background: surface,
+        primaryColor: accentSoft,
+        primaryTextColor: text,
+        primaryBorderColor: accent,
+        secondaryColor: inputBg,
+        secondaryTextColor: text,
+        secondaryBorderColor: border,
+        tertiaryColor: bg,
+        tertiaryTextColor: text,
+        tertiaryBorderColor: border,
+        lineColor: isDark ? "#7AD4BC" : "#1F6F5B",
+        textColor: text,
+        mainBkg: accentSoft,
+        nodeBorder: accent,
+        clusterBkg: inputBg,
+        clusterBorder: border,
+        edgeLabelBackground: surface,
+        actorBkg: accentSoft,
+        actorBorder: accent,
+        actorTextColor: text,
+        signalColor: isDark ? "#7AD4BC" : "#1F6F5B",
+        signalTextColor: text,
+        noteBkgColor: inputBg,
+        noteTextColor: text,
+        noteBorderColor: border,
+        fontSize: "14px"
+      }
+    });
+    return true;
+  }
+
+  function sanitizeSvg(rawSvg) {
+    var src = String(rawSvg || "").trim();
+    if (!src) return { ok: false, svgEl: null, error: "SVG 内容为空" };
+    // 允许包裹在 ```svg ... ``` 里或带 XML 声明
+    var fence = src.match(/^```(?:svg|xml)?\s*\n([\s\S]*?)\n```$/i);
+    if (fence) src = fence[1].trim();
+
+    var svgNode = null;
+    try {
+      var parser = new DOMParser();
+      var doc = parser.parseFromString(src, "image/svg+xml");
+      var parseErr = doc.querySelector("parsererror");
+      if (!parseErr && doc.documentElement && doc.documentElement.nodeName.toLowerCase() === "svg") {
+        svgNode = doc.documentElement;
+      } else {
+        var htmlDoc = parser.parseFromString(src, "text/html");
+        svgNode = htmlDoc.querySelector("svg");
+      }
+    } catch (e) {
+      return { ok: false, svgEl: null, error: "SVG 解析失败：" + (e.message || e) };
+    }
+
+    if (!svgNode) {
+      return { ok: false, svgEl: null, error: "未检测到有效的 <svg> 矢量节点" };
+    }
+
+    var blockedTags = {
+      script: true,
+      foreignobject: true,
+      iframe: true,
+      object: true,
+      embed: true,
+      link: true,
+      meta: true,
+      base: true,
+      audio: true,
+      video: true,
+      applet: true
+    };
+
+    function cleanTree(node) {
+      var children = Array.prototype.slice.call(node.childNodes || []);
+      for (var i = 0; i < children.length; i++) {
+        var child = children[i];
+        if (child.nodeType === 1) {
+          var tag = (child.localName || child.nodeName || "").toLowerCase();
+          if (blockedTags[tag]) {
+            node.removeChild(child);
+            continue;
+          }
+          cleanAttrs(child);
+          cleanTree(child);
+        }
+      }
+    }
+
+    function isSafeUrl(val) {
+      var v = String(val || "").trim();
+      if (!v) return true;
+      if (v.charAt(0) === "#") return true;
+      if (/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i.test(v)) return true;
+      return false;
+    }
+
+    function cleanAttrs(el) {
+      var attrs = Array.prototype.slice.call(el.attributes || []);
+      for (var i = 0; i < attrs.length; i++) {
+        var attr = attrs[i];
+        var name = (attr.name || "").toLowerCase();
+        var val = attr.value || "";
+        if (name.indexOf("on") === 0) {
+          el.removeAttribute(attr.name);
+          continue;
+        }
+        if (name === "href" || name === "xlink:href" || name === "src") {
+          if (!isSafeUrl(val)) {
+            el.removeAttribute(attr.name);
+          }
+          continue;
+        }
+        if (name === "style" && /expression\s*\(|javascript:|url\s*\(\s*['"]?\s*(?:https?:|javascript:)/i.test(val)) {
+          el.removeAttribute(attr.name);
+        }
+      }
+    }
+
+    cleanAttrs(svgNode);
+    cleanTree(svgNode);
+
+    // 若缺少 viewBox 但有数值宽高，自动补齐 viewBox 以便清晰缩放
+    if (!svgNode.getAttribute("viewBox")) {
+      var w = parseFloat(svgNode.getAttribute("width") || "");
+      var h = parseFloat(svgNode.getAttribute("height") || "");
+      if (isFinite(w) && isFinite(h) && w > 0 && h > 0) {
+        svgNode.setAttribute("viewBox", "0 0 " + w + " " + h);
+      }
+    }
+    svgNode.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+
+    var imported = document.importNode(svgNode, true);
+    return { ok: true, svgEl: imported, error: "" };
+  }
+
+  function buildSourceDetails(label, rawText, openByDefault) {
+    var details = document.createElement("details");
+    details.className = "source-panel";
+    if (openByDefault) details.open = true;
+    var summary = document.createElement("summary");
+    summary.textContent = label;
+    var pre = document.createElement("pre");
+    pre.className = "source-pre";
+    pre.textContent = rawText || "";
+    details.appendChild(summary);
+    details.appendChild(pre);
+    return details;
+  }
+
+  function renderFormulaMode(rawSource) {
+    appEl.className = "mode-formula";
+    appEl.innerHTML = "";
+    currentZoom = 1.0;
+    document.documentElement.style.setProperty("--formula-zoom", "1");
+
+    var toolbar = document.createElement("div");
+    toolbar.className = "toolbar";
+
+    var zoomGroup = document.createElement("div");
+    zoomGroup.className = "pill-group";
+
+    var btnOut = document.createElement("button");
+    btnOut.type = "button";
+    btnOut.className = "pill-btn";
+    btnOut.textContent = "A-";
+
+    var lblZoom = document.createElement("span");
+    lblZoom.className = "pill-label";
+    lblZoom.textContent = "100%";
+
+    var btnIn = document.createElement("button");
+    btnIn.type = "button";
+    btnIn.className = "pill-btn";
+    btnIn.textContent = "A+";
+
+    var btnReset = document.createElement("button");
+    btnReset.type = "button";
+    btnReset.className = "pill-btn";
+    btnReset.textContent = "重置";
+
+    function updateZoom(next) {
+      currentZoom = Math.max(0.7, Math.min(2.4, Math.round(next * 100) / 100));
+      document.documentElement.style.setProperty("--formula-zoom", String(currentZoom));
+      lblZoom.textContent = Math.round(currentZoom * 100) + "%";
+    }
+
+    btnOut.addEventListener("click", function () { updateZoom(currentZoom - 0.15); });
+    btnIn.addEventListener("click", function () { updateZoom(currentZoom + 0.15); });
+    btnReset.addEventListener("click", function () { updateZoom(1.0); });
+
+    zoomGroup.appendChild(btnOut);
+    zoomGroup.appendChild(lblZoom);
+    zoomGroup.appendChild(btnIn);
+    zoomGroup.appendChild(btnReset);
+
+    var hint = document.createElement("span");
+    hint.className = "hint-chip";
+    hint.textContent = "支持双指缩放与左右滑动查看";
+
+    toolbar.appendChild(zoomGroup);
+    toolbar.appendChild(hint);
+    appEl.appendChild(toolbar);
+
+    var card = document.createElement("div");
+    card.className = "card";
+    var stage = document.createElement("div");
+    stage.className = "formula-stage";
+
+    var res = renderKatexToHtml(rawSource, true);
+    if (res.ok) {
+      var inner = document.createElement("div");
+      inner.className = "formula-inner";
+      inner.innerHTML = res.html;
+      stage.appendChild(inner);
+      card.appendChild(stage);
+      appEl.appendChild(card);
+      appEl.appendChild(buildSourceDetails("原始 LaTeX 源码", rawSource, false));
+      return { ok: true, mode: "formula" };
+    } else {
+      var errNotice = document.createElement("div");
+      errNotice.className = "notice error";
+      errNotice.textContent = "公式离线排版降级展示（" + res.error + "），下方为原始源码。";
+      appEl.appendChild(errNotice);
+      appEl.appendChild(buildSourceDetails("原始 LaTeX 源码", rawSource, true));
+      return { ok: false, mode: "formula", error: res.error };
+    }
+  }
+
+  function renderMermaidMode(rawSource, isDark, seq) {
+    appEl.className = "mode-mermaid";
+    appEl.innerHTML = "";
+
+    var clean = String(rawSource || "").trim();
+    var fence = clean.match(/^```(?:mermaid)?\s*\n([\s\S]*?)\n```$/i);
+    if (fence) clean = fence[1].trim();
+
+    var toolbar = document.createElement("div");
+    toolbar.className = "toolbar";
+
+    var fitGroup = document.createElement("div");
+    fitGroup.className = "pill-group";
+    var btnFit = document.createElement("button");
+    btnFit.type = "button";
+    btnFit.className = "pill-btn active";
+    btnFit.textContent = "适应屏宽";
+    var btnFull = document.createElement("button");
+    btnFull.type = "button";
+    btnFull.className = "pill-btn";
+    btnFull.textContent = "原始比例";
+    fitGroup.appendChild(btnFit);
+    fitGroup.appendChild(btnFull);
+
+    var hint = document.createElement("span");
+    hint.className = "hint-chip";
+    hint.textContent = "支持双指缩放与拖拽浏览";
+
+    toolbar.appendChild(fitGroup);
+    toolbar.appendChild(hint);
+    appEl.appendChild(toolbar);
+
+    var card = document.createElement("div");
+    card.className = "card";
+    var stage = document.createElement("div");
+    stage.className = "diagram-stage fit-width";
+    var canvas = document.createElement("div");
+    canvas.className = "diagram-canvas";
+    canvas.innerHTML = '<div class="state-empty">正在离线绘制矢量图表…</div>';
+    stage.appendChild(canvas);
+    card.appendChild(stage);
+    appEl.appendChild(card);
+
+    btnFit.addEventListener("click", function () {
+      stage.classList.add("fit-width");
+      stage.classList.remove("natural-size");
+      btnFit.classList.add("active");
+      btnFull.classList.remove("active");
+    });
+    btnFull.addEventListener("click", function () {
+      stage.classList.remove("fit-width");
+      stage.classList.add("natural-size");
+      btnFull.classList.add("active");
+      btnFit.classList.remove("active");
+    });
+
+    var detailsEl = buildSourceDetails("Mermaid 图表源码", clean, false);
+    appEl.appendChild(detailsEl);
+
+    function showFallback(reason, diagId) {
+      if (seq !== renderSeq) return;
+      if (diagId) {
+        var orphan = document.getElementById("d" + diagId);
+        if (orphan && orphan.parentNode) orphan.parentNode.removeChild(orphan);
+      }
+      canvas.innerHTML = "";
+      var errNotice = document.createElement("div");
+      errNotice.className = "notice warn";
+      errNotice.textContent = "Mermaid 图表离线渲染未成功（" + reason + "），已展开原始源码便于核对或复制。";
+      canvas.appendChild(errNotice);
+      detailsEl.open = true;
+    }
+
+    if (!clean) {
+      showFallback("图表源码为空");
+      return { ok: false, mode: "mermaid", error: "empty" };
+    }
+    if (!initMermaidForTheme(isDark)) {
+      showFallback("本地 Mermaid 引擎未就绪");
+      return { ok: false, mode: "mermaid", error: "mermaid missing" };
+    }
+
+    var renderId = "sm_mmd_" + seq + "_" + Date.now();
+    try {
+      var promise = window.mermaid.render(renderId, clean);
+      Promise.resolve(promise).then(function (result) {
+        if (seq !== renderSeq) return;
+        var svgText = typeof result === "string" ? result : (result && result.svg ? result.svg : "");
+        if (!svgText) {
+          showFallback("未生成有效 SVG", renderId);
+          return;
+        }
+        canvas.innerHTML = svgText;
+        var svgEl = canvas.querySelector("svg");
+        if (svgEl) {
+          svgEl.style.maxWidth = "";
+          if (result && typeof result.bindFunctions === "function") {
+            try { result.bindFunctions(canvas); } catch (ignored) {}
+          }
+        }
+      }).catch(function (err) {
+        var msg = err && err.message ? err.message : String(err);
+        showFallback(msg, renderId);
+      });
+      return { ok: true, mode: "mermaid" };
+    } catch (err) {
+      showFallback(err && err.message ? err.message : String(err), renderId);
+      return { ok: false, mode: "mermaid", error: String(err) };
+    }
+  }
+
+  function renderSvgMode(rawSource) {
+    appEl.className = "mode-svg";
+    appEl.innerHTML = "";
+
+    var toolbar = document.createElement("div");
+    toolbar.className = "toolbar";
+
+    var bgGroup = document.createElement("div");
+    bgGroup.className = "pill-group";
+    var bgModes = [
+      { id: "auto", label: "跟随主题", cls: "" },
+      { id: "light", label: "白底", cls: "bg-light" },
+      { id: "dark", label: "深底", cls: "bg-dark" },
+      { id: "checker", label: "透明格", cls: "bg-checker" }
+    ];
+
+    var card = document.createElement("div");
+    card.className = "card";
+    var stage = document.createElement("div");
+    stage.className = "diagram-stage fit-width";
+    var canvas = document.createElement("div");
+    canvas.className = "diagram-canvas";
+    stage.appendChild(canvas);
+    card.appendChild(stage);
+
+    var bgBtns = [];
+    bgModes.forEach(function (item, idx) {
+      var b = document.createElement("button");
+      b.type = "button";
+      b.className = "pill-btn" + (idx === 0 ? " active" : "");
+      b.textContent = item.label;
+      b.addEventListener("click", function () {
+        stage.classList.remove("bg-light", "bg-dark", "bg-checker");
+        if (item.cls) stage.classList.add(item.cls);
+        bgBtns.forEach(function (x) { x.classList.remove("active"); });
+        b.classList.add("active");
+      });
+      bgBtns.push(b);
+      bgGroup.appendChild(b);
+    });
+
+    var hint = document.createElement("span");
+    hint.className = "hint-chip";
+    hint.textContent = "已剥离脚本 · 支持双指缩放";
+
+    toolbar.appendChild(bgGroup);
+    toolbar.appendChild(hint);
+    appEl.appendChild(toolbar);
+
+    var safe = sanitizeSvg(rawSource);
+    if (safe.ok && safe.svgEl) {
+      canvas.appendChild(safe.svgEl);
+      appEl.appendChild(card);
+      appEl.appendChild(buildSourceDetails("原始 SVG 源码", rawSource, false));
+      return { ok: true, mode: "svg" };
+    } else {
+      var errNotice = document.createElement("div");
+      errNotice.className = "notice warn";
+      errNotice.textContent = "SVG 无法渲染（" + safe.error + "），下方已展示原始源码。";
+      appEl.appendChild(errNotice);
+      appEl.appendChild(buildSourceDetails("原始 SVG 源码", rawSource, true));
+      return { ok: false, mode: "svg", error: safe.error };
+    }
+  }
+
+  /* ================== rich_markdown 精排解析引擎 ================== */
+
+  function renderRichMarkdownMode(rawMarkdown, isDark, seq) {
+    appEl.className = "mode-rich_markdown";
+    appEl.innerHTML = "";
+
+    var src = String(rawMarkdown || "").replace(/\r\n?/g, "\n");
+    if (!src.trim()) {
+      appEl.innerHTML = '<div class="state-empty">暂无可排版内容</div>';
+      return { ok: true, mode: "rich_markdown" };
+    }
+
+    var tokens = [];
+    var mermaidTasks = [];
+    var svgTasks = [];
+
+    function pushToken(html) {
+      var id = "SMTOKEN" + tokens.length + "ENDTOKEN";
+      tokens.push(html);
+      return id;
+    }
+
+    function restoreTokens(text) {
+      return text.replace(/SMTOKEN(\d+)ENDTOKEN/g, function (_, idx) {
+        return tokens[Number(idx)] || "";
+      });
+    }
+
+    // 1. 提取围栏代码块（支持 ``` / ```` / ~~~）
+    src = src.replace(/(^|\n)([`~]{3,})([^\n]*)\n([\s\S]*?)\n\2[ \t]*(?=\n|$)/g, function (full, lead, fence, info, body) {
+      var lang = String(info || "").trim().split(/\s+/)[0].toLowerCase();
+      if (lang === "mermaid") {
+        var mid = "sm_md_mmd_" + seq + "_" + mermaidTasks.length;
+        mermaidTasks.push({ id: mid, code: body.trim() });
+        return lead + "\n" + pushToken('<div class="md-diagram-card" id="' + mid + '"><div class="state-empty">正在离线绘制图表…</div></div>') + "\n";
+      }
+      if (lang === "svg") {
+        var sid = "sm_md_svg_" + seq + "_" + svgTasks.length;
+        svgTasks.push({ id: sid, code: body.trim() });
+        return lead + "\n" + pushToken('<div class="md-diagram-card" id="' + sid + '"></div>') + "\n";
+      }
+      var head = lang ? '<div class="md-code-head">' + escapeHtml(lang) + '</div>' : "";
+      var html = '<div class="md-code-block">' + head + '<pre><code>' + escapeHtml(body) + '</code></pre></div>';
+      return lead + "\n" + pushToken(html) + "\n";
+    });
+
+    // 2. 提取行内代码（保护代码中的 $ 和 * 不被误识别）
+    src = src.replace(/(`+)([^`\n]+?)\1/g, function (_, ticks, code) {
+      return pushToken('<code class="inline-code">' + escapeHtml(code) + '</code>');
+    });
+
+    // 3. 提取块级公式：$$...$$、\[...\]、顶层 \begin{align|equation|gather|cases|...}...\end{...}
+    src = src.replace(/\$\$([\s\S]+?)\$\$/g, function (_, expr) {
+      var r = renderKatexToHtml(expr, true);
+      var inner = r.ok ? r.html : '<pre class="source-pre">' + escapeHtml(expr.trim()) + '</pre>';
+      return "\n" + pushToken('<div class="md-math-block">' + inner + '</div>') + "\n";
+    });
+
+    src = src.replace(/\\\[([\s\S]+?)\\\]/g, function (_, expr) {
+      var r = renderKatexToHtml(expr, true);
+      var inner = r.ok ? r.html : '<pre class="source-pre">' + escapeHtml(expr.trim()) + '</pre>';
+      return "\n" + pushToken('<div class="md-math-block">' + inner + '</div>') + "\n";
+    });
+
+    src = src.replace(/\\begin\{(align\*?|equation\*?|gather\*?|aligned|cases|pmatrix|bmatrix|vmatrix)\}([\s\S]+?)\\end\{\1\}/g, function (full) {
+      var r = renderKatexToHtml(full, true);
+      var inner = r.ok ? r.html : '<pre class="source-pre">' + escapeHtml(full) + '</pre>';
+      return "\n" + pushToken('<div class="md-math-block">' + inner + '</div>') + "\n";
+    });
+
+    // 4. 提取行内公式：\(...\) 与 $...$（不用 ES2018 lookbehind，兼容全版本 Android WebView）
+    src = src.replace(/\\\((.+?)\\\)/g, function (_, expr) {
+      var r = renderKatexToHtml(expr, false);
+      return pushToken(r.ok ? r.html : '<code class="inline-code">' + escapeHtml(expr) + '</code>');
+    });
+
+    src = src.replace(/(^|[^\\$])\$(?!\s)([^\n$]+?)\$(?!\d)/g, function (full, pre, expr) {
+      if (/\s$/.test(expr)) return full;
+      var r = renderKatexToHtml(expr, false);
+      return pre + pushToken(r.ok ? r.html : '<code class="inline-code">' + escapeHtml(expr) + '</code>');
+    });
+
+    // 5. 提取安全内联 HTML 标签（sub/sup/mark/br/span abbr），其余全部转义防 XSS
+    function formatInline(rawLine) {
+      var inlineTokens = [];
+      function keep(html) {
+        var key = "SMINL" + inlineTokens.length + "ENDINL";
+        inlineTokens.push(html);
+        return key;
+      }
+
+      var line = String(rawLine || "");
+      // 保留安全 <span abbr="..." title="...">...</span>
+      line = line.replace(/<span\s+abbr="([^"]+)"\s+title="([^"]+)">([^<]+)<\/span>/gi, function (_, abbr, title, txt) {
+        return keep('<span abbr="' + escapeHtml(abbr) + '" title="' + escapeHtml(title) + '">' + escapeHtml(txt) + '</span>');
+      });
+      line = line.replace(/<br\s*\/?>/gi, function () { return keep("<br>"); });
+      line = line.replace(/<(sub|sup|mark|u|s|del|b|i|strong|em)>([\s\S]*?)<\/\1>/gi, function (_, tag, inner) {
+        var t = tag.toLowerCase();
+        return keep("<" + t + ">" + escapeHtml(inner) + "</" + t + ">");
+      });
+
+      // 转义剩余 HTML
+      line = escapeHtml(line);
+
+      // 链接 [text](url)（仅放行 http/https/mailto/#，禁 javascript:）
+      line = line.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, function (_, text, href) {
+        var safeHref = /^(?:https?:|mailto:|#)/i.test(href) ? href : "";
+        if (!safeHref) return text;
+        return '<a href="' + escapeHtml(safeHref) + '">' + text + '</a>';
+      });
+
+      // 粗斜体、粗体、斜体、删除线
+      line = line.replace(/\*\*\*([^*\n]+?)\*\*\*/g, "<strong><em>$1</em></strong>");
+      line = line.replace(/\*\*([^*\n]+?)\*\*/g, "<strong>$1</strong>");
+      line = line.replace(/__([^_\n]+?)__/g, "<strong>$1</strong>");
+      line = line.replace(/(^|[^\w*])\*([^*\n]+?)\*(?!\*)/g, "$1<em>$2</em>");
+      line = line.replace(/~~([^~\n]+?)~~/g, "<del>$1</del>");
+
+      line = line.replace(/SMINL(\d+)ENDINL/g, function (_, idx) {
+        return inlineTokens[Number(idx)] || "";
+      });
+      return restoreTokens(line);
+    }
+
+    function splitTableRow(row) {
+      var trimmed = row.trim();
+      if (trimmed.charAt(0) === "|") trimmed = trimmed.slice(1);
+      if (trimmed.charAt(trimmed.length - 1) === "|") trimmed = trimmed.slice(0, -1);
+      return trimmed.split("|").map(function (c) { return c.trim(); });
+    }
+
+    function isTableSeparator(line) {
+      return /^\s*\|?(?:\s*:?-{3,}:?\s*\|)+(?:\s*:?-{3,}:?\s*)?\|?\s*$/.test(line);
+    }
+
+    function parseAlignments(sepLine) {
+      return splitTableRow(sepLine).map(function (cell) {
+        var l = cell.charAt(0) === ":";
+        var r = cell.charAt(cell.length - 1) === ":";
+        if (l && r) return "center";
+        if (r) return "right";
+        return "left";
+      });
+    }
+
+    // 6. 逐行块级解析
+    var lines = src.split("\n");
+    var htmlOut = [];
+    var i = 0;
+
+    while (i < lines.length) {
+      var line = lines[i];
+      var trimmed = line.trim();
+
+      if (!trimmed) {
+        i++;
+        continue;
+      }
+
+      // 独立块占位符
+      if (/^SMTOKEN\d+ENDTOKEN$/.test(trimmed)) {
+        htmlOut.push(restoreTokens(trimmed));
+        i++;
+        continue;
+      }
+
+      // 水平分割线
+      if (/^(?:[-*_]\s*){3,}$/.test(trimmed)) {
+        htmlOut.push("<hr>");
+        i++;
+        continue;
+      }
+
+      // 标题 #..######
+      var hMatch = line.match(/^(#{1,6})\s+(.+?)\s*#*$/);
+      if (hMatch) {
+        var lvl = hMatch[1].length;
+        htmlOut.push("<h" + lvl + ">" + formatInline(hMatch[2]) + "</h" + lvl + ">");
+        i++;
+        continue;
+      }
+
+      // GFM 表格
+      if (line.indexOf("|") !== -1 && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
+        var headers = splitTableRow(line);
+        var aligns = parseAlignments(lines[i + 1]);
+        i += 2;
+        var rows = [];
+        while (i < lines.length && lines[i].trim() && lines[i].indexOf("|") !== -1) {
+          rows.push(splitTableRow(lines[i]));
+          i++;
+        }
+        var tbl = ['<div class="md-table-wrap"><table><thead><tr>'];
+        headers.forEach(function (cell, ci) {
+          var al = aligns[ci] || "left";
+          tbl.push('<th style="text-align:' + al + '">' + formatInline(cell) + '</th>');
+        });
+        tbl.push("</tr></thead><tbody>");
+        rows.forEach(function (rCells) {
+          tbl.push("<tr>");
+          headers.forEach(function (_, ci) {
+            var al = aligns[ci] || "left";
+            tbl.push('<td style="text-align:' + al + '">' + formatInline(rCells[ci] || "") + '</td>');
+          });
+          tbl.push("</tr>");
+        });
+        tbl.push("</tbody></table></div>");
+        htmlOut.push(tbl.join(""));
+        continue;
+      }
+
+      // 引用块 & GitHub Alerts
+      if (/^\s*>/.test(line)) {
+        var qLines = [];
+        while (i < lines.length && /^\s*>/.test(lines[i])) {
+          qLines.push(lines[i].replace(/^\s*>\s?/, ""));
+          i++;
+        }
+        var alertMatch = qLines[0].match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]$/i);
+        if (alertMatch) {
+          var kind = alertMatch[1].toUpperCase();
+          var labelMap = { NOTE: "说明", TIP: "提示", IMPORTANT: "重要", WARNING: "注意", CAUTION: "警示" };
+          var cls = (kind === "WARNING") ? " alert-warn" : ((kind === "CAUTION") ? " alert-err" : "");
+          var bodyHtml = qLines.slice(1).filter(function (x) { return x.trim(); })
+            .map(function (x) { return "<p>" + formatInline(x) + "</p>"; }).join("");
+          htmlOut.push('<div class="md-alert' + cls + '"><div class="md-alert-title">' + (labelMap[kind] || kind) + '</div>' + bodyHtml + '</div>');
+        } else {
+          var qBody = qLines.map(function (x) { return x.trim() ? "<p>" + formatInline(x) + "</p>" : ""; }).join("");
+          htmlOut.push("<blockquote>" + qBody + "</blockquote>");
+        }
+        continue;
+      }
+
+      // 无序/任务列表
+      if (/^\s*[-*+]\s+/.test(line)) {
+        var ulItems = [];
+        while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+          var itemTxt = lines[i].replace(/^\s*[-*+]\s+/, "");
+          var taskMatch = itemTxt.match(/^\[([ xX])\]\s+(.*)$/);
+          if (taskMatch) {
+            var checked = taskMatch[1].toLowerCase() === "x";
+            ulItems.push('<li class="task-item"><span class="task-box' + (checked ? ' checked' : '') + '">' + (checked ? "✓" : "") + '</span><span>' + formatInline(taskMatch[2]) + '</span></li>');
+          } else {
+            ulItems.push("<li>" + formatInline(itemTxt) + "</li>");
+          }
+          i++;
+        }
+        htmlOut.push("<ul>" + ulItems.join("") + "</ul>");
+        continue;
+      }
+
+      // 有序列表
+      if (/^\s*\d+\.\s+/.test(line)) {
+        var olItems = [];
+        while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+          var olTxt = lines[i].replace(/^\s*\d+\.\s+/, "");
+          olItems.push("<li>" + formatInline(olTxt) + "</li>");
+          i++;
+        }
+        htmlOut.push("<ol>" + olItems.join("") + "</ol>");
+        continue;
+      }
+
+      // 普通段落（合并连续普通文本行）
+      var pLines = [];
+      while (
+        i < lines.length &&
+        lines[i].trim() &&
+        !/^SMTOKEN\d+ENDTOKEN$/.test(lines[i].trim()) &&
+        !/^(#{1,6})\s+/.test(lines[i]) &&
+        !/^\s*>/.test(lines[i]) &&
+        !/^\s*[-*+]\s+/.test(lines[i]) &&
+        !/^\s*\d+\.\s+/.test(lines[i]) &&
+        !/^(?:[-*_]\s*){3,}$/.test(lines[i].trim()) &&
+        !(lines[i].indexOf("|") !== -1 && i + 1 < lines.length && isTableSeparator(lines[i + 1]))
+      ) {
+        pLines.push(lines[i].trim());
+        i++;
+      }
+      htmlOut.push("<p>" + pLines.map(formatInline).join("<br>") + "</p>");
+    }
+
+    var article = document.createElement("article");
+    article.className = "md-article";
+    article.innerHTML = htmlOut.join("\n");
+    appEl.appendChild(article);
+
+    // 7. 渲染嵌入式 SVG
+    svgTasks.forEach(function (task) {
+      var host = document.getElementById(task.id);
+      if (!host) return;
+      var safe = sanitizeSvg(task.code);
+      if (safe.ok && safe.svgEl) {
+        host.appendChild(safe.svgEl);
+      } else {
+        host.innerHTML = '<pre class="source-pre">' + escapeHtml(task.code) + '</pre>';
+      }
+    });
+
+    // 8. 异步离线渲染嵌入式 Mermaid
+    if (mermaidTasks.length > 0) {
+      var mmdReady = initMermaidForTheme(isDark);
+      mermaidTasks.forEach(function (task, idx) {
+        var host = document.getElementById(task.id);
+        if (!host) return;
+        if (!mmdReady) {
+          host.innerHTML = '<pre class="source-pre">' + escapeHtml(task.code) + '</pre>';
+          return;
+        }
+        try {
+          var diagId = "sm_md_svg_mmd_" + seq + "_" + idx + "_" + Date.now();
+          Promise.resolve(window.mermaid.render(diagId, task.code)).then(function (res) {
+            if (seq !== renderSeq) return;
+            var svg = typeof res === "string" ? res : (res && res.svg ? res.svg : "");
+            if (svg) {
+              host.innerHTML = svg;
+            } else {
+              host.innerHTML = '<pre class="source-pre">' + escapeHtml(task.code) + '</pre>';
+            }
+          }).catch(function () {
+            if (seq !== renderSeq) return;
+            host.innerHTML = '<pre class="source-pre">' + escapeHtml(task.code) + '</pre>';
+          });
+        } catch (e) {
+          host.innerHTML = '<pre class="source-pre">' + escapeHtml(task.code) + '</pre>';
+        }
+      });
+    }
+
+    return { ok: true, mode: "rich_markdown" };
+  }
+
+  function renderPayload(input) {
+    renderSeq++;
+    var seq = renderSeq;
+    var payload;
+    try {
+      payload = typeof input === "string" ? JSON.parse(input) : (input || {});
+    } catch (e) {
+      appEl.className = "";
+      appEl.innerHTML =
+        '<div class="notice error">排版数据解析失败，已安全降级展示原始内容。</div>' +
+        '<pre class="source-pre" style="margin-top:10px;border-radius:10px;border:1px solid var(--border);">' +
+        escapeHtml(String(input || "")) + "</pre>";
+      return { ok: false, mode: "unknown", error: String(e) };
+    }
+
+    var isDark = applyTheme(payload);
+    var mode = String(payload.mode || "formula").toLowerCase();
+    var source = payload.source != null ? String(payload.source) : "";
+
+    try {
+      if (mode === "formula") {
+        return renderFormulaMode(source);
+      }
+      if (mode === "mermaid") {
+        return renderMermaidMode(source, isDark, seq);
+      }
+      if (mode === "svg") {
+        return renderSvgMode(source);
+      }
+      if (mode === "rich_markdown") {
+        return renderRichMarkdownMode(source, isDark, seq);
+      }
+      appEl.className = "";
+      appEl.innerHTML = '<div class="card"><pre class="source-pre">' + escapeHtml(source) + '</pre></div>';
+      return { ok: true, mode: mode };
+    } catch (err) {
+      appEl.className = "";
+      appEl.innerHTML =
+        '<div class="notice error">离线渲染遇到异常（' + escapeHtml(err && err.message ? err.message : String(err)) + '），已展示原始源码。</div>' +
+        '<pre class="source-pre" style="margin-top:10px;border-radius:10px;border:1px solid var(--border);">' +
+        escapeHtml(source) + "</pre>";
+      return { ok: false, mode: mode, error: String(err) };
+    }
+  }
+
+  window.__renderPayload = renderPayload;
+  window.__viewerReady = true;
+
+  if (window.__pendingPayload != null) {
+    var pending = window.__pendingPayload;
+    window.__pendingPayload = null;
+    renderPayload(pending);
+  }
+})();
+</script>
+</body>
+</html>

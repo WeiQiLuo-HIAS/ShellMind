@@ -82,14 +82,47 @@ final class RemoteTurnStore {
             this.replyHash=replyHash;
         }
         JSONObject json() throws Exception {
-            return new JSONObject().put("request",route.requestId).put("delivery",route.deliveryId)
+            JSONObject out = new JSONObject().put("request",route.requestId).put("delivery",route.deliveryId)
                     .put("state",route.state).put("terminal",route.terminal).put("complete",route.completed)
                     .put("signed",route.readConfirmed).put("wake",route.wake)
                     .put("at",at).put("hash",messageHash).put("count",attachments).put("answer",replyHash);
+            if (route.replyUnavailable) {
+                out.put("replyUnavailable", true);
+            }
+            if (route.terminal && !route.completed && !route.statusText.isEmpty()) {
+                out.put("statusText", route.statusText);
+            }
+            return out;
         }
         static Entry parse(JSONObject data) throws Exception {
+            boolean replyUnavailable = false;
+            if (data.has("replyUnavailable")) {
+                Object rawUnavailable = data.get("replyUnavailable");
+                if (!(rawUnavailable instanceof Boolean)) {
+                    throw new IllegalStateException("本机查收记录字段类型异常。");
+                }
+                replyUnavailable = (Boolean) rawUnavailable;
+            }
+            String statusText = "";
+            if (data.has("statusText")) {
+                Object rawStatusText = data.get("statusText");
+                if (!(rawStatusText instanceof String)) {
+                    throw new IllegalStateException("本机查收记录状态文案类型异常。");
+                }
+                String s = (String) rawStatusText;
+                if (s.length() > 80) {
+                    throw new IllegalStateException("本机查收记录状态文案过长。");
+                }
+                for (int i = 0; i < s.length(); i++) {
+                    if (Character.isISOControl(s.charAt(i))) {
+                        throw new IllegalStateException("本机查收记录状态文案含控制字符。");
+                    }
+                }
+                statusText = s;
+            }
             Receipt route=new Receipt(data.getString("request"),data.getString("delivery"),data.getString("state"),"",
-                    data.getBoolean("complete"),data.getBoolean("terminal"),data.optBoolean("signed"),data.optString("wake"));
+                    data.getBoolean("complete"),data.getBoolean("terminal"),data.optBoolean("signed"),data.optString("wake"),
+                    replyUnavailable, statusText);
             return new Entry(route,data.getLong("at"),data.getString("hash"),data.getInt("count"),data.optString("answer"));
         }
         boolean matches(String text){return !messageHash.isEmpty() && messageHash.equals(hash(text.trim()));}
@@ -171,20 +204,39 @@ final class RemoteTurnStore {
                 if(!old.requestId.equals(result.requestId))continue;
                 if(!old.deliveryId.isEmpty() && !old.deliveryId.equals(result.deliveryId))
                     throw new IllegalStateException("投递编号已变化，已保留原回执。");
-                // "done" may gain an explicit answer later. A failed or rejected
+                // "done" / empty-reply terminal may gain an explicit answer later. A failed or rejected
                 // turn may not be revived by a delayed or contradictory response.
-                if(old.terminal && ("failed".equals(old.state) || "rejected".equals(old.state)))
+                if(old.terminal && ("failed".equals(old.state) || "rejected".equals(old.state))) {
+                    if (old.statusText.isEmpty() && !result.statusText.isEmpty()
+                            && old.state.equals(result.state) && result.terminal && !result.completed) {
+                        Receipt enriched = new Receipt(old.requestId,
+                                !old.deliveryId.isEmpty() ? old.deliveryId : result.deliveryId,
+                                old.state, "", false, true, old.readConfirmed, old.wake, false, result.statusText);
+                        rows.set(i, new Entry(enriched, row.at, row.messageHash, row.attachments, row.replyHash));
+                        save(t, rows);
+                        return enriched;
+                    }
                     return old;
-                String answer=result.completed ? hash(result.reply) : "";
-                if(!row.replyHash.isEmpty() && !row.replyHash.equals(answer))
-                    throw new IllegalStateException("这条请求已收到正式答复，请查原会话核对。");
-                if(phase(result)<phase(old) || old.terminal && !result.completed && !old.state.equals(result.state))return old;
-                if((old.readConfirmed && !result.readConfirmed && !result.terminal) ||
-                        (!old.deliveryId.isEmpty() && result.waitingForId()))return old;
-                if(old.state.equals(result.state) && old.deliveryId.equals(result.deliveryId)
+                }
+                boolean hasRealReply = result.completed && !result.replyUnavailable
+                        && result.reply != null && !result.reply.trim().isEmpty();
+                String answer = hasRealReply ? hash(result.reply) : "";
+                if(!row.replyHash.isEmpty()) {
+                    if(result.completed && answer.isEmpty()) return old;
+                    if(!row.replyHash.equals(answer))
+                        throw new IllegalStateException("这条请求已收到正式答复，请查原会话核对。");
+                }
+                boolean upgradingWithRealReply = hasRealReply && row.replyHash.isEmpty();
+                if(!upgradingWithRealReply && (phase(result)<phase(old) || (old.terminal && !result.completed && !old.state.equals(result.state))))return old;
+                if(!upgradingWithRealReply && ((old.readConfirmed && !result.readConfirmed && !result.terminal) ||
+                        (!old.deliveryId.isEmpty() && result.waitingForId())))return old;
+                if(!upgradingWithRealReply && old.state.equals(result.state) && old.deliveryId.equals(result.deliveryId)
                         && old.readConfirmed==result.readConfirmed && old.completed==result.completed
-                        && old.wake.equals(result.wake) && old.terminal==result.terminal)return result;
-                rows.set(i,new Entry(result,row.at,row.messageHash,row.attachments,answer));
+                        && old.wake.equals(result.wake) && old.terminal==result.terminal
+                        && old.replyUnavailable==result.replyUnavailable
+                        && old.statusText.equals(result.statusText))return result;
+                String storedHash = !row.replyHash.isEmpty() ? row.replyHash : answer;
+                rows.set(i,new Entry(result,row.at,row.messageHash,row.attachments,storedHash));
                 save(t,rows);
                 return result;
             }

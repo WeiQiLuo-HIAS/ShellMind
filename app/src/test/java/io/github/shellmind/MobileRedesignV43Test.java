@@ -44,8 +44,8 @@ public class MobileRedesignV43Test {
 
     @Test
     public void versionIsBumpedTo438And51() {
-        assertEquals(54, BuildConfig.VERSION_CODE);
-        assertEquals("4.5.0", BuildConfig.VERSION_NAME);
+        assertEquals(59, BuildConfig.VERSION_CODE);
+        assertEquals("4.7.0", BuildConfig.VERSION_NAME);
     }
 
     @Test
@@ -93,16 +93,17 @@ public class MobileRedesignV43Test {
     }
 
     @Test
-    public void fourTabStructureSegmentsToolboxAndMeCardsMatchSpec() {
-        assertEquals(4, MobileRedesignViews.NAV_TAB_IDS.length);
-        assertEquals(4, MobileRedesignViews.NAV_TAB_LABELS.length);
-        assertEquals(4, MobileRedesignViews.NAV_TAB_ICONS.length);
-        assertEquals(Arrays.asList("助理", "群聊", "百宝箱", "我的"),
+    public void threeTabSingleCanvasStructureToolboxAndMeCardsMatchSpec() {
+        assertEquals(3, MobileRedesignViews.NAV_TAB_IDS.length);
+        assertEquals(3, MobileRedesignViews.NAV_TAB_LABELS.length);
+        assertEquals(3, MobileRedesignViews.NAV_TAB_ICONS.length);
+        assertEquals(Arrays.asList("消息", "百宝箱", "我的"),
                 Arrays.asList(MobileRedesignViews.NAV_TAB_LABELS));
 
-        assertEquals(MobileRedesignViews.TAB_ASSISTANT, MobileRedesignViews.normalizeNavTab(null));
-        assertEquals(MobileRedesignViews.TAB_ASSISTANT, MobileRedesignViews.normalizeNavTab("unknown"));
-        assertEquals(MobileRedesignViews.TAB_ROOMS, MobileRedesignViews.normalizeNavTab("rooms"));
+        assertEquals(MobileRedesignViews.TAB_MESSAGES, MobileRedesignViews.normalizeNavTab(null));
+        assertEquals(MobileRedesignViews.TAB_MESSAGES, MobileRedesignViews.normalizeNavTab("unknown"));
+        assertEquals(MobileRedesignViews.TAB_MESSAGES, MobileRedesignViews.normalizeNavTab("assistant"));
+        assertEquals(MobileRedesignViews.TAB_MESSAGES, MobileRedesignViews.normalizeNavTab("rooms"));
         assertEquals(MobileRedesignViews.TAB_TOOLBOX, MobileRedesignViews.normalizeNavTab("toolbox"));
         assertEquals(MobileRedesignViews.TAB_ME, MobileRedesignViews.normalizeNavTab("me"));
 
@@ -110,10 +111,13 @@ public class MobileRedesignV43Test {
         assertEquals(Arrays.asList("离线拍照识字", "取件码备忘", "隐私隐身", "照上次的来"),
                 Arrays.asList(MobileRedesignViews.ASSISTANT_QUICK_CHIPS));
 
-        // 后台隐身副屏微卡仅在 hubAlive / bgDisplayReady / bgTaskActive 时显示，离线不骚扰
+        // 后台隐身副屏微卡仅在虚拟副屏确实已创建或有真实后台副屏任务在跑时显示；仅权限/通道就绪不虚报运行中
+        assertFalse(MobileRedesignViews.shouldShowBgStealthMicroCard(false, false));
+        assertTrue(MobileRedesignViews.shouldShowBgStealthMicroCard(true, false));
+        assertTrue(MobileRedesignViews.shouldShowBgStealthMicroCard(false, true));
         assertFalse(MobileRedesignViews.shouldShowBgStealthMicroCard(false, false, false));
-        assertTrue(MobileRedesignViews.shouldShowBgStealthMicroCard(true, false, false));
-        assertTrue(MobileRedesignViews.shouldShowBgStealthMicroCard(false, true, false));
+        assertFalse(MobileRedesignViews.shouldShowBgStealthMicroCard(true, false, false));
+        assertFalse(MobileRedesignViews.shouldShowBgStealthMicroCard(false, true, false));
         assertTrue(MobileRedesignViews.shouldShowBgStealthMicroCard(false, false, true));
         assertTrue(MobileRedesignViews.buildBgStealthTitle(false).contains("纯 4G · 不抢主屏"));
         assertTrue(MobileRedesignViews.buildBgStealthTitle(true).contains("纯 4G · 不抢主屏"));

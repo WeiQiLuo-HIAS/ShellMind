@@ -1406,8 +1406,11 @@ public final class RemoteRelayCommandPoller {
         RemoteRelayCommandPoller poller=new RemoteRelayCommandPoller(cond, transport, exec, Thread::sleep, DEFAULT_WAIT_MS, journal);
         poller.pairedHost=paired;
         poller.powerReceiverContext=app;
-        poller.replyPulse=()->TurnReplyAlerts.pulse(app,()->poller.running.get()
-                && cond.isPairedAndEnabled() && !cond.isDeviceInDozeOrIdle() && cond.isNetworkAvailable() ? paired : null);
+        poller.replyPulse=()->{
+            TurnReplyAlerts.pulse(app,()->poller.running.get()
+                    && cond.isPairedAndEnabled() && !cond.isDeviceInDozeOrIdle() && cond.isNetworkAvailable() ? paired : null);
+            PhoneEdgeWorkerEngine.pollPendingEdgeTasksIfDueAsync(app);
+        };
         return poller;
     }
 
@@ -1615,6 +1618,20 @@ public final class RemoteRelayCommandPoller {
             CommandCoordinator.DecisionPushReport report =
                     CommandCoordinator.notifyRemoteDecisionPushDetailed(app, questions, resolvedIds);
             return ExecutionOutcome.success(report.toResultJson());
+        }
+
+        if ("edge_task".equals(type) || "edge_tasks".equals(type)) {
+            return PhoneEdgeWorkerEngine.handleRealtimeEdgeTaskEvent(app, cmd.payload);
+        }
+
+        if ("app_update_available".equals(type) || "self_update".equals(type) || "update_available".equals(type)) {
+            SelfUpdateOrchestrator.onDesktopUpdateNotification(app, cmd.payload);
+            JSONObject ack = new JSONObject();
+            try {
+                ack.put("accepted", true);
+                ack.put("autoUpdateEnabled", SelfUpdateOrchestrator.isTrustedPcAutoUpdateEnabled(app));
+            } catch (Throwable ignored) {}
+            return ExecutionOutcome.success(ack);
         }
 
         if ("ocr".equals(type) || "background_task".equals(type) || "mobile_action".equals(type)) {

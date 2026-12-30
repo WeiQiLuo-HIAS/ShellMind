@@ -76,6 +76,12 @@ public final class LocalUtilityToolPack {
     public static final String TOOL_READ_LOCAL_DOCUMENT = "read_local_document";
     public static final String TOOL_DELEGATE_TO_DESKTOP_SESSION = "delegate_to_desktop_session";
     public static final String TOOL_FETCH_RETURN_CATCHUP = "fetch_return_catchup";
+    public static final String TOOL_START_MULTI_BRAIN_TOPIC = "start_multi_brain_topic";
+
+    public static final String ROUTE_THOUGHT = "/api/exoskeleton/thought";
+    public static final String ROUTE_MOBILE_ROOM = "/api/exoskeleton/mobile/room";
+    public static final String ROUTE_PROJECT_ROOM = "/api/exoskeleton/project-room";
+    public static final String ROUTE_SURFACE_ASSEMBLE = "/api/exoskeleton/surface/assemble";
 
     public static final List<String> TOOL_NAMES = Collections.unmodifiableList(Arrays.asList(
             TOOL_WEB_SEARCH_AND_DIGEST,
@@ -237,9 +243,19 @@ public final class LocalUtilityToolPack {
                 }
             }
             public TransportReply postJson(String route, JSONObject body, int timeoutMs) throws IOException {
-                if (!ConversationMaterials.PATH.equals(route) && !RemoteCodexChat.CHAT.equals(route)
-                        && !HarnessV2Contracts.ROUTE_MOBILE_DELEGATE.equals(route)) throw new IOException("不支持的投递路径");
-                return call(route, body, timeoutMs, "receipt".equals(body.optString("action")));
+                if (!ConversationMaterials.PATH.equals(route)
+                        && !RemoteCodexChat.CHAT.equals(route)
+                        && !HarnessV2Contracts.ROUTE_MOBILE_DELEGATE.equals(route)
+                        && !ROUTE_THOUGHT.equals(route)
+                        && !ROUTE_MOBILE_ROOM.equals(route)
+                        && !ROUTE_PROJECT_ROOM.equals(route)
+                        && !ROUTE_SURFACE_ASSEMBLE.equals(route)) {
+                    throw new IOException("不支持的投递路径");
+                }
+                String action = body == null ? "" : safe(body.optString("action", ""));
+                boolean readOnly = "receipt".equals(action) || "projects".equals(action) || "history".equals(action)
+                        || "models".equals(action) || "list".equals(action) || "read".equals(action);
+                return call(route, body, timeoutMs, readOnly);
             }
             public TransportReply getJson(String route, Map<String,String> query, int timeoutMs) throws IOException {
                 if (!HarnessV2Contracts.ROUTE_ROOM_CATCHUP.equals(route)
@@ -1788,6 +1804,1432 @@ public final class LocalUtilityToolPack {
         ));
 
         return tools;
+    }
+
+    /** Request payload for composite tool: starting a project-free multi-brain / anonymous topic. */
+    public static final class MultiBrainTopicRequest {
+        public final String question;
+        public final boolean anonymous;
+        public final boolean blindFirstRound;
+        public final List<String> preferredModels;
+        public final String workspaceDir;
+        public final String requestId;
+        public final int timeoutMs;
+        public final String preset;
+
+        public MultiBrainTopicRequest(
+                String question,
+                boolean anonymous,
+                List<String> preferredModels,
+                String workspaceDir,
+                String requestId,
+                int timeoutMs
+        ) {
+            this(question, anonymous, preferredModels, workspaceDir, requestId, timeoutMs, "", false);
+        }
+
+        public MultiBrainTopicRequest(
+                String question,
+                boolean anonymous,
+                List<String> preferredModels,
+                String workspaceDir,
+                String requestId,
+                int timeoutMs,
+                String preset
+        ) {
+            this(question, anonymous, preferredModels, workspaceDir, requestId, timeoutMs, preset,
+                    "pair".equalsIgnoreCase(safe(preset)));
+        }
+
+        public MultiBrainTopicRequest(
+                String question,
+                boolean anonymous,
+                List<String> preferredModels,
+                String workspaceDir,
+                String requestId,
+                int timeoutMs,
+                String preset,
+                boolean blindFirstRound
+        ) {
+            this.question = question == null ? "" : question.trim();
+            this.anonymous = anonymous;
+            this.blindFirstRound = blindFirstRound;
+            List<String> models = new ArrayList<>();
+            if (preferredModels != null) {
+                for (String m : preferredModels) {
+                    String clean = safe(m);
+                    if (!clean.isEmpty() && !models.contains(clean)) {
+                        models.add(clean);
+                    }
+                }
+            }
+            this.preferredModels = models.isEmpty()
+                    ? Collections.emptyList()
+                    : Collections.unmodifiableList(models);
+            this.workspaceDir = safe(workspaceDir);
+            String cleanReq = safe(requestId);
+            if (!cleanReq.matches("[A-Za-z0-9._:@-]{4,80}")) {
+                cleanReq = "topic_" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
+            }
+            this.requestId = cleanReq;
+            this.timeoutMs = timeoutMs > 0 ? timeoutMs : DEFAULT_DELEGATE_TIMEOUT_MS;
+            this.preset = safe(preset).toLowerCase(Locale.ROOT);
+        }
+
+        public boolean isProjectFree() {
+            return workspaceDir.isEmpty();
+        }
+
+        public String buildTopicTitle() {
+            String base = question
+                    .replaceAll("[\\r\\n\\t]+", " ")
+                    .replaceAll("^(?:帮我|请|麻烦|可以|能不能)?(?:多找几个脑子想想|找几个脑子想想|叫几个\\s*ai\\s*一起讨论(?:一下)?|拉几个助手(?:一起)?讨论(?:一下)?|匿名讨论(?:一下)?|发起自由议题|开个自由帖(?:讨论(?:一下)?)?|发起议题|多脑讨论(?:一下)?)[：:，,。\\s]*", "")
+                    .trim();
+            if (base.isEmpty()) {
+                base = question.replaceAll("[\\r\\n\\t]+", " ").trim();
+            }
+            String prefix = anonymous ? "匿名讨论：" : "自由议题：";
+            if (base.isEmpty()) {
+                return anonymous ? "匿名自由讨论" : "多脑自由议题";
+            }
+            return clip(prefix + base, 48);
+        }
+
+        public String buildFirstPostText() {
+            StringBuilder sb = new StringBuilder();
+            sb.append(anonymous ? "【匿名多脑讨论】" : "【多脑自由议题】");
+            if (anonymous) {
+                sb.append("请各位助手先独立匿名作答、给出不同视角与判断，再交叉互评。");
+            } else {
+                sb.append("免绑定项目发起讨论，请各位在线助手从各自角度给出判断与建议。");
+            }
+            if (!preferredModels.isEmpty()) {
+                sb.append("\n优先关注视角：").append(String.join("、", preferredModels));
+            }
+            sb.append("\n\n议题正文：\n").append(question);
+            return clip(sb.toString(), 5800);
+        }
+
+        public JSONObject toCreateGroupPayload(List<String> memberIds) {
+            JSONObject obj = new JSONObject();
+            putQuiet(obj, "action", "create_group");
+            putQuiet(obj, "title", buildTopicTitle());
+            putQuiet(obj, "requestId", requestId + "_create");
+            if (anonymous) {
+                putQuiet(obj, "anonymous", true);
+            }
+            JSONArray members = new JSONArray();
+            if (memberIds != null) {
+                for (String id : memberIds) {
+                    String clean = safe(id);
+                    if (!clean.isEmpty()) members.put(clean);
+                }
+            }
+            putQuiet(obj, "memberIds", members);
+            return obj;
+        }
+
+        public JSONObject toFirstPostPayload(String roomId, List<String> memberIds, boolean broadcast) {
+            JSONObject obj = new JSONObject();
+            putQuiet(obj, "action", "send");
+            putQuiet(obj, "workspaceDir", safe(roomId));
+            putQuiet(obj, "requestId", requestId + "_post");
+            putQuiet(obj, "text", buildFirstPostText());
+            if (anonymous) {
+                putQuiet(obj, "anonymous", true);
+            }
+            JSONArray targets = new JSONArray();
+            if (memberIds != null) {
+                for (String id : memberIds) {
+                    String clean = safe(id);
+                    if (!clean.isEmpty()) targets.put(clean);
+                }
+            }
+            putQuiet(obj, "targets", targets);
+            // Never turn an explicit preferred-model selection into a room-wide broadcast.
+            if (broadcast && preferredModels.isEmpty() && targets.length() > 0) {
+                putQuiet(obj, "broadcast", true);
+            }
+            return obj;
+        }
+
+        public JSONObject toThoughtCreatePayload(List<ThoughtModelOption> matchedParticipants, boolean autoRun) {
+            JSONObject obj = new JSONObject();
+            putQuiet(obj, "action", "create");
+            putQuiet(obj, "question", question);
+            putQuiet(obj, "title", buildTopicTitle());
+            if (!workspaceDir.isEmpty()) {
+                putQuiet(obj, "workspaceDir", workspaceDir);
+            }
+            JSONObject origin = new JSONObject();
+            putQuiet(origin, "clientKind", workspaceDir.isEmpty() ? "mobile_assistant" : "mobile_room");
+            if (!workspaceDir.isEmpty()) {
+                putQuiet(origin, "roomId", workspaceDir);
+            }
+            putQuiet(obj, "origin", origin);
+            putQuiet(obj, "anonymous", anonymous);
+            putQuiet(obj, "blindFirstRound", blindFirstRound);
+            boolean isPairPreset = "pair".equals(preset);
+            if (!preset.isEmpty()) {
+                putQuiet(obj, "preset", preset);
+            }
+            if (matchedParticipants != null && !matchedParticipants.isEmpty()) {
+                JSONArray parts = new JSONArray();
+                for (ThoughtModelOption opt : matchedParticipants) {
+                    if (opt != null) {
+                        parts.put(opt.toParticipantJson(""));
+                    }
+                }
+                putQuiet(obj, "participants", parts);
+            }
+            putQuiet(obj, "autoRun", isPairPreset || autoRun);
+            putQuiet(obj, "requestId", requestId);
+            return obj;
+        }
+
+        public JSONObject toSurfaceAssembleFallbackPayload() {
+            JSONObject obj = new JSONObject();
+            putQuiet(obj, "protocol", HarnessV2Contracts.PROTOCOL);
+            putQuiet(obj, "mode", "multi_brain_topic");
+            putQuiet(obj, "topicId", requestId);
+            putQuiet(obj, "title", buildTopicTitle());
+            putQuiet(obj, "question", question);
+            putQuiet(obj, "anonymous", anonymous);
+            putQuiet(obj, "projectFree", isProjectFree());
+            if (!workspaceDir.isEmpty()) {
+                putQuiet(obj, "workspaceDir", workspaceDir);
+            }
+            JSONArray models = new JSONArray();
+            for (String m : preferredModels) models.put(m);
+            putQuiet(obj, "preferredModels", models);
+            putQuiet(obj, "modules", new JSONArray().put("project-room"));
+            putQuiet(obj, "reason", buildTopicTitle());
+            return obj;
+        }
+    }
+
+    /** Model option returned by {@code POST /api/exoskeleton/thought} {@code action="models"}. */
+    public static final class ThoughtModelOption {
+        public final String host;
+        public final String model;
+        public final String effort;
+        public final String label;
+
+        public ThoughtModelOption(String host, String model, String effort, String label) {
+            this.host = safe(host);
+            this.model = safe(model);
+            this.effort = safe(effort);
+            this.label = safe(label);
+        }
+
+        public String displayLabel() {
+            if (!label.isEmpty()) return label;
+            if (!host.isEmpty() && !model.isEmpty()) return host + " / " + model;
+            return !model.isEmpty() ? model : host;
+        }
+
+        public JSONObject toParticipantJson(String perspective) {
+            JSONObject obj = new JSONObject();
+            putQuiet(obj, "host", host);
+            putQuiet(obj, "model", model);
+            if (!effort.isEmpty()) putQuiet(obj, "effort", effort);
+            String cleanPerspective = safe(perspective);
+            // Never stuff a model/host/label name into perspective; include only explicit user-provided angles.
+            if (!cleanPerspective.isEmpty()
+                    && !cleanPerspective.equalsIgnoreCase(model)
+                    && !cleanPerspective.equalsIgnoreCase(host)
+                    && !cleanPerspective.equalsIgnoreCase(label)) {
+                putQuiet(obj, "perspective", cleanPerspective);
+            }
+            return obj;
+        }
+
+        boolean matchesHint(String rawHint) {
+            String needle = safe(rawHint).toLowerCase(Locale.ROOT);
+            if (needle.isEmpty()) return false;
+            String haystack = (host + " " + model + " " + effort + " " + label).toLowerCase(Locale.ROOT);
+            return matchesModelHint(haystack, needle);
+        }
+    }
+
+    /** Structured result for composite tool {@link #TOOL_START_MULTI_BRAIN_TOPIC}. */
+    public static final class MultiBrainTopicResult {
+        public final boolean ok;
+        public final boolean offline;
+        public final String status;
+        public final String requestId;
+        public final String topicId;
+        public final String roomId;
+        public final String title;
+        public final String firstMessageId;
+        public final boolean anonymous;
+        public final boolean projectFree;
+        public final List<String> invitedMemberIds;
+        public final List<String> preferredModels;
+        public final List<String> availableMembers;
+        public final String openEntry;
+        public final String openUrl;
+        public final String message;
+        public final String nextStepHint;
+        public final String routeUsed;
+
+        public MultiBrainTopicResult(
+                boolean ok,
+                boolean offline,
+                String status,
+                String topicId,
+                String roomId,
+                String title,
+                String firstMessageId,
+                boolean anonymous,
+                boolean projectFree,
+                List<String> invitedMemberIds,
+                List<String> preferredModels,
+                String openEntry,
+                String message,
+                String nextStepHint,
+                String routeUsed
+        ) {
+            this(ok, offline, status, "", topicId, roomId, title, firstMessageId, anonymous, projectFree,
+                    invitedMemberIds, preferredModels, Collections.emptyList(), openEntry, "", message, nextStepHint, routeUsed);
+        }
+
+        public MultiBrainTopicResult(
+                boolean ok,
+                boolean offline,
+                String status,
+                String requestId,
+                String topicId,
+                String roomId,
+                String title,
+                String firstMessageId,
+                boolean anonymous,
+                boolean projectFree,
+                List<String> invitedMemberIds,
+                List<String> preferredModels,
+                List<String> availableMembers,
+                String openEntry,
+                String message,
+                String nextStepHint,
+                String routeUsed
+        ) {
+            this(ok, offline, status, requestId, topicId, roomId, title, firstMessageId, anonymous, projectFree,
+                    invitedMemberIds, preferredModels, availableMembers, openEntry, "", message, nextStepHint, routeUsed);
+        }
+
+        public MultiBrainTopicResult(
+                boolean ok,
+                boolean offline,
+                String status,
+                String requestId,
+                String topicId,
+                String roomId,
+                String title,
+                String firstMessageId,
+                boolean anonymous,
+                boolean projectFree,
+                List<String> invitedMemberIds,
+                List<String> preferredModels,
+                List<String> availableMembers,
+                String openEntry,
+                String openUrl,
+                String message,
+                String nextStepHint,
+                String routeUsed
+        ) {
+            this.ok = ok;
+            this.offline = offline;
+            this.status = safe(status).isEmpty() ? (ok ? "created_and_posted" : "failed") : safe(status);
+            this.requestId = safe(requestId);
+            this.topicId = safe(topicId);
+            this.roomId = safe(roomId);
+            this.title = safe(title);
+            this.firstMessageId = safe(firstMessageId);
+            this.anonymous = anonymous;
+            this.projectFree = projectFree;
+            this.invitedMemberIds = invitedMemberIds == null || invitedMemberIds.isEmpty()
+                    ? Collections.emptyList()
+                    : Collections.unmodifiableList(new ArrayList<>(invitedMemberIds));
+            this.preferredModels = preferredModels == null || preferredModels.isEmpty()
+                    ? Collections.emptyList()
+                    : Collections.unmodifiableList(new ArrayList<>(preferredModels));
+            this.availableMembers = availableMembers == null || availableMembers.isEmpty()
+                    ? Collections.emptyList()
+                    : Collections.unmodifiableList(new ArrayList<>(availableMembers));
+            this.openEntry = safe(openEntry);
+            this.openUrl = safe(openUrl);
+            this.message = safe(message);
+            this.nextStepHint = safe(nextStepHint);
+            this.routeUsed = safe(routeUsed);
+        }
+
+        public JSONObject toJson() {
+            JSONObject obj = new JSONObject();
+            putQuiet(obj, "ok", ok);
+            putQuiet(obj, "offline", offline);
+            putQuiet(obj, "status", status);
+            putQuiet(obj, "requestId", requestId);
+            putQuiet(obj, "topicId", topicId);
+            putQuiet(obj, "roomId", roomId);
+            putQuiet(obj, "title", title);
+            putQuiet(obj, "firstMessageId", firstMessageId);
+            putQuiet(obj, "anonymous", anonymous);
+            putQuiet(obj, "projectFree", projectFree);
+            JSONArray invited = new JSONArray();
+            for (String id : invitedMemberIds) invited.put(id);
+            putQuiet(obj, "invitedMemberIds", invited);
+            JSONArray models = new JSONArray();
+            for (String m : preferredModels) models.put(m);
+            putQuiet(obj, "preferredModels", models);
+            JSONArray avail = new JSONArray();
+            for (String m : availableMembers) avail.put(m);
+            putQuiet(obj, "availableMembers", avail);
+            putQuiet(obj, "openEntry", openEntry);
+            putQuiet(obj, "openUrl", openUrl);
+            putQuiet(obj, "message", message);
+            putQuiet(obj, "nextStepHint", nextStepHint);
+            putQuiet(obj, "routeUsed", routeUsed);
+            return obj;
+        }
+    }
+
+    private static final class RoomMemberCandidate {
+        final String id;
+        final String displayLabel;
+        final String searchableText;
+
+        RoomMemberCandidate(String id, String displayLabel, String searchableText) {
+            this.id = id;
+            this.displayLabel = displayLabel;
+            this.searchableText = searchableText;
+        }
+    }
+
+    private static final class RoomDiscoverySnapshot {
+        final boolean discoveryOk;
+        final boolean routeNotSupported;
+        final boolean anonymousSupported;
+        final List<RoomMemberCandidate> allCallable;
+        final List<RoomMemberCandidate> matchedPreferred;
+
+        RoomDiscoverySnapshot(
+                boolean discoveryOk,
+                boolean routeNotSupported,
+                boolean anonymousSupported,
+                List<RoomMemberCandidate> allCallable,
+                List<RoomMemberCandidate> matchedPreferred
+        ) {
+            this.discoveryOk = discoveryOk;
+            this.routeNotSupported = routeNotSupported;
+            this.anonymousSupported = anonymousSupported;
+            this.allCallable = allCallable == null ? Collections.emptyList() : Collections.unmodifiableList(allCallable);
+            this.matchedPreferred = matchedPreferred == null ? Collections.emptyList() : Collections.unmodifiableList(matchedPreferred);
+        }
+
+        List<String> allCallableIds(int maxCount) {
+            List<String> out = new ArrayList<>();
+            for (RoomMemberCandidate c : allCallable) {
+                if (out.size() >= maxCount) break;
+                out.add(c.id);
+            }
+            return Collections.unmodifiableList(out);
+        }
+
+        List<String> matchedPreferredIds(int maxCount) {
+            List<String> out = new ArrayList<>();
+            for (RoomMemberCandidate c : matchedPreferred) {
+                if (out.size() >= maxCount) break;
+                out.add(c.id);
+            }
+            return Collections.unmodifiableList(out);
+        }
+
+        List<String> availableLabels() {
+            List<String> out = new ArrayList<>();
+            for (RoomMemberCandidate c : allCallable) {
+                if (!c.displayLabel.isEmpty() && !out.contains(c.displayLabel)) {
+                    out.add(c.displayLabel);
+                }
+            }
+            return Collections.unmodifiableList(out);
+        }
+    }
+
+    /**
+     * Composite extension tool {@link #TOOL_START_MULTI_BRAIN_TOPIC}:
+     * - Primary unified route: {@code POST /api/exoskeleton/thought} (shared desktop + mobile contract).
+     * - Legacy fallback: ONLY when {@code /api/exoskeleton/thought} explicitly returns 404/405/501
+     *   AND {@code anonymous == false}, smoothly degrades to {@code /api/exoskeleton/mobile/room}.
+     * - Strict safety fences:
+     *   1. Write timeout/unconfirmed outcome NEVER creates another topic/group and always preserves {@code requestId}.
+     *   2. Anonymous discussion is blocked honestly whenever the backend lacks anonymous isolation
+     *      ({@code anonymousSupported == false}, {@code anonymous_unsupported}, or 404 legacy host).
+     *   3. Explicit {@code preferred_models} with zero online matches NEVER silently degrades to a broadcast.
+     */
+    public static MultiBrainTopicResult startMultiBrainTopic(
+            MultiBrainTopicRequest req,
+            DesktopTransportPort transport
+    ) {
+        if (req == null || req.question.isEmpty()) {
+            return new MultiBrainTopicResult(
+                    false, false, "invalid_request", "", "", "", "", "", false, true,
+                    Collections.emptyList(), Collections.emptyList(), Collections.emptyList(), "", "",
+                    "请先说明要讨论的问题或议题内容。",
+                    "直接说出你想让几个助手一起讨论的问题即可，无需绑定项目。",
+                    ""
+            );
+        }
+        String topicTitle = req.buildTopicTitle();
+        if (transport == null) {
+            return new MultiBrainTopicResult(
+                    false, true, "offline_single_brain", req.requestId, "", "", topicTitle, "",
+                    req.anonymous, req.isProjectFree(), Collections.emptyList(), req.preferredModels,
+                    Collections.emptyList(), "", "",
+                    "当前仅手机单脑在线，电脑未连接，无法拉起多台电脑模型一起讨论。",
+                    "可先记为本机待讨论议题（临时备忘），或先由手机单脑整理一版初稿；连上电脑后再一键拉群发起多脑讨论。",
+                    "offline_local"
+            );
+        }
+
+        int timeout = clamp(req.timeoutMs, 1500, 30_000);
+        boolean thoughtRouteNotSupported = false;
+        List<ThoughtModelOption> matchedModels = Collections.emptyList();
+        List<String> thoughtAvailableLabels = Collections.emptyList();
+
+        // Step 1a: If preferredModels is specified, discover concrete { host, model, effort } via thought action="models".
+        if (!req.preferredModels.isEmpty()) {
+            try {
+                JSONObject modelsReq = new JSONObject();
+                putQuiet(modelsReq, "action", "models");
+                TransportReply modelsReply = transport.postJson(ROUTE_THOUGHT, modelsReq, Math.min(timeout, 8000));
+                if (isRouteNotSupportedReply(modelsReply)) {
+                    thoughtRouteNotSupported = true;
+                } else {
+                    JSONObject modelsJson = extractOkJson(modelsReply);
+                    if (modelsJson == null) {
+                        String detail = extractReplyError(modelsReply, "无法读取电脑可用模型清单");
+                        return new MultiBrainTopicResult(
+                                false, false, "failed", req.requestId, "", req.workspaceDir, topicTitle, "",
+                                req.anonymous, req.isProjectFree(), Collections.emptyList(), req.preferredModels,
+                                Collections.emptyList(), "", "",
+                                "未能核对电脑可用模型清单（" + detail + "），为避免误发全群广播已暂停发起。",
+                                "请确认电脑端服务在线后重试。",
+                                ROUTE_THOUGHT
+                        );
+                    }
+                    List<ThoughtModelOption> catalog = parseThoughtModels(modelsJson.optJSONArray("models"));
+                    List<String> labels = new ArrayList<>();
+                    List<ThoughtModelOption> hits = new ArrayList<>();
+                    Set<String> seenHitKeys = new LinkedHashSet<>();
+                    for (ThoughtModelOption opt : catalog) {
+                        String disp = opt.displayLabel();
+                        if (!disp.isEmpty() && !labels.contains(disp)) labels.add(disp);
+                        for (String pref : req.preferredModels) {
+                            if (opt.matchesHint(pref)) {
+                                String key = opt.host + "\n" + opt.model + "\n" + opt.effort;
+                                if (seenHitKeys.add(key)) hits.add(opt);
+                                break;
+                            }
+                        }
+                    }
+                    thoughtAvailableLabels = Collections.unmodifiableList(labels);
+                    if (hits.isEmpty()) {
+                        String availText = thoughtAvailableLabels.isEmpty()
+                                ? "当前暂无可用的电脑模型"
+                                : ("当前电脑可用模型：" + String.join("、", thoughtAvailableLabels));
+                        return new MultiBrainTopicResult(
+                                false, false, "preferred_models_unmatched", req.requestId, "", req.workspaceDir, topicTitle, "",
+                                req.anonymous, req.isProjectFree(), Collections.emptyList(), req.preferredModels,
+                                thoughtAvailableLabels, "", "",
+                                "未在当前可用模型中匹配到所指定模型（" + String.join("、", req.preferredModels)
+                                        + "），已暂停发送且未转为全群广播。" + availText + "。",
+                                "请从当前可用模型中重新指定，或去掉模型限制后再发起讨论。",
+                                ROUTE_THOUGHT
+                        );
+                    }
+                    matchedModels = Collections.unmodifiableList(hits);
+                }
+            } catch (IOException ioErr) {
+                return new MultiBrainTopicResult(
+                        false, true, "offline_single_brain", req.requestId, "", "", topicTitle, "",
+                        req.anonymous, req.isProjectFree(), Collections.emptyList(), req.preferredModels,
+                        Collections.emptyList(), "", "",
+                        "当前未能连上电脑，仅手机单脑在线，暂时无法拉起多台电脑助手一起讨论。",
+                        "可先记为本机待讨论议题，或先由手机单脑整理一版初稿，待电脑重新在线后再一键拉群。",
+                        "offline_io_fallback"
+                );
+            }
+        }
+
+        // Step 1b: Primary unified route POST /api/exoskeleton/thought (action="create").
+        if (!thoughtRouteNotSupported) {
+            boolean isPairPreset = "pair".equals(req.preset);
+            boolean autoRun = isPairPreset || !matchedModels.isEmpty();
+            JSONObject createPayload = req.toThoughtCreatePayload(matchedModels, autoRun);
+            try {
+                TransportReply createReply = transport.postJson(ROUTE_THOUGHT, createPayload, timeout);
+                if (isRouteNotSupportedReply(createReply)) {
+                    thoughtRouteNotSupported = true;
+                } else {
+                    JSONObject createdJson = extractOkJson(createReply);
+                    if (createdJson != null) {
+                        if (req.anonymous && Boolean.FALSE.equals(createdJson.opt("anonymousSupported"))) {
+                            return new MultiBrainTopicResult(
+                                    false, false, "anonymous_unsupported", req.requestId, "", req.workspaceDir, topicTitle, "",
+                                    true, req.isProjectFree(), Collections.emptyList(), req.preferredModels,
+                                    thoughtAvailableLabels, "", "",
+                                    "当前电脑端暂未开启匿名通道，已暂停发送以免暴露身份。",
+                                    "请先在电脑端升级并开启匿名隔离通道，或改用实名方式发起多脑讨论。",
+                                    ROUTE_THOUGHT
+                            );
+                        }
+                        String topicId = safe(createdJson.optString("topicId", ""));
+                        String roomId = safe(createdJson.optString("roomId", req.workspaceDir));
+                        String savedTitle = safe(createdJson.optString("title", topicTitle));
+                        if (savedTitle.isEmpty()) savedTitle = topicTitle;
+                        String serverStatus = safe(createdJson.optString("status", ""));
+                        String openUrl = safe(createdJson.optString("openUrl", ""));
+                        List<String> invited = extractThoughtParticipantLabels(createdJson.optJSONArray("participants"), matchedModels);
+                        String entry;
+                        if (!roomId.isEmpty()) {
+                            entry = "底部「" + ProductTruthRegistry.NAV_TAB_ROOMS + "」打开「" + savedTitle + "」";
+                        } else if (!openUrl.isEmpty()) {
+                            entry = "电脑端统一议题页「" + savedTitle + "」（" + openUrl + "）";
+                        } else {
+                            entry = "统一多脑议题「" + savedTitle + "」";
+                        }
+                        String desc = !invited.isEmpty()
+                                ? ("已通过统一议题通道开帖落盘，已安排 " + invited.size() + " 位参与方进行"
+                                        + (req.anonymous ? "匿名" : "") + "讨论。")
+                                : (isPairPreset
+                                        ? "已通过统一议题通道一键发起双脑首轮盲评讨论。"
+                                        : "已通过统一议题通道开帖落盘（尚未自动调用模型，待选定阵容后开跑）。");
+                        return new MultiBrainTopicResult(
+                                true, false, serverStatus.isEmpty() ? "created" : serverStatus,
+                                req.requestId, topicId.isEmpty() ? req.requestId : topicId, roomId,
+                                savedTitle, "", req.anonymous, req.isProjectFree(),
+                                invited, req.preferredModels, thoughtAvailableLabels,
+                                entry, openUrl, desc,
+                                "可随时刷新查回本议题各楼层进展与结贴成果。",
+                                ROUTE_THOUGHT
+                        );
+                    }
+
+                    // Check explicit 4xx / ok=false responses (never degrade anonymous or business rejections to legacy room).
+                    JSONObject errJson = extractRawJson(createReply);
+                    String errText = extractReplyError(createReply, "");
+                    if (req.anonymous && isAnonymousUnsupportedPayload(errJson, errText)) {
+                        return new MultiBrainTopicResult(
+                                false, false, "anonymous_unsupported", req.requestId, "", req.workspaceDir, topicTitle, "",
+                                true, req.isProjectFree(), Collections.emptyList(), req.preferredModels,
+                                thoughtAvailableLabels, "", "",
+                                "当前电脑端暂未开启匿名通道，已暂停发送以免暴露身份。",
+                                "请先在电脑端升级并开启匿名隔离通道，或改用实名方式发起多脑讨论。",
+                                ROUTE_THOUGHT
+                        );
+                    }
+                    if (createReply != null && createReply.statusCode >= 400 && createReply.statusCode < 500) {
+                        String detail = !errText.isEmpty() ? errText : ("HTTP " + createReply.statusCode);
+                        return new MultiBrainTopicResult(
+                                false, false, "failed", req.requestId, "", req.workspaceDir, topicTitle, "",
+                                req.anonymous, req.isProjectFree(), Collections.emptyList(), req.preferredModels,
+                                thoughtAvailableLabels, "", "",
+                                "电脑端未接受本次议题创建请求（" + detail + "），未另建新帖。",
+                                "请核对议题参数或电脑端状态后重试。",
+                                ROUTE_THOUGHT
+                        );
+                    }
+                    return new MultiBrainTopicResult(
+                            false, false, "outcome_unknown", req.requestId, req.requestId, req.workspaceDir, topicTitle, "",
+                            req.anonymous, req.isProjectFree(), Collections.emptyList(), req.preferredModels,
+                            thoughtAvailableLabels, "", "",
+                            "已发出但未确认结果（请求号：" + req.requestId + "），为避免重复未另建新帖，请先刷新核对。",
+                            "请先刷新议题列表确认是否已创建成功，勿盲目重发。",
+                            ROUTE_THOUGHT
+                    );
+                }
+            } catch (IOException createTimeout) {
+                return new MultiBrainTopicResult(
+                        false, false, "outcome_unknown", req.requestId, req.requestId, req.workspaceDir, topicTitle, "",
+                        req.anonymous, req.isProjectFree(), Collections.emptyList(), req.preferredModels,
+                        thoughtAvailableLabels, "", "",
+                        "已发出但未确认结果（请求号：" + req.requestId + "），为避免重复未另建新帖，请先刷新核对。",
+                        "请先刷新议题列表确认是否已创建成功，勿盲目重发。",
+                        ROUTE_THOUGHT
+                );
+            }
+        }
+
+        // Legacy fallback fence: when /api/exoskeleton/thought explicitly returns 404/405/501,
+        // NEVER degrade an anonymous=true request into a legacy named room.
+        if (req.anonymous) {
+            return new MultiBrainTopicResult(
+                    false, false, "anonymous_unsupported", req.requestId, "", req.workspaceDir, topicTitle, "",
+                    true, req.isProjectFree(), Collections.emptyList(), req.preferredModels,
+                    Collections.emptyList(), "", "",
+                    "当前电脑端暂未开启匿名通道，已暂停发送以免暴露身份。",
+                    "请先升级电脑端以支持统一匿名议题通道，或改用实名方式发起多脑讨论。",
+                    ROUTE_THOUGHT
+            );
+        }
+
+        return startMultiBrainTopicLegacyRoomFlow(req, transport, timeout);
+    }
+
+    private static MultiBrainTopicResult startMultiBrainTopicLegacyRoomFlow(
+            MultiBrainTopicRequest req,
+            DesktopTransportPort transport,
+            int timeout
+    ) {
+        String topicTitle = req.buildTopicTitle();
+        String discoveryScope = req.workspaceDir.isEmpty() ? "@all" : req.workspaceDir;
+
+        // Read-only discovery first: verify backend anonymous isolation capability and real online member roster.
+        RoomDiscoverySnapshot discovery;
+        try {
+            discovery = discoverRoomCapabilitiesAndMembers(transport, discoveryScope, req.preferredModels, timeout);
+        } catch (IOException ioErr) {
+            return new MultiBrainTopicResult(
+                    false, true, "offline_single_brain", req.requestId, "", "", topicTitle, "",
+                    req.anonymous, req.isProjectFree(), Collections.emptyList(), req.preferredModels,
+                    Collections.emptyList(), "", "",
+                    "当前未能连上电脑，仅手机单脑在线，暂时无法拉起多台电脑助手一起讨论。",
+                    "可先记为本机待讨论议题，或先由手机单脑整理一版初稿，待电脑重新在线后再一键拉群。",
+                    "offline_io_fallback"
+            );
+        }
+
+        // Fence 2: Never post an anonymous request into a real-identity room unless backend explicitly supports anonymous isolation.
+        if (req.anonymous && !discovery.anonymousSupported) {
+            return new MultiBrainTopicResult(
+                    false, false, "anonymous_unsupported", req.requestId, "", req.workspaceDir, topicTitle, "",
+                    true, req.isProjectFree(), Collections.emptyList(), req.preferredModels,
+                    discovery.availableLabels(), "", "",
+                    "当前电脑端暂未开启匿名通道，已暂停发送以免暴露身份。",
+                    "请先在电脑端升级并开启匿名隔离通道，或改用实名方式发起多脑讨论。",
+                    ROUTE_MOBILE_ROOM
+            );
+        }
+
+        // Fence 3: Never silently degrade an unmatched preferred_models request into a broadcast.
+        if (!req.preferredModels.isEmpty() && discovery.matchedPreferred.isEmpty()) {
+            List<String> avail = discovery.availableLabels();
+            String availText = avail.isEmpty()
+                    ? "当前暂无在线可收件的助手成员"
+                    : ("当前在线可用成员：" + String.join("、", avail));
+            return new MultiBrainTopicResult(
+                    false, false, "preferred_models_unmatched", req.requestId, "", req.workspaceDir, topicTitle, "",
+                    req.anonymous, req.isProjectFree(), Collections.emptyList(), req.preferredModels, avail, "", "",
+                    "未在当前在线成员中匹配到所指定模型（" + String.join("、", req.preferredModels)
+                            + "），已暂停发送且未转为全群广播。" + availText + "。",
+                    "请从当前在线可用成员中重新指定，或去掉模型限制后再发起讨论。",
+                    ROUTE_MOBILE_ROOM
+            );
+        }
+
+        List<String> targetMemberIds = req.preferredModels.isEmpty()
+                ? discovery.allCallableIds(8)
+                : discovery.matchedPreferredIds(8);
+        boolean allowBroadcast = req.preferredModels.isEmpty() && !targetMemberIds.isEmpty();
+
+        // Fence 1: Explicit existing-room flow NEVER falls through to creating a new group on timeout or non-2xx.
+        if (!req.workspaceDir.isEmpty()) {
+            String postReqId = req.requestId + "_post";
+            try {
+                TransportReply postReply = transport.postJson(
+                        ROUTE_MOBILE_ROOM,
+                        req.toFirstPostPayload(req.workspaceDir, targetMemberIds, allowBroadcast),
+                        timeout);
+                JSONObject postJson = extractOkJson(postReply);
+                if (postJson != null) {
+                    String msgId = extractPostedMessageId(postJson);
+                    String tid = !msgId.isEmpty() ? msgId : req.workspaceDir;
+                    String entry = "底部「" + ProductTruthRegistry.NAV_TAB_ROOMS + "」打开「" + topicTitle + "」";
+                    String modeNote = req.preferredModels.isEmpty()
+                            ? ("共提醒 " + targetMemberIds.size() + " 位在线助手。")
+                            : ("已定向提醒匹配模型对应的 " + targetMemberIds.size() + " 位在线助手（未全群广播）。");
+                    return new MultiBrainTopicResult(
+                            true, false, "posted_existing_room", postReqId, tid, req.workspaceDir, topicTitle, msgId,
+                            req.anonymous, false, targetMemberIds, req.preferredModels, discovery.availableLabels(),
+                            entry,
+                            "已将议题首帖落盘到指定群聊，" + modeNote,
+                            "可点下方按钮或从底部「" + ProductTruthRegistry.NAV_TAB_ROOMS + "」进入查看各方回复。",
+                            ROUTE_MOBILE_ROOM
+                    );
+                }
+                if (postReply != null && postReply.statusCode >= 400 && postReply.statusCode < 500) {
+                    String detail = !postReply.error.isEmpty() ? postReply.error : ("HTTP " + postReply.statusCode);
+                    return new MultiBrainTopicResult(
+                            false, false, "failed", postReqId, "", req.workspaceDir, topicTitle, "",
+                            req.anonymous, false, Collections.emptyList(), req.preferredModels,
+                            discovery.availableLabels(), "",
+                            "指定群聊未接受本次议题首帖（" + detail + "），未另建新群。",
+                            "请核对指定群聊及成员状态后重试。",
+                            ROUTE_MOBILE_ROOM
+                    );
+                }
+                return new MultiBrainTopicResult(
+                        false, false, "outcome_unknown", postReqId, postReqId, req.workspaceDir, topicTitle, "",
+                        req.anonymous, false, targetMemberIds, req.preferredModels, discovery.availableLabels(), "",
+                        "已发出但未确认结果（请求号：" + postReqId + "），为避免重复未另建新群，请先刷新核对。",
+                        "请先在底部「" + ProductTruthRegistry.NAV_TAB_ROOMS + "」刷新原群聊确认消息是否已落盘，勿盲目重发或另建新群。",
+                        ROUTE_MOBILE_ROOM
+                );
+            } catch (IOException postTimeout) {
+                return new MultiBrainTopicResult(
+                        false, false, "outcome_unknown", postReqId, postReqId, req.workspaceDir, topicTitle, "",
+                        req.anonymous, false, targetMemberIds, req.preferredModels, discovery.availableLabels(), "",
+                        "已发出但未确认结果（请求号：" + postReqId + "），为避免重复未另建新群，请先刷新核对。",
+                        "请先在底部「" + ProductTruthRegistry.NAV_TAB_ROOMS + "」刷新原群聊确认消息是否已落盘，勿盲目重发或另建新群。",
+                        ROUTE_MOBILE_ROOM
+                );
+            }
+        }
+
+        // 2. Project-free default flow: create custom topic group, then post opening topic.
+        String createReqId = req.requestId + "_create";
+        String postReqId = req.requestId + "_post";
+        String roomRoute = ROUTE_MOBILE_ROOM;
+        boolean allowSurfaceFallback = discovery.routeNotSupported;
+        try {
+            TransportReply createReply = null;
+            if (!discovery.routeNotSupported) {
+                createReply = transport.postJson(roomRoute, req.toCreateGroupPayload(targetMemberIds), timeout);
+                if (createReply != null && !createReply.ok
+                        && (createReply.statusCode == 404 || createReply.statusCode == 405 || createReply.statusCode == 501)) {
+                    roomRoute = ROUTE_PROJECT_ROOM;
+                    createReply = transport.postJson(roomRoute, req.toCreateGroupPayload(targetMemberIds), timeout);
+                }
+            }
+            JSONObject createdJson = extractOkJson(createReply);
+            if (createdJson != null) {
+                JSONObject groupObj = createdJson.optJSONObject("group");
+                String roomId = safe(createdJson.optString("workspaceDir",
+                        groupObj != null ? groupObj.optString("id", "") : ""));
+                String savedTitle = safe(groupObj != null ? groupObj.optString("title", topicTitle) : topicTitle);
+                if (savedTitle.isEmpty()) savedTitle = topicTitle;
+                List<String> actualMembers = extractGroupMemberIds(groupObj, targetMemberIds);
+                if (!roomId.isEmpty()) {
+                    String entry = "底部「" + ProductTruthRegistry.NAV_TAB_MESSAGES + "」筛选「群聊」打开「" + savedTitle + "」";
+                    try {
+                        TransportReply firstPostReply = transport.postJson(
+                                roomRoute,
+                                req.toFirstPostPayload(roomId, actualMembers, allowBroadcast && !actualMembers.isEmpty()),
+                                timeout);
+                        JSONObject firstPostJson = extractOkJson(firstPostReply);
+                        String msgId = extractPostedMessageId(firstPostJson);
+                        if (firstPostJson != null) {
+                            String inviteDesc = actualMembers.isEmpty()
+                                    ? "已建立免项目自由议题群并落盘首帖，进群后可按需点「邀请会话」拉入更多助手。"
+                                    : ("已建立免项目自由议题群并落盘首帖，已邀请 " + actualMembers.size() + " 位在线助手参与"
+                                            + (req.anonymous ? "匿名" : "") + "讨论。");
+                            return new MultiBrainTopicResult(
+                                    true, false, "created_and_posted", postReqId, roomId, roomId, savedTitle, msgId,
+                                    req.anonymous, true, actualMembers, req.preferredModels, discovery.availableLabels(),
+                                    entry,
+                                    inviteDesc,
+                                    "可随时在" + entry + "查看各助手观点与回执。",
+                                    roomRoute
+                            );
+                        }
+                    } catch (IOException ignoredPostTimeout) {
+                        // Fall through to honest unconfirmed post status without creating another group.
+                    }
+                    return new MultiBrainTopicResult(
+                            true, false, "created_post_unconfirmed", postReqId, roomId, roomId, savedTitle, "",
+                            req.anonymous, true, actualMembers, req.preferredModels, discovery.availableLabels(),
+                            entry,
+                            "已建立自由议题群「" + savedTitle + "」，但首帖已发出未确认结果（请求号：" + postReqId
+                                    + "），为避免重复未另建新群，请进入该群刷新核对。",
+                            "打开" + entry + "确认首帖状态即可继续讨论。",
+                            roomRoute
+                    );
+                }
+            }
+
+            if (createReply != null && !createReply.ok
+                    && (createReply.statusCode == 404 || createReply.statusCode == 405 || createReply.statusCode == 501)) {
+                allowSurfaceFallback = true;
+            } else if (!allowSurfaceFallback
+                    && (createReply == null || createReply.statusCode >= 500 || createReply.statusCode == 0)) {
+                return new MultiBrainTopicResult(
+                        false, false, "outcome_unknown", createReqId, createReqId, "", topicTitle, "",
+                        req.anonymous, true, targetMemberIds, req.preferredModels, discovery.availableLabels(), "",
+                        "已向电脑发出建群请求但未确认结果（请求号：" + createReqId + "），为避免重复未再另建新群，请先刷新群聊列表核对。",
+                        "请先在底部「" + ProductTruthRegistry.NAV_TAB_ROOMS + "」刷新小群列表确认是否已创建成功。",
+                        roomRoute
+                );
+            }
+
+            // 3. Fallback ONLY when room route explicitly does not exist (404/405/501) and not anonymous-blocked.
+            if (allowSurfaceFallback) {
+                TransportReply surfaceReply = transport.postJson(
+                        ROUTE_SURFACE_ASSEMBLE, req.toSurfaceAssembleFallbackPayload(), timeout);
+                JSONObject surfaceJson = extractOkJson(surfaceReply);
+                if (surfaceJson != null) {
+                    String tid = safe(surfaceJson.optString("topicId",
+                            surfaceJson.optString("scopeKey", req.requestId)));
+                    if (tid.isEmpty()) tid = req.requestId;
+                    String rid = safe(surfaceJson.optString("roomId", surfaceJson.optString("workspaceDir", "")));
+                    String entry = !rid.isEmpty()
+                            ? ("底部「" + ProductTruthRegistry.NAV_TAB_ROOMS + "」打开「" + topicTitle + "」")
+                            : "电脑端外骨骼工作台「" + topicTitle + "」议题进度卡";
+                    return new MultiBrainTopicResult(
+                            true, false, "surface_assembled", req.requestId, tid, rid, topicTitle, "",
+                            req.anonymous, true, targetMemberIds, req.preferredModels, discovery.availableLabels(),
+                            entry,
+                            "已通过电脑扩展接口挂起免项目多脑议题「" + topicTitle + "」。",
+                            "可在" + entry + "跟进多助手讨论进展。",
+                            ROUTE_SURFACE_ASSEMBLE
+                    );
+                }
+            }
+
+            String errDetail = (createReply != null && !createReply.error.isEmpty())
+                    ? createReply.error
+                    : "电脑暂未确认创建自由议题";
+            return new MultiBrainTopicResult(
+                    false, false, "failed", createReqId, "", "", topicTitle, "",
+                    req.anonymous, true, Collections.emptyList(), req.preferredModels, discovery.availableLabels(), "",
+                    "电脑在线但本次未能创建多脑议题：" + errDetail + "。",
+                    "可先在底部「" + ProductTruthRegistry.NAV_TAB_ROOMS + "」确认群聊状态，或稍后重试。",
+                    roomRoute
+            );
+        } catch (IOException ioErr) {
+            return new MultiBrainTopicResult(
+                    false, false, "outcome_unknown", createReqId, createReqId, "", topicTitle, "",
+                    req.anonymous, true, targetMemberIds, req.preferredModels, discovery.availableLabels(), "",
+                    "已向电脑发出建群请求但未确认结果（请求号：" + createReqId + "），为避免重复未另建新群，请先刷新核对。",
+                    "请先检查电脑连接并在底部「" + ProductTruthRegistry.NAV_TAB_ROOMS + "」刷新小群列表核对。",
+                    roomRoute
+            );
+        }
+    }
+
+    private static RoomDiscoverySnapshot discoverRoomCapabilitiesAndMembers(
+            DesktopTransportPort transport,
+            String workspaceDir,
+            List<String> preferredModels,
+            int timeoutMs
+    ) throws IOException {
+        JSONObject histReq = new JSONObject();
+        putQuiet(histReq, "action", "history");
+        putQuiet(histReq, "workspaceDir", workspaceDir);
+        TransportReply rep = transport.postJson(ROUTE_MOBILE_ROOM, histReq, Math.min(timeoutMs, 6000));
+        boolean notSupported = rep != null && !rep.ok
+                && (rep.statusCode == 404 || rep.statusCode == 405 || rep.statusCode == 501);
+        JSONObject data = extractOkJson(rep);
+        if (data == null) {
+            return new RoomDiscoverySnapshot(false, notSupported, false,
+                    Collections.emptyList(), Collections.emptyList());
+        }
+        JSONObject caps = data.optJSONObject("capabilities");
+        boolean anonymousSupported = Boolean.TRUE.equals(data.opt("anonymousSupported"))
+                || Boolean.TRUE.equals(data.opt("anonymousRelaySupported"))
+                || (caps != null && (Boolean.TRUE.equals(caps.opt("anonymousSupported"))
+                        || Boolean.TRUE.equals(caps.opt("anonymousRoom"))));
+
+        List<RoomMemberCandidate> allCallable = new ArrayList<>();
+        List<RoomMemberCandidate> preferredMatched = new ArrayList<>();
+        collectCallableMemberCandidates(data.optJSONArray("participants"), preferredModels, allCallable, preferredMatched);
+        if (allCallable.isEmpty()) {
+            collectCallableMemberCandidates(data.optJSONArray("candidates"), preferredModels, allCallable, preferredMatched);
+        }
+        return new RoomDiscoverySnapshot(true, false, anonymousSupported, allCallable, preferredMatched);
+    }
+
+    private static void collectCallableMemberCandidates(
+            JSONArray arr,
+            List<String> preferredModels,
+            List<RoomMemberCandidate> allCallable,
+            List<RoomMemberCandidate> preferredMatched
+    ) {
+        if (arr == null) return;
+        Set<String> seenAll = new LinkedHashSet<>();
+        for (RoomMemberCandidate existing : allCallable) seenAll.add(existing.id);
+        Set<String> seenPref = new LinkedHashSet<>();
+        for (RoomMemberCandidate existing : preferredMatched) seenPref.add(existing.id);
+
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject p = arr.optJSONObject(i);
+            if (p == null) continue;
+            String id = safe(p.optString("id", ""));
+            if (id.isEmpty() || !p.optBoolean("canSend", true)) continue;
+            String name = safe(p.optString("name", ""));
+            String hostId = safe(p.optString("hostId", ""));
+            String hint = safe(p.optString("sessionHint", ""));
+            String label = !name.isEmpty() ? name : (!hostId.isEmpty() ? hostId : id);
+            if (!hostId.isEmpty() && !label.toLowerCase(Locale.ROOT).contains(hostId.toLowerCase(Locale.ROOT))) {
+                label = label + "（" + hostId + "）";
+            }
+            String haystack = (name + " " + hostId + " " + hint + " " + id).toLowerCase(Locale.ROOT);
+            RoomMemberCandidate cand = new RoomMemberCandidate(id, label, haystack);
+            if (seenAll.add(id)) {
+                allCallable.add(cand);
+            }
+            if (preferredModels != null && !preferredModels.isEmpty()) {
+                for (String pref : preferredModels) {
+                    String needle = safe(pref).toLowerCase(Locale.ROOT);
+                    if (!needle.isEmpty() && matchesModelHint(haystack, needle)) {
+                        if (seenPref.add(id)) {
+                            preferredMatched.add(cand);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    private static boolean matchesModelHint(String haystack, String needle) {
+        if (haystack.contains(needle)) return true;
+        if ("antigravity".equals(needle) && haystack.contains("反重力")) return true;
+        if ("反重力".equals(needle) && haystack.contains("antigravity")) return true;
+        if ("deepseek".equals(needle) && (haystack.contains("dsh") || haystack.contains("深度求索"))) return true;
+        return false;
+    }
+
+    private static boolean isRouteNotSupportedReply(TransportReply reply) {
+        return reply != null && !reply.ok
+                && (reply.statusCode == 404 || reply.statusCode == 405 || reply.statusCode == 501);
+    }
+
+    private static JSONObject extractRawJson(TransportReply reply) {
+        if (reply == null) return null;
+        return reply.json != null ? reply.json : parseJsonQuiet(reply.rawBody);
+    }
+
+    private static String extractReplyError(TransportReply reply, String fallback) {
+        if (reply == null) return safe(fallback);
+        JSONObject obj = extractRawJson(reply);
+        if (obj != null) {
+            String err = safe(obj.optString("error", obj.optString("message", "")));
+            if (!err.isEmpty()) return err;
+        }
+        return !reply.error.isEmpty() ? reply.error : safe(fallback);
+    }
+
+    private static boolean isAnonymousUnsupportedPayload(JSONObject body, String errorText) {
+        if (body != null) {
+            if (Boolean.FALSE.equals(body.opt("anonymousSupported"))) return true;
+            String reason = safe(body.optString("reason", "")).toLowerCase(Locale.ROOT);
+            String st = safe(body.optString("status", "")).toLowerCase(Locale.ROOT);
+            if ("anonymous_unsupported".equals(reason) || "anonymous_unsupported".equals(st)) return true;
+            String err = safe(body.optString("error", body.optString("message", "")));
+            if (err.contains("匿名") && (err.contains("不支持") || err.contains("未开启") || err.contains("暂未"))) {
+                return true;
+            }
+        }
+        String low = safe(errorText).toLowerCase(Locale.ROOT);
+        return low.contains("anonymous_unsupported")
+                || (safe(errorText).contains("匿名") && (safe(errorText).contains("不支持") || safe(errorText).contains("未开启")));
+    }
+
+    private static List<ThoughtModelOption> parseThoughtModels(JSONArray arr) {
+        if (arr == null || arr.length() == 0) return Collections.emptyList();
+        List<ThoughtModelOption> out = new ArrayList<>();
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject item = arr.optJSONObject(i);
+            if (item == null) continue;
+            ThoughtModelOption opt = new ThoughtModelOption(
+                    item.optString("host", ""),
+                    item.optString("model", ""),
+                    item.optString("effort", ""),
+                    item.optString("label", "")
+            );
+            if (!opt.host.isEmpty() || !opt.model.isEmpty() || !opt.label.isEmpty()) {
+                out.add(opt);
+            }
+        }
+        return Collections.unmodifiableList(out);
+    }
+
+    private static List<String> extractThoughtParticipantLabels(
+            JSONArray arr, List<ThoughtModelOption> fallbackModels) {
+        List<String> out = new ArrayList<>();
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject item = arr.optJSONObject(i);
+                if (item == null) {
+                    String s = safe(arr.optString(i, ""));
+                    if (!s.isEmpty() && !out.contains(s)) out.add(s);
+                    continue;
+                }
+                String label = safe(item.optString("label", ""));
+                if (label.isEmpty()) label = safe(item.optString("name", ""));
+                if (label.isEmpty()) {
+                    String host = safe(item.optString("host", item.optString("hostId", "")));
+                    String model = safe(item.optString("model", item.optString("sessionId", "")));
+                    label = (!host.isEmpty() && !model.isEmpty()) ? (host + " / " + model)
+                            : (!model.isEmpty() ? model : host);
+                }
+                if (!label.isEmpty() && !out.contains(label)) out.add(label);
+            }
+        }
+        if (out.isEmpty() && fallbackModels != null) {
+            for (ThoughtModelOption opt : fallbackModels) {
+                String d = opt.displayLabel();
+                if (!d.isEmpty() && !out.contains(d)) out.add(d);
+            }
+        }
+        return Collections.unmodifiableList(out);
+    }
+
+    /** Lightweight list response for {@code POST /api/exoskeleton/thought} {@code action="list"}. */
+    public static final class ThoughtListResult {
+        public final boolean ok;
+        public final boolean offline;
+        public final String status;
+        public final List<JSONObject> topics;
+        public final String message;
+
+        public ThoughtListResult(boolean ok, boolean offline, String status, List<JSONObject> topics, String message) {
+            this.ok = ok;
+            this.offline = offline;
+            this.status = safe(status).isEmpty() ? (ok ? "ok" : "failed") : safe(status);
+            this.topics = topics == null || topics.isEmpty()
+                    ? Collections.emptyList()
+                    : Collections.unmodifiableList(new ArrayList<>(topics));
+            this.message = safe(message);
+        }
+
+        public JSONObject toJson() {
+            JSONObject obj = new JSONObject();
+            putQuiet(obj, "ok", ok);
+            putQuiet(obj, "offline", offline);
+            putQuiet(obj, "status", status);
+            JSONArray arr = new JSONArray();
+            for (JSONObject t : topics) arr.put(t);
+            putQuiet(obj, "topics", arr);
+            putQuiet(obj, "message", message);
+            return obj;
+        }
+    }
+
+    /** Lightweight detail response for {@code POST /api/exoskeleton/thought} {@code action="read"}. */
+    public static final class ThoughtDetailResult {
+        public final boolean ok;
+        public final boolean offline;
+        public final String status;
+        public final String topicId;
+        public final JSONObject topic;
+        public final JSONArray floors;
+        public final JSONArray pendingVerifications;
+        public final Object conclusion;
+        public final boolean conclusionStale;
+        public final String message;
+
+        public ThoughtDetailResult(
+                boolean ok,
+                boolean offline,
+                String status,
+                String topicId,
+                JSONObject topic,
+                JSONArray floors,
+                JSONArray pendingVerifications,
+                Object conclusion,
+                String message
+        ) {
+            this.ok = ok;
+            this.offline = offline;
+            this.status = safe(status).isEmpty() ? (ok ? "ok" : "failed") : safe(status);
+            this.topicId = safe(topicId);
+            this.topic = topic;
+            this.floors = floors != null ? floors : new JSONArray();
+            this.pendingVerifications = pendingVerifications != null ? pendingVerifications : new JSONArray();
+            this.conclusion = conclusion;
+            this.conclusionStale = (conclusion instanceof JSONObject)
+                    && ((JSONObject) conclusion).optBoolean("stale", false);
+            this.message = safe(message);
+        }
+
+        public JSONObject toJson() {
+            JSONObject obj = new JSONObject();
+            putQuiet(obj, "ok", ok);
+            putQuiet(obj, "offline", offline);
+            putQuiet(obj, "status", status);
+            putQuiet(obj, "topicId", topicId);
+            if (topic != null) putQuiet(obj, "topic", topic);
+            putQuiet(obj, "floors", floors);
+            putQuiet(obj, "pendingVerifications", pendingVerifications);
+            if (conclusion != null) putQuiet(obj, "conclusion", conclusion);
+            putQuiet(obj, "conclusionStale", conclusionStale);
+            putQuiet(obj, "message", message);
+            return obj;
+        }
+    }
+
+    /** Lightweight reply/state-change result for {@code POST /api/exoskeleton/thought}. */
+    public static final class ThoughtPostResult {
+        public final boolean ok;
+        public final boolean offline;
+        public final String status;
+        public final String topicId;
+        public final String requestId;
+        public final String floorId;
+        public final boolean anonymous;
+        public final String message;
+
+        public ThoughtPostResult(
+                boolean ok,
+                boolean offline,
+                String status,
+                String topicId,
+                String requestId,
+                String floorId,
+                boolean anonymous,
+                String message
+        ) {
+            this.ok = ok;
+            this.offline = offline;
+            this.status = safe(status).isEmpty() ? (ok ? "ok" : "failed") : safe(status);
+            this.topicId = safe(topicId);
+            this.requestId = safe(requestId);
+            this.floorId = safe(floorId);
+            this.anonymous = anonymous;
+            this.message = safe(message);
+        }
+
+        public JSONObject toJson() {
+            JSONObject obj = new JSONObject();
+            putQuiet(obj, "ok", ok);
+            putQuiet(obj, "offline", offline);
+            putQuiet(obj, "status", status);
+            putQuiet(obj, "topicId", topicId);
+            putQuiet(obj, "requestId", requestId);
+            putQuiet(obj, "floorId", floorId);
+            putQuiet(obj, "anonymous", anonymous);
+            putQuiet(obj, "message", message);
+            return obj;
+        }
+    }
+
+    /** Lists unified thought topics via {@code POST /api/exoskeleton/thought} {@code action="list"}. */
+    public static ThoughtListResult listThoughtTopics(String workspaceDir, DesktopTransportPort transport) {
+        if (transport == null) {
+            return new ThoughtListResult(false, true, "offline_single_brain", Collections.emptyList(),
+                    "当前仅手机单脑在线，电脑未连接，无法拉取电脑议题列表。");
+        }
+        JSONObject req = new JSONObject();
+        putQuiet(req, "action", "list");
+        if (!safe(workspaceDir).isEmpty()) {
+            putQuiet(req, "workspaceDir", safe(workspaceDir));
+        }
+        try {
+            TransportReply rep = transport.postJson(ROUTE_THOUGHT, req, DEFAULT_CATCHUP_TIMEOUT_MS);
+            JSONObject data = extractOkJson(rep);
+            if (data == null) {
+                return new ThoughtListResult(false, false,
+                        isRouteNotSupportedReply(rep) ? "route_unsupported" : "failed",
+                        Collections.emptyList(),
+                        extractReplyError(rep, "暂时无法读取统一议题列表。"));
+            }
+            JSONArray rawTopics = data.optJSONArray("topics");
+            List<JSONObject> list = new ArrayList<>();
+            if (rawTopics != null) {
+                for (int i = 0; i < rawTopics.length(); i++) {
+                    JSONObject item = rawTopics.optJSONObject(i);
+                    if (item != null) list.add(item);
+                }
+            }
+            return new ThoughtListResult(true, false, "ok", list, "");
+        } catch (IOException ioErr) {
+            return new ThoughtListResult(false, true, "offline_single_brain", Collections.emptyList(),
+                    "当前未能连上电脑，暂时无法刷新议题列表。");
+        }
+    }
+
+    /** Reads full floors, pending verifications, and conclusion via {@code POST /api/exoskeleton/thought} {@code action="read"}. */
+    public static ThoughtDetailResult readThoughtTopic(String topicId, DesktopTransportPort transport) {
+        String cleanId = safe(topicId);
+        if (cleanId.isEmpty()) {
+            return new ThoughtDetailResult(false, false, "invalid_request", "", null, null, null, null,
+                    "缺少要查看的议题编号。");
+        }
+        if (transport == null) {
+            return new ThoughtDetailResult(false, true, "offline_single_brain", cleanId, null, null, null, null,
+                    "当前仅手机单脑在线，电脑未连接，无法刷新该议题详情。");
+        }
+        JSONObject req = new JSONObject();
+        putQuiet(req, "action", "read");
+        putQuiet(req, "topicId", cleanId);
+        try {
+            TransportReply rep = transport.postJson(ROUTE_THOUGHT, req, DEFAULT_CATCHUP_TIMEOUT_MS);
+            JSONObject data = extractOkJson(rep);
+            if (data == null) {
+                return new ThoughtDetailResult(false, false,
+                        isRouteNotSupportedReply(rep) ? "route_unsupported" : "failed",
+                        cleanId, null, null, null, null,
+                        extractReplyError(rep, "暂时无法读取该议题详情。"));
+            }
+            JSONObject topic = data.optJSONObject("topic");
+            JSONArray floors = data.optJSONArray("floors");
+            JSONArray pending = data.optJSONArray("pendingVerifications");
+            Object conclusion = data.isNull("conclusion") ? null : data.opt("conclusion");
+            return new ThoughtDetailResult(true, false, "ok", cleanId, topic, floors, pending, conclusion, "");
+        } catch (IOException ioErr) {
+            return new ThoughtDetailResult(false, true, "offline_single_brain", cleanId, null, null, null, null,
+                    "当前未能连上电脑，暂时无法刷新该议题内容。");
+        }
+    }
+
+    /** Appends a new floor to a unified thought topic via {@code POST /api/exoskeleton/thought} {@code action="post"}. */
+    public static ThoughtPostResult postThoughtReply(
+            String topicId,
+            String text,
+            boolean anonymous,
+            String requestId,
+            DesktopTransportPort transport
+    ) {
+        String cleanId = safe(topicId);
+        String cleanText = text == null ? "" : text.trim();
+        String cleanReqId = safe(requestId);
+        if (!cleanReqId.matches("[A-Za-z0-9._:@-]{4,80}")) {
+            cleanReqId = "thought_post_" + UUID.randomUUID().toString().replace("-", "").substring(0, 14);
+        }
+        if (cleanId.isEmpty() || cleanText.isEmpty()) {
+            return new ThoughtPostResult(false, false, "invalid_request", cleanId, cleanReqId, "", anonymous,
+                    "请提供有效的议题编号和回复正文。");
+        }
+        if (transport == null) {
+            return new ThoughtPostResult(false, true, "offline_single_brain", cleanId, cleanReqId, "", anonymous,
+                    "当前仅手机单脑在线，电脑未连接，暂无法向该议题追加新楼。");
+        }
+        JSONObject body = new JSONObject();
+        putQuiet(body, "action", "post");
+        putQuiet(body, "topicId", cleanId);
+        putQuiet(body, "text", clip(cleanText, 6000));
+        putQuiet(body, "anonymous", anonymous);
+        putQuiet(body, "requestId", cleanReqId);
+        try {
+            TransportReply rep = transport.postJson(ROUTE_THOUGHT, body, DEFAULT_DELEGATE_TIMEOUT_MS);
+            JSONObject data = extractOkJson(rep);
+            if (data != null) {
+                if (anonymous && Boolean.FALSE.equals(data.opt("anonymousSupported"))) {
+                    return new ThoughtPostResult(false, false, "anonymous_unsupported", cleanId, cleanReqId, "", true,
+                            "当前电脑端暂未开启匿名通道，已暂停发送以免暴露身份。");
+                }
+                JSONObject floorObj = data.optJSONObject("floor");
+                String floorId = safe(data.optString("floorId",
+                        floorObj != null ? floorObj.optString("id", "") : data.optString("id", "")));
+                return new ThoughtPostResult(true, false, "posted", cleanId, cleanReqId, floorId, anonymous,
+                        "已向该议题追加新楼并落盘。");
+            }
+            JSONObject errJson = extractRawJson(rep);
+            String errText = extractReplyError(rep, "");
+            if (anonymous && isAnonymousUnsupportedPayload(errJson, errText)) {
+                return new ThoughtPostResult(false, false, "anonymous_unsupported", cleanId, cleanReqId, "", true,
+                        "当前电脑端暂未开启匿名通道，已暂停发送以免暴露身份。");
+            }
+            if (rep != null && rep.statusCode >= 400 && rep.statusCode < 500) {
+                return new ThoughtPostResult(false, false, "failed", cleanId, cleanReqId, "", anonymous,
+                        !errText.isEmpty() ? errText : ("议题未接受本次追加（HTTP " + rep.statusCode + "）。"));
+            }
+            return new ThoughtPostResult(false, false, "outcome_unknown", cleanId, cleanReqId, "", anonymous,
+                    "回复已发出但未确认结果（请求号：" + cleanReqId + "），为避免重复未重发，请先刷新核对。");
+        } catch (IOException ioErr) {
+            return new ThoughtPostResult(false, false, "outcome_unknown", cleanId, cleanReqId, "", anonymous,
+                    "回复已发出但未确认结果（请求号：" + cleanReqId + "），为避免重复未重发，请先刷新核对。");
+        }
+    }
+
+    /** Triggers another deliberation round via {@code POST /api/exoskeleton/thought} {@code action="rethink"}. */
+    public static ThoughtPostResult rethinkThoughtTopic(
+            String topicId,
+            String requestId,
+            DesktopTransportPort transport
+    ) {
+        String cleanId = safe(topicId);
+        String cleanReqId = safe(requestId);
+        if (!cleanReqId.matches("[A-Za-z0-9._:@-]{4,80}")) {
+            cleanReqId = "thought_rethink_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+        }
+        if (cleanId.isEmpty()) {
+            return new ThoughtPostResult(false, false, "invalid_request", "", cleanReqId, "", false,
+                    "缺少要重新思考的议题编号。");
+        }
+        if (transport == null) {
+            return new ThoughtPostResult(false, true, "offline_single_brain", cleanId, cleanReqId, "", false,
+                    "当前仅手机单脑在线，电脑未连接，暂无法发起新一轮多脑重审。");
+        }
+        JSONObject body = new JSONObject();
+        putQuiet(body, "action", "rethink");
+        putQuiet(body, "topicId", cleanId);
+        putQuiet(body, "requestId", cleanReqId);
+        try {
+            TransportReply rep = transport.postJson(ROUTE_THOUGHT, body, DEFAULT_DELEGATE_TIMEOUT_MS);
+            JSONObject data = extractOkJson(rep);
+            if (data != null) {
+                String st = safe(data.optString("status", "running"));
+                String floorId = safe(data.optString("floorId", data.optString("roundId", "")));
+                return new ThoughtPostResult(true, false, st.isEmpty() ? "running" : st, cleanId, cleanReqId, floorId, false,
+                        "已发起新一轮多脑重新思考。");
+            }
+            if (rep != null && rep.statusCode >= 400 && rep.statusCode < 500) {
+                String detail = extractReplyError(rep, "HTTP " + rep.statusCode);
+                return new ThoughtPostResult(false, false, "failed", cleanId, cleanReqId, "", false,
+                        "电脑端未接受重新思考请求（" + detail + "）。");
+            }
+            return new ThoughtPostResult(false, false, "outcome_unknown", cleanId, cleanReqId, "", false,
+                    "重审请求已发出但未确认结果（请求号：" + cleanReqId + "），为避免重复未重发，请先刷新核对。");
+        } catch (IOException ioErr) {
+            return new ThoughtPostResult(false, false, "outcome_unknown", cleanId, cleanReqId, "", false,
+                    "重审请求已发出但未确认结果（请求号：" + cleanReqId + "），为避免重复未重发，请先刷新核对。");
+        }
+    }
+
+    private static List<String> extractGroupMemberIds(JSONObject groupObj, List<String> fallback) {
+        if (groupObj == null) return fallback == null ? Collections.emptyList() : fallback;
+        JSONArray members = groupObj.optJSONArray("members");
+        if (members == null || members.length() == 0) {
+            return fallback == null ? Collections.emptyList() : fallback;
+        }
+        List<String> out = new ArrayList<>();
+        for (int i = 0; i < members.length(); i++) {
+            JSONObject m = members.optJSONObject(i);
+            if (m == null) continue;
+            String id = safe(m.optString("id", ""));
+            if (!id.isEmpty() && !out.contains(id)) out.add(id);
+        }
+        return out.isEmpty() ? (fallback == null ? Collections.emptyList() : fallback) : out;
+    }
+
+    private static JSONObject extractOkJson(TransportReply reply) {
+        if (reply == null || !reply.ok || reply.statusCode < 200 || reply.statusCode >= 300) return null;
+        JSONObject obj = reply.json != null ? reply.json : parseJsonQuiet(reply.rawBody);
+        if (obj == null) return null;
+        if (obj.has("ok") && !obj.optBoolean("ok", false)) return null;
+        return obj;
+    }
+
+    private static String extractPostedMessageId(JSONObject postJson) {
+        if (postJson == null) return "";
+        String direct = safe(postJson.optString("messageId", ""));
+        if (!direct.isEmpty()) return direct;
+        JSONObject msg = postJson.optJSONObject("message");
+        return msg != null ? safe(msg.optString("id", "")) : "";
+    }
+
+    /**
+     * Exports the OpenAI function-calling schema for {@link #TOOL_START_MULTI_BRAIN_TOPIC}.
+     * Kept separate from {@link #exportOpenAiToolSchemas()} so existing 4-tool contracts remain intact.
+     */
+    public static JSONObject exportMultiBrainTopicToolSchema() {
+        JSONObject props = new JSONObject();
+        putQuiet(props, "question", jsonProp("string", "要让多个助手一起思考或讨论的问题与背景"));
+        putQuiet(props, "anonymous", jsonProp("boolean", "可选，是否开启匿名身份隔离（与首轮盲评独立），默认 false"));
+        putQuiet(props, "blind_first_round", jsonProp("boolean", "可选，是否开启首轮盲评（首轮彼此不可见，与匿名身份独立），默认 false"));
+        JSONObject prefModels = jsonProp("array", "可选，希望邀请参与讨论的助手或模型偏好列表，留空自动选择当前在线助手");
+        putQuiet(prefModels, "items", jsonProp("string", "助手或模型名，如 codex、antigravity、dsh"));
+        putQuiet(props, "preferred_models", prefModels);
+        putQuiet(props, "workspace_dir", jsonProp("string", "可选的电脑项目目录；发起免项目自由议题时默认留空即可"));
+        putQuiet(props, "preset", jsonProp("string", "可选快捷讨论预设，如 pair（一键双脑首轮盲评并立即开跑）；留空且未指定模型时仅开帖不暗中调模型"));
+        return buildOpenAiFunctionSchema(
+                TOOL_START_MULTI_BRAIN_TOPIC,
+                "免绑定项目发起多脑自由议题或匿名讨论：电脑在线时在讨论区真实建群并落盘首帖，电脑离线时如实说明仅手机单脑在线并给出下一步引导。",
+                props,
+                Collections.singletonList("question")
+        );
     }
 
     private static JSONObject buildOpenAiFunctionSchema(

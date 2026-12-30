@@ -24,6 +24,8 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -388,6 +390,7 @@ public class CommandCoordinator {
                     : HarnessV2Contracts.ApprovalDecision.DENY;
         }
         default void onNaturalIntentCandidates(NaturalIntentBridge.IntentAnalysis analysis, String originalText) {}
+        default void onMultiBrainTopicReady(LocalUtilityToolPack.MultiBrainTopicResult result) {}
     }
 
     /** 统一会话快照与本地实用工具缓存（供 F3 NaturalIntentBridge 与离线三句速览共用）。 */
@@ -541,6 +544,39 @@ public class CommandCoordinator {
             if (b == null || b.text.isEmpty()) continue;
             String kind = DualSpeedGroupTimelineView.category(b.kind);
             sb.append(i + 1).append(". 【").append(kind).append("】").append(b.text).append('\n');
+        }
+        return sb.toString().trim();
+    }
+
+    static String formatMultiBrainTopicReplyMarkdown(LocalUtilityToolPack.MultiBrainTopicResult res) {
+        if (res == null) {
+            return "暂时未能发起多脑讨论，请稍后重试。";
+        }
+        StringBuilder sb = new StringBuilder();
+        if (res.ok) {
+            sb.append(res.message).append('\n');
+            if (!res.title.isEmpty()) {
+                sb.append("议题名称：").append(res.title).append('\n');
+            }
+            if (!res.roomId.isEmpty()) {
+                sb.append("议题编号：").append(res.roomId).append('\n');
+            } else if (!res.topicId.isEmpty()) {
+                sb.append("议题编号：").append(res.topicId).append('\n');
+            }
+            if (!res.openEntry.isEmpty()) {
+                sb.append("查看入口：").append(res.openEntry).append('\n');
+            }
+            if (!res.openUrl.isEmpty() && !res.openEntry.contains(res.openUrl)) {
+                sb.append("议题地址：").append(res.openUrl).append('\n');
+            }
+            if (!res.nextStepHint.isEmpty()) {
+                sb.append(res.nextStepHint);
+            }
+            return sb.toString().trim();
+        }
+        sb.append(res.message.isEmpty() ? "当前仅手机单脑在线，暂无法拉起多台电脑助手参与讨论。" : res.message);
+        if (!res.nextStepHint.isEmpty()) {
+            sb.append('\n').append(res.nextStepHint);
         }
         return sb.toString().trim();
     }
@@ -1004,6 +1040,498 @@ public class CommandCoordinator {
     public static void notifyStreamControlAck(String action, boolean ok, String message, JSONObject raw) {
         UiSink s = activeSink;
         if (s != null) s.onStreamControlAck(action, ok, message, raw);
+    }
+
+    // ==================== 异步排队回复闭环（QueuedReplyTracker）与迟到补帧兜底 ====================
+
+    static final long QUEUED_TRACK_MAX_WINDOW_MS = 300_000L;
+    static final long QUEUED_TRACK_FAST_POLL_MS = 3_000L;
+    static final long QUEUED_TRACK_SLOW_POLL_MS = 6_000L;
+    static final long QUEUED_TRACK_PUSH_BACKED_POLL_MS = 15_000L;
+    private static final long QUEUED_TRACK_FAST_PHASE_MS = 30_000L;
+
+    static final class QueuedReplyPollResult {
+        final boolean completed;
+        final boolean failed;
+        final String reply;
+        final String error;
+        final String state;
+
+        QueuedReplyPollResult(boolean completed, boolean failed, String reply, String error, String state) {
+            this.completed = completed;
+            this.failed = failed;
+            this.reply = reply == null ? "" : reply.trim();
+            this.error = error == null ? "" : error.trim();
+            this.state = state == null ? "" : state.trim();
+        }
+
+        static QueuedReplyPollResult pending(String state) {
+            return new QueuedReplyPollResult(false, false, "", "", state);
+        }
+
+        static QueuedReplyPollResult completed(String reply, String state) {
+            return new QueuedReplyPollResult(true, false, reply, "", state);
+        }
+
+        static QueuedReplyPollResult failed(String error, String state) {
+            return new QueuedReplyPollResult(false, true, "", error, state);
+        }
+    }
+
+    interface QueuedReceiptFetcher {
+        QueuedReplyPollResult fetch(
+                String targetHostId,
+                String targetSessionId,
+                String workspaceDir,
+                String requestId,
+                String deliveryId
+        );
+    }
+
+    interface QueuedReplyCallback {
+        void onReplyArrived(String replyText, String state);
+        void onFailed(String errorText);
+        default void onExpired() {}
+    }
+
+    interface SessionPushRegistrar {
+        void register(ExoStreamHub.SessionUpdateListener listener);
+        void unregister(ExoStreamHub.SessionUpdateListener listener);
+        boolean isPushActive();
+    }
+
+    private static final ExecutorService QUEUED_TRACKER_POOL = Executors.newCachedThreadPool(r -> {
+        Thread t = new Thread(r, "sm-queued-reply-tracker");
+        t.setDaemon(true);
+        return t;
+    });
+
+    private static final ConcurrentHashMap<String, QueuedReplyTracker> ACTIVE_QUEUED_TRACKERS =
+            new ConcurrentHashMap<>();
+    private static final Set<String> DELIVERED_ASYNC_REPLY_KEYS = ConcurrentHashMap.newKeySet();
+
+    static boolean markAsyncReplyDelivered(String key) {
+        String clean = key == null ? "" : key.trim();
+        if (clean.isEmpty()) return true;
+        if (DELIVERED_ASYNC_REPLY_KEYS.size() > 256) {
+            DELIVERED_ASYNC_REPLY_KEYS.clear();
+        }
+        return DELIVERED_ASYNC_REPLY_KEYS.add(clean);
+    }
+
+    static QueuedReplyPollResult parseQueuedReceiptResponse(
+            JSONObject data,
+            String expectedRequestId,
+            String expectedDeliveryId
+    ) {
+        if (data == null || !data.optBoolean("ok", false)) {
+            return QueuedReplyPollResult.pending("unavailable");
+        }
+        String expReq = expectedRequestId == null ? "" : expectedRequestId.trim();
+        String expDel = expectedDeliveryId == null ? "" : expectedDeliveryId.trim();
+        String respReq = data.optString("requestId", "").trim();
+        String respDel = data.optString("deliveryId", "").trim();
+        if (!expReq.isEmpty() && !respReq.isEmpty() && !expReq.equals(respReq)) {
+            return QueuedReplyPollResult.pending("mismatch_request");
+        }
+        if (!expDel.isEmpty() && !respDel.isEmpty() && !expDel.equals(respDel)) {
+            return QueuedReplyPollResult.pending("mismatch_delivery");
+        }
+        String state = data.optString("state", data.optString("deliveryStatus", "")).trim().toLowerCase(Locale.ROOT);
+        boolean partial = data.optBoolean("partial", false);
+        String reply = data.optString("reply", "").trim();
+        if ("failed".equals(state) || "rejected".equals(state)) {
+            String err = data.optString("error", "").trim();
+            return QueuedReplyPollResult.failed(err.isEmpty() ? "电脑未能完成排队请求" : err, state);
+        }
+        boolean completed = !partial && !reply.isEmpty()
+                && ("replied".equals(state) || data.optBoolean("completed", false));
+        if (completed) {
+            return QueuedReplyPollResult.completed(reply, !state.isEmpty() ? state : "replied");
+        }
+        return QueuedReplyPollResult.pending(state);
+    }
+
+    /**
+     * 主台面异步 queued 回复有界跟踪器：
+     * - 监听 ExoStreamHub.SessionUpdateListener 实时推送信号，收到匹配更新即刻唤醒核对；
+     * - 无推送时按有界短轮询兜底（前 30s 每 3s，之后每 6s；推送活跃时放慢至 15s），上限 5 分钟；
+     * - 收到正式回复后幂等回调并自动注销监听器，杜绝线程与监听器泄漏。
+     */
+    static final class QueuedReplyTracker {
+        final String trackingKey;
+        final String targetHostId;
+        final String targetSessionId;
+        final String workspaceDir;
+        final String requestId;
+        final String deliveryId;
+
+        private final long maxTrackWindowMs;
+        private final long fastPollMs;
+        private final long slowPollMs;
+        private final long pushBackedPollMs;
+        private final SessionPushRegistrar pushRegistrar;
+        private final QueuedReceiptFetcher fetcher;
+        private final QueuedReplyCallback callback;
+        private final ExecutorService executor;
+
+        private final Object wakeLock = new Object();
+        private final AtomicBoolean started = new AtomicBoolean(false);
+        private final AtomicBoolean finished = new AtomicBoolean(false);
+        private volatile boolean wakePending = false;
+        private volatile String directArrivedReply = "";
+        private volatile boolean directFailed = false;
+        private volatile String directError = "";
+        private volatile ExoStreamHub.SessionUpdateListener registeredListener;
+
+        QueuedReplyTracker(
+                String targetHostId,
+                String targetSessionId,
+                String workspaceDir,
+                String requestId,
+                String deliveryId,
+                long maxTrackWindowMs,
+                long fastPollMs,
+                long slowPollMs,
+                long pushBackedPollMs,
+                SessionPushRegistrar pushRegistrar,
+                QueuedReceiptFetcher fetcher,
+                QueuedReplyCallback callback,
+                ExecutorService executor
+        ) {
+            this.targetHostId = targetHostId == null ? "" : targetHostId.trim();
+            this.targetSessionId = targetSessionId == null ? "" : targetSessionId.trim();
+            this.workspaceDir = workspaceDir == null ? "" : workspaceDir.trim();
+            this.requestId = requestId == null ? "" : requestId.trim();
+            this.deliveryId = deliveryId == null ? "" : deliveryId.trim();
+            this.trackingKey = !this.deliveryId.isEmpty()
+                    ? ("del:" + this.deliveryId)
+                    : (!this.requestId.isEmpty() ? ("req:" + this.requestId) : ("sess:" + this.targetHostId + ":" + this.targetSessionId));
+            this.maxTrackWindowMs = Math.max(200L, maxTrackWindowMs);
+            this.fastPollMs = Math.max(50L, fastPollMs);
+            this.slowPollMs = Math.max(this.fastPollMs, slowPollMs);
+            this.pushBackedPollMs = Math.max(this.slowPollMs, pushBackedPollMs);
+            this.pushRegistrar = pushRegistrar;
+            this.fetcher = fetcher;
+            this.callback = callback;
+            this.executor = executor != null ? executor : QUEUED_TRACKER_POOL;
+        }
+
+        boolean matchesUpdate(String hId, String sId, String delId, String reqId) {
+            String cDel = delId == null ? "" : delId.trim();
+            String cReq = reqId == null ? "" : reqId.trim();
+            if (!cDel.isEmpty() && !deliveryId.isEmpty()) {
+                return deliveryId.equals(cDel);
+            }
+            if (!cReq.isEmpty() && !requestId.isEmpty()) {
+                return requestId.equals(cReq);
+            }
+            String cSid = sId == null ? "" : sId.trim();
+            String cHost = hId == null ? "" : hId.trim();
+            if (!cSid.isEmpty() && !targetSessionId.isEmpty() && targetSessionId.equals(cSid)) {
+                return cHost.isEmpty() || targetHostId.isEmpty() || targetHostId.equals(cHost);
+            }
+            return false;
+        }
+
+        void start() {
+            if (!started.compareAndSet(false, true)) return;
+            ExoStreamHub.SessionUpdateListener listener = (hId, sId, delId, reqId, state) -> {
+                if (finished.get()) return;
+                if (matchesUpdate(hId, sId, delId, reqId)) {
+                    nudgeNow();
+                }
+            };
+            registeredListener = listener;
+            if (pushRegistrar != null) {
+                try { pushRegistrar.register(listener); } catch (Throwable ignored) {}
+            }
+            executor.execute(this::runLoop);
+        }
+
+        void nudgeNow() {
+            synchronized (wakeLock) {
+                wakePending = true;
+                wakeLock.notifyAll();
+            }
+        }
+
+        void deliverDirectOutcome(boolean ok, String reply, String error) {
+            if (finished.get()) return;
+            if (ok && reply != null && !reply.trim().isEmpty()) {
+                directArrivedReply = reply.trim();
+                nudgeNow();
+            } else if (!ok) {
+                directFailed = true;
+                directError = error == null ? "" : error.trim();
+                nudgeNow();
+            }
+        }
+
+        void cancel() {
+            if (finished.compareAndSet(false, true)) {
+                cleanup();
+                synchronized (wakeLock) {
+                    wakeLock.notifyAll();
+                }
+            }
+        }
+
+        boolean isFinished() {
+            return finished.get();
+        }
+
+        private void cleanup() {
+            ExoStreamHub.SessionUpdateListener l = registeredListener;
+            registeredListener = null;
+            if (l != null && pushRegistrar != null) {
+                try { pushRegistrar.unregister(l); } catch (Throwable ignored) {}
+            }
+            ACTIVE_QUEUED_TRACKERS.remove(trackingKey, this);
+        }
+
+        private void runLoop() {
+            final long startedAt = System.currentTimeMillis();
+            final long deadline = startedAt + maxTrackWindowMs;
+            try {
+                // 首次稍作等待或被推送立刻唤醒后再拉回执，避免刚 queued 0ms 就立刻空轮询一次
+                waitForNextTick(Math.min(fastPollMs, maxTrackWindowMs));
+                while (!finished.get() && !emergencyStopRequested) {
+                    if (!directArrivedReply.isEmpty()) {
+                        if (finished.compareAndSet(false, true)) {
+                            cleanup();
+                            if (callback != null) callback.onReplyArrived(directArrivedReply, "replied");
+                        }
+                        return;
+                    }
+                    if (directFailed) {
+                        if (finished.compareAndSet(false, true)) {
+                            cleanup();
+                            if (callback != null) {
+                                callback.onFailed(directError.isEmpty() ? "电脑未能完成排队请求" : directError);
+                            }
+                        }
+                        return;
+                    }
+                    if (fetcher != null) {
+                        QueuedReplyPollResult res = null;
+                        try {
+                            res = fetcher.fetch(targetHostId, targetSessionId, workspaceDir, requestId, deliveryId);
+                        } catch (Throwable ignored) {}
+                        if (res != null && res.completed && !res.reply.isEmpty()) {
+                            if (finished.compareAndSet(false, true)) {
+                                cleanup();
+                                if (callback != null) callback.onReplyArrived(res.reply, res.state);
+                            }
+                            return;
+                        }
+                        if (res != null && res.failed) {
+                            if (finished.compareAndSet(false, true)) {
+                                cleanup();
+                                if (callback != null) {
+                                    callback.onFailed(res.error.isEmpty() ? "电脑未能完成排队请求" : res.error);
+                                }
+                            }
+                            return;
+                        }
+                    }
+                    long now = System.currentTimeMillis();
+                    long remaining = deadline - now;
+                    if (remaining <= 0L) break;
+                    long elapsed = now - startedAt;
+                    boolean pushActive = pushRegistrar != null && pushRegistrar.isPushActive();
+                    long interval = pushActive
+                            ? pushBackedPollMs
+                            : (elapsed < QUEUED_TRACK_FAST_PHASE_MS ? fastPollMs : slowPollMs);
+                    waitForNextTick(Math.min(interval, remaining));
+                }
+                if (finished.compareAndSet(false, true)) {
+                    cleanup();
+                    if (callback != null) callback.onExpired();
+                }
+            } finally {
+                cleanup();
+            }
+        }
+
+        private void waitForNextTick(long waitMs) {
+            if (waitMs <= 0L) return;
+            synchronized (wakeLock) {
+                if (wakePending || finished.get()) {
+                    wakePending = false;
+                    return;
+                }
+                try {
+                    wakeLock.wait(waitMs);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    finished.set(true);
+                }
+                wakePending = false;
+            }
+        }
+    }
+
+    private static final SessionPushRegistrar GLOBAL_SESSION_PUSH_REGISTRAR = new SessionPushRegistrar() {
+        @Override
+        public void register(ExoStreamHub.SessionUpdateListener listener) {
+            ExoStreamHub.addSessionUpdateListener(listener);
+        }
+
+        @Override
+        public void unregister(ExoStreamHub.SessionUpdateListener listener) {
+            ExoStreamHub.removeSessionUpdateListener(listener);
+        }
+
+        @Override
+        public boolean isPushActive() {
+            return ExoStreamHub.hasActiveSessionPush();
+        }
+    };
+
+    private static void startQueuedReplyTracking(
+            Context app,
+            ExoHostProfileStore.HostProfile hostProfile,
+            String localSessionId,
+            String targetHostId,
+            String targetSessionId,
+            String workspaceDir,
+            String requestId,
+            String deliveryId,
+            String actorTag,
+            String originalPrompt
+    ) {
+        String cleanDel = deliveryId == null ? "" : deliveryId.trim();
+        String cleanReq = requestId == null ? "" : requestId.trim();
+        if (hostProfile == null || (cleanDel.isEmpty() && cleanReq.isEmpty())) return;
+        String cleanTargetHost = targetHostId == null ? "" : targetHostId.trim();
+        String cleanTargetSid = targetSessionId == null ? "" : targetSessionId.trim();
+        String cleanWs = workspaceDir == null ? "" : workspaceDir.trim();
+        String finalActor = (actorTag != null && !actorTag.trim().isEmpty()) ? actorTag.trim() : "电脑外骨骼";
+
+        QueuedReceiptFetcher fetcher = (hId, sId, ws, reqId, delId) -> {
+            if (app != null && (AutoStealthGuard.isTrueStealthActive(app)
+                    || ConfigManager.isCleanShieldStealthActive(app))) {
+                return QueuedReplyPollResult.pending("stealth");
+            }
+            JSONObject body = new JSONObject();
+            try {
+                body.put("action", "receipt");
+                if (!hId.isEmpty()) body.put("targetHostId", hId);
+                if (!sId.isEmpty()) body.put("sessionId", sId);
+                if (!ws.isEmpty()) body.put("workspaceDir", ws);
+                if (!reqId.isEmpty()) body.put("requestId", reqId);
+                if (!delId.isEmpty()) body.put("deliveryId", delId);
+                if (app != null && !hId.isEmpty() && !"codex".equals(hId) && !sId.isEmpty()) {
+                    try {
+                        RemoteTurnStore store = new RemoteTurnStore(
+                                app.getSharedPreferences("remote_codex_receipts", Context.MODE_PRIVATE), hostProfile);
+                        String scope = store.existingScope();
+                        if (!scope.isEmpty()) body.put("receiptScope", scope);
+                    } catch (Throwable ignored) {}
+                }
+            } catch (Throwable ignored) {
+                return QueuedReplyPollResult.pending("build_error");
+            }
+            ExoRemoteClient.EngineJsonResponse resp = ExoRemoteClient.requestEngineJson(
+                    app, hostProfile, "POST", "/api/exoskeleton/mobile/chat", body);
+            if (resp == null || !resp.ok || resp.data == null) {
+                return QueuedReplyPollResult.pending("network_wait");
+            }
+            return parseQueuedReceiptResponse(resp.data, reqId, delId);
+        };
+
+        String dedupeKey = !cleanDel.isEmpty() ? ("del:" + cleanDel) : ("req:" + cleanReq);
+        QueuedReplyCallback callback = new QueuedReplyCallback() {
+            @Override
+            public void onReplyArrived(String replyText, String state) {
+                if (replyText == null || replyText.trim().isEmpty()) return;
+                if (!markAsyncReplyDelivered(dedupeKey)) return;
+                String finalReply = replyText.trim();
+                appendTextPairToHistory(originalPrompt != null ? originalPrompt : "", finalReply);
+                if (app != null) {
+                    HarnessSessionStore.saveLlmHistory(app, localSessionId, snapshotHistory());
+                    ExoNotificationSync.completeTaskProgress(
+                            app,
+                            "engine_chat",
+                            !MainActivity.isChatForegroundVisible(),
+                            finalActor + " 已回复",
+                            finalReply);
+                    OverlayHudManager.updateStatus(app, finalActor,
+                            finalReply.length() > 100 ? finalReply.substring(0, 100) + "…" : finalReply);
+                }
+                emitAssistantMessage(app, localSessionId, finalReply, finalActor);
+            }
+
+            @Override
+            public void onFailed(String errorText) {
+                if (!markAsyncReplyDelivered(dedupeKey + ":fail")) return;
+                String msg = (errorText != null && !errorText.trim().isEmpty())
+                        ? ("排队任务未能完成：" + errorText.trim())
+                        : "排队任务未能完成，请核对电脑端状态。";
+                emitSystemNote(app, localSessionId, msg);
+            }
+        };
+
+        QueuedReplyTracker tracker = new QueuedReplyTracker(
+                cleanTargetHost, cleanTargetSid, cleanWs, cleanReq, cleanDel,
+                QUEUED_TRACK_MAX_WINDOW_MS, QUEUED_TRACK_FAST_POLL_MS,
+                QUEUED_TRACK_SLOW_POLL_MS, QUEUED_TRACK_PUSH_BACKED_POLL_MS,
+                GLOBAL_SESSION_PUSH_REGISTRAR, fetcher, callback, QUEUED_TRACKER_POOL);
+        QueuedReplyTracker prev = ACTIVE_QUEUED_TRACKERS.put(tracker.trackingKey, tracker);
+        if (prev != null) prev.cancel();
+        tracker.start();
+    }
+
+    static void cancelAllQueuedReplyTrackers() {
+        for (QueuedReplyTracker t : ACTIVE_QUEUED_TRACKERS.values()) {
+            if (t != null) t.cancel();
+        }
+        ACTIVE_QUEUED_TRACKERS.clear();
+    }
+
+    /**
+     * 兜底接收 ExoStreamHub 超出宽限后迟到的 session.send_ack 补帧：
+     * 若命中排队跟踪器则立刻驱动收敛；否则若带有效回复则幂等落盘主会话并刷新 UI，绝不静默丢失。
+     */
+    public static void notifyStreamOrphanSendAck(
+            Context app,
+            String requestId,
+            String hostId,
+            String sessionId,
+            String deliveryId,
+            boolean ok,
+            String reply,
+            String error
+    ) {
+        String cleanReq = requestId == null ? "" : requestId.trim();
+        String cleanDel = deliveryId == null ? "" : deliveryId.trim();
+        String cleanReply = reply == null ? "" : reply.trim();
+
+        for (QueuedReplyTracker tracker : ACTIVE_QUEUED_TRACKERS.values()) {
+            if (tracker != null && tracker.matchesUpdate(hostId, sessionId, cleanDel, cleanReq)) {
+                tracker.deliverDirectOutcome(ok, cleanReply, error);
+                return;
+            }
+        }
+        if (ok && !cleanReply.isEmpty()) {
+            String dedupeKey = !cleanDel.isEmpty() ? ("del:" + cleanDel)
+                    : (!cleanReq.isEmpty() ? ("req:" + cleanReq) : ("orphan:" + cleanReply.hashCode()));
+            if (!markAsyncReplyDelivered(dedupeKey)) return;
+            String targetLocalSession = activeRunningSessionId;
+            if ((targetLocalSession == null || targetLocalSession.trim().isEmpty()) && app != null) {
+                try {
+                    targetLocalSession = HarnessSessionStore.getActiveSessionId(app);
+                } catch (Throwable ignored) {}
+            }
+            if (targetLocalSession == null || targetLocalSession.trim().isEmpty()) {
+                targetLocalSession = "default";
+            }
+            String actor = (hostId != null && !hostId.trim().isEmpty())
+                    ? ExoHostProfileStore.resolveDefaultAgentLabel(hostId.trim())
+                    : "电脑外骨骼";
+            emitAssistantMessage(app, targetLocalSession, cleanReply, actor);
+        }
     }
 
     public static boolean isAgentLoopRunning() {
@@ -2303,6 +2831,60 @@ public class CommandCoordinator {
                     emitAssistantMessage(app, sessionId, briefMd, "群聊三句速览（本机缓存）");
                     return;
                 }
+                if (!localOnlyConstraint
+                        && LocalUtilityToolPack.TOOL_START_MULTI_BRAIN_TOPIC.equals(intent.suggestedToolName)) {
+                    LocalUtilityToolPack.MultiBrainTopicRequest topicReq =
+                            new LocalUtilityToolPack.MultiBrainTopicRequest(
+                                    text,
+                                    NaturalIntentBridge.isAnonymousDiscussionHint(text),
+                                    NaturalIntentBridge.extractPreferredModelHints(text),
+                                    "",
+                                    "",
+                                    LocalUtilityToolPack.DEFAULT_DELEGATE_TIMEOUT_MS,
+                                    "",
+                                    NaturalIntentBridge.isBlindFirstRoundHint(text));
+                    LocalUtilityToolPack.DesktopTransportPort pairedPort =
+                            desktopOnlineForIntent ? tryBuildPairedDesktopPort(app, Collections.emptyList()) : null;
+                    if (pairedPort != null) {
+                        LocalUtilityToolPack.MultiBrainTopicResult topicRes =
+                                LocalUtilityToolPack.startMultiBrainTopic(topicReq, pairedPort);
+                        if (topicRes.ok) {
+                            String replyMd = formatMultiBrainTopicReplyMarkdown(topicRes);
+                            appendTextPairToHistory(text, replyMd);
+                            HarnessSessionStore.saveLlmHistory(app, sessionId, snapshotHistory());
+                            emitToolAudit(app, sessionId, true, "发起多脑自由议题", topicRes.toJson().toString());
+                            emitAssistantMessage(app, sessionId, replyMd, "多脑自由议题");
+                            if (intentSink != null) {
+                                intentSink.onMultiBrainTopicReady(topicRes);
+                            }
+                            return;
+                        }
+                        if (!topicRes.offline) {
+                            String failMd = formatMultiBrainTopicReplyMarkdown(topicRes);
+                            appendTextPairToHistory(text, failMd);
+                            HarnessSessionStore.saveLlmHistory(app, sessionId, snapshotHistory());
+                            emitToolAudit(app, sessionId, false, "发起多脑自由议题", topicRes.toJson().toString());
+                            emitAssistantMessage(app, sessionId, failMd, "多脑自由议题");
+                            return;
+                        }
+                    }
+                    ModelProfileManager.syncPrimaryFromPrefs(app);
+                    String localKeyNow = ModelProfileManager.getApiKeyForSlot(app, "primary");
+                    if (localKeyNow.isEmpty()) {
+                        LocalUtilityToolPack.MultiBrainTopicResult offlineRes =
+                                LocalUtilityToolPack.startMultiBrainTopic(topicReq, null);
+                        String offlineMd = formatMultiBrainTopicReplyMarkdown(offlineRes);
+                        appendTextPairToHistory(text, offlineMd);
+                        HarnessSessionStore.saveLlmHistory(app, sessionId, snapshotHistory());
+                        emitAssistantMessage(app, sessionId, offlineMd, "单脑离线说明");
+                        if (intentSink != null) {
+                            intentSink.onMultiBrainTopicReady(offlineRes);
+                        }
+                        return;
+                    }
+                    emitSystemNote(app, sessionId,
+                            "当前电脑未连接，仅手机单脑在线，暂无法拉起多台电脑模型一起讨论。先由手机单脑整理一版初稿，也可记为本机待讨论议题，连上电脑后再一键拉群。");
+                }
             }
 
             // Stage 0.5: 路由层隐私硬锁（localOnly == true 时物理阻断一切云端模型与电脑远端发送）
@@ -2430,6 +3012,17 @@ public class CommandCoordinator {
                                 desktopProgressNotifStarted = false;
                                 HarnessSessionStore.appendTimelineEvent(app, sessionId, HarnessSessionStore.TYPE_SYSTEM,
                                         "投递回执", sr.reply, true, null);
+                                startQueuedReplyTracking(
+                                        app,
+                                        activeEngineHost,
+                                        sessionId,
+                                        !sr.hostId.isEmpty() ? sr.hostId : targetAgentId,
+                                        !sr.sessionId.isEmpty() ? sr.sessionId : targetSid,
+                                        targetWs,
+                                        sr.requestId,
+                                        sr.receipt.deliveryId,
+                                        streamActorTag,
+                                        streamText);
                                 return;
                             }
                             String replyText = !sr.reply.isEmpty() ? sr.reply : "已收到电脑端实时响应。";
@@ -2545,6 +3138,19 @@ public class CommandCoordinator {
                             ExoNotificationSync.cancelTaskProgress(app, "engine_chat");
                             desktopProgressNotifStarted = false;
                             emitSystemNote(app, sessionId, ecr.reply.trim().isEmpty() ? "已排队，等待电脑签收。" : ecr.reply);
+                            String queuedDeliveryId = (ecr.receipt != null && !ecr.receipt.deliveryId.isEmpty())
+                                    ? ecr.receipt.deliveryId : ecr.taskId;
+                            startQueuedReplyTracking(
+                                    app,
+                                    activeEngineHost,
+                                    sessionId,
+                                    !ecr.hostId.isEmpty() ? ecr.hostId : targetAgentId,
+                                    pinned != null ? pinned.sessionId : "",
+                                    pinned != null ? pinned.workspaceDir : "",
+                                    reqId,
+                                    queuedDeliveryId,
+                                    actorTag,
+                                    httpPromptUsed);
                             return;
                         }
                         UiSink sDone = activeSink;
@@ -3306,6 +3912,8 @@ public class CommandCoordinator {
             return "正在整理群聊三句速览...";
         } else if (LocalUtilityToolPack.TOOL_DELEGATE_TO_DESKTOP_SESSION.equals(name)) {
             return "正在转交电脑原会话并核对回执...";
+        } else if (LocalUtilityToolPack.TOOL_START_MULTI_BRAIN_TOPIC.equals(name)) {
+            return "正在发起多脑自由议题并落盘讨论区...";
         }
         return "正在处理...";
     }
@@ -3759,7 +4367,8 @@ public class CommandCoordinator {
                     || LocalUtilityToolPack.TOOL_READ_LOCAL_DOCUMENT.equals(name)
                     || LocalUtilityToolPack.TOOL_FETCH_RETURN_CATCHUP.equals(name)
                     || "request_room_catchup".equals(name)
-                    || LocalUtilityToolPack.TOOL_DELEGATE_TO_DESKTOP_SESSION.equals(name)) {
+                    || LocalUtilityToolPack.TOOL_DELEGATE_TO_DESKTOP_SESSION.equals(name)
+                    || LocalUtilityToolPack.TOOL_START_MULTI_BRAIN_TOPIC.equals(name)) {
                 return executeLocalUtilityTool(app, sessionId, name, args, null, null);
             }
 
@@ -3918,7 +4527,71 @@ public class CommandCoordinator {
             return out;
         }
 
+        if (LocalUtilityToolPack.TOOL_START_MULTI_BRAIN_TOPIC.equals(name)) {
+            String question = safeArgs.optString("question",
+                    safeArgs.optString("topic", safeArgs.optString("text", ""))).trim();
+            boolean anonymous = safeArgs.optBoolean("anonymous",
+                    NaturalIntentBridge.isAnonymousDiscussionHint(question));
+            String wsDir = safeArgs.optString("workspace_dir",
+                    safeArgs.optString("workspaceDir", "")).trim();
+            String requestId = safeArgs.optString("request_id",
+                    safeArgs.optString("requestId", "")).trim();
+            String preset = safeArgs.optString("preset", "").trim();
+            boolean defaultBlind = "pair".equalsIgnoreCase(preset)
+                    || NaturalIntentBridge.isBlindFirstRoundHint(question);
+            boolean blindFirstRound = safeArgs.has("blind_first_round")
+                    ? safeArgs.optBoolean("blind_first_round", defaultBlind)
+                    : safeArgs.optBoolean("blindFirstRound", defaultBlind);
+            List<String> preferredModels = extractPreferredModelsArg(safeArgs);
+
+            AccessPolicyManager.DecisionResult policy = AccessPolicyManager.evaluateLocalAction(
+                    app, LocalUtilityToolPack.TOOL_START_MULTI_BRAIN_TOPIC, question, false);
+            if (policy.isBlockedPrivacy()) {
+                JSONObject blocked = new JSONObject()
+                        .put("ok", false)
+                        .put("offline", false)
+                        .put("blockedPrivacy", true)
+                        .put("status", "blocked_privacy")
+                        .put("message", policy.reason);
+                emitToolAudit(app, sessionId, false, "发起多脑自由议题（隐私拦截）", blocked.toString());
+                return blocked.toString();
+            }
+
+            LocalUtilityToolPack.MultiBrainTopicRequest req =
+                    new LocalUtilityToolPack.MultiBrainTopicRequest(
+                            question, anonymous, preferredModels, wsDir, requestId,
+                            LocalUtilityToolPack.DEFAULT_DELEGATE_TIMEOUT_MS, preset, blindFirstRound);
+            LocalUtilityToolPack.DesktopTransportPort transport = desktopOverride != null
+                    ? desktopOverride
+                    : tryBuildPairedDesktopPort(app, Collections.emptyList());
+            LocalUtilityToolPack.MultiBrainTopicResult res =
+                    LocalUtilityToolPack.startMultiBrainTopic(req, transport);
+            String out = res.toJson().toString();
+            emitToolAudit(app, sessionId, res.ok, "发起多脑自由议题", out);
+            UiSink sinkNow = activeSink;
+            if (sinkNow != null && (res.ok || res.offline)) {
+                sinkNow.onMultiBrainTopicReady(res);
+            }
+            return out;
+        }
+
         return buildUnknownToolJson(name);
+    }
+
+    private static List<String> extractPreferredModelsArg(JSONObject safeArgs) {
+        List<String> list = extractStringArrayArg(safeArgs, "preferred_models");
+        if (!list.isEmpty()) return list;
+        list = extractStringArrayArg(safeArgs, "preferredModels");
+        if (!list.isEmpty()) return list;
+        String rawStr = safeArgs.optString("preferred_models",
+                safeArgs.optString("preferredModels", "")).trim();
+        if (rawStr.isEmpty()) return Collections.emptyList();
+        List<String> parsed = new ArrayList<>();
+        for (String part : rawStr.split("[,，、;；\\s]+")) {
+            String clean = part == null ? "" : part.trim();
+            if (!clean.isEmpty() && !parsed.contains(clean)) parsed.add(clean);
+        }
+        return parsed;
     }
 
     private static LocalUtilityToolPack.DesktopTransportPort tryBuildPairedDesktopPort(
@@ -4678,7 +5351,8 @@ public class CommandCoordinator {
                 || "configure_workspace".equals(toolName)
                 || "record_asset_route".equals(toolName)
                 || "request_credential_card".equals(toolName)
-                || "read_share_link".equals(toolName)) {
+                || "read_share_link".equals(toolName)
+                || LocalUtilityToolPack.TOOL_START_MULTI_BRAIN_TOPIC.equals(toolName)) {
             return false;
         }
 

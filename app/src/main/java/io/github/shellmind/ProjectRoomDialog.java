@@ -1,10 +1,11 @@
 package io.github.shellmind;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.app.Dialog;
+import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.text.Editable;
 import android.text.InputType;
@@ -13,9 +14,12 @@ import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
 import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -182,6 +186,107 @@ final class ProjectRoomDialog {
         }
     }
 
+    static final int FEED_CACHE_MAX_ROOMS = 6;
+
+    /** 有界 LRU 群聊 Feed 热缓存（最近 6 个群），重进同群 0ms 即时上屏。 */
+    static final class RoomFeedLruCache {
+        private final int maxSize;
+        private final java.util.LinkedHashMap<String, Feed> map;
+
+        RoomFeedLruCache(int maxSize) {
+            this.maxSize = Math.max(1, maxSize);
+            this.map = new java.util.LinkedHashMap<String, Feed>(16, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Feed> eldest) {
+                    return size() > RoomFeedLruCache.this.maxSize;
+                }
+            };
+        }
+
+        synchronized void put(String key, Feed feed) {
+            if (key == null || key.isEmpty() || feed == null) return;
+            Feed copy = new Feed();
+            copy.messages.putAll(feed.messages);
+            copy.people.putAll(feed.people);
+            copy.candidates.putAll(feed.candidates);
+            copy.pending.putAll(feed.pending);
+            copy.cursor = feed.cursor;
+            copy.roomSeq = feed.roomSeq;
+            copy.loaded = feed.loaded;
+            map.put(key, copy);
+        }
+
+        synchronized Feed get(String key) {
+            if (key == null || key.isEmpty()) return null;
+            Feed cached = map.get(key);
+            if (cached == null) return null;
+            Feed copy = new Feed();
+            copy.messages.putAll(cached.messages);
+            copy.people.putAll(cached.people);
+            copy.candidates.putAll(cached.candidates);
+            copy.pending.putAll(cached.pending);
+            copy.cursor = cached.cursor;
+            copy.roomSeq = cached.roomSeq;
+            copy.loaded = cached.loaded;
+            return copy;
+        }
+
+        synchronized int size() {
+            return map.size();
+        }
+
+        synchronized void clear() {
+            map.clear();
+        }
+    }
+
+    static final RoomFeedLruCache ROOM_FEED_CACHE = new RoomFeedLruCache(FEED_CACHE_MAX_ROOMS);
+
+    /**
+     * 判断合并新消息后是否必须滚到底部（纯 JVM 可单测）：
+     * - 加载更早历史页绝不滚底；
+     * - 刚发完消息、首次无缓存加载、或合并前已处于底部 -> 必滚底；
+     * - 用户正在上方翻看历史 -> 绝不强拉回底。
+     */
+    static boolean shouldScrollToBottomAfterMerge(
+            boolean olderPage,
+            boolean wasAtBottomBeforeMerge,
+            boolean justSentMessage,
+            boolean initialLoad
+    ) {
+        if (olderPage) return false;
+        return justSentMessage || initialLoad || wasAtBottomBeforeMerge;
+    }
+
+    /** 群聊兜底轮询不再依赖脆弱的 hasWindowFocus()，仅绑定活跃挂载与宿主前台状态。 */
+    static boolean shouldPollRoom(boolean roomActive, boolean hostResumed, boolean viewingOtherConv) {
+        return roomActive && hostResumed && !viewingOtherConv;
+    }
+
+    /** 有实时 room.updated 推送时 8 秒兜底轮询；无实时推送时缩短为 3.5 秒快速轮询。 */
+    static long computeRoomPollDelayMs(boolean hasActiveRoomPush) {
+        return hasActiveRoomPush ? 8000L : 3500L;
+    }
+
+    /** 优先使用预加载或本地热缓存命中的群元数据，跳过多余的 loadProjects() 全量请求。 */
+    static Project resolvePreloadedProject(Project preloaded, String initialDir, List<Project> cachedProjects) {
+        if (preloaded != null && !preloaded.dir.isEmpty()) return preloaded;
+        String targetDir = initialDir == null ? "" : initialDir.trim();
+        if (targetDir.isEmpty() || cachedProjects == null || cachedProjects.isEmpty()) return null;
+        for (Project p : cachedProjects) {
+            if (p != null && ProjectRoomClient.sameWorkspaceDir(p.dir, targetDir)) {
+                return p;
+            }
+        }
+        return null;
+    }
+
+    static String feedCacheKey(String pairKey, String workspaceDir) {
+        String normDir = ProjectRoomClient.normalizeWorkspaceDir(workspaceDir);
+        if (normDir.isEmpty()) return "";
+        return (pairKey == null ? "" : pairKey.trim()) + "|" + normDir;
+    }
+
     /** 群聊行内审批直连电脑分发接口（默认直连 ExoStreamHub.sendDecisionResolveAsync，便于单测替换）。 */
     interface InlineApprovalDispatcher {
         void resolve(
@@ -275,6 +380,7 @@ final class ProjectRoomDialog {
     /**
      * 展示层投影规范化：按当前群名册动态刷新每条消息的作者可读名，同时 100% 原样保留消息正文 text、
      * 附件与所有底层精确标识（id / sessionId / refMessageId / refVersionId / threadId）。
+     * 若消息处于匿名未揭盲保护态，严禁通过名册反查真实作者名，只使用干净化名。
      */
     static List<HarnessV2Contracts.DualSpeedMessage> normalizeMessagesForHumanDisplay(
             List<HarnessV2Contracts.DualSpeedMessage> rawMessages,
@@ -284,20 +390,191 @@ final class ProjectRoomDialog {
         List<HarnessV2Contracts.DualSpeedMessage> out = new ArrayList<>(rawMessages.size());
         for (HarnessV2Contracts.DualSpeedMessage m : rawMessages) {
             if (m == null) continue;
-            boolean own = "user".equals(m.role) || "human".equals(m.role);
-            String cleanActor = own
-                    ? (m.actor.isEmpty() ? "我" : cleanHumanParticipantName(m.actor, "owner", feed))
-                    : cleanHumanParticipantName(m.actor, m.sessionId, feed);
+            String cleanActor;
+            if (m.isAnonymousProtected()) {
+                cleanActor = DualSpeedGroupTimelineView.resolveDisplaySenderName(m);
+            } else {
+                boolean own = "user".equals(m.role) || "human".equals(m.role);
+                cleanActor = own
+                        ? (m.actor.isEmpty() ? "我" : cleanHumanParticipantName(m.actor, "owner", feed))
+                        : cleanHumanParticipantName(m.actor, m.sessionId, feed);
+            }
             if (cleanActor.equals(m.actor)) {
                 out.add(m);
             } else {
                 out.add(new HarnessV2Contracts.DualSpeedMessage(
                         m.id, m.roomId, m.spaceKind, m.role, cleanActor, m.sessionId,
                         m.text, m.createdAt, m.visibility, m.threadId,
-                        m.refMessageId, m.refVersionId, m.liveState, m.deliveryChannel, m.attachments));
+                        m.refMessageId, m.refVersionId, m.liveState, m.deliveryChannel, m.attachments,
+                        m.anonymous, m.anonymousAlias, m.revealed));
             }
         }
         return out;
+    }
+
+    /**
+     * 匿名讨论防泄密闸门（纯 JVM 可单测）：
+     * - 未揭盲匿名消息：拦截点击跳真实原会话，返回 false 并给出轻提示，防止暴露真实模型/宿主身份；
+     * - 揭盲后或普通消息：允许跳转原会话并返回 true。
+     */
+    static boolean handleSenderSelection(
+            HarnessV2Contracts.DualSpeedMessage message,
+            Runnable onAllowOpenOriginal,
+            Consumer<String> onBlockedFeedback
+    ) {
+        if (message == null) return false;
+        if (message.isAnonymousProtected()) {
+            if (onBlockedFeedback != null) {
+                onBlockedFeedback.accept(DualSpeedGroupTimelineView.ANONYMOUS_JUMP_BLOCKED_HINT);
+            }
+            return false;
+        }
+        if (!DualSpeedGroupTimelineView.canJumpToOriginalSession(message)) {
+            return false;
+        }
+        if (onAllowOpenOriginal != null) {
+            onAllowOpenOriginal.run();
+        }
+        return true;
+    }
+
+    private static final java.util.regex.Pattern SUBSTANTIVE_ACTION_SIGNAL_PATTERN =
+            java.util.regex.Pattern.compile("(?:结论|决定|拍板|方案|建议|里程碑|已完成|已修复|验收通过|总结|行动项|下一步|风险|排查)");
+
+    /**
+     * 为有实质结论、较长回复或里程碑标记的楼层按需构建轻量操作卡（纯 JVM 可单测）：
+     * - 绝不给用户普通短句或纯机器过程日志乱挂卡；
+     * - 提供「转给电脑执行」与「沉淀为知识卡」双动作，精确锚定楼层 roomId 与 messageId。
+     */
+    static Map<String, HarnessV2Contracts.ContextualActionCard> buildContextualActionCards(
+            List<HarnessV2Contracts.DualSpeedMessage> messages,
+            Feed feed
+    ) {
+        if (messages == null || messages.isEmpty()) return Collections.emptyMap();
+        java.util.LinkedHashMap<String, HarnessV2Contracts.ContextualActionCard> cards =
+                new java.util.LinkedHashMap<>();
+        for (HarnessV2Contracts.DualSpeedMessage m : messages) {
+            if (m == null || m.id.isEmpty()) continue;
+            if ("user".equals(m.role) || "human".equals(m.role)) continue;
+            if (DualSpeedGroupTimelineView.isMachineProcessLog(m)) continue;
+            String body = m.text == null ? "" : m.text.trim();
+            if (body.isEmpty()) continue;
+
+            Message raw = feed != null ? feed.messages.get(m.id) : null;
+            boolean markedMilestone = raw != null && (
+                    (raw.rawJson != null && (raw.rawJson.optBoolean("milestone", false)
+                            || "milestone".equalsIgnoreCase(raw.rawJson.optString("tag", ""))))
+                            || "milestone".equalsIgnoreCase(raw.kind)
+                            || "decision".equalsIgnoreCase(raw.kind)
+                            || "deliverable".equalsIgnoreCase(raw.kind)
+                            || !raw.recordType.isEmpty()
+            );
+            boolean hasConclusionSignal = SUBSTANTIVE_ACTION_SIGNAL_PATTERN.matcher(body).find();
+            int lineCount = body.split("\\r?\\n", -1).length;
+            boolean isSubstantiveLength = body.codePointCount(0, body.length()) >= 80 || lineCount >= 3;
+            if (!markedMilestone && !hasConclusionSignal && !isSubstantiveLength) {
+                continue;
+            }
+            String titleText = markedMilestone ? "里程碑后续操作" : "讨论结论操作";
+            String summaryText = buildActionCardSummary(body);
+            cards.put(m.id, new HarnessV2Contracts.ContextualActionCard(
+                    "room-action:" + m.id,
+                    "delegate_desktop",
+                    titleText,
+                    summaryText,
+                    "转给电脑执行",
+                    "沉淀为知识卡",
+                    m.refVersionId,
+                    m.roomId,
+                    m.id
+            ));
+        }
+        return cards.isEmpty() ? Collections.emptyMap() : Collections.unmodifiableMap(cards);
+    }
+
+    private static String buildActionCardSummary(String rawBody) {
+        if (rawBody == null || rawBody.isEmpty()) return "";
+        String firstLine = rawBody;
+        for (String line : rawBody.split("\\r?\\n")) {
+            String t = line != null ? line.trim() : "";
+            if (!t.isEmpty()) {
+                firstLine = t;
+                break;
+            }
+        }
+        String cleaned = MarkdownRenderer.toPlainSummary(firstLine);
+        String compact = (cleaned.isEmpty() ? firstLine : cleaned).replaceAll("\\s+", " ").trim();
+        if (compact.codePointCount(0, compact.length()) <= 44) return compact;
+        return compact.substring(0, compact.offsetByCodePoints(0, 43)) + "…";
+    }
+
+    static final String STALE_CONCLUSION_DELEGATE_WARNING =
+            "已有新补充，原结论已陈旧，请先回读最新楼层";
+
+    /** 判定当前议题结论是否已陈旧（conclusion.stale == true）。 */
+    static boolean isConclusionStaleForDelegation(
+            ThoughtTopicSnapshot snapshot,
+            boolean trackedConclusionStale
+    ) {
+        return trackedConclusionStale || (snapshot != null && snapshot.conclusionStale);
+    }
+
+    /**
+     * 转委托前陈旧结论守卫（纯 JVM 可单测）：
+     * 若当前议题 conclusion.stale == true，明确提醒并阻断直接委托，返回 false；
+     * 仅在结论有效时放行，返回 true。
+     */
+    static boolean guardDelegateBeforeLaunch(
+            boolean conclusionStale,
+            Runnable onAllowDelegate,
+            Consumer<String> onStaleBlocked
+    ) {
+        if (conclusionStale) {
+            if (onStaleBlocked != null) {
+                onStaleBlocked.accept(STALE_CONCLUSION_DELEGATE_WARNING);
+            }
+            return false;
+        }
+        if (onAllowDelegate != null) {
+            onAllowDelegate.run();
+        }
+        return true;
+    }
+
+    /** 拼装楼层转委托给电脑的执行上下文（保留原文零正则清洗，兼容免目录自由话题帖 group-*）。 */
+    static String buildDelegatePromptFromRoomMessage(
+            Project project,
+            HarnessV2Contracts.DualSpeedMessage message
+    ) {
+        String roomTitle = cleanHumanRoomTitle(project);
+        String roomDir = project != null ? project.dir : (message != null ? message.roomId : "");
+        boolean isTopicGroup = (project != null && project.isCustomGroup) || roomDir.startsWith("group-");
+        StringBuilder sb = new StringBuilder();
+        sb.append(isTopicGroup
+                ? ("请根据自由话题「" + roomTitle + "」中的以下讨论结论执行后续处理")
+                : ("请根据项目群「" + roomTitle + "」中的以下讨论结论执行后续处理"));
+        if (message != null) {
+            String shortVer = DualSpeedGroupTimelineView.formatHumanShortVersion(message.refVersionId);
+            if (!shortVer.isEmpty()) {
+                sb.append("（").append(shortVer).append("）");
+            }
+            sb.append("：\n\n");
+            sb.append(message.text);
+        }
+        return sb.toString();
+    }
+
+    /** 提取当前楼层的知识卡来源溯源信息（sourceRoomId / sourceThreadId / sourceMessageId）。 */
+    static ExoMemorySyncClient.MemorySourceProvenance buildMemoryProvenanceFromRoomMessage(
+            Project project,
+            HarnessV2Contracts.DualSpeedMessage message
+    ) {
+        String roomId = project != null && !project.dir.isEmpty()
+                ? project.dir
+                : (message != null ? message.roomId : "");
+        String threadId = message != null ? message.threadId : "";
+        String messageId = message != null ? message.id : "";
+        return new ExoMemorySyncClient.MemorySourceProvenance(roomId, threadId, messageId);
     }
 
     /** 从原始群消息 JSON 中提取独立的 detail 技术细节字段，供前端首屏折叠、按需展开。 */
@@ -462,6 +739,102 @@ final class ProjectRoomDialog {
         );
     }
 
+    /** 保留上次选定发送对象与离群/不可用安全校验结果（纯 JVM 可单测）。 */
+    static final class StickyRecipientResolution {
+        final List<String> keptDestinations;
+        final List<String> removedUnavailableIds;
+        final boolean explicitSilent;
+        final boolean requiresRechooseNotice;
+        final String noticeText;
+
+        StickyRecipientResolution(
+                List<String> keptDestinations,
+                List<String> removedUnavailableIds,
+                boolean explicitSilent,
+                boolean requiresRechooseNotice,
+                String noticeText
+        ) {
+            this.keptDestinations = keptDestinations == null
+                    ? Collections.emptyList()
+                    : Collections.unmodifiableList(new ArrayList<>(keptDestinations));
+            this.removedUnavailableIds = removedUnavailableIds == null
+                    ? Collections.emptyList()
+                    : Collections.unmodifiableList(new ArrayList<>(removedUnavailableIds));
+            this.explicitSilent = explicitSilent;
+            this.requiresRechooseNotice = requiresRechooseNotice;
+            this.noticeText = noticeText == null ? "" : noticeText;
+        }
+    }
+
+    /**
+     * 校验已选发送对象在最新群名册中的可用性（安全红线，纯 JVM 可单测）：
+     * - 仍在群且可发送的成员 -> 保留，消除连发多条时的 3 次重复点选摩擦；
+     * - 若成员已离群或不可用 -> 立即清除失效成员；若原本指定的对象全部离群/不可用，
+     *   绝不静默回退为全员广播（BROADCAST_ALL），强制切入 explicitSilent=true 并给出重选提示！
+     */
+    static StickyRecipientResolution validateStickyDestinationsAgainstRoster(
+            Collection<String> currentDestinations,
+            Feed feed
+    ) {
+        if (currentDestinations == null || currentDestinations.isEmpty()) {
+            return new StickyRecipientResolution(Collections.emptyList(), Collections.emptyList(), false, false, "");
+        }
+        if (feed == null || !feed.loaded) {
+            return new StickyRecipientResolution(new ArrayList<>(currentDestinations), Collections.emptyList(), false, false, "");
+        }
+        List<String> kept = new ArrayList<>();
+        List<String> removed = new ArrayList<>();
+        for (String id : currentDestinations) {
+            if (id == null || id.trim().isEmpty()) continue;
+            String cleanId = id.trim();
+            Person p = feed.people.get(cleanId);
+            if (p != null && p.canSend) {
+                if (!kept.contains(cleanId)) kept.add(cleanId);
+            } else {
+                if (!removed.contains(cleanId)) removed.add(cleanId);
+            }
+        }
+        if (removed.isEmpty()) {
+            return new StickyRecipientResolution(kept, Collections.emptyList(), false, false, "");
+        }
+        if (kept.isEmpty()) {
+            return new StickyRecipientResolution(
+                    Collections.emptyList(),
+                    removed,
+                    true,
+                    true,
+                    "上次选定的成员已离群或不可用，已清除选择，请重新指定成员"
+            );
+        }
+        return new StickyRecipientResolution(
+                kept,
+                removed,
+                false,
+                false,
+                "有 " + removed.size() + " 位已离群或不可用成员已自动移出发送对象"
+        );
+    }
+
+    /**
+     * 发送成功后的粘性收件人决议（纯 JVM 可单测）：
+     * - 发送前定向选了成员 -> 保留仍可用的发送对象供连续发言；若全部离群/不可用，绝不静默广播全群！
+     * - 发送前显式仅发讨论（不提醒）-> 维持不提醒静默态；
+     * - 发送前全群广播 -> 保持全群态。
+     */
+    static StickyRecipientResolution resolvePostSendDestinations(
+            ReplySelectionState beforeSend,
+            Feed feed
+    ) {
+        ReplySelectionState base = beforeSend != null ? beforeSend : ReplySelectionState.empty();
+        if (!base.destinations.isEmpty()) {
+            return validateStickyDestinationsAgainstRoster(base.destinations, feed);
+        }
+        if (base.explicitSilent) {
+            return new StickyRecipientResolution(Collections.emptyList(), Collections.emptyList(), true, false, "");
+        }
+        return new StickyRecipientResolution(Collections.emptyList(), Collections.emptyList(), false, false, "");
+    }
+
     /**
      * 唯一事实源：草稿栏展示文案与提交给 ProjectRoomClient.send(...) 的 targets 严格共读同一份决定。
      */
@@ -534,6 +907,19 @@ final class ProjectRoomDialog {
             Feed feed,
             JSONObject pendingSend
     ) {
+        return buildDraftFromPlan(project, text, state, plan, attachments, false, feed, pendingSend);
+    }
+
+    static Draft buildDraftFromPlan(
+            Project project,
+            String text,
+            ReplySelectionState state,
+            EffectiveSendPlan plan,
+            List<RoomAttachment> attachments,
+            boolean anonymous,
+            Feed feed,
+            JSONObject pendingSend
+    ) {
         if (project == null) throw new IllegalStateException("请先选择一个群聊。");
         ReplySelectionState sel = state != null ? state : ReplySelectionState.empty();
         EffectiveSendPlan eff = plan != null ? plan : buildEffectiveSendPlan(sel, feed);
@@ -548,6 +934,9 @@ final class ProjectRoomDialog {
                 targetIds,
                 eff.silentNoWake,
                 attachments,
+                anonymous,
+                "",
+                false,
                 feed,
                 pendingSend
         );
@@ -684,8 +1073,13 @@ final class ProjectRoomDialog {
     private final UnifiedHarnessShellController shellController;
     private final InlineApprovalDispatcher approvalDispatcher;
     private final RemoteAttachmentStore attachmentStore;
+    private final RecentSpacesStore recentSpaces;
+    private final String pairKey;
     private final LinkedHashSet<String> expanded = new LinkedHashSet<>();
     private final LinkedHashSet<String> expandedThreads = new LinkedHashSet<>();
+    private final LinkedHashSet<String> manuallyCollapsedThreads = new LinkedHashSet<>();
+    private final LinkedHashSet<String> userParticipatedIds = new LinkedHashSet<>();
+    private final LinkedHashSet<String> freshReplyThreads = new LinkedHashSet<>();
     private final LinkedHashSet<String> expandedBodies=new LinkedHashSet<>();
     private final ThemeManager theme;
     private final ProjectRoomClient client;
@@ -702,16 +1096,23 @@ final class ProjectRoomDialog {
             new DualSpeedGroupTimelineView.ApprovalLedger();
     private final List<HarnessV2Contracts.InlineApprovalRequest> pendingApprovals = new ArrayList<>();
     private final ScrollView scroll;
-    private final Button title, refresh, older, send, address, invite, catchupBtn, expandAllBtn, attachBtn;
+    private final Button title, refresh, older, send, address, invite, catchupBtn, expandAllBtn, anonymousBtn;
+    private final FrameLayout attachBtn;
+    private final TextView attachCountBadge;
     private final Button replyModeAuthorBtn, replyModeSilentBtn, verifyPendingBtn, resendPendingBtn, discardPendingBtn;
     private final TextView status, quote, pendingVerifyText;
     private final EditText editor;
+    private final List<Dialog> childDialogs = new ArrayList<>();
     private final LinkedHashSet<String> destinations = new LinkedHashSet<>();
     private final List<RoomAttachment> draftAttachments = new ArrayList<>();
     private Feed feed = new Feed();
     private List<HarnessV2Contracts.DualSpeedMessage> renderedDualMessages = new ArrayList<>();
     private HarnessV2Contracts.CatchupBrief activeCatchupBrief;
     private boolean expandAllThreads = false;
+    private boolean anonymousPostEnabled = false;
+    private boolean currentTopicConclusionStale = false;
+    private boolean stickyRecipientNeedsRechoose = false;
+    private boolean initialRoomLoaded = false;
     private Project project;
     private String replyTo = "";
     private String replyVersionId = "";
@@ -721,8 +1122,18 @@ final class ProjectRoomDialog {
     private boolean explicitSilentMode = false;
     private JSONObject pendingSend;
     private String pendingNotFoundRequestId = "";
+    private Draft lastFailedDraft;
     private HarnessV2Contracts.UnifiedSessionItem roomItem;
     private boolean binding, positionReady, followLatest = true;
+    private boolean forceScrollToBottomPending = false;
+    private boolean pendingRoomReload = false;
+    private boolean embeddedMode = false;
+    private boolean embeddedAttached = false;
+    private boolean hostResumed = true;
+    private ViewGroup embeddedHost;
+    private Runnable embeddedCloseCallback;
+    private RemoteConversationPane.QuickSwitcherCallback quickSwitcherCallback;
+    private Dialog quickSwitcherDialog;
     private int readingY, anchorDelta;
     private String anchorId = "";
     private final Runnable saveAfterScroll = this::rememberRoom;
@@ -730,7 +1141,63 @@ final class ProjectRoomDialog {
     private String review="";
     private final java.util.Map<String,String> invitations=new java.util.HashMap<>();
     private int epoch;
+    private int previewLoadEpoch;
     private long dialogGeneration;
+    private final LinearLayout pushedPreviewStripHost;
+    private final ExoStreamHub.RoomUpdateListener roomUpdateListener = this::onRoomUpdatePush;
+    private final ExoStreamHub.PreviewUpdateListener previewUpdateListener = this::onPreviewUpdatePush;
+
+    private void onPreviewUpdatePush(String wsDir, String versionId, String label, String kind) {
+        if (app == null || app.isFinishing() || app.isDestroyed()) return;
+        app.runOnUiThread(() -> {
+            if (!isRoomActive() || project == null) return;
+            if (!PushedPreviewLauncher.isRealWorkspaceDir(project.dir)) return;
+            if (wsDir != null && !wsDir.trim().isEmpty()
+                    && !ProjectRoomClient.sameWorkspaceDir(project.dir, wsDir)) return;
+            refreshPushedPreviewsForProject(project);
+        });
+    }
+
+    private void refreshPushedPreviewsForProject(final Project targetProject) {
+        if (pushedPreviewStripHost == null) return;
+        final int reqVer = ++previewLoadEpoch;
+        if (targetProject == null || !PushedPreviewLauncher.isRealWorkspaceDir(targetProject.dir)) {
+            pushedPreviewStripHost.removeAllViews();
+            pushedPreviewStripHost.setVisibility(View.GONE);
+            return;
+        }
+        final String targetDir = targetProject.dir;
+        final ExoHostProfileStore.HostProfile host = roomHost;
+        final Runnable onOpenAll = (app instanceof MainActivity)
+                ? () -> ((MainActivity) app).openDesktopFilesPushedTab()
+                : null;
+        AppExecutors.runIo(() -> {
+            ExoMobileFilesClient.PushedPreviewsResult res =
+                    ExoMobileFilesClient.fetchPushedPreviews(app.getApplicationContext(), host, targetDir, 10);
+            app.runOnUiThread(() -> {
+                if (!isRoomActive() || reqVer != previewLoadEpoch || project != targetProject) return;
+                if (res.ok && !res.items.isEmpty()) {
+                    PushedPreviewLauncher.bindInlinePreviewStrip(pushedPreviewStripHost, res.items, theme, onOpenAll);
+                } else {
+                    pushedPreviewStripHost.removeAllViews();
+                    pushedPreviewStripHost.setVisibility(View.GONE);
+                }
+            });
+        });
+    }
+
+    private void onRoomUpdatePush(String wsDir, long roomSeq, String messageId, String reason) {
+        if (app == null || app.isFinishing() || app.isDestroyed()) return;
+        app.runOnUiThread(() -> {
+            if (!isRoomActive() || project == null) return;
+            if (!ProjectRoomClient.sameWorkspaceDir(project.dir, wsDir)) return;
+            if (sending || manualLoading || backgroundPolling) {
+                pendingRoomReload = true;
+                return;
+            }
+            load(false, false);
+        });
+    }
 
     ProjectRoomDialog(Activity activity, ExoHostProfileStore.HostProfile host, boolean projectOnly,
             RemoteConversationState activityChats) {
@@ -752,6 +1219,8 @@ final class ProjectRoomDialog {
                 new UnifiedHarnessShellController.LocalViewStateStore(activity), null);
         this.approvalDispatcher = DEFAULT_APPROVAL_DISPATCHER;
         this.attachmentStore = new RemoteAttachmentStore(activity);
+        this.recentSpaces = RecentSpacesStore.global(activity);
+        this.pairKey = host != null ? RemoteTurnStore.pairKey(host) : "";
         app = activity;
         theme = ThemeManager.load(activity);
         client = new ProjectRoomClient(app, host);
@@ -761,8 +1230,12 @@ final class ProjectRoomDialog {
         root = column();
         root.setBackgroundColor(color(theme.bg));
         root.setOnApplyWindowInsetsListener((v, i) -> {
-            v.setPadding(i.getSystemWindowInsetLeft(), i.getSystemWindowInsetTop(),
-                    i.getSystemWindowInsetRight(), i.getSystemWindowInsetBottom());
+            if (!embeddedMode) {
+                v.setPadding(i.getSystemWindowInsetLeft(), i.getSystemWindowInsetTop(),
+                        i.getSystemWindowInsetRight(), i.getSystemWindowInsetBottom());
+            } else {
+                v.setPadding(0, 0, 0, 0);
+            }
             return i;
         });
         LinearLayout head = row();
@@ -770,18 +1243,24 @@ final class ProjectRoomDialog {
         head.setPadding(dp(10), dp(8), dp(10), dp(8));
         Button close = button("返回", false);
         close.setOnClickListener(v -> {
-            if (shellController != null && shellController.handleBackPress()) {
-                syncExpandedThreadsFromShell();
-                renderDualSpeedTimeline();
-                return;
+            if (handleBackPress()) return;
+            if (embeddedMode) {
+                requestCloseEmbedded();
+            } else {
+                dialog.dismiss();
             }
-            dialog.dismiss();
         });
         head.addView(close);
         title = button("选择群聊", true);
         LinearLayout.LayoutParams titleLp = weighted();
         titleLp.setMargins(dp(8), 0, dp(8), 0);
-        title.setOnClickListener(v -> chooseProject(false));
+        title.setOnClickListener(v -> {
+            if (embeddedMode && quickSwitcherCallback != null) {
+                openQuickSwitcher();
+            } else {
+                chooseProject(false);
+            }
+        });
         head.addView(title, titleLp);
         refresh = button("刷新", false);
         refresh.setOnClickListener(v -> {
@@ -793,6 +1272,9 @@ final class ProjectRoomDialog {
         View headDiv = new View(app);
         headDiv.setBackgroundColor(color(theme.border));
         root.addView(headDiv, new LinearLayout.LayoutParams(-1, 1));
+        pushedPreviewStripHost = column();
+        pushedPreviewStripHost.setVisibility(View.GONE);
+        root.addView(pushedPreviewStripHost, new LinearLayout.LayoutParams(-1, -2));
         LinearLayout tools = row();
         tools.setBackgroundColor(color(theme.bg));
         tools.setPadding(dp(12), dp(6), dp(12), dp(6));
@@ -888,6 +1370,11 @@ final class ProjectRoomDialog {
         discardPendingBtn = chipButton("忽略", false);
         discardPendingBtn.setVisibility(View.GONE);
         discardPendingBtn.setOnClickListener(v -> {
+            if (lastFailedDraft != null) {
+                feed.removeOptimisticByRequestId(lastFailedDraft.requestId);
+                lastFailedDraft = null;
+                renderDualSpeedTimeline();
+            }
             pendingSend = null;
             pendingNotFoundRequestId = "";
             rememberRoom();
@@ -913,8 +1400,18 @@ final class ProjectRoomDialog {
         address = chipButton("选择收件人", true);
         address.setOnClickListener(v -> pickTargets());
         LinearLayout.LayoutParams addrLp = weighted();
-        addrLp.setMarginEnd(dp(8));
+        addrLp.setMarginEnd(dp(6));
         recipientRow.addView(address, addrLp);
+        anonymousBtn = chipButton("匿名发言", false);
+        anonymousBtn.setVisibility(View.GONE);
+        anonymousBtn.setOnClickListener(v -> {
+            anonymousPostEnabled = !anonymousPostEnabled;
+            rememberRoom();
+            sync();
+        });
+        LinearLayout.LayoutParams anonLp = new LinearLayout.LayoutParams(-2, -2);
+        anonLp.setMarginEnd(dp(6));
+        recipientRow.addView(anonymousBtn, anonLp);
         Button latest = chipButton("回到最新", false);
         latest.setOnClickListener(v -> scroll.post(() -> scroll.scrollTo(0, dualTimeline.getHeight() + dp(128))));
         recipientRow.addView(latest);
@@ -922,10 +1419,25 @@ final class ProjectRoomDialog {
         LinearLayout composer = row();
         composer.setBackgroundColor(color(theme.surface));
         composer.setPadding(dp(10), dp(4), dp(10), dp(10));
-        attachBtn = chipButton("附件", false);
-        attachBtn.setOnClickListener(v -> pickRoomAttachments());
-        LinearLayout.LayoutParams atLp = new LinearLayout.LayoutParams(-2, -2);
-        atLp.setMarginEnd(dp(6));
+        attachBtn = AdaptiveCameraLauncher.createUnifiedPlusButton(
+                app,
+                theme,
+                "添加附件：拍照、相册或文件",
+                v -> openUnifiedRoomAttachmentSheet());
+        attachCountBadge = new TextView(app);
+        attachCountBadge.setTextSize(9.5f);
+        attachCountBadge.setTypeface(null, Typeface.BOLD);
+        attachCountBadge.setGravity(Gravity.CENTER);
+        attachCountBadge.setTextColor(color(theme.primaryBtnFg));
+        GradientDrawable badgeBg = new GradientDrawable();
+        badgeBg.setShape(GradientDrawable.OVAL);
+        badgeBg.setColor(color(theme.primaryBtnBg));
+        attachCountBadge.setBackground(badgeBg);
+        attachCountBadge.setVisibility(View.GONE);
+        FrameLayout.LayoutParams acbLp = new FrameLayout.LayoutParams(dp(16), dp(16), Gravity.TOP | Gravity.END);
+        attachBtn.addView(attachCountBadge, acbLp);
+        LinearLayout.LayoutParams atLp = new LinearLayout.LayoutParams(dp(40), dp(40));
+        atLp.setMarginEnd(dp(8));
         composer.addView(attachBtn, atLp);
         editor = input("提醒群内所有会话");
         editor.setMaxLines(4);
@@ -945,11 +1457,263 @@ final class ProjectRoomDialog {
         root.addView(composer);
         scroll.setOnScrollChangeListener((v, x, y, oldX, oldY) -> {
             dualTimeline.clearLocationIfOutside(y, v.getHeight());
-            if (binding || !positionReady || !dialog.isShowing()) return;
+            if (binding || !positionReady || !isRoomActive()) return;
             rememberPosition();
             root.removeCallbacks(saveAfterScroll);
             root.postDelayed(saveAfterScroll, 180);
         });
+    }
+
+    private boolean isRoomActive() {
+        if (app == null || app.isFinishing() || app.isDestroyed()) return false;
+        if (embeddedMode) {
+            return embeddedAttached && root.getParent() != null;
+        }
+        return dialog != null && dialog.isShowing();
+    }
+
+    private String spaceIdFor(Project p) {
+        if (p == null) return "";
+        return "@all".equals(p.dir)
+                ? RecentSpacesStore.globalRoomSpaceId(pairKey)
+                : RecentSpacesStore.roomSpaceId(pairKey, p.dir);
+    }
+
+    String getCurrentSpaceId() {
+        return spaceIdFor(project);
+    }
+
+    boolean hasUnsentDraft() {
+        String txt = editor != null && editor.getText() != null ? editor.getText().toString().trim() : "";
+        return !txt.isEmpty() || !draftAttachments.isEmpty();
+    }
+
+    private boolean isScrollAtBottom() {
+        if (scroll == null || scroll.getChildCount() == 0) return true;
+        int contentH = scroll.getChildAt(0).getHeight();
+        int viewH = scroll.getHeight();
+        if (contentH <= viewH) return true;
+        return (scroll.getScrollY() + viewH) >= (contentH - dp(56));
+    }
+
+    private void scrollToBottomNow() {
+        if (scroll == null) return;
+        followLatest = true;
+        scroll.post(() -> {
+            if (!isRoomActive() || scroll.getChildCount() == 0) return;
+            int targetY = Math.max(0, scroll.getChildAt(0).getHeight() - scroll.getHeight() + dp(128));
+            scroll.scrollTo(0, targetY);
+            readingY = Math.max(0, scroll.getScrollY());
+        });
+    }
+
+    void setHostResumed(boolean resumed) {
+        hostResumed = resumed;
+        if (resumed && isRoomActive() && project != null) {
+            schedule();
+            if (!sending && !manualLoading && !backgroundPolling) {
+                load(false, false);
+            }
+        } else if (!resumed) {
+            rememberRoom();
+            root.removeCallbacks(poll);
+        }
+    }
+
+    boolean handleBackPress() {
+        if (quickSwitcherDialog != null && quickSwitcherDialog.isShowing()) {
+            quickSwitcherDialog.dismiss();
+            quickSwitcherDialog = null;
+            return true;
+        }
+        if (!childDialogs.isEmpty()) {
+            Dialog top = childDialogs.remove(childDialogs.size() - 1);
+            if (top != null && top.isShowing()) {
+                top.dismiss();
+                return true;
+            }
+        }
+        if (shellController != null && shellController.handleBackPress()) {
+            syncExpandedThreadsFromShell();
+            renderDualSpeedTimeline();
+            return true;
+        }
+        return false;
+    }
+
+    private void requestCloseEmbedded() {
+        rememberRoom();
+        Runnable cb = embeddedCloseCallback;
+        if (cb != null) {
+            cb.run();
+        } else {
+            detachEmbedded();
+        }
+    }
+
+    void openCreateTopicDialogFromHost() {
+        showCreateTopicGroupDialog();
+    }
+
+    private void openQuickSwitcher() {
+        if (quickSwitcherCallback == null || app.isFinishing() || app.isDestroyed()) return;
+        rememberRoom();
+        List<RecentSpacesStore.SpaceEntry> spaces = (app instanceof MainActivity)
+                ? ((MainActivity) app).buildUnifiedMessagesEntriesSnapshot()
+                : QuickSpaceSwitcherSheet.buildMergedSpacesForSwitcher(recentSpaces, pairKey);
+        if (quickSwitcherDialog != null && quickSwitcherDialog.isShowing()) {
+            quickSwitcherDialog.dismiss();
+        }
+        quickSwitcherDialog = QuickSpaceSwitcherSheet.show(
+                app,
+                theme,
+                getCurrentSpaceId(),
+                spaces,
+                false,
+                true,
+                new QuickSpaceSwitcherSheet.Callback() {
+                    @Override
+                    public void onSwitchSpace(RecentSpacesStore.SpaceEntry entry) {
+                        quickSwitcherDialog = null;
+                        if (entry == null || entry.spaceId.equals(getCurrentSpaceId())) return;
+                        if ((entry.spaceKind == RecentSpacesStore.SpaceKind.GLOBAL_ROOM
+                                || entry.spaceKind == RecentSpacesStore.SpaceKind.PROJECT_ROOM)
+                                && !entry.workspaceDir.isEmpty()) {
+                            List<Project> cached = recentSpaces != null
+                                    ? recentSpaces.loadRoomProjects(pairKey)
+                                    : Collections.emptyList();
+                            Project matched = resolvePreloadedProject(null, entry.workspaceDir, cached);
+                            if (matched != null) {
+                                open(matched);
+                                return;
+                            }
+                        }
+                        if (quickSwitcherCallback != null) {
+                            quickSwitcherCallback.onSwitchSpace(entry);
+                        }
+                    }
+
+                    @Override
+                    public void onLongPressSpace(RecentSpacesStore.SpaceEntry entry) {
+                        quickSwitcherDialog = null;
+                        if (quickSwitcherCallback != null) quickSwitcherCallback.onLongPressSpace(entry);
+                    }
+
+                    @Override
+                    public void onReturnToInbox() {
+                        quickSwitcherDialog = null;
+                        if (quickSwitcherCallback != null) quickSwitcherCallback.onReturnToInbox();
+                    }
+
+                    @Override
+                    public void onNewLocalChat() {
+                        quickSwitcherDialog = null;
+                        if (quickSwitcherCallback != null) quickSwitcherCallback.onNewLocalChat();
+                    }
+
+                    @Override
+                    public void onManageLocalSessions() {
+                        quickSwitcherDialog = null;
+                        if (quickSwitcherCallback != null) quickSwitcherCallback.onManageLocalSessions();
+                    }
+
+                    @Override
+                    public void onCreateTopicRoom() {
+                        quickSwitcherDialog = null;
+                        showCreateTopicGroupDialog();
+                    }
+
+                    @Override
+                    public void onDismissed() {
+                        quickSwitcherDialog = null;
+                    }
+                }
+        );
+    }
+
+    void attachEmbedded(
+            ViewGroup hostContainer,
+            Project preloadedProject,
+            String initialDir,
+            Runnable onRequestClose,
+            RemoteConversationPane.QuickSwitcherCallback onSwitchRequested
+    ) {
+        if (hostContainer == null) return;
+        final long myGeneration = DIALOG_GUARD.claim();
+        dialogGeneration = myGeneration;
+        embeddedMode = true;
+        embeddedAttached = true;
+        hostResumed = true;
+        embeddedHost = hostContainer;
+        embeddedCloseCallback = onRequestClose;
+        quickSwitcherCallback = onSwitchRequested;
+
+        root.setPadding(0, 0, 0, 0);
+        if (root.getParent() instanceof ViewGroup) {
+            ((ViewGroup) root.getParent()).removeView(root);
+        }
+        hostContainer.removeAllViews();
+        hostContainer.addView(root, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        ExoStreamHub.addRoomUpdateListener(roomUpdateListener);
+        ExoStreamHub.addPreviewUpdateListener(previewUpdateListener);
+        sync();
+
+        String targetDir = (initialDir != null && !initialDir.trim().isEmpty())
+                ? initialDir.trim()
+                : initialProjectDir;
+        List<Project> cachedProjects = recentSpaces != null
+                ? recentSpaces.loadRoomProjects(pairKey)
+                : Collections.emptyList();
+        Project immediate = resolvePreloadedProject(preloadedProject, targetDir, cachedProjects);
+        if (immediate == null && !targetDir.isEmpty()) {
+            // 即便缓存尚未预热，也直接按 targetDir 构造轻占位 Project 直连 history，彻底跳过多余 loadProjects()
+            try {
+                JSONObject stub = new JSONObject()
+                        .put("workspaceDir", targetDir)
+                        .put("title", cleanHumanRoomTitle("", targetDir));
+                immediate = new Project(stub);
+            } catch (Throwable ignored) {}
+        }
+        if (immediate != null) {
+            open(immediate);
+        } else {
+            chooseProject(true);
+        }
+    }
+
+    void detachEmbedded() {
+        if (!embeddedMode && !embeddedAttached) return;
+        epoch++;
+        embeddedAttached = false;
+        hostResumed = false;
+        ExoStreamHub.removeRoomUpdateListener(roomUpdateListener);
+        ExoStreamHub.removePreviewUpdateListener(previewUpdateListener);
+        root.removeCallbacks(poll);
+        root.removeCallbacks(saveAfterScroll);
+        if (quickSwitcherDialog != null && quickSwitcherDialog.isShowing()) {
+            try { quickSwitcherDialog.dismiss(); } catch (Throwable ignored) {}
+        }
+        quickSwitcherDialog = null;
+        dismissChildDialogs();
+        boolean stillActive = DIALOG_GUARD.releaseIfActive(dialogGeneration);
+        if (stillActive) {
+            rememberRoom();
+        }
+        if (project != null && !feed.messages.isEmpty()) {
+            ROOM_FEED_CACHE.put(feedCacheKey(pairKey, project.dir), feed);
+        }
+        roomItem = null;
+        project = null;
+        if (embeddedHost != null && root.getParent() == embeddedHost) {
+            embeddedHost.removeView(root);
+        } else if (root.getParent() instanceof ViewGroup) {
+            ((ViewGroup) root.getParent()).removeView(root);
+        }
+        embeddedHost = null;
+        embeddedCloseCallback = null;
+        quickSwitcherCallback = null;
     }
 
     private void rememberPosition() {
@@ -964,6 +1728,15 @@ final class ProjectRoomDialog {
         if (binding || roomItem == null || shellController.getActiveSession() != roomItem) return;
         if (dialogGeneration > 0L && !DIALOG_GUARD.isCurrent(dialogGeneration)) return;
         root.removeCallbacks(saveAfterScroll);
+        String draftStr = editor.getText().toString();
+        if (project != null && recentSpaces != null) {
+            String sid = spaceIdFor(project);
+            recentSpaces.updateScroll(sid, readingY, anchorId);
+            recentSpaces.updateDraft(sid, draftStr);
+        }
+        if (project != null && !feed.messages.isEmpty()) {
+            ROOM_FEED_CACHE.put(feedCacheKey(pairKey, project.dir), feed);
+        }
         JSONObject state = new JSONObject();
         try {
             state.put("selected", new JSONArray(destinations));
@@ -972,6 +1745,7 @@ final class ProjectRoomDialog {
             state.put("replyAuthorId", replyAuthorId);
             state.put("replyNotifyMode", replyNotifyMode.name());
             state.put("explicitSilent", explicitSilentMode);
+            state.put("anonymousPost", anonymousPostEnabled);
             if (!draftAttachments.isEmpty()) {
                 JSONArray attArr = new JSONArray();
                 for (RoomAttachment att : draftAttachments) {
@@ -986,7 +1760,7 @@ final class ProjectRoomDialog {
             return;
         }
         shellController.rememberRoom(roomItem, readingY, anchorId, anchorDelta,
-                editor.getText().toString(), replyTo, replyVersionId, replyThreadId, state);
+                draftStr, replyTo, replyVersionId, replyThreadId, state);
     }
 
     private void restorePosition(Project chosen) {
@@ -994,7 +1768,7 @@ final class ProjectRoomDialog {
         scroll.getViewTreeObserver().addOnPreDrawListener(new android.view.ViewTreeObserver.OnPreDrawListener() {
             @Override public boolean onPreDraw() {
                 scroll.getViewTreeObserver().removeOnPreDrawListener(this);
-                if (project != chosen || !dialog.isShowing()) return true;
+                if (project != chosen || !isRoomActive()) return true;
                 View row = anchorId.isEmpty() ? null : dualTimeline.findMessage(anchorId);
                 int y = row == null ? readingY : dualTimeline.getTop() + row.getTop() + anchorDelta;
                 scroll.scrollTo(0, followLatest ? scroll.getChildAt(0).getHeight() : y);
@@ -1007,11 +1781,13 @@ final class ProjectRoomDialog {
     }
 
     boolean isShowing() {
-        return dialog != null && dialog.isShowing();
+        return isRoomActive();
     }
 
     void dismiss() {
-        if (dialog != null && dialog.isShowing()) {
+        if (embeddedMode) {
+            detachEmbedded();
+        } else if (dialog != null && dialog.isShowing()) {
             dialog.dismiss();
         }
     }
@@ -1019,7 +1795,12 @@ final class ProjectRoomDialog {
     void show() {
         final long myGeneration = DIALOG_GUARD.claim();
         dialogGeneration = myGeneration;
+        embeddedMode = false;
+        embeddedAttached = false;
+        hostResumed = true;
         dialog.setContentView(root, new ViewGroup.LayoutParams(-1, -1));
+        ExoStreamHub.addRoomUpdateListener(roomUpdateListener);
+        ExoStreamHub.addPreviewUpdateListener(previewUpdateListener);
         dialog.setOnKeyListener((d, keyCode, event) -> {
             if (keyCode == android.view.KeyEvent.KEYCODE_BACK
                     && event != null && event.getAction() == android.view.KeyEvent.ACTION_UP) {
@@ -1033,11 +1814,18 @@ final class ProjectRoomDialog {
         });
         dialog.setOnDismissListener(d -> {
             epoch++;
+            hostResumed = false;
+            ExoStreamHub.removeRoomUpdateListener(roomUpdateListener);
+        ExoStreamHub.removePreviewUpdateListener(previewUpdateListener);
             root.removeCallbacks(poll);
             root.removeCallbacks(saveAfterScroll);
+            dismissChildDialogs();
             boolean stillActive = DIALOG_GUARD.releaseIfActive(myGeneration);
             if (stillActive) {
                 rememberRoom();
+            }
+            if (project != null && !feed.messages.isEmpty()) {
+                ROOM_FEED_CACHE.put(feedCacheKey(pairKey, project.dir), feed);
             }
             roomItem = null;
             project = null;
@@ -1059,7 +1847,118 @@ final class ProjectRoomDialog {
         }
         root.requestApplyInsets();
         sync();
-        chooseProject(true);
+        List<Project> cachedProjects = recentSpaces != null
+                ? recentSpaces.loadRoomProjects(pairKey)
+                : Collections.emptyList();
+        Project immediate = resolvePreloadedProject(null, initialProjectDir, cachedProjects);
+        if (immediate != null) {
+            open(immediate);
+        } else {
+            chooseProject(true);
+        }
+    }
+
+    private void dismissChildDialogs() {
+        for (Dialog d : new ArrayList<>(childDialogs)) {
+            try {
+                if (d != null && d.isShowing()) d.dismiss();
+            } catch (Throwable ignored) {}
+        }
+        childDialogs.clear();
+    }
+
+    /** 主题化圆角弹窗构建器（零裸 AlertDialog.Builder）。 */
+    private Dialog showRoomThemedDialog(
+            String titleText,
+            String messageText,
+            View bodyView,
+            String positiveLabel,
+            Runnable onPositive,
+            String neutralLabel,
+            Runnable onNeutral,
+            String negativeLabel,
+            Runnable onNegative
+    ) {
+        Dialog dlg = new Dialog(app, theme.isDark
+                ? android.R.style.Theme_DeviceDefault_Dialog
+                : android.R.style.Theme_DeviceDefault_Light_Dialog);
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+        LinearLayout card = column();
+        card.setPadding(dp(18), dp(16), dp(18), dp(14));
+        card.setBackground(cardBg(theme.surface, theme.borderStrong, 18));
+
+        if (titleText != null && !titleText.isEmpty()) {
+            TextView tvTitle = label(titleText, true, 16f);
+            tvTitle.setPadding(0, 0, 0, dp(4));
+            card.addView(tvTitle);
+        }
+        if (messageText != null && !messageText.isEmpty()) {
+            ScrollView msgScroll = new ScrollView(app);
+            TextView tvMsg = label(messageText, false, 13.8f);
+            tvMsg.setTextColor(color(theme.textPrimary));
+            tvMsg.setLineSpacing(dp(3), 1f);
+            tvMsg.setPadding(0, dp(4), 0, dp(8));
+            msgScroll.addView(tvMsg);
+            LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(-1, -2);
+            mlp.topMargin = dp(4);
+            mlp.bottomMargin = dp(8);
+            card.addView(msgScroll, mlp);
+        }
+        if (bodyView != null) {
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(-1, -2);
+            blp.topMargin = dp(6);
+            blp.bottomMargin = dp(10);
+            card.addView(bodyView, blp);
+        }
+
+        LinearLayout btnBar = row();
+        btnBar.setPadding(0, dp(4), 0, 0);
+        btnBar.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        if (neutralLabel != null && !neutralLabel.isEmpty()) {
+            Button neu = chipButton(neutralLabel, false);
+            neu.setOnClickListener(v -> {
+                dlg.dismiss();
+                if (onNeutral != null) onNeutral.run();
+            });
+            LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(-2, -2);
+            nlp.setMarginEnd(dp(6));
+            btnBar.addView(neu, nlp);
+        }
+        if (negativeLabel != null && !negativeLabel.isEmpty()) {
+            Button neg = button(negativeLabel, false);
+            neg.setOnClickListener(v -> {
+                dlg.dismiss();
+                if (onNegative != null) onNegative.run();
+            });
+            LinearLayout.LayoutParams neglp = new LinearLayout.LayoutParams(-2, -2);
+            neglp.setMarginEnd(dp(6));
+            btnBar.addView(neg, neglp);
+        }
+        if (positiveLabel != null && !positiveLabel.isEmpty()) {
+            Button pos = button(positiveLabel, true);
+            pos.setOnClickListener(v -> {
+                dlg.dismiss();
+                if (onPositive != null) onPositive.run();
+            });
+            btnBar.addView(pos);
+        }
+        if (btnBar.getChildCount() > 0) {
+            card.addView(btnBar);
+        }
+
+        dlg.setContentView(card);
+        dlg.setOnDismissListener(d -> childDialogs.remove(dlg));
+        childDialogs.add(dlg);
+        dlg.show();
+        Window win = dlg.getWindow();
+        if (win != null) {
+            win.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            int screenW = app.getResources().getDisplayMetrics().widthPixels;
+            int maxW = Math.min(dp(420), Math.round(screenW * 0.90f));
+            win.setLayout(maxW, WindowManager.LayoutParams.WRAP_CONTENT);
+        }
+        return dlg;
     }
 
     private int dp(int n) { return Math.round(n * app.getResources().getDisplayMetrics().density); }
@@ -1149,8 +2048,8 @@ final class ProjectRoomDialog {
 
     private final Runnable poll = new Runnable() {
         @Override public void run() {
-            if (!dialog.isShowing()) return;
-            if (!manualLoading && !backgroundPolling && !sending && project != null && root.hasWindowFocus()) {
+            if (!shouldPollRoom(isRoomActive(), hostResumed, viewingConversation)) return;
+            if (!manualLoading && !backgroundPolling && !sending && project != null) {
                 load(false, false);
             } else {
                 schedule();
@@ -1159,12 +2058,19 @@ final class ProjectRoomDialog {
     };
     private void schedule() {
         root.removeCallbacks(poll);
-        if (dialog.isShowing() && project != null && !viewingConversation) root.postDelayed(poll, 8000);
+        if (shouldPollRoom(isRoomActive(), hostResumed, viewingConversation) && project != null) {
+            long delay = computeRoomPollDelayMs(ExoStreamHub.hasActiveRoomPush());
+            root.postDelayed(poll, delay);
+        }
     }
     private <T> void async(Callable<T> work, Consumer<T> success, boolean write) {
-        async(work, success, write, false);
+        async(work, success, write, false, null);
     }
     private <T> void async(Callable<T> work, Consumer<T> success, boolean write, boolean silentBackgroundPoll) {
+        async(work, success, write, silentBackgroundPoll, null);
+    }
+    private <T> void async(Callable<T> work, Consumer<T> success, boolean write, boolean silentBackgroundPoll,
+                           Consumer<Exception> onError) {
         final int version = epoch;
         final long gen = dialogGeneration;
         if (write) sending = true;
@@ -1174,19 +2080,26 @@ final class ProjectRoomDialog {
         AppExecutors.runIo(() -> {
             T output = null;
             String failure = "";
+            Exception caught = null;
             boolean stale = false;
+            boolean explicitHonestFailure = false;
             try { output = work.call(); }
             catch (Exception e) {
+                caught = e;
                 stale = e instanceof RosterChanged;
+                explicitHonestFailure = e instanceof AnonymousUnsupportedException
+                        || e instanceof OutcomeUnknownException;
                 failure = e instanceof IllegalStateException && e.getMessage() != null
                         ? e.getMessage() : "暂时无法连接这台电脑。";
             }
             final T value = output;
             final String problem = failure;
+            final Exception errObj = caught;
             final boolean changed = stale;
+            final boolean keepExactMessage = explicitHonestFailure;
             app.runOnUiThread(() -> {
                 if (version != epoch || !DIALOG_GUARD.isCurrent(gen)
-                        || !dialog.isShowing() || app.isFinishing() || app.isDestroyed()) return;
+                        || !isRoomActive()) return;
                 if (write) sending = false;
                 else if (silentBackgroundPoll) backgroundPolling = false;
                 else manualLoading = false;
@@ -1194,11 +2107,17 @@ final class ProjectRoomDialog {
                 else {
                     if (changed) review = problem;
                     if (!silentBackgroundPoll || write) {
-                        status.setText(problem + (write && !changed ? " 请先刷新核对，未重发。" : ""));
+                        status.setText(problem + (write && !changed && !keepExactMessage ? " 请先刷新核对，未重发。" : ""));
                     }
                     if (write) Toast.makeText(app, status.getText(), Toast.LENGTH_LONG).show();
+                    if (onError != null && errObj != null) onError.accept(errObj);
                 }
                 sync();
+                if (pendingRoomReload && !sending && !manualLoading && !backgroundPolling && project != null) {
+                    pendingRoomReload = false;
+                    load(false, false);
+                    return;
+                }
                 schedule();
             });
         });
@@ -1223,6 +2142,7 @@ final class ProjectRoomDialog {
     }
 
     private void switchReplyNotifyMode(ReplyNotifyMode mode) {
+        stickyRecipientNeedsRechoose = false;
         ReplySelectionState next = applyReplyNotifyMode(currentReplySelectionState(), mode, feed.people);
         applyReplySelectionState(next);
         rememberRoom();
@@ -1235,11 +2155,34 @@ final class ProjectRoomDialog {
         replyThreadId = "";
         replyAuthorId = "";
         replyNotifyMode = ReplyNotifyMode.NOTIFY_AUTHOR;
-        if (explicitSilentMode && destinations.isEmpty()) {
+        if (explicitSilentMode && destinations.isEmpty() && !stickyRecipientNeedsRechoose) {
             explicitSilentMode = false;
         }
         rememberRoom();
         sync();
+    }
+
+    private void applyStickyRosterValidation(boolean notifyUser) {
+        if (destinations.isEmpty() || !feed.loaded) return;
+        StickyRecipientResolution res = validateStickyDestinationsAgainstRoster(destinations, feed);
+        if (res.removedUnavailableIds.isEmpty()) {
+            stickyRecipientNeedsRechoose = false;
+            return;
+        }
+        destinations.clear();
+        destinations.addAll(res.keptDestinations);
+        if (res.requiresRechooseNotice) {
+            // 安全红线：上次选定的成员全部离群/不可用，绝不静默回退为全员广播！
+            explicitSilentMode = true;
+            stickyRecipientNeedsRechoose = true;
+            if (notifyUser && !res.noticeText.isEmpty()) {
+                status.setText(res.noticeText);
+                tell(res.noticeText);
+            }
+        } else if (notifyUser && !res.noticeText.isEmpty()) {
+            tell(res.noticeText);
+        }
+        rememberRoom();
     }
 
     private void syncExpandedThreadsFromShell() {
@@ -1314,7 +2257,7 @@ final class ProjectRoomDialog {
             if (brief != null && !brief.bullets.isEmpty()) {
                 followLatest = false;
                 scroll.post(() -> {
-                    if (dialog.isShowing() && project == chosen) scroll.scrollTo(0, 0);
+                    if (isRoomActive() && project == chosen) scroll.scrollTo(0, 0);
                 });
             }
         }, false);
@@ -1324,17 +2267,29 @@ final class ProjectRoomDialog {
             new DualSpeedGroupTimelineView.TimelineCallbacks() {
                 @Override
                 public void onToggleThread(String threadId, boolean expand) {
-                    if (expand) expandedThreads.add(threadId);
-                    else expandedThreads.remove(threadId);
+                    if (expand) {
+                        expandedThreads.add(threadId);
+                        manuallyCollapsedThreads.remove(threadId);
+                        freshReplyThreads.remove(threadId);
+                    } else {
+                        expandedThreads.remove(threadId);
+                        manuallyCollapsedThreads.add(threadId);
+                    }
                     if (shellController != null) shellController.setThreadExpanded(threadId, expand);
                     renderDualSpeedTimeline();
                 }
 
                 @Override
                 public void onMemberSelected(HarnessV2Contracts.DualSpeedMessage message) {
-                    if (message == null || message.sessionId.isEmpty()) return;
-                    Message raw = feed.messages.get(message.id);
-                    if (raw != null) openMember(raw, message.sessionId);
+                    handleSenderSelection(message, () -> {
+                        Message raw = feed.messages.get(message.id);
+                        if (raw != null) openMember(raw, message.sessionId);
+                    }, ProjectRoomDialog.this::tell);
+                }
+
+                @Override
+                public void onAnonymousSenderClicked(HarnessV2Contracts.DualSpeedMessage message) {
+                    handleSenderSelection(message, null, ProjectRoomDialog.this::tell);
                 }
 
                 @Override
@@ -1357,6 +2312,7 @@ final class ProjectRoomDialog {
 
                 @Override
                 public void onInterjectThread(String threadId, String refMessageId, String refVersionId) {
+                    stickyRecipientNeedsRechoose = false;
                     Message raw = refMessageId != null ? feed.messages.get(refMessageId) : null;
                     String authorId = raw != null ? raw.fromId : "";
                     ReplySelectionState next = resolveReplySelectionChange(
@@ -1412,7 +2368,7 @@ final class ProjectRoomDialog {
                     approvalDispatcher.resolve(app, request.approvalId, wireChoice, "", wsDir, res ->
                             app.runOnUiThread(() -> {
                                 if (!DIALOG_GUARD.isCurrent(gen) || ver != epoch
-                                        || !dialog.isShowing() || app.isFinishing() || app.isDestroyed()) {
+                                        || !isRoomActive()) {
                                     return;
                                 }
                                 boolean resolved = applyInlineApprovalOutcome(
@@ -1438,11 +2394,13 @@ final class ProjectRoomDialog {
 
                 @Override
                 public void onContextualActionPrimary(HarnessV2Contracts.ContextualActionCard card) {
-                    if (card != null && !card.summary.isEmpty()) tell(card.summary);
+                    handleDelegateActionCard(card);
                 }
 
                 @Override
-                public void onContextualActionSecondary(HarnessV2Contracts.ContextualActionCard card) {}
+                public void onContextualActionSecondary(HarnessV2Contracts.ContextualActionCard card) {
+                    handleSaveMemoryActionCard(card);
+                }
 
                 @Override
                 public void onCancelVersionLockedReply() {
@@ -1464,6 +2422,171 @@ final class ProjectRoomDialog {
                 }
             };
 
+    private HarnessV2Contracts.DualSpeedMessage findRenderedMessageById(String messageId) {
+        if (messageId == null || messageId.trim().isEmpty()) return null;
+        String cleanId = messageId.trim();
+        for (HarnessV2Contracts.DualSpeedMessage m : renderedDualMessages) {
+            if (m != null && cleanId.equals(m.id)) return m;
+        }
+        return null;
+    }
+
+    private void refreshThoughtConclusionStaleQuietly(final Project targetProject) {
+        if (targetProject == null) return;
+        final String dir = targetProject.dir;
+        if (!targetProject.isCustomGroup && !dir.startsWith("group-") && !dir.startsWith("thought-")) {
+            return;
+        }
+        final int ver = epoch;
+        final long gen = dialogGeneration;
+        AppExecutors.runIo(() -> {
+            try {
+                ThoughtTopicSnapshot snap = client.fetchThoughtTopic(dir);
+                final boolean stale = isConclusionStaleForDelegation(snap, false);
+                app.runOnUiThread(() -> {
+                    if (ver != epoch || !DIALOG_GUARD.isCurrent(gen)
+                            || !isRoomActive() || project != targetProject) {
+                        return;
+                    }
+                    currentTopicConclusionStale = stale;
+                });
+            } catch (Throwable ignored) {}
+        });
+    }
+
+    private void handleDelegateActionCard(HarnessV2Contracts.ContextualActionCard card) {
+        if (card == null || project == null) return;
+        final Project chosen = project;
+        boolean allowed = guardDelegateBeforeLaunch(currentTopicConclusionStale, null, warnMsg -> {
+            status.setText(warnMsg);
+            showRoomThemedDialog(
+                    "原结论已陈旧",
+                    warnMsg,
+                    null,
+                    "刷新最新楼层",
+                    () -> {
+                        currentTopicConclusionStale = false;
+                        load(false, true);
+                        refreshThoughtConclusionStaleQuietly(chosen);
+                    },
+                    null,
+                    null,
+                    "知道了",
+                    null
+            );
+        });
+        if (!allowed) {
+            return;
+        }
+        final HarnessV2Contracts.DualSpeedMessage msg = findRenderedMessageById(card.targetSessionId);
+        if (msg == null) {
+            tell("未找到对应的讨论楼层，请刷新后重试。");
+            return;
+        }
+        final String delegatePrompt = buildDelegatePromptFromRoomMessage(chosen, msg);
+        LinearLayout body = column();
+        EditText promptEdit = input("确认或补充给电脑的执行指令");
+        promptEdit.setText(delegatePrompt);
+        promptEdit.setMaxLines(6);
+        body.addView(promptEdit);
+        showRoomThemedDialog(
+                "转给电脑执行",
+                "已自动带出当前楼层原文与讨论上下文，可直接发给电脑执行或带入群草稿。",
+                body,
+                "发给电脑执行",
+                () -> {
+                    String finalPrompt = promptEdit.getText().toString().trim();
+                    if (finalPrompt.isEmpty()) {
+                        tell("执行指令不能为空。");
+                        return;
+                    }
+                    final int ver = epoch;
+                    final long gen = dialogGeneration;
+                    final String roomTitle = cleanHumanRoomTitle(chosen);
+                    final String roomId = chosen.dir;
+                    status.setText("正在转给电脑执行…");
+                    AppExecutors.runIo(() -> {
+                        ExoRemoteClient.DelegateResult dr = ExoRemoteClient.delegateEngineeringCommandToExo(
+                                app.getApplicationContext(), finalPrompt, roomId, roomTitle);
+                        app.runOnUiThread(() -> {
+                            if (ver != epoch || !DIALOG_GUARD.isCurrent(gen)
+                                    || !isRoomActive()) {
+                                return;
+                            }
+                            if (dr != null && dr.accepted) {
+                                String okMsg = dr.pending
+                                        ? "已转给电脑排队处理，完成后会在电脑汇报或原会话回信中通知你。"
+                                        : "电脑已收到并开始处理这项讨论结论。";
+                                status.setText(okMsg);
+                                tell(okMsg);
+                            } else {
+                                String reason = (dr != null && dr.humanReason != null && !dr.humanReason.trim().isEmpty())
+                                        ? dr.humanReason.trim()
+                                        : "未能转给电脑执行，请检查电脑连接后重试。";
+                                status.setText(reason);
+                                tell(reason);
+                            }
+                        });
+                    });
+                },
+                "带入草稿",
+                () -> {
+                    String draftText = promptEdit.getText().toString().trim();
+                    if (!draftText.isEmpty()) {
+                        editor.setText(draftText);
+                        editor.setSelection(draftText.length());
+                    }
+                    dualTimelineCallbacks.onInterjectThread(msg.threadId, msg.id, msg.refVersionId);
+                },
+                "取消",
+                null
+        );
+    }
+
+    private void handleSaveMemoryActionCard(HarnessV2Contracts.ContextualActionCard card) {
+        if (card == null || project == null) return;
+        final Project chosen = project;
+        final HarnessV2Contracts.DualSpeedMessage msg = findRenderedMessageById(card.targetSessionId);
+        if (msg == null || msg.text.trim().isEmpty()) {
+            tell("未找到可沉淀的讨论内容。");
+            return;
+        }
+        final String roomTitle = cleanHumanRoomTitle(chosen);
+        final String cardTitle = roomTitle + " · 讨论结论";
+        final String bodyText = msg.text.trim();
+        final String domain = chosen.isCustomGroup ? "mobile-notes" : "work";
+        final ExoMemorySyncClient.MemorySourceProvenance provenance =
+                buildMemoryProvenanceFromRoomMessage(chosen, msg);
+        final int ver = epoch;
+        final long gen = dialogGeneration;
+        status.setText("正在沉淀为知识卡…");
+        AppExecutors.runIo(() -> {
+            DualMemoryVault.appendDreamingMemory(
+                    app.getApplicationContext(),
+                    "experience",
+                    cardTitle,
+                    bodyText,
+                    false,
+                    provenance.sourceRoomId,
+                    provenance.sourceThreadId,
+                    provenance.sourceMessageId
+            );
+            ExoRemoteClient.MemoryProposeResult res = ExoMemorySyncClient.proposeMemoryCardToDesktop(
+                    app.getApplicationContext(), domain, cardTitle, bodyText, provenance);
+            app.runOnUiThread(() -> {
+                if (ver != epoch || !DIALOG_GUARD.isCurrent(gen)
+                        || !isRoomActive()) {
+                    return;
+                }
+                String tip = (res != null && res.synced)
+                        ? "已沉淀为知识卡，并同步到电脑记忆库（已记录来源讨论）。"
+                        : "已沉淀到本机记忆库（已记录来源讨论，联网后可同步电脑）。";
+                status.setText(tip);
+                tell(tip);
+            });
+        });
+    }
+
     private void renderDualSpeedTimeline() {
         String roomId = currentRoomSpaceId();
         HarnessV2Contracts.SpaceKind kind = currentSpaceKind();
@@ -1478,6 +2601,9 @@ final class ProjectRoomDialog {
                 DualSpeedGroupTimelineView.receiptIndex(
                         roomId, kind, renderedDualMessages, feed.toAuthorizedRoomMessagesJson());
         java.util.Map<String, String> messageDetails = extractMessageDetails(feed);
+        java.util.Map<String, HarnessV2Contracts.ContextualActionCard> actionCards =
+                buildContextualActionCards(renderedDualMessages, feed);
+        dualTimeline.setFreshReplyThreadIds(freshReplyThreads);
         dualTimeline.renderTimeline(
                 renderedDualMessages,
                 expandedThreads,
@@ -1485,14 +2611,19 @@ final class ProjectRoomDialog {
                 theme,
                 dualTimelineCallbacks,
                 activeCatchupBrief,
-                java.util.Collections.emptyMap(),
+                actionCards,
                 receipts,
                 messageDetails
         );
         if (renderedDualMessages.isEmpty()) {
             timeline.setVisibility(View.VISIBLE);
             timeline.removeAllViews();
-            timeline.addView(label("当前群里还没有消息。可以发起群讨论，或邀请已有会话加入。", false, 14f));
+            timeline.addView(label(
+                    initialRoomLoaded
+                            ? "当前群里还没有消息。可以发起群讨论，或邀请已有会话加入。"
+                            : "正在同步最近群消息…",
+                    false,
+                    14f));
         } else {
             timeline.setVisibility(View.GONE);
             timeline.removeAllViews();
@@ -1510,13 +2641,23 @@ final class ProjectRoomDialog {
         older.setVisibility(feed.cursor.isEmpty() ? View.GONE : View.VISIBLE);
         older.setEnabled(!manualLoading && !sending);
         editor.setEnabled(project != null && !sending);
-        attachBtn.setEnabled(project != null && !sending && !uploadingAttachment
-                && draftAttachments.size() < ProjectRoomClient.MAX_ATTACHMENTS);
-        attachBtn.setText(uploadingAttachment ? "上传中"
-                : draftAttachments.isEmpty() ? "附件" : "附件(" + draftAttachments.size() + ")");
+        boolean canAttach = project != null && !sending && !uploadingAttachment
+                && draftAttachments.size() < ProjectRoomClient.MAX_ATTACHMENTS;
+        attachBtn.setEnabled(canAttach);
+        attachBtn.setAlpha(canAttach ? 1.0f : 0.48f);
+        if (uploadingAttachment) {
+            attachCountBadge.setText("…");
+            attachCountBadge.setVisibility(View.VISIBLE);
+        } else if (!draftAttachments.isEmpty()) {
+            attachCountBadge.setText(String.valueOf(draftAttachments.size()));
+            attachCountBadge.setVisibility(View.VISIBLE);
+        } else {
+            attachCountBadge.setVisibility(View.GONE);
+        }
 
         ReplySelectionState sel = currentReplySelectionState();
         EffectiveSendPlan plan = buildEffectiveSendPlan(sel, feed);
+        boolean needsRechoose = stickyRecipientNeedsRechoose && destinations.isEmpty();
         boolean missingQuote = feed.loaded && !replyTo.isEmpty() && !feed.messages.containsKey(replyTo);
         // 后台 8 秒静默轮询（backgroundPolling）严禁锁死发送键和选人按钮
         boolean canSendNow = project != null && !sending && !manualLoading && !uploadingAttachment
@@ -1525,52 +2666,75 @@ final class ProjectRoomDialog {
         send.setAlpha(canSendNow ? 1.0f : 0.48f);
         address.setEnabled(project != null && !sending && !manualLoading && review.isEmpty());
         send.setText(sending ? "发送中" : uploadingAttachment ? "上传中" : !review.isEmpty() ? "请刷新"
+                : needsRechoose ? "待选人"
                 : !plan.recipientsValid ? "待选人" : missingQuote ? "待核对" : plan.sendButtonText);
-        address.setText(plan.addressButtonText);
+        address.setText(needsRechoose ? "上次对象已离群 · 选择收件人" : plan.addressButtonText);
+        boolean showAnonChip = (project != null && project.anonymousMode) || anonymousPostEnabled;
+        anonymousBtn.setVisibility(showAnonChip ? View.VISIBLE : View.GONE);
+        anonymousBtn.setEnabled(project != null && !sending);
+        anonymousBtn.setText(anonymousPostEnabled ? "匿名发言：开" : "匿名发言：关");
+        styleModeChip(anonymousBtn, anonymousPostEnabled);
+        String hintBase = needsRechoose ? "上次选定的成员已离群或不可用，请先重新指定成员" : plan.editorHint;
         editor.setHint(draftAttachments.isEmpty()
-                ? plan.editorHint
-                : "可补充说明，或直接点发送附件 · " + plan.editorHint);
+                ? (anonymousPostEnabled ? "匿名发言中 · " + hintBase : hintBase)
+                : "可补充说明，或直接点发送附件 · " + hintBase);
 
-        Message source = feed.messages.get(replyTo);
-        String sourceAuthor = source == null ? "" : cleanHumanParticipantName(source.from, source.fromId, feed);
-        String bannerPreview = source == null ? ""
-                : (sourceAuthor.isEmpty() ? source.text : (sourceAuthor + "：" + source.text));
-        DualSpeedGroupTimelineView.VersionLockedReplyBanner banner =
-                new DualSpeedGroupTimelineView.VersionLockedReplyBanner(
-                        replyTo, replyVersionId, bannerPreview);
+        // 精简为唯一 1 层被引用预览条（合并原版本条 + 取消引用条 + 提醒模式条，彻底消灭 4 层堆叠）
         versionQuoteHost.removeAllViews();
-        if (banner.isActive() && !banner.humanBannerText().isEmpty()) {
-            versionQuoteHost.setVisibility(View.VISIBLE);
-            versionQuoteHost.addView(DualSpeedGroupTimelineView.renderVersionLockedReplyBanner(
-                    app, banner, theme, dualTimelineCallbacks));
-            quote.setVisibility(View.GONE);
-        } else {
-            versionQuoteHost.setVisibility(View.GONE);
-            quote.setVisibility(replyTo.isEmpty() ? View.GONE : View.VISIBLE);
-            if (!replyTo.isEmpty()) quote.setText("取消引用  ×   " + (source == null
-                    ? "引用原话暂未加载" : sourceAuthor + "　" + source.text));
-        }
-
+        quote.setVisibility(View.GONE);
+        replyModeBar.setVisibility(View.GONE);
         if (!replyTo.isEmpty()) {
-            replyModeBar.setVisibility(View.VISIBLE);
+            Message source = feed.messages.get(replyTo);
+            String sourceAuthor = source == null ? "" : cleanHumanParticipantName(source.from, source.fromId, feed);
+            String cleanPreview = source == null
+                    ? "引用原话暂未加载"
+                    : DualSpeedGroupTimelineView.extractSingleLayerQuotePreview(source.text, 32);
+            String shortVer = DualSpeedGroupTimelineView.formatHumanShortVersion(replyVersionId);
+            String headLabel = !shortVer.isEmpty()
+                    ? ("回复" + shortVer)
+                    : (sourceAuthor.isEmpty() ? "引用消息" : ("回复 " + sourceAuthor));
+            String oneLineCaption = cleanPreview.isEmpty() ? headLabel : (headLabel + "：" + cleanPreview);
+
+            LinearLayout bar = row();
+            bar.setBackground(cardBg(theme.accentSoftHex(), theme.border, 12));
+            bar.setPadding(dp(10), dp(5), dp(6), dp(5));
+
+            TextView captionView = label(oneLineCaption, false, 12.5f);
+            captionView.setTextColor(color(theme.accentTextHex()));
+            captionView.setSingleLine(true);
+            captionView.setEllipsize(TextUtils.TruncateAt.END);
+            captionView.setPadding(0, dp(2), dp(6), dp(2));
+            captionView.setOnClickListener(v -> dualTimelineCallbacks.onOriginalRequested(replyTo, replyVersionId));
+            bar.addView(captionView, weighted());
+
             Person author = !replyAuthorId.isEmpty() ? feed.people.get(replyAuthorId) : null;
             boolean authorSendable = author != null && author.canSend;
-            String cleanAuthorLabel = authorSendable
-                    ? cleanHumanParticipantName(author.label, author.id, feed) : "";
             boolean notifyAuthorActive = authorSendable && !explicitSilentMode
                     && destinations.size() == 1 && destinations.contains(replyAuthorId);
-            boolean quoteOnlyActive = explicitSilentMode && destinations.isEmpty();
-            replyModeAuthorBtn.setEnabled(authorSendable && !sending);
-            replyModeAuthorBtn.setAlpha(authorSendable ? 1.0f : 0.48f);
-            replyModeAuthorBtn.setText(authorSendable
-                    ? "回复作者（提醒 " + cleanAuthorLabel + "）"
-                    : "原消息作者不在可提醒名单");
-            styleModeChip(replyModeAuthorBtn, notifyAuthorActive);
-            replyModeSilentBtn.setEnabled(!sending);
-            replyModeSilentBtn.setText("仅引用材料（不提醒）");
-            styleModeChip(replyModeSilentBtn, quoteOnlyActive);
+            TextView modePill = label(notifyAuthorActive ? "提醒对方" : "仅引用", true, 11.2f);
+            modePill.setSingleLine(true);
+            modePill.setPadding(dp(8), dp(3), dp(8), dp(3));
+            modePill.setTextColor(color(notifyAuthorActive ? theme.primaryBtnFg : theme.textSecondary));
+            modePill.setBackground(cardBg(notifyAuthorActive ? theme.primaryBtnBg : theme.surface, theme.border, 99));
+            modePill.setEnabled(authorSendable && !sending);
+            modePill.setAlpha(authorSendable ? 1.0f : 0.55f);
+            modePill.setOnClickListener(v -> switchReplyNotifyMode(
+                    notifyAuthorActive ? ReplyNotifyMode.QUOTE_ONLY : ReplyNotifyMode.NOTIFY_AUTHOR));
+            LinearLayout.LayoutParams mplp = new LinearLayout.LayoutParams(-2, -2);
+            mplp.setMarginEnd(dp(4));
+            bar.addView(modePill, mplp);
+
+            TextView cancelQuoteBtn = label("×", true, 15f);
+            cancelQuoteBtn.setTextColor(color(theme.textSecondary));
+            cancelQuoteBtn.setPadding(dp(6), dp(2), dp(6), dp(2));
+            cancelQuoteBtn.setContentDescription("取消引用");
+            cancelQuoteBtn.setOnClickListener(v -> clearReplyReference());
+            bar.addView(cancelQuoteBtn);
+
+            versionQuoteHost.addView(bar, new LinearLayout.LayoutParams(-1, -2));
+            versionQuoteHost.setVisibility(View.VISIBLE);
         } else {
-            replyModeBar.setVisibility(View.GONE);
+            versionQuoteHost.setVisibility(View.GONE);
         }
 
         if (pendingSend != null && !pendingSend.optString("requestId", "").trim().isEmpty()) {
@@ -1578,12 +2742,23 @@ final class ProjectRoomDialog {
             boolean confirmedMissing = pendingId.equals(pendingNotFoundRequestId);
             pendingVerifyBar.setVisibility(View.VISIBLE);
             pendingVerifyText.setText(formatPendingVerifyBannerText(verifyingPending, confirmedMissing));
+            verifyPendingBtn.setVisibility(View.VISIBLE);
             verifyPendingBtn.setEnabled(!verifyingPending && !sending);
             verifyPendingBtn.setText(verifyingPending ? "核对中" : "核对这一笔");
+            resendPendingBtn.setText("安全补发");
             resendPendingBtn.setVisibility(confirmedMissing ? View.VISIBLE : View.GONE);
             resendPendingBtn.setEnabled(confirmedMissing && !verifyingPending && !sending);
             discardPendingBtn.setVisibility(confirmedMissing ? View.VISIBLE : View.GONE);
             discardPendingBtn.setEnabled(!verifyingPending && !sending);
+        } else if (lastFailedDraft != null) {
+            pendingVerifyBar.setVisibility(View.VISIBLE);
+            pendingVerifyText.setText("刚才的消息未能发出去，点右侧一键重试");
+            verifyPendingBtn.setVisibility(View.GONE);
+            resendPendingBtn.setText("重新发送");
+            resendPendingBtn.setVisibility(View.VISIBLE);
+            resendPendingBtn.setEnabled(!sending);
+            discardPendingBtn.setVisibility(View.VISIBLE);
+            discardPendingBtn.setEnabled(!sending);
         } else {
             pendingVerifyBar.setVisibility(View.GONE);
         }
@@ -1658,18 +2833,142 @@ final class ProjectRoomDialog {
                 open(all);
                 return;
             }
-            String[] labels = new String[projects.size()];
-            for (int i = 0; i < labels.length; i++) {
-                Project p = projects.get(i);
-                labels[i] = cleanHumanRoomTitle(p) + (p.active ? " · 当前项目" : "");
+            ScrollView listScroll = new ScrollView(app);
+            LinearLayout listBox = column();
+            listScroll.addView(listBox);
+            final Dialog[] pickerRef = new Dialog[1];
+            for (Project p : projects) {
+                String labelText = cleanHumanRoomTitle(p)
+                        + (p.anonymousMode ? " · 匿名讨论" : "")
+                        + (p.active ? " · 当前项目" : "");
+                TextView rowView = label(labelText, project != null && project.dir.equals(p.dir), 14.5f);
+                rowView.setTextColor(color(theme.textPrimary));
+                rowView.setPadding(dp(12), dp(11), dp(12), dp(11));
+                rowView.setBackground(cardBg(
+                        project != null && project.dir.equals(p.dir) ? theme.accentSoftHex() : theme.inputBg,
+                        theme.border, 12));
+                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
+                rlp.bottomMargin = dp(6);
+                rowView.setLayoutParams(rlp);
+                rowView.setOnClickListener(v -> {
+                    if (pickerRef[0] != null) pickerRef[0].dismiss();
+                    if (project != null && project.dir.equals(p.dir)) return;
+                    open(p);
+                });
+                listBox.addView(rowView);
             }
-            new AlertDialog.Builder(app).setTitle("选择总群或项目")
-                    .setItems(labels, (d, i) -> {
-                        Project next = projects.get(i);
-                        if (project != null && project.dir.equals(next.dir)) return;
-                        open(next);
-                    }).setNegativeButton("取消", null).show();
+            LinearLayout wrap = column();
+            wrap.addView(listScroll, new LinearLayout.LayoutParams(-1, dp(280)));
+            pickerRef[0] = showRoomThemedDialog(
+                    "选择总群或话题",
+                    "",
+                    wrap,
+                    "新建自由话题",
+                    this::showCreateTopicGroupDialog,
+                    null,
+                    null,
+                    "取消",
+                    null
+            );
         }, false);
+    }
+
+    /** 自由话题创建失败时的诚实反馈文案（纯 JVM 可单测）：明确区分匿名不支持与网络未确认，绝不静默降级进实名群。 */
+    static String formatCreateTopicFailureMessage(Throwable err, boolean anonymousMode) {
+        if (err instanceof AnonymousUnsupportedException) {
+            String msg = err.getMessage() != null ? err.getMessage().trim() : "";
+            return !msg.isEmpty() ? msg : "当前电脑版本暂不支持匿名讨论，已停止创建，绝不会改发进实名真群。";
+        }
+        if (err instanceof OutcomeUnknownException) {
+            String msg = err.getMessage() != null ? err.getMessage().trim() : "";
+            return !msg.isEmpty() ? msg : "创建请求网络未确认，未自动重试或另建新群，请先刷新列表核对。";
+        }
+        String raw = err instanceof IllegalStateException && err.getMessage() != null
+                ? err.getMessage().trim() : "";
+        if (anonymousMode) {
+            if (!raw.isEmpty()) {
+                return raw.contains("实名") ? raw : (raw + "（已停止创建，未改发进实名真群。）");
+            }
+            return "匿名话题创建未完成，已停止提交，绝不会改发进实名真群。";
+        }
+        return !raw.isEmpty() ? raw : "暂时无法创建自由话题，请检查电脑连接后重试。";
+    }
+
+    private void showCreateTopicGroupDialog() {
+        if (sending || manualLoading) return;
+        LinearLayout box = column();
+        TextView hint = label("无需选择本地项目目录，输入话题名称即可发起自由讨论帖。", false, 12.5f);
+        box.addView(hint);
+
+        EditText titleInput = input("话题名称（如：架构方案评审）");
+        titleInput.setSingleLine(true);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(-1, -2);
+        tlp.topMargin = dp(6);
+        tlp.bottomMargin = dp(8);
+        box.addView(titleInput, tlp);
+
+        CheckBox cbAnon = new CheckBox(app);
+        cbAnon.setText("匿名讨论（揭盲前隐藏成员真实身份）");
+        cbAnon.setTextColor(color(theme.textPrimary));
+        cbAnon.setTextSize(13f);
+        box.addView(cbAnon);
+
+        CheckBox cbBlind = new CheckBox(app);
+        cbBlind.setText("首轮独立（首轮各自独立作答，互不可见他人内容）");
+        cbBlind.setTextColor(color(theme.textPrimary));
+        cbBlind.setTextSize(13f);
+        box.addView(cbBlind);
+
+        List<String> seedMembers = new ArrayList<>();
+        for (Person p : feed.people.values()) {
+            if (p == null || !p.canSend) continue;
+            if (!p.hostId.isEmpty() && !p.sessionId.isEmpty()) {
+                seedMembers.add(p.hostId + ":" + p.sessionId);
+            } else if (!p.id.isEmpty() && p.id.contains(":")) {
+                seedMembers.add(p.id);
+            }
+        }
+
+        showRoomThemedDialog(
+                "新建自由话题帖",
+                "",
+                box,
+                "创建并进入",
+                () -> {
+                    String topicTitle = titleInput.getText().toString().trim();
+                    if (topicTitle.isEmpty()) {
+                        tell("请输入话题名称。");
+                        return;
+                    }
+                    boolean anonMode = cbAnon.isChecked();
+                    boolean blindFirst = cbBlind.isChecked();
+                    String reqId = UUID.randomUUID().toString();
+                    String originRoomId = currentRoomSpaceId();
+                    status.setText(anonMode ? "正在创建匿名讨论话题…" : "正在创建自由话题帖…");
+                    async(() -> {
+                        try {
+                            return client.createTopicGroup(
+                                    topicTitle, seedMembers, anonMode, blindFirst, reqId, originRoomId);
+                        } catch (Exception err) {
+                            String honestMsg = formatCreateTopicFailureMessage(err, anonMode);
+                            if (err instanceof AnonymousUnsupportedException) {
+                                throw new AnonymousUnsupportedException(honestMsg);
+                            }
+                            if (err instanceof OutcomeUnknownException) {
+                                throw new OutcomeUnknownException(honestMsg);
+                            }
+                            throw new IllegalStateException(honestMsg);
+                        }
+                    }, created -> {
+                        tell("已创建自由话题帖「" + cleanHumanRoomTitle(created) + "」");
+                        open(created);
+                    }, true);
+                },
+                null,
+                null,
+                "取消",
+                null
+        );
     }
     private void open(Project next) {
         rememberRoom();
@@ -1678,19 +2977,33 @@ final class ProjectRoomDialog {
         epoch++;
         manualLoading = false;
         backgroundPolling = false;
+        pendingRoomReload = false;
+        forceScrollToBottomPending = false;
         verifyingPending = false;
         uploadingAttachment = false;
+        lastFailedDraft = null;
         project = next;
         review = "";
         activeCatchupBrief = null;
+        currentTopicConclusionStale = false;
         expanded.clear();
         expandedThreads.clear();
+        manuallyCollapsedThreads.clear();
+        userParticipatedIds.clear();
+        freshReplyThreads.clear();
         expandedBodies.clear();
         draftAttachments.clear();
         String cleanTitle = cleanHumanRoomTitle(next);
         title.setText(cleanTitle + "  ▾");
         title.setContentDescription("切换群聊，当前为" + cleanTitle);
-        feed = new Feed();
+
+        // 0ms 热缓存秒开：优先从静态 LRU 恢复最近 6 个群的 Feed 快照
+        Feed cachedFeed = ROOM_FEED_CACHE.get(feedCacheKey(pairKey, next.dir));
+        boolean hasCachedFeed = cachedFeed != null && !cachedFeed.messages.isEmpty();
+        initialRoomLoaded = hasCachedFeed;
+        stickyRecipientNeedsRechoose = false;
+        feed = hasCachedFeed ? cachedFeed : new Feed();
+
         destinations.clear();
         roomItem = new HarnessV2Contracts.UnifiedSessionItem(
                 next.dir, currentSpaceKind(), roomHost != null ? roomHost.hostId : "", cleanTitle, next.dir, next.dir,
@@ -1700,6 +3013,19 @@ final class ProjectRoomDialog {
             ((MainActivity) app).runInsideRoomDialogSpaceSync(syncSpace);
         } else {
             syncSpace.run();
+        }
+        if (recentSpaces != null) {
+            RecentSpacesStore.SpaceKind sk = "@all".equals(next.dir)
+                    ? RecentSpacesStore.SpaceKind.GLOBAL_ROOM
+                    : RecentSpacesStore.SpaceKind.PROJECT_ROOM;
+            recentSpaces.recordVisit(RecentSpacesStore.SpaceEntry.builder(spaceIdFor(next), sk)
+                    .pairKey(pairKey)
+                    .workspaceDir(next.dir)
+                    .title(cleanTitle)
+                    .subtitle(!next.lastPreview.isEmpty() ? next.lastPreview
+                            : (next.memberCount > 0 ? next.memberCount + " 位成员" : "点击进入群聊"))
+                    .lastActivityMs(next.lastAtMs > 0L ? next.lastAtMs : System.currentTimeMillis())
+                    .build());
         }
         JSONObject state = shellController.roomSnapshot(roomItem);
         JSONObject room = state.optJSONObject("room");
@@ -1716,6 +3042,9 @@ final class ProjectRoomDialog {
         replyNotifyMode = "QUOTE_ONLY".equals(savedMode)
                 ? ReplyNotifyMode.QUOTE_ONLY : ReplyNotifyMode.NOTIFY_AUTHOR;
         explicitSilentMode = room.optBoolean("explicitSilent", false) && destinations.isEmpty();
+        anonymousPostEnabled = room.has("anonymousPost")
+                ? room.optBoolean("anonymousPost", next.anonymousMode)
+                : next.anonymousMode;
         JSONArray savedAtts = room.optJSONArray("draftAttachments");
         for (int i = 0; savedAtts != null && i < savedAtts.length(); i++) {
             RoomAttachment att = RoomAttachment.fromJson(savedAtts.optJSONObject(i));
@@ -1725,41 +3054,129 @@ final class ProjectRoomDialog {
         anchorDelta = state.optInt("anchorDelta");
         readingY = state.optInt("scrollOffsetPx");
         followLatest = room.optBoolean("followLatest", true);
+        if (readingY <= 0 && anchorId.isEmpty() && recentSpaces != null) {
+            RecentSpacesStore.SpaceEntry savedEntry = recentSpaces.getSpace(spaceIdFor(next));
+            if (savedEntry != null) {
+                if (savedEntry.scrollY > 0) readingY = savedEntry.scrollY;
+                if (!savedEntry.scrollAnchorId.isEmpty()) anchorId = savedEntry.scrollAnchorId;
+            }
+        }
         syncExpandedThreadsFromShell();
         replyTo = state.optString("replyRefMessageId");
         replyVersionId = state.optString("replyRefVersionId");
         replyThreadId = shellController.getReplyThreadId();
-        editor.setText(state.optString("draftText"));
+        String restoredDraft = state.optString("draftText");
+        if (restoredDraft.isEmpty() && recentSpaces != null) {
+            restoredDraft = recentSpaces.getDraftText(spaceIdFor(next));
+        }
+        editor.setText(restoredDraft);
         editor.setSelection(editor.length());
         timeline.removeAllViews();
         dualTimeline.removeAllViews();
         binding = false;
-        status.setText("正在加载群消息…");
-        load(false, true);
+        if (hasCachedFeed) {
+            applyStickyRosterValidation(false);
+            renderDualSpeedTimeline();
+            restorePosition(next);
+            status.setText("已秒开上次记录，正在同步最新消息…");
+            load(false, false);
+        } else {
+            timeline.setVisibility(View.VISIBLE);
+            timeline.removeAllViews();
+            timeline.addView(label("正在同步最近群消息…", false, 14f));
+            status.setText("正在加载群消息…");
+            load(false, true);
+        }
+        refreshThoughtConclusionStaleQuietly(next);
+        refreshPushedPreviewsForProject(next);
     }
     private void load(boolean olderPage, boolean manual) {
         boolean silentPoll = !olderPage && !manual;
         if (project == null || sending) return;
-        if (silentPoll && (manualLoading || backgroundPolling)) return;
-        if (!silentPoll && manualLoading) return;
+        if (silentPoll && (manualLoading || backgroundPolling)) {
+            pendingRoomReload = true;
+            return;
+        }
+        if (!silentPoll && manualLoading) {
+            if (!olderPage) pendingRoomReload = true;
+            return;
+        }
         final Project chosen = project;
         final String cursor = olderPage ? feed.cursor : "";
         if (manual) status.setText(olderPage ? "正在加载更早消息…" : "正在刷新群聊…");
         async(() -> client.history(chosen, cursor), page -> {
+            // 必须在任何 feed.merge() 与 renderDualSpeedTimeline() 之前先计算 wasAtBottom 与旧消息集
             boolean initial = feed.messages.isEmpty();
-            boolean atBottom = scroll.getScrollY() + scroll.getHeight() >= dualTimeline.getHeight() + older.getHeight() - dp(48);
+            boolean firstRoomSyncCompleted = !initialRoomLoaded;
+            initialRoomLoaded = true;
+            boolean wasAtBottom = isScrollAtBottom() || followLatest;
+            boolean justSent = forceScrollToBottomPending;
+            forceScrollToBottomPending = false;
             int previous = dualTimeline.getHeight();
             int y = scroll.getScrollY();
+            java.util.Set<String> previousMsgIds = new LinkedHashSet<>(feed.messages.keySet());
+
             String delta = olderPage ? "" : feed.rosterDelta(page);
             if (!olderPage && manual) review = "";
             else if (!delta.isEmpty()) review = delta + "。请刷新并重新确认名单。";
-            boolean changed = feed.merge(page, olderPage);
+            boolean changed = feed.merge(page, olderPage) || firstRoomSyncCompleted;
+            if (!olderPage) {
+                applyStickyRosterValidation(true);
+            }
 
-            // 常规刷新自动按 requestId 比对消解待核对发送
+            // 常规刷新自动按 requestId 比对消解待核对发送与乐观占位
             Message reconciled = reconcilePendingSendWithFeed(pendingSend, feed);
             if (reconciled != null) {
                 clearPendingSendIfMatches(reconciled.requestId);
+                lastFailedDraft = null;
                 changed = true;
+            }
+            if (lastFailedDraft != null && feed.findByRequestId(lastFailedDraft.requestId) != null) {
+                lastFailedDraft = null;
+                changed = true;
+            }
+
+            if (!feed.messages.isEmpty()) {
+                ROOM_FEED_CACHE.put(feedCacheKey(pairKey, chosen.dir), feed);
+            }
+
+            // 讨论串新回复自动显形：用户刚发言或参与的讨论串有新回复时自动展开，其他串高亮「新回复」
+            if (!olderPage && !previousMsgIds.isEmpty()) {
+                List<HarnessV2Contracts.DualSpeedMessage> previewDual = normalizeMessagesForHumanDisplay(
+                        feed.toDualSpeedMessages(chosen.dir, currentSpaceKind()), feed);
+                java.util.Set<String> autoExpand = DualSpeedGroupTimelineView.collectAutoExpandThreadsForActiveReplies(
+                        previewDual, userParticipatedIds, previousMsgIds, manuallyCollapsedThreads);
+                if (!autoExpand.isEmpty()) {
+                    expandedThreads.addAll(autoExpand);
+                    freshReplyThreads.removeAll(autoExpand);
+                    changed = true;
+                }
+                java.util.Set<String> freshOthers = DualSpeedGroupTimelineView.findThreadsWithFreshReplies(
+                        previewDual, previousMsgIds);
+                for (String tid : freshOthers) {
+                    if (!expandedThreads.contains(tid)) {
+                        freshReplyThreads.add(tid);
+                        changed = true;
+                    }
+                }
+            }
+
+            if (recentSpaces != null && !feed.messages.isEmpty()) {
+                Message latestMsg = null;
+                for (Message m : feed.messages.values()) latestMsg = m;
+                String latestPreview = latestMsg != null
+                        ? RemoteCodexChat.compactSummaryTitle(latestMsg.text) : "";
+                boolean anyWorking = false;
+                for (Person p : feed.people.values()) {
+                    if (p != null && p.busy) { anyWorking = true; break; }
+                }
+                recentSpaces.updateLiveStatus(
+                        spaceIdFor(chosen),
+                        !latestPreview.isEmpty() ? latestPreview : null,
+                        0,
+                        anyWorking,
+                        false,
+                        changed ? System.currentTimeMillis() : 0L);
             }
 
             int active = 0;
@@ -1771,16 +3188,22 @@ final class ProjectRoomDialog {
                     : reconciled != null ? "已确认刚才的消息发出成功，未重复发送。"
                     : pendingSend != null ? "刚才发出的消息待确认，可点下方「核对这一笔」。"
                     : normal);
-            if (initial || changed || manual) {
+            if (initial || changed || manual || justSent) {
                 renderDualSpeedTimeline();
-                if (!positionReady && !feed.messages.isEmpty()) {
+                if (!positionReady && !justSent && !feed.messages.isEmpty()) {
                     restorePosition(chosen);
                     return;
                 }
+                final boolean needScrollBottom = shouldScrollToBottomAfterMerge(
+                        olderPage, wasAtBottom, justSent, initial);
                 scroll.post(() -> {
-                    if (!dialog.isShowing() || project != chosen) return;
-                    if (olderPage) scroll.scrollTo(0, y + Math.max(0, dualTimeline.getHeight() - previous));
-                    else if (initial || atBottom) scroll.scrollTo(0, dualTimeline.getHeight() + dp(128));
+                    if (!isRoomActive() || project != chosen) return;
+                    if (olderPage) {
+                        scroll.scrollTo(0, y + Math.max(0, dualTimeline.getHeight() - previous));
+                    } else if (needScrollBottom) {
+                        scroll.scrollTo(0, dualTimeline.getHeight() + dp(128));
+                        followLatest = true;
+                    }
                 });
             }
         }, false, silentPoll);
@@ -1820,13 +3243,14 @@ final class ProjectRoomDialog {
             SentRequestLookupResult result = client.lookupSentRequest(chosen, reqId);
             app.runOnUiThread(() -> {
                 if (ver != epoch || !DIALOG_GUARD.isCurrent(gen)
-                        || !dialog.isShowing() || project != chosen || app.isFinishing() || app.isDestroyed()) {
+                        || !isRoomActive() || project != chosen) {
                     return;
                 }
                 verifyingPending = false;
                 if (result.state == SentRequestLookupState.FOUND && result.message != null) {
-                    feed.mergeSingleMessage(result.message);
+                    feed.reconcileOptimisticWithServer(result.message);
                     clearPendingSendIfMatches(reqId);
+                    lastFailedDraft = null;
                     renderDualSpeedTimeline();
                     status.setText("已确认发出，未重复发送。");
                     tell("已确认发出，未重复发送。");
@@ -1846,7 +3270,14 @@ final class ProjectRoomDialog {
     }
 
     private void resendVerifiedMissingPending() {
-        if (project == null || pendingSend == null || sending || verifyingPending) return;
+        if (project == null || sending || verifyingPending) return;
+        if (lastFailedDraft != null && pendingSend == null) {
+            Draft retry = lastFailedDraft;
+            lastFailedDraft = null;
+            publish(retry);
+            return;
+        }
+        if (pendingSend == null) return;
         String pendingReq = pendingSend.optString("requestId", "").trim();
         if (pendingReq.isEmpty() || !pendingReq.equals(pendingNotFoundRequestId)) {
             verifyPendingSendByRequestId();
@@ -1858,6 +3289,9 @@ final class ProjectRoomDialog {
             String refVer = pendingSend.optString("refVersionId", "");
             boolean wasBroadcast = pendingSend.optBoolean("broadcast", false);
             boolean wasSilent = pendingSend.optBoolean("silentNoWake", false);
+            boolean wasAnonymous = pendingSend.optBoolean("anonymous", false);
+            String wasAlias = pendingSend.optString("anonymousAlias", "");
+            boolean wasRevealed = pendingSend.optBoolean("revealed", false);
             List<String> targetIds = new ArrayList<>();
             if (!wasBroadcast && !wasSilent) {
                 JSONArray arr = pendingSend.optJSONArray("targets");
@@ -1872,7 +3306,8 @@ final class ProjectRoomDialog {
                 RoomAttachment a = RoomAttachment.fromJson(attArr.optJSONObject(i));
                 if (a != null) atts.add(a);
             }
-            Draft retryDraft = new Draft(project, text, refId, refVer, targetIds, wasSilent, atts, feed, pendingSend);
+            Draft retryDraft = new Draft(project, text, refId, refVer, targetIds, wasSilent, atts,
+                    wasAnonymous, wasAlias, wasRevealed, feed, pendingSend);
             publish(retryDraft);
         } catch (IllegalStateException e) {
             tell(e.getMessage());
@@ -1901,7 +3336,7 @@ final class ProjectRoomDialog {
                 File cached = cacheRoomAttachmentBytes(target.attachment, bytes);
                 app.runOnUiThread(() -> {
                     if (ver != epoch || !DIALOG_GUARD.isCurrent(gen)
-                            || !dialog.isShowing() || project != chosen || app.isFinishing() || app.isDestroyed()) {
+                            || !isRoomActive() || project != chosen) {
                         return;
                     }
                     if (cached != null && cached.isFile()) {
@@ -1918,7 +3353,7 @@ final class ProjectRoomDialog {
                         ? err.getMessage() : "暂时无法读取附件「" + displayName + "」。";
                 app.runOnUiThread(() -> {
                     if (ver != epoch || !DIALOG_GUARD.isCurrent(gen)
-                            || !dialog.isShowing() || app.isFinishing() || app.isDestroyed()) {
+                            || !isRoomActive() || project != chosen) {
                         return;
                     }
                     status.setText("附件「" + displayName + "」：" + msg);
@@ -1993,15 +3428,23 @@ final class ProjectRoomDialog {
                 }
                 ScrollView sv = new ScrollView(app);
                 TextView tv = label(textContent, false, 13.5f);
+                tv.setTextColor(color(theme.textPrimary));
                 tv.setTextIsSelectable(true);
-                tv.setPadding(dp(14), dp(10), dp(14), dp(10));
+                tv.setPadding(dp(4), dp(4), dp(4), dp(4));
                 sv.addView(tv);
-                new AlertDialog.Builder(app)
-                        .setTitle(displayName)
-                        .setView(sv)
-                        .setPositiveButton("其他应用打开", (d, w) -> openViaExternalChooser(file, target, displayName))
-                        .setNegativeButton("关闭", null)
-                        .show();
+                LinearLayout wrap = column();
+                wrap.addView(sv, new LinearLayout.LayoutParams(-1, dp(320)));
+                showRoomThemedDialog(
+                        displayName,
+                        "",
+                        wrap,
+                        "其他应用打开",
+                        () -> openViaExternalChooser(file, target, displayName),
+                        null,
+                        null,
+                        "关闭",
+                        null
+                );
                 return;
             }
         }
@@ -2015,6 +3458,123 @@ final class ProjectRoomDialog {
         HarnessSessionStore.Attachment wrapped = new HarnessSessionStore.Attachment(
                 kind, file.getAbsolutePath(), displayName, file.length());
         ChatAttachmentMedia.openAttachmentFile(app, wrapped);
+    }
+
+    private void openUnifiedRoomAttachmentSheet() {
+        if (project == null || sending || uploadingAttachment) return;
+        if (draftAttachments.size() >= ProjectRoomClient.MAX_ATTACHMENTS) {
+            tell("单条消息最多附带 " + ProjectRoomClient.MAX_ATTACHMENTS + " 个附件。");
+            return;
+        }
+        Dialog sheet = AdaptiveCameraLauncher.showUnifiedPlusSheet(
+                app,
+                theme,
+                new AdaptiveCameraLauncher.AttachmentSheetCallbacks() {
+                    @Override
+                    public void onTakePhoto() {
+                        launchCameraForRoomAttachment();
+                    }
+
+                    @Override
+                    public void onPickGallery() {
+                        launchGalleryForRoomAttachment();
+                    }
+
+                    @Override
+                    public void onPickFile() {
+                        pickRoomAttachments();
+                    }
+                });
+        if (sheet != null) {
+            sheet.setOnDismissListener(d -> childDialogs.remove(sheet));
+            childDialogs.add(sheet);
+        }
+    }
+
+    private void launchCameraForRoomAttachment() {
+        if (project == null || sending || uploadingAttachment) return;
+        if (draftAttachments.size() >= ProjectRoomClient.MAX_ATTACHMENTS) {
+            tell("单条消息最多附带 " + ProjectRoomClient.MAX_ATTACHMENTS + " 个附件。");
+            return;
+        }
+        final Project chosen = project;
+        final int ver = epoch;
+        final long gen = dialogGeneration;
+        AdaptiveCameraLauncher.launchCamera(app, new AdaptiveCameraLauncher.CaptureCallback() {
+            @Override
+            public void onCaptured(AdaptiveCameraLauncher.CameraResult result) {
+                if (ver != epoch || !DIALOG_GUARD.isCurrent(gen)
+                        || !isRoomActive() || project != chosen) {
+                    return;
+                }
+                if (result == null || result.imageFile == null || !result.imageFile.isFile()) {
+                    tell("拍照未获取到有效图片，请重试。");
+                    return;
+                }
+                uploadingAttachment = true;
+                status.setText("正在上传拍照图片…");
+                sync();
+                AppExecutors.runIo(() -> {
+                    try {
+                        byte[] bytes = ChatAttachmentMedia.readFileBytes(result.imageFile);
+                        if (bytes == null || bytes.length == 0) {
+                            throw new IllegalStateException("无法读取拍照图片，请重试。");
+                        }
+                        RoomAttachment ra = client.uploadAttachment(result.displayName, result.mimeType, bytes, "");
+                        File cached = cacheRoomAttachmentBytes(ra.toUiAttachment(), bytes);
+                        if (cached != null && cached.isFile()) {
+                            ra = new RoomAttachment(ra.id, ra.sha256, ra.name, ra.kind, ra.mime,
+                                    ra.size, ra.path, ra.url, cached.getAbsolutePath());
+                        }
+                        final RoomAttachment finalRa = ra;
+                        app.runOnUiThread(() -> {
+                            uploadingAttachment = false;
+                            if (ver != epoch || !DIALOG_GUARD.isCurrent(gen)
+                                    || !isRoomActive() || project != chosen) {
+                                return;
+                            }
+                            draftAttachments.add(finalRa);
+                            status.setText("已上传拍照图片，可直接发送。");
+                            rememberRoom();
+                            sync();
+                        });
+                    } catch (Exception err) {
+                        final String msg = err instanceof IllegalStateException && err.getMessage() != null
+                                ? err.getMessage() : "拍照图片上传失败，请检查电脑连接后重试。";
+                        app.runOnUiThread(() -> {
+                            uploadingAttachment = false;
+                            if (ver != epoch || !DIALOG_GUARD.isCurrent(gen)
+                                    || !isRoomActive() || project != chosen) {
+                                return;
+                            }
+                            status.setText(msg);
+                            tell(msg);
+                            sync();
+                        });
+                    }
+                });
+            }
+
+            @Override
+            public void onFailed(String humanReason) {
+                if (ver == epoch && DIALOG_GUARD.isCurrent(gen) && isRoomActive()
+                        && humanReason != null && !humanReason.trim().isEmpty()) {
+                    status.setText(humanReason);
+                }
+            }
+        });
+    }
+
+    private void launchGalleryForRoomAttachment() {
+        if (project == null || sending || uploadingAttachment) return;
+        if (draftAttachments.size() >= ProjectRoomClient.MAX_ATTACHMENTS) {
+            tell("单条消息最多附带 " + ProjectRoomClient.MAX_ATTACHMENTS + " 个附件。");
+            return;
+        }
+        final Project chosen = project;
+        final int ver = epoch;
+        final long gen = dialogGeneration;
+        AdaptiveCameraLauncher.launchGallery(app, true, data -> uploadPickedIntentToRoom(chosen, ver, gen, data));
     }
 
     private void pickRoomAttachments() {
@@ -2031,72 +3591,74 @@ final class ProjectRoomDialog {
         final int ver = epoch;
         final long gen = dialogGeneration;
         try {
-            activityChats.picker.open(app, data -> {
-                if (ver != epoch || !DIALOG_GUARD.isCurrent(gen)
-                        || !dialog.isShowing() || project != chosen) {
-                    return;
-                }
-                uploadingAttachment = true;
-                status.setText("正在上传群聊附件…");
-                sync();
-                AppExecutors.runIo(() -> {
-                    List<ConversationMaterials.Item> copied = null;
-                    try {
-                        int remainingSlots = ProjectRoomClient.MAX_ATTACHMENTS - draftAttachments.size();
-                        copied = ConversationFilePicker.copy(app, data, 0, 0);
-                        int limit = Math.min(remainingSlots, copied.size());
-                        List<RoomAttachment> uploaded = new ArrayList<>();
-                        for (int i = 0; i < limit; i++) {
-                            ConversationMaterials.Item item = copied.get(i);
-                            byte[] bytes = ChatAttachmentMedia.readFileBytes(item.file);
-                            if (bytes == null || bytes.length == 0) {
-                                throw new IllegalStateException("无法读取附件「" + item.name + "」。");
-                            }
-                            RoomAttachment ra = client.uploadAttachment(item.name, item.mime, bytes, "");
-                            File cached = cacheRoomAttachmentBytes(ra.toUiAttachment(), bytes);
-                            if (cached != null && cached.isFile()) {
-                                ra = new RoomAttachment(ra.id, ra.sha256, ra.name, ra.kind, ra.mime,
-                                        ra.size, ra.path, ra.url, cached.getAbsolutePath());
-                            }
-                            uploaded.add(ra);
-                        }
-                        final List<RoomAttachment> finalUploaded = uploaded;
-                        app.runOnUiThread(() -> {
-                            uploadingAttachment = false;
-                            if (ver != epoch || !DIALOG_GUARD.isCurrent(gen)
-                                    || !dialog.isShowing() || project != chosen) {
-                                return;
-                            }
-                            draftAttachments.addAll(finalUploaded);
-                            status.setText("已上传 " + finalUploaded.size() + " 个附件，可直接发送。");
-                            rememberRoom();
-                            sync();
-                        });
-                    } catch (Exception err) {
-                        final String msg = err instanceof IllegalStateException && err.getMessage() != null
-                                ? err.getMessage() : "附件上传失败，请检查电脑连接后重试。";
-                        app.runOnUiThread(() -> {
-                            uploadingAttachment = false;
-                            if (ver != epoch || !DIALOG_GUARD.isCurrent(gen)
-                                    || !dialog.isShowing() || project != chosen) {
-                                return;
-                            }
-                            status.setText(msg);
-                            tell(msg);
-                            sync();
-                        });
-                    } finally {
-                        if (copied != null) {
-                            for (ConversationMaterials.Item item : copied) {
-                                try { item.remove(); } catch (Throwable ignored) {}
-                            }
-                        }
-                    }
-                });
-            });
+            activityChats.picker.open(app, data -> uploadPickedIntentToRoom(chosen, ver, gen, data));
         } catch (IllegalStateException e) {
             tell(e.getMessage());
         }
+    }
+
+    private void uploadPickedIntentToRoom(Project chosen, int ver, long gen, Intent data) {
+        if (ver != epoch || !DIALOG_GUARD.isCurrent(gen)
+                || !isRoomActive() || project != chosen) {
+            return;
+        }
+        uploadingAttachment = true;
+        status.setText("正在上传群聊附件…");
+        sync();
+        AppExecutors.runIo(() -> {
+            List<ConversationMaterials.Item> copied = null;
+            try {
+                int remainingSlots = ProjectRoomClient.MAX_ATTACHMENTS - draftAttachments.size();
+                copied = ConversationFilePicker.copy(app, data, 0, 0);
+                int limit = Math.min(remainingSlots, copied.size());
+                List<RoomAttachment> uploaded = new ArrayList<>();
+                for (int i = 0; i < limit; i++) {
+                    ConversationMaterials.Item item = copied.get(i);
+                    byte[] bytes = ChatAttachmentMedia.readFileBytes(item.file);
+                    if (bytes == null || bytes.length == 0) {
+                        throw new IllegalStateException("无法读取附件「" + item.name + "」。");
+                    }
+                    RoomAttachment ra = client.uploadAttachment(item.name, item.mime, bytes, "");
+                    File cached = cacheRoomAttachmentBytes(ra.toUiAttachment(), bytes);
+                    if (cached != null && cached.isFile()) {
+                        ra = new RoomAttachment(ra.id, ra.sha256, ra.name, ra.kind, ra.mime,
+                                ra.size, ra.path, ra.url, cached.getAbsolutePath());
+                    }
+                    uploaded.add(ra);
+                }
+                final List<RoomAttachment> finalUploaded = uploaded;
+                app.runOnUiThread(() -> {
+                    uploadingAttachment = false;
+                    if (ver != epoch || !DIALOG_GUARD.isCurrent(gen)
+                            || !isRoomActive() || project != chosen) {
+                        return;
+                    }
+                    draftAttachments.addAll(finalUploaded);
+                    status.setText("已上传 " + finalUploaded.size() + " 个附件，可直接发送。");
+                    rememberRoom();
+                    sync();
+                });
+            } catch (Exception err) {
+                final String msg = err instanceof IllegalStateException && err.getMessage() != null
+                        ? err.getMessage() : "附件上传失败，请检查电脑连接后重试。";
+                app.runOnUiThread(() -> {
+                    uploadingAttachment = false;
+                    if (ver != epoch || !DIALOG_GUARD.isCurrent(gen)
+                            || !isRoomActive() || project != chosen) {
+                        return;
+                    }
+                    status.setText(msg);
+                    tell(msg);
+                    sync();
+                });
+            } finally {
+                if (copied != null) {
+                    for (ConversationMaterials.Item item : copied) {
+                        try { item.remove(); } catch (Throwable ignored) {}
+                    }
+                }
+            }
+        });
     }
     private String time(String iso) {
         try { return Instant.parse(iso).atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("MM-dd HH:mm")); }
@@ -2137,11 +3699,27 @@ final class ProjectRoomDialog {
             }
             scrollback.addView(content);
             status.setText("已核对本群消息 · "+time(entry.at));
-            new AlertDialog.Builder(app).setTitle(entry.title.isEmpty()?"群消息详情":entry.title)
-                    .setView(scrollback).setNegativeButton("返回群聊",null).show();
+            LinearLayout wrap = column();
+            wrap.addView(scrollback, new LinearLayout.LayoutParams(-1, dp(340)));
+            showRoomThemedDialog(
+                    entry.title.isEmpty() ? "群消息详情" : entry.title,
+                    "",
+                    wrap,
+                    null,
+                    null,
+                    null,
+                    null,
+                    "返回群聊",
+                    null
+            );
         },false);
     }
     private void bindMember(TextView text, Message message, String id, String label) {
+        if (message != null && message.anonymous && !message.revealed) {
+            text.setContentDescription(label + "，" + DualSpeedGroupTimelineView.ANONYMOUS_JUMP_BLOCKED_HINT);
+            text.setOnClickListener(v -> tell(DualSpeedGroupTimelineView.ANONYMOUS_JUMP_BLOCKED_HINT));
+            return;
+        }
         if (!RoomConversationLink.validMember(id) || !feed.people.containsKey(id)) return;
         text.setText(text.getText() + "　›");
         text.setContentDescription("查看 " + label + " 的原会话");
@@ -2151,12 +3729,16 @@ final class ProjectRoomDialog {
         text.setOnClickListener(v -> openMember(message, id));
     }
     private boolean currentMember(Project from, String id) {
-        return !viewingConversation && !activityChats.disposed() && dialog.isShowing()
-                && !app.isFinishing() && !app.isDestroyed() && from == project
+        return !viewingConversation && !activityChats.disposed() && isRoomActive()
+                && from == project
                 && feed.people.containsKey(id) && roomHost != null
                 && roomHost.samePair(ExoHostProfileStore.getActiveHost(app));
     }
     private void openMember(Message message, String id) {
+        if (message != null && message.anonymous && !message.revealed) {
+            tell(DualSpeedGroupTimelineView.ANONYMOUS_JUMP_BLOCKED_HINT);
+            return;
+        }
         Project from = project;
         if (from == null || manualLoading || sending) { tell("正在同步，请稍后点选会话。"); return; }
         if (!currentMember(from, id)) { tell("请先刷新核对当前群和电脑。"); return; }
@@ -2164,22 +3746,37 @@ final class ProjectRoomDialog {
         status.setText("正在核对这位成员的原会话…");
         async(() -> client.conversation(from, id, message.id), link -> {
             status.setText(summary);
-            if (!root.hasWindowFocus() || !currentMember(from, id)) return;
+            if (!currentMember(from, id)) return;
             RemoteCodexChat.Target t = link.target;
             Runnable open = () -> {
                 if (!currentMember(from, id)) { tell("原群或电脑已变化，请重新选择。"); return; }
                 ExoHostProfileStore.HostProfile freshHost =
                         ExoHostProfileStore.resolveFreshSamePairHost(app, roomHost);
                 if (freshHost == null) { tell("原群或电脑已变化，请重新选择。"); return; }
+                if (embeddedMode && quickSwitcherCallback != null && t != null && t.ready()) {
+                    rememberRoom();
+                    RecentSpacesStore.SpaceEntry entry = RecentSpacesStore.SpaceEntry.builder(
+                                    RecentSpacesStore.directSpaceId(pairKey, t.hostId, t.session),
+                                    RecentSpacesStore.SpaceKind.DIRECT_HOST)
+                            .pairKey(pairKey)
+                            .hostId(t.hostId)
+                            .sessionId(t.session)
+                            .workspaceDir(t.workspace)
+                            .title(MobileRedesignViews.sanitizeDirectTargetTitle(t))
+                            .subtitle(MobileRedesignViews.sanitizeDirectTargetSubtitle(t))
+                            .build();
+                    quickSwitcherCallback.onSwitchSpace(entry);
+                    return;
+                }
                 int savedY = scroll.getScrollY();
                 viewingConversation = true;
                 root.removeCallbacks(poll);
                 new RemoteConversationPane(app, freshHost, activityChats, destination -> {
                     viewingConversation = false;
-                    if (!dialog.isShowing() || project != from || app.isFinishing() || app.isDestroyed()) return;
+                    if (!isRoomActive() || project != from) return;
                     // Keep the very same dialog, feed, quote, address selection and draft.
                     scroll.post(() -> {
-                        if (dialog.isShowing() && project == from && !viewingConversation)
+                        if (isRoomActive() && project == from && !viewingConversation)
                             scroll.scrollTo(0, savedY);
                     });
                     if (activityChats.disposed() || !roomHost.samePair(ExoHostProfileStore.getActiveHost(app))) {
@@ -2194,17 +3791,27 @@ final class ProjectRoomDialog {
             if (link.differentWorkspace || link.projectOnly) {
                 String note = (link.differentWorkspace ? "\n原会话的工作区和当前群不同。" : "")
                         + (link.projectOnly ? "\n仅确认本项目有该成员的往来，尚未确认当前在线。" : "");
-                new AlertDialog.Builder(app).setTitle("查看原会话")
-                        .setMessage(t.hostName() + " · " + t.title + "\n" + t.workspace + note
-                                + "\n\n打开只读取记录。发给这里的消息不会发布到群里。")
-                        .setNegativeButton("留在群里", null)
-                        .setPositiveButton("打开会话", (d,w) -> open.run()).show();
+                showRoomThemedDialog(
+                        "查看原会话",
+                        t.hostName() + " · " + t.title + "\n" + t.workspace + note
+                                + "\n\n打开只读取记录。发给这里的消息不会发布到群里。",
+                        null,
+                        "打开会话",
+                        open,
+                        null,
+                        null,
+                        "留在群里",
+                        null
+                );
             } else open.run();
         }, false);
     }
 
     private void drawMessage(Message m) {
-        String sender = m.self ? "我" : cleanHumanParticipantName(m.from, m.fromId, feed);
+        boolean anonProtected = m.anonymous && !m.revealed;
+        String sender = anonProtected
+                ? (!m.anonymousAlias.isEmpty() ? m.anonymousAlias : "匿名成员")
+                : (m.self ? "我" : cleanHumanParticipantName(m.from, m.fromId, feed));
         LinearLayout card = column();
         card.setBackground(cardBg(m.self ? theme.userCard : theme.surface, theme.border, 15));
         card.setPadding(dp(12), dp(10), dp(12), dp(10));
@@ -2323,16 +3930,43 @@ final class ProjectRoomDialog {
             tell("目前没有可以定向选择的会话，可先邀请会话加入。");
             return;
         }
-        String[] labels = new String[choices.size()];
-        boolean[] selected = new boolean[labels.length];
-        for (int i = 0; i < labels.length; i++) {
+        boolean[] selected = new boolean[choices.size()];
+        LinearLayout body = column();
+        ScrollView sv = new ScrollView(app);
+        LinearLayout listBox = column();
+        sv.addView(listBox);
+        for (int i = 0; i < choices.size(); i++) {
+            final int idx = i;
             Person person = choices.get(i);
-            labels[i] = cleanHumanParticipantName(person.label, person.id, feed) + (person.active ? " · 活跃" : " · 闲置");
             selected[i] = destinations.contains(person.id);
+            CheckBox cb = new CheckBox(app);
+            cb.setText(cleanHumanParticipantName(person.label, person.id, feed)
+                    + (person.active ? " · 活跃" : " · 闲置"));
+            cb.setChecked(selected[i]);
+            cb.setTextColor(color(theme.textPrimary));
+            cb.setTextSize(14f);
+            cb.setPadding(dp(4), dp(8), dp(4), dp(8));
+            cb.setOnCheckedChangeListener((buttonView, isChecked) -> selected[idx] = isChecked);
+            listBox.addView(cb);
         }
-        new AlertDialog.Builder(app).setTitle("选择提醒哪些会话？")
-                .setMultiChoiceItems(labels, selected, (d, i, checked) -> selected[i] = checked)
-                .setPositiveButton("确定", (d, w) -> {
+        body.addView(sv, new LinearLayout.LayoutParams(-1, dp(220)));
+
+        CheckBox cbAnonSend = new CheckBox(app);
+        cbAnonSend.setText("匿名发言（本条消息以化名发送）");
+        cbAnonSend.setChecked(anonymousPostEnabled);
+        cbAnonSend.setTextColor(color(theme.textSecondary));
+        cbAnonSend.setTextSize(12.8f);
+        cbAnonSend.setPadding(dp(4), dp(8), dp(4), dp(4));
+        body.addView(cbAnonSend);
+
+        showRoomThemedDialog(
+                "选择提醒哪些会话？",
+                "",
+                body,
+                "确定",
+                () -> {
+                    stickyRecipientNeedsRechoose = false;
+                    anonymousPostEnabled = cbAnonSend.isChecked();
                     LinkedHashSet<String> next = new LinkedHashSet<>();
                     for (int i = 0; i < selected.length; i++) if (selected[i]) next.add(choices.get(i).id);
                     ReplySelectionState updated = next.isEmpty()
@@ -2341,29 +3975,42 @@ final class ProjectRoomDialog {
                     applyReplySelectionState(updated);
                     rememberRoom();
                     sync();
-                })
-                .setNeutralButton("发到全群", (d, w) -> {
+                },
+                "发到全群",
+                () -> {
+                    stickyRecipientNeedsRechoose = false;
+                    anonymousPostEnabled = cbAnonSend.isChecked();
                     applyReplySelectionState(applyManualDestinations(
                             currentReplySelectionState(), Collections.emptyList(), true, false));
                     rememberRoom();
                     sync();
-                })
-                .setNegativeButton("仅发讨论(不提醒)", (d, w) -> {
+                },
+                "仅发讨论(不提醒)",
+                () -> {
+                    stickyRecipientNeedsRechoose = false;
+                    anonymousPostEnabled = cbAnonSend.isChecked();
                     applyReplySelectionState(applyManualDestinations(
                             currentReplySelectionState(), Collections.emptyList(), false, true));
                     rememberRoom();
                     sync();
-                }).show();
+                }
+        );
     }
 
     private void confirmMessage() {
         if (project == null || sending || manualLoading || uploadingAttachment || !review.isEmpty()) return;
+        if (stickyRecipientNeedsRechoose && destinations.isEmpty()) {
+            tell("上次选定的成员已离群或不可用，请先重新指定发送对象。");
+            pickTargets();
+            return;
+        }
         final ReplySelectionState sel = currentReplySelectionState();
         final EffectiveSendPlan plan = buildEffectiveSendPlan(sel, feed);
         final Draft candidate;
         try {
             candidate = buildDraftFromPlan(
-                    project, editor.getText().toString(), sel, plan, draftAttachments, feed, pendingSend);
+                    project, editor.getText().toString(), sel, plan, draftAttachments,
+                    anonymousPostEnabled, feed, pendingSend);
         } catch (IllegalStateException e) {
             tell(e.getMessage());
             return;
@@ -2388,11 +4035,17 @@ final class ProjectRoomDialog {
         String previewBody = !candidate.text.isEmpty()
                 ? candidate.text
                 : ("[" + candidate.attachments.size() + " 个附件]");
-        new AlertDialog.Builder(app).setTitle("确认发到「" + cleanHumanRoomTitle(project) + "」？")
-                .setMessage(detail + "\n\n" + previewBody)
-                .setPositiveButton("确认发送", (d, w) -> publish(candidate))
-                .setNegativeButton("取消", null)
-                .show();
+        showRoomThemedDialog(
+                "确认发到「" + cleanHumanRoomTitle(project) + "」？",
+                detail + "\n\n" + previewBody,
+                null,
+                "确认发送",
+                () -> publish(candidate),
+                null,
+                null,
+                "取消",
+                null
+        );
     }
 
     private void publish(Draft draft) {
@@ -2405,28 +4058,103 @@ final class ProjectRoomDialog {
             tell("无法准备消息，未发送。");
             return;
         }
-        rememberRoom();
+        // 1. 立即递增 epoch 作废发送前所有 8 秒在途旧轮询，防止旧快照覆盖新消息
+        epoch++;
+        manualLoading = false;
+        backgroundPolling = false;
+        pendingRoomReload = false;
+        lastFailedDraft = null;
         root.removeCallbacks(poll);
+
+        // 2. 0ms 乐观消息上屏 + 记录本轮参与讨论串 + 显式强制滚到底部
+        List<RemoteCodexChat.Attachment> uiAtts = new ArrayList<>();
+        for (RoomAttachment att : draft.attachments) {
+            if (att != null) uiAtts.add(att.toUiAttachment());
+        }
+        Message optimistic = feed.addOptimisticMessageWithAttachments(
+                "opt-" + draft.requestId, draft.requestId, draft.text, uiAtts, Instant.now().toString());
+        userParticipatedIds.add(draft.requestId);
+        if (optimistic != null && !optimistic.id.isEmpty()) userParticipatedIds.add(optimistic.id);
+        if (!draft.replyTo.isEmpty()) userParticipatedIds.add(draft.replyTo);
+        if (!replyThreadId.isEmpty()) {
+            userParticipatedIds.add(replyThreadId);
+            manuallyCollapsedThreads.remove(replyThreadId);
+            expandedThreads.add(replyThreadId);
+        }
+
+        binding = true;
+        editor.setText("");
+        draftAttachments.clear();
+        binding = false;
+        if (recentSpaces != null && project != null) {
+            String sid = spaceIdFor(project);
+            recentSpaces.updateDraft(sid, "");
+            recentSpaces.updateLiveStatus(sid, RemoteCodexChat.compactSummaryTitle(draft.text),
+                    0, true, false, System.currentTimeMillis());
+        }
+        rememberRoom();
+        forceScrollToBottomPending = true;
+        followLatest = true;
+        renderDualSpeedTimeline();
+        scrollToBottomNow();
+
+        final ReplySelectionState sentSelectionSnapshot = currentReplySelectionState();
         status.setText("正在发送…");
         async(() -> client.send(draft), sendRes -> {
+            StickyRecipientResolution postSend = resolvePostSendDestinations(sentSelectionSnapshot, feed);
             binding = true;
             pendingSend = null;
             pendingNotFoundRequestId = "";
-            editor.setText("");
-            draftAttachments.clear();
+            lastFailedDraft = null;
             destinations.clear();
-            explicitSilentMode = false;
+            destinations.addAll(postSend.keptDestinations);
+            explicitSilentMode = postSend.explicitSilent;
+            stickyRecipientNeedsRechoose = postSend.requiresRechooseNotice;
+            replyTo = "";
+            replyVersionId = "";
+            replyThreadId = "";
+            replyAuthorId = "";
+            replyNotifyMode = ReplyNotifyMode.NOTIFY_AUTHOR;
             binding = false;
-            clearReplyReference();
-            if (sendRes != null && sendRes.message != null) {
-                feed.mergeSingleMessage(sendRes.message);
-                renderDualSpeedTimeline();
+            rememberRoom();
+            sync();
+            if (postSend.requiresRechooseNotice && !postSend.noticeText.isEmpty()) {
+                tell(postSend.noticeText);
             }
+            if (sendRes != null && sendRes.message != null) {
+                feed.reconcileOptimisticWithServer(sendRes.message);
+                userParticipatedIds.add(sendRes.message.id);
+                if (!sendRes.message.threadId.isEmpty()) {
+                    userParticipatedIds.add(sendRes.message.threadId);
+                    manuallyCollapsedThreads.remove(sendRes.message.threadId);
+                    expandedThreads.add(sendRes.message.threadId);
+                }
+                if (project != null) {
+                    ROOM_FEED_CACHE.put(feedCacheKey(pairKey, project.dir), feed);
+                }
+                renderDualSpeedTimeline();
+                scrollToBottomNow();
+            }
+            forceScrollToBottomPending = true;
             String feedback = buildSendFeedback(sendRes);
             status.setText(feedback);
             tell(feedback);
             load(false, true);
-        }, true);
+        }, true, false, err -> {
+            if (err instanceof OutcomeUnknownException) {
+                // 结果未明：保留 pendingSend 与乐观态供核对，等刷新或核对自动收敛
+                renderDualSpeedTimeline();
+                return;
+            }
+            // 确定失败（非未明）：标红失败气泡并支持 1 键重试
+            feed.markOptimisticFailed(draft.requestId, err != null && err.getMessage() != null
+                    ? err.getMessage() : "发送失败");
+            pendingSend = null;
+            pendingNotFoundRequestId = "";
+            lastFailedDraft = draft;
+            rememberRoom();
+            renderDualSpeedTimeline();
+        });
     }
 
     static String buildSendFeedback(SendResult sendRes) {
@@ -2464,8 +4192,7 @@ final class ProjectRoomDialog {
         LinearLayout list = column();
         pane.addView(list);
         box.addView(pane, new LinearLayout.LayoutParams(-1, dp(300)));
-        AlertDialog select = new AlertDialog.Builder(app).setTitle("邀请会话 · 含闲置会话")
-                .setView(box).setNegativeButton("取消", null).create();
+        final Dialog[] selectRef = new Dialog[1];
         Runnable redraw = () -> {
             String needle = query.getText().toString().trim().toLowerCase(Locale.ROOT);
             list.removeAllViews();
@@ -2474,7 +4201,10 @@ final class ProjectRoomDialog {
                 if(!cleanPendingLabel.toLowerCase(Locale.ROOT).contains(needle)
                         && !person.label.toLowerCase(Locale.ROOT).contains(needle))continue;
                 TextView pending=label(cleanPendingLabel+" · 邀请待确认，查看原件  ›",true,14);
-                pending.setOnClickListener(v->{select.dismiss();openOriginal(person.invitationId);});
+                pending.setOnClickListener(v->{
+                    if (selectRef[0] != null) selectRef[0].dismiss();
+                    openOriginal(person.invitationId);
+                });
                 list.addView(pending);
             }
             for (Person person : feed.candidates.values()) {
@@ -2486,10 +4216,13 @@ final class ProjectRoomDialog {
                 TextView line = label(value, true, 14f);
                 line.setPadding(dp(10), dp(12), dp(10), dp(12));
                 line.setOnClickListener(v -> {
-                    select.dismiss();
-                    new AlertDialog.Builder(app).setTitle("邀请到「" + cleanHumanRoomTitle(room) + "」？")
-                            .setMessage(cleanCandLabel + "\n\n对方原会话将被触发并获得本群上下文，可能使用相应额度。")
-                            .setPositiveButton("确认邀请", (d, w) -> {
+                    if (selectRef[0] != null) selectRef[0].dismiss();
+                    showRoomThemedDialog(
+                            "邀请到「" + cleanHumanRoomTitle(room) + "」？",
+                            cleanCandLabel + "\n\n对方原会话将被触发并获得本群上下文，可能使用相应额度。",
+                            null,
+                            "确认邀请",
+                            () -> {
                                 if (sending || room != project || !feed.candidates.containsKey(person.id)) {
                                     tell("可邀请名单已变化，请刷新核对。");
                                     return;
@@ -2503,7 +4236,12 @@ final class ProjectRoomDialog {
                                     tell(message.isEmpty() ? "邀请已提交，请在群里核对对方回执。" : message);
                                     load(false, true);
                                 }, true);
-                            }).setNegativeButton("取消", null).show();
+                            },
+                            null,
+                            null,
+                            "取消",
+                            null
+                    );
                 });
                 list.addView(line);
             }
@@ -2515,6 +4253,16 @@ final class ProjectRoomDialog {
             public void afterTextChanged(Editable s) { redraw.run(); }
         });
         redraw.run();
-        select.show();
+        selectRef[0] = showRoomThemedDialog(
+                "邀请会话 · 含闲置会话",
+                "",
+                box,
+                null,
+                null,
+                null,
+                null,
+                "取消",
+                null
+        );
     }
 }

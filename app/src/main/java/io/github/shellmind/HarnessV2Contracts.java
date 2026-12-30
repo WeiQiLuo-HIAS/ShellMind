@@ -151,6 +151,9 @@ public final class HarnessV2Contracts {
         public final LiveState liveState;
         public final String deliveryChannel;
         public final List<RemoteCodexChat.Attachment> attachments;
+        public final boolean anonymous;
+        public final String anonymousAlias;
+        public final boolean revealed;
 
         public DualSpeedMessage(
                 String id,
@@ -169,6 +172,33 @@ public final class HarnessV2Contracts {
                 String deliveryChannel,
                 List<RemoteCodexChat.Attachment> attachments
         ) {
+            this(
+                    id, roomId, spaceKind, role, actor, sessionId, text, createdAt,
+                    visibility, threadId, refMessageId, refVersionId, liveState,
+                    deliveryChannel, attachments, false, "", false
+            );
+        }
+
+        public DualSpeedMessage(
+                String id,
+                String roomId,
+                SpaceKind spaceKind,
+                String role,
+                String actor,
+                String sessionId,
+                String text,
+                String createdAt,
+                MessageVisibility visibility,
+                String threadId,
+                String refMessageId,
+                String refVersionId,
+                LiveState liveState,
+                String deliveryChannel,
+                List<RemoteCodexChat.Attachment> attachments,
+                boolean anonymous,
+                String anonymousAlias,
+                boolean revealed
+        ) {
             this.id = safe(id);
             this.roomId = safe(roomId);
             this.spaceKind = spaceKind == null ? SpaceKind.PROJECT_ROOM : spaceKind;
@@ -185,11 +215,27 @@ public final class HarnessV2Contracts {
             this.attachments = attachments == null || attachments.isEmpty()
                     ? Collections.emptyList()
                     : Collections.unmodifiableList(new ArrayList<>(attachments));
+            this.anonymous = anonymous;
+            this.anonymousAlias = safe(anonymousAlias);
+            this.revealed = revealed;
             boolean forceMain = "user".equals(this.role) || "human".equals(this.role)
                     || !this.attachments.isEmpty() || this.threadId.isEmpty();
             this.visibility = forceMain
                     ? MessageVisibility.MAIN
                     : (visibility == null ? MessageVisibility.MAIN : visibility);
+        }
+
+        /** 是否处于匿名未揭盲保护态（禁止暴露真实身份或直跳原会话）。 */
+        public boolean isAnonymousProtected() {
+            return anonymous && !revealed;
+        }
+
+        /** 当前对外展示称谓：未揭盲匿名消息优先返回干净化名，绝不外泄真实 actor。 */
+        public String effectiveDisplayActor() {
+            if (isAnonymousProtected()) {
+                return !anonymousAlias.isEmpty() ? anonymousAlias : "匿名成员";
+            }
+            return actor;
         }
 
         public static DualSpeedMessage fromJson(JSONObject obj) {
@@ -217,7 +263,10 @@ public final class HarnessV2Contracts {
                     obj.optString("refVersionId", ""),
                     LiveState.fromWire(obj.optString("liveState", "replied")),
                     obj.optString("deliveryChannel", ""),
-                    atts
+                    atts,
+                    obj.optBoolean("anonymous", false),
+                    obj.optString("anonymousAlias", ""),
+                    obj.optBoolean("revealed", false)
             );
         }
     }

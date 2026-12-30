@@ -2,17 +2,24 @@ package io.github.shellmind;
 
 import android.animation.ObjectAnimator;
 import android.animation.ValueAnimator;
+import android.app.Activity;
+import android.app.Dialog;
 import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.text.Editable;
+import android.text.InputType;
 import android.text.TextWatcher;
+import android.view.Window;
+import android.view.WindowManager;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
@@ -38,6 +45,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Executors;
@@ -63,6 +71,581 @@ public final class UnifiedHarnessShellController {
     public static final long CROSS_SESSION_TOAST_DURATION_MS = 2000L;
     public static final int DEFAULT_RECENT_HISTORY_LIMIT = 24;
     public static final String DEFAULT_PREFS_NAME = "shellmind_harness_v2_local_view_state";
+
+    /**
+     * 跨端全局会话秒切抽屉的 6 组快捷分组标签：
+     * 无论当前在 Codex、反重力、DSH、项目群聊还是随身助理中，均可 1 步直切任意其他端类会话。
+     */
+    public enum CrossHostDrawerFilter {
+        ALL("all", "全部"),
+        LOCAL("local", "随身"),
+        ROOMS("rooms", "群聊"),
+        ANTIGRAVITY("antigravity", "反重力"),
+        CODEX("codex", "Codex"),
+        DSH("dsh", "DSH");
+
+        public final String wire;
+        public final String label;
+
+        CrossHostDrawerFilter(String wire, String label) {
+            this.wire = wire;
+            this.label = label;
+        }
+
+        public static CrossHostDrawerFilter fromWire(String raw) {
+            if (raw == null) return ALL;
+            String norm = raw.trim().toLowerCase(Locale.ROOT);
+            for (CrossHostDrawerFilter f : values()) {
+                if (f.wire.equals(norm) || f.label.equalsIgnoreCase(norm)) return f;
+            }
+            return ALL;
+        }
+
+        public boolean matches(RecentSpacesStore.SpaceEntry entry) {
+            if (entry == null) return false;
+            switch (this) {
+                case LOCAL:
+                    return entry.spaceKind == RecentSpacesStore.SpaceKind.LOCAL;
+                case ROOMS:
+                    return entry.spaceKind == RecentSpacesStore.SpaceKind.GLOBAL_ROOM
+                            || entry.spaceKind == RecentSpacesStore.SpaceKind.PROJECT_ROOM;
+                case ANTIGRAVITY:
+                    return entry.spaceKind == RecentSpacesStore.SpaceKind.DIRECT_HOST
+                            && "antigravity".equalsIgnoreCase(entry.hostId);
+                case CODEX:
+                    return entry.spaceKind == RecentSpacesStore.SpaceKind.DIRECT_HOST
+                            && "codex".equalsIgnoreCase(entry.hostId);
+                case DSH:
+                    return entry.spaceKind == RecentSpacesStore.SpaceKind.DIRECT_HOST
+                            && "dsh".equalsIgnoreCase(entry.hostId);
+                case ALL:
+                default:
+                    return true;
+            }
+        }
+
+        public boolean matches(HarnessV2Contracts.UnifiedSessionItem item) {
+            if (item == null) return false;
+            switch (this) {
+                case LOCAL:
+                    return item.spaceKind == HarnessV2Contracts.SpaceKind.DIRECT_LOCAL;
+                case ROOMS:
+                    return item.spaceKind == HarnessV2Contracts.SpaceKind.GLOBAL_ROOM
+                            || item.spaceKind == HarnessV2Contracts.SpaceKind.PROJECT_ROOM;
+                case ANTIGRAVITY:
+                    return item.spaceKind == HarnessV2Contracts.SpaceKind.DIRECT_HOST
+                            && "antigravity".equalsIgnoreCase(item.hostId);
+                case CODEX:
+                    return item.spaceKind == HarnessV2Contracts.SpaceKind.DIRECT_HOST
+                            && "codex".equalsIgnoreCase(item.hostId);
+                case DSH:
+                    return item.spaceKind == HarnessV2Contracts.SpaceKind.DIRECT_HOST
+                            && "dsh".equalsIgnoreCase(item.hostId);
+                case ALL:
+                default:
+                    return true;
+            }
+        }
+    }
+
+    /** 跨端全局会话秒切抽屉回调接口。 */
+    public interface GlobalSessionDrawerCallbacks {
+        void onSelectSpace(RecentSpacesStore.SpaceEntry entry);
+        default void onLongClickSpace(RecentSpacesStore.SpaceEntry entry) {}
+        default void onFilterChanged(CrossHostDrawerFilter filter) {}
+        default void onReturnToInbox() {}
+        default void onNewLocalChat() {}
+        default void onRefreshRequested() {}
+        default void onDismissed() {}
+    }
+
+    /** 纯静态跨端筛选与搜索（供抽屉与单测直接复用）。 */
+    public static List<RecentSpacesStore.SpaceEntry> filterGlobalDrawerSpaces(
+            List<RecentSpacesStore.SpaceEntry> spaces,
+            CrossHostDrawerFilter filter,
+            String rawQuery
+    ) {
+        if (spaces == null || spaces.isEmpty()) return Collections.emptyList();
+        CrossHostDrawerFilter active = filter != null ? filter : CrossHostDrawerFilter.ALL;
+        List<RecentSpacesStore.SpaceEntry> out = new ArrayList<>();
+        for (RecentSpacesStore.SpaceEntry e : spaces) {
+            if (e == null) continue;
+            if (!active.matches(e)) continue;
+            if (!QuickSpaceSwitcherSheet.matchesQuery(e, rawQuery)) continue;
+            out.add(e);
+        }
+        return out;
+    }
+
+    /**
+     * 在主界面左侧抽屉容器内渲染跨端全局会话区（顶部 6 组快捷标签：全部 / 随身 / 群聊 / 反重力 / Codex / DSH），
+     * 取消旧版抽屉只切单一来源的限制，且零工程味、无多余「回信」按钮。
+     */
+    public static void renderCrossHostEmbeddedSection(
+            LinearLayout container,
+            List<RecentSpacesStore.SpaceEntry> allSpaces,
+            CrossHostDrawerFilter activeFilter,
+            String searchQuery,
+            String activeSpaceId,
+            ThemeManager theme,
+            GlobalSessionDrawerCallbacks cb
+    ) {
+        if (container == null) return;
+        Context ctx = container.getContext();
+        ThemeManager t = theme != null ? theme : ThemeManager.load(ctx);
+        CrossHostDrawerFilter[] filterHolder = {activeFilter != null ? activeFilter : CrossHostDrawerFilter.ALL};
+        List<RecentSpacesStore.SpaceEntry> source = allSpaces != null ? allSpaces : Collections.emptyList();
+
+        container.removeAllViews();
+        container.setOrientation(LinearLayout.VERTICAL);
+
+        HorizontalScrollView tabsScroll = new HorizontalScrollView(ctx);
+        tabsScroll.setHorizontalScrollBarEnabled(false);
+        tabsScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        LinearLayout tabsRow = row(ctx);
+        tabsScroll.addView(tabsRow, new ViewGroup.LayoutParams(WRAP, WRAP));
+        LinearLayout.LayoutParams tslp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        tslp.topMargin = dp(ctx, 2);
+        tslp.bottomMargin = dp(ctx, 8);
+        container.addView(tabsScroll, tslp);
+
+        LinearLayout listHost = column(ctx);
+        container.addView(listHost, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        final Runnable[] paint = new Runnable[1];
+        paint[0] = () -> {
+            tabsRow.removeAllViews();
+            CrossHostDrawerFilter cur = filterHolder[0];
+            for (int i = 0; i < CrossHostDrawerFilter.values().length; i++) {
+                final CrossHostDrawerFilter tab = CrossHostDrawerFilter.values()[i];
+                boolean selected = tab == cur;
+                TextView pill = buildDrawerFilterPill(ctx, t, tab.label, selected);
+                pill.setOnClickListener(v -> {
+                    if (filterHolder[0] == tab) return;
+                    filterHolder[0] = tab;
+                    if (cb != null) cb.onFilterChanged(tab);
+                    paint[0].run();
+                });
+                LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(WRAP, WRAP);
+                if (i > 0) plp.setMarginStart(dp(ctx, 6));
+                tabsRow.addView(pill, plp);
+            }
+
+            listHost.removeAllViews();
+            List<RecentSpacesStore.SpaceEntry> visible = filterGlobalDrawerSpaces(source, cur, searchQuery);
+            long nowMs = System.currentTimeMillis();
+            if (visible.isEmpty()) {
+                TextView empty = label(ctx,
+                        (searchQuery != null && !searchQuery.trim().isEmpty())
+                                ? "当前分组下没有匹配的对话"
+                                : "当前分组下暂无会话",
+                        12.2f, t.textMuted, t);
+                empty.setPadding(dp(ctx, 6), dp(ctx, 10), dp(ctx, 6), dp(ctx, 10));
+                listHost.addView(empty);
+                return;
+            }
+            boolean shownPinned = false;
+            boolean shownRecent = false;
+            for (RecentSpacesStore.SpaceEntry entry : visible) {
+                if (entry == null) continue;
+                if (entry.pinned && !shownPinned) {
+                    shownPinned = true;
+                    listHost.addView(buildDrawerSubSection(ctx, t, "置顶"));
+                } else if (!entry.pinned && !shownRecent) {
+                    shownRecent = true;
+                    if (shownPinned) {
+                        listHost.addView(buildDrawerSubSection(ctx, t, "最近对话"));
+                    }
+                }
+                boolean isCurrent = activeSpaceId != null && !activeSpaceId.isEmpty()
+                        && activeSpaceId.equals(entry.spaceId);
+                listHost.addView(buildDrawerSpaceRow(ctx, t, entry, isCurrent, nowMs, cb));
+            }
+        };
+        paint[0].run();
+    }
+
+    /**
+     * 跨端全局会话秒切抽屉（全高左侧滑出式弹窗）：
+     * 在任意单聊（Codex / 反重力 / DSH）、群聊或随身助理里拉出抽屉或点顶栏切换，
+     * 顶部常驻「全部 / 随身 / 群聊 / 反重力 / Codex / DSH」6 组快捷分组标签，
+     * 一键秒切任意其他端类会话，底部干净清爽且绝无「回信」工程按钮。
+     */
+    public static Dialog showGlobalSessionDrawerDialog(
+            Activity activity,
+            ThemeManager theme,
+            String currentSpaceId,
+            List<RecentSpacesStore.SpaceEntry> spaces,
+            CrossHostDrawerFilter initialFilter,
+            GlobalSessionDrawerCallbacks cb
+    ) {
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) return null;
+        ThemeManager t = theme != null ? theme : ThemeManager.load(activity);
+        Dialog dlg = new Dialog(activity, t.isDark
+                ? android.R.style.Theme_DeviceDefault_NoActionBar
+                : android.R.style.Theme_DeviceDefault_Light_NoActionBar);
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+        FrameLayout backdrop = new FrameLayout(activity);
+        backdrop.setBackgroundColor(ThemeManager.parseColorSafe(t.scrimHex(), 0x52000000));
+        backdrop.setOnClickListener(v -> dlg.dismiss());
+
+        int screenW = activity.getResources().getDisplayMetrics().widthPixels;
+        int drawerW = Math.min(dp(activity, 336), Math.max(dp(activity, 276), Math.round(screenW * 0.86f)));
+
+        LinearLayout panel = column(activity);
+        panel.setBackgroundColor(ink(t.surface));
+        panel.setElevation(dp(activity, 12));
+        panel.setClickable(true);
+        panel.setPadding(dp(activity, 14), dp(activity, 12), dp(activity, 14), dp(activity, 12));
+
+        // 顶栏：标题 + 关闭按钮
+        LinearLayout topHead = row(activity);
+        ImageView ivBrand = icon(activity, MonoIcons.Icon.SPARK, 18, t.accentTextHex());
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(WRAP, WRAP);
+        blp.setMarginEnd(dp(activity, 8));
+        topHead.addView(ivBrand, blp);
+
+        TextView tvTitle = label(activity, "快速切换会话", 16f, t.textPrimary, t);
+        tvTitle.setTypeface(null, Typeface.BOLD);
+        topHead.addView(tvTitle, weight());
+
+        ImageView btnClose = icon(activity, MonoIcons.Icon.CLOSE, 18, t.textSecondary);
+        btnClose.setPadding(dp(activity, 8), dp(activity, 8), dp(activity, 8), dp(activity, 8));
+        btnClose.setContentDescription("关闭抽屉");
+        btnClose.setOnClickListener(v -> dlg.dismiss());
+        topHead.addView(btnClose);
+        panel.addView(topHead);
+
+        // 搜索框
+        LinearLayout searchWrap = row(activity);
+        searchWrap.setBackground(rounded(activity, t.inputBg, 13));
+        searchWrap.setPadding(dp(activity, 11), dp(activity, 2), dp(activity, 11), dp(activity, 2));
+        searchWrap.setMinimumHeight(dp(activity, 38));
+        ImageView ivSearch = icon(activity, MonoIcons.Icon.SEARCH, 15, t.textMuted);
+        LinearLayout.LayoutParams slpIcon = new LinearLayout.LayoutParams(WRAP, WRAP);
+        slpIcon.setMarginEnd(dp(activity, 7));
+        searchWrap.addView(ivSearch, slpIcon);
+
+        EditText etSearch = new EditText(activity);
+        etSearch.setHint("搜随身、群聊、反重力、Codex 或 DSH");
+        etSearch.setSingleLine(true);
+        etSearch.setTextSize(13.2f);
+        etSearch.setTextColor(ink(t.textPrimary));
+        etSearch.setHintTextColor(ink(t.textMuted));
+        etSearch.setBackground(null);
+        etSearch.setPadding(0, dp(activity, 7), 0, dp(activity, 7));
+        etSearch.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        searchWrap.addView(etSearch, weight());
+
+        LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        swLp.topMargin = dp(activity, 10);
+        swLp.bottomMargin = dp(activity, 10);
+        panel.addView(searchWrap, swLp);
+
+        // 顶部 6 组快捷分组标签：全部 / 随身 / 群聊 / 反重力 / Codex / DSH
+        HorizontalScrollView filterScroll = new HorizontalScrollView(activity);
+        filterScroll.setHorizontalScrollBarEnabled(false);
+        filterScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        LinearLayout filterRow = row(activity);
+        filterScroll.addView(filterRow, new ViewGroup.LayoutParams(WRAP, WRAP));
+        LinearLayout.LayoutParams fslp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        fslp.bottomMargin = dp(activity, 10);
+        panel.addView(filterScroll, fslp);
+
+        // 会话滚动列表
+        ScrollView listScroll = new ScrollView(activity);
+        listScroll.setVerticalScrollBarEnabled(false);
+        LinearLayout listHost = column(activity);
+        listScroll.addView(listHost, new ViewGroup.LayoutParams(MATCH, WRAP));
+        panel.addView(listScroll, new LinearLayout.LayoutParams(MATCH, 0, 1f));
+
+        // 底部清爽快捷栏（无「回信」工程按钮）
+        View footDiv = new View(activity);
+        footDiv.setBackgroundColor(ink(t.border));
+        LinearLayout.LayoutParams fdlp = new LinearLayout.LayoutParams(MATCH, 1);
+        fdlp.topMargin = dp(activity, 8);
+        fdlp.bottomMargin = dp(activity, 10);
+        panel.addView(footDiv, fdlp);
+
+        LinearLayout footer = row(activity);
+        TextView btnInbox = buildDrawerFooterChip(activity, t, MonoIcons.Icon.CHAT_BUBBLE, "消息首页", false);
+        btnInbox.setOnClickListener(v -> {
+            dlg.dismiss();
+            if (cb != null) cb.onReturnToInbox();
+        });
+        LinearLayout.LayoutParams inboxLp = new LinearLayout.LayoutParams(0, WRAP, 1f);
+        inboxLp.setMarginEnd(dp(activity, 7));
+        footer.addView(btnInbox, inboxLp);
+
+        TextView btnNewLocal = buildDrawerFooterChip(activity, t, MonoIcons.Icon.NEW_CHAT, "新建随身", true);
+        btnNewLocal.setOnClickListener(v -> {
+            dlg.dismiss();
+            if (cb != null) cb.onNewLocalChat();
+        });
+        LinearLayout.LayoutParams newLp = new LinearLayout.LayoutParams(0, WRAP, 1f);
+        newLp.setMarginEnd(dp(activity, 7));
+        footer.addView(btnNewLocal, newLp);
+
+        FrameLayout btnRefresh = new FrameLayout(activity);
+        btnRefresh.setBackground(roundedWithStroke(activity, t.bg, t.border, 12));
+        btnRefresh.setContentDescription("刷新会话列表");
+        btnRefresh.setClickable(true);
+        btnRefresh.setFocusable(true);
+        ImageView ivRef = icon(activity, MonoIcons.Icon.REFRESH, 16, t.textSecondary);
+        btnRefresh.addView(ivRef, new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.CENTER));
+        btnRefresh.setOnClickListener(v -> {
+            if (cb != null) cb.onRefreshRequested();
+            dlg.dismiss();
+        });
+        footer.addView(btnRefresh, new LinearLayout.LayoutParams(dp(activity, 40), dp(activity, 40)));
+        panel.addView(footer);
+
+        backdrop.addView(panel, new FrameLayout.LayoutParams(drawerW, MATCH, Gravity.START));
+
+        final CrossHostDrawerFilter[] activeFilterRef = {
+                initialFilter != null ? initialFilter : CrossHostDrawerFilter.ALL
+        };
+        final List<RecentSpacesStore.SpaceEntry> source = spaces != null ? spaces : Collections.emptyList();
+
+        GlobalSessionDrawerCallbacks wrappedCb = new GlobalSessionDrawerCallbacks() {
+            @Override public void onSelectSpace(RecentSpacesStore.SpaceEntry entry) {
+                dlg.dismiss();
+                if (cb != null) cb.onSelectSpace(entry);
+            }
+            @Override public void onLongClickSpace(RecentSpacesStore.SpaceEntry entry) {
+                dlg.dismiss();
+                if (cb != null) cb.onLongClickSpace(entry);
+            }
+            @Override public void onFilterChanged(CrossHostDrawerFilter filter) {
+                if (cb != null) cb.onFilterChanged(filter);
+            }
+        };
+
+        final Runnable[] renderList = new Runnable[1];
+        renderList[0] = () -> {
+            filterRow.removeAllViews();
+            CrossHostDrawerFilter cur = activeFilterRef[0];
+            for (int i = 0; i < CrossHostDrawerFilter.values().length; i++) {
+                final CrossHostDrawerFilter tab = CrossHostDrawerFilter.values()[i];
+                boolean selected = tab == cur;
+                TextView pill = buildDrawerFilterPill(activity, t, tab.label, selected);
+                pill.setOnClickListener(v -> {
+                    if (activeFilterRef[0] == tab) return;
+                    activeFilterRef[0] = tab;
+                    wrappedCb.onFilterChanged(tab);
+                    renderList[0].run();
+                });
+                LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(WRAP, WRAP);
+                if (i > 0) plp.setMarginStart(dp(activity, 6));
+                filterRow.addView(pill, plp);
+            }
+
+            listHost.removeAllViews();
+            String q = etSearch.getText() != null ? etSearch.getText().toString() : "";
+            List<RecentSpacesStore.SpaceEntry> filtered = filterGlobalDrawerSpaces(source, cur, q);
+            long nowMs = System.currentTimeMillis();
+            if (filtered.isEmpty()) {
+                TextView empty = label(activity,
+                        !q.trim().isEmpty() ? "没有找到匹配的会话或群聊" : "该分类下暂无会话",
+                        12.8f, t.textMuted, t);
+                empty.setGravity(Gravity.CENTER);
+                empty.setPadding(dp(activity, 12), dp(activity, 32), dp(activity, 12), dp(activity, 32));
+                listHost.addView(empty);
+                return;
+            }
+            boolean shownPinned = false;
+            boolean shownRecent = false;
+            for (RecentSpacesStore.SpaceEntry entry : filtered) {
+                if (entry == null) continue;
+                if (entry.pinned && !shownPinned) {
+                    shownPinned = true;
+                    listHost.addView(buildDrawerSubSection(activity, t, "置顶"));
+                } else if (!entry.pinned && !shownRecent) {
+                    shownRecent = true;
+                    if (shownPinned) {
+                        listHost.addView(buildDrawerSubSection(activity, t, "最近对话"));
+                    }
+                }
+                boolean isCurrent = currentSpaceId != null && !currentSpaceId.isEmpty()
+                        && currentSpaceId.equals(entry.spaceId);
+                listHost.addView(buildDrawerSpaceRow(activity, t, entry, isCurrent, nowMs, wrappedCb));
+            }
+        };
+
+        etSearch.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override public void afterTextChanged(Editable s) { renderList[0].run(); }
+        });
+        renderList[0].run();
+
+        dlg.setContentView(backdrop);
+        dlg.setOnDismissListener(d -> {
+            if (cb != null) cb.onDismissed();
+        });
+        dlg.show();
+        Window win = dlg.getWindow();
+        if (win != null) {
+            win.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            win.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT);
+            win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        }
+        panel.setTranslationX(-drawerW);
+        panel.animate().translationX(0f).setDuration(200L).start();
+        return dlg;
+    }
+
+    private static TextView buildDrawerFilterPill(Context ctx, ThemeManager t, String textVal, boolean selected) {
+        TextView tv = new TextView(ctx);
+        tv.setText(textVal);
+        tv.setTextSize(12f);
+        tv.setTypeface(null, selected ? Typeface.BOLD : Typeface.NORMAL);
+        tv.setTextColor(ink(selected ? t.primaryBtnFg : t.textSecondary));
+        tv.setSingleLine(true);
+        tv.setIncludeFontPadding(false);
+        tv.setPadding(dp(ctx, 11), dp(ctx, 6), dp(ctx, 11), dp(ctx, 6));
+        tv.setBackground(rounded(ctx, selected ? t.primaryBtnBg : t.inputBg, 99));
+        tv.setClickable(true);
+        tv.setFocusable(true);
+        return tv;
+    }
+
+    private static TextView buildDrawerSubSection(Context ctx, ThemeManager t, String labelText) {
+        TextView tv = new TextView(ctx);
+        tv.setText(labelText);
+        tv.setTextSize(11.2f);
+        tv.setTypeface(null, Typeface.BOLD);
+        tv.setTextColor(ink(t.textMuted));
+        tv.setPadding(dp(ctx, 4), dp(ctx, 6), dp(ctx, 4), dp(ctx, 5));
+        return tv;
+    }
+
+    private static TextView buildDrawerFooterChip(
+            Context ctx, ThemeManager t, MonoIcons.Icon glyph, String textVal, boolean primary
+    ) {
+        TextView tv = new TextView(ctx);
+        tv.setText(textVal);
+        tv.setTextSize(12.6f);
+        tv.setTypeface(null, Typeface.BOLD);
+        tv.setGravity(Gravity.CENTER);
+        tv.setSingleLine(true);
+        tv.setMinHeight(dp(ctx, 40));
+        tv.setPadding(dp(ctx, 10), dp(ctx, 8), dp(ctx, 10), dp(ctx, 8));
+        int fg = ink(primary ? t.primaryBtnFg : t.textPrimary);
+        tv.setTextColor(fg);
+        tv.setCompoundDrawablesRelative(MonoIcons.createBounds(ctx, glyph, 15, fg), null, null, null);
+        tv.setCompoundDrawablePadding(dp(ctx, 6));
+        tv.setBackground(primary
+                ? rounded(ctx, t.primaryBtnBg, 12)
+                : roundedWithStroke(ctx, t.bg, t.border, 12));
+        tv.setClickable(true);
+        tv.setFocusable(true);
+        return tv;
+    }
+
+    private static View buildDrawerSpaceRow(
+            Context ctx,
+            ThemeManager t,
+            RecentSpacesStore.SpaceEntry entry,
+            boolean isCurrent,
+            long nowMs,
+            GlobalSessionDrawerCallbacks cb
+    ) {
+        LinearLayout card = row(ctx);
+        card.setPadding(dp(ctx, 10), dp(ctx, 9), dp(ctx, 10), dp(ctx, 9));
+        card.setBackground(isCurrent
+                ? roundedWithStroke(ctx, t.accentSoftHex(), t.border, 13)
+                : roundedWithStroke(ctx, t.bg, t.border, 13));
+        card.setClickable(true);
+        card.setFocusable(true);
+        card.setOnClickListener(v -> {
+            if (cb != null) cb.onSelectSpace(entry);
+        });
+        card.setOnLongClickListener(v -> {
+            if (cb != null) {
+                cb.onLongClickSpace(entry);
+                return true;
+            }
+            return false;
+        });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        lp.bottomMargin = dp(ctx, 6);
+        card.setLayoutParams(lp);
+
+        FrameLayout avatar = MobileRedesignViews.buildSpaceAvatarBadge(ctx, t, entry);
+        LinearLayout.LayoutParams avLp = new LinearLayout.LayoutParams(dp(ctx, 36), dp(ctx, 36));
+        avLp.setMarginEnd(dp(ctx, 10));
+        if (avatar.getChildCount() > 0) {
+            View tile = avatar.getChildAt(0);
+            tile.setLayoutParams(new FrameLayout.LayoutParams(dp(ctx, 36), dp(ctx, 36)));
+        }
+        card.addView(avatar, avLp);
+
+        LinearLayout mid = column(ctx);
+        mid.setLayoutParams(weight());
+
+        String cleanTitle = QuickSpaceSwitcherSheet.cleanTitleFor(entry);
+        LinearLayout top = row(ctx);
+        TextView tvTitle = single(label(ctx, cleanTitle, 13.6f,
+                isCurrent ? t.accentTextHex() : t.textPrimary, t));
+        tvTitle.setTypeface(null, Typeface.BOLD);
+        top.addView(tvTitle, weight());
+
+        TextView kindTag = MobileRedesignViews.buildSoftKindTag(ctx, t, entry);
+        if (kindTag != null) {
+            LinearLayout.LayoutParams klp = new LinearLayout.LayoutParams(WRAP, WRAP);
+            klp.setMarginStart(dp(ctx, 5));
+            top.addView(kindTag, klp);
+        }
+
+        String timeText = QuickSpaceSwitcherSheet.formatRelativeTimeMs(
+                Math.max(entry.lastActivityMs, entry.lastVisitedMs), nowMs);
+        if (!timeText.isEmpty()) {
+            TextView tvTime = label(ctx, timeText, 10.6f, t.textMuted, t);
+            tvTime.setPaddingRelative(dp(ctx, 6), 0, 0, 0);
+            top.addView(tvTime);
+        }
+        mid.addView(top);
+
+        String subText;
+        String subColor;
+        if (entry.hasDraft && !entry.draftPreview.isEmpty()) {
+            subText = "[草稿] " + entry.draftPreview;
+            subColor = t.amberTextHex();
+        } else {
+            subText = MobileRedesignViews.formatUnifiedCardSubtitle(entry, cleanTitle);
+            subColor = entry.needsAttention ? t.amberTextHex() : t.textSecondary;
+        }
+        TextView tvSub = single(label(ctx, subText, 11.5f, subColor, t));
+        tvSub.setPadding(0, dp(ctx, 2), 0, 0);
+        mid.addView(tvSub);
+        card.addView(mid);
+
+        if (entry.unreadCount > 0) {
+            TextView unread = new TextView(ctx);
+            unread.setText(entry.unreadCount > 99 ? "99+" : String.valueOf(entry.unreadCount));
+            unread.setTextSize(10f);
+            unread.setTypeface(null, Typeface.BOLD);
+            unread.setTextColor(ink(t.primaryBtnFg));
+            unread.setPadding(dp(ctx, 6), dp(ctx, 2), dp(ctx, 6), dp(ctx, 2));
+            unread.setBackground(rounded(ctx, t.primaryBtnBg, 99));
+            LinearLayout.LayoutParams ulp = new LinearLayout.LayoutParams(WRAP, WRAP);
+            ulp.setMarginStart(dp(ctx, 6));
+            card.addView(unread, ulp);
+        }
+        return card;
+    }
+
+    private static GradientDrawable roundedWithStroke(Context c, String fill, String stroke, int radius) {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(ink(fill));
+        if (stroke != null && !stroke.isEmpty()) {
+            bg.setStroke(Math.max(1, dp(c, 1) / 2), ink(stroke));
+        }
+        bg.setCornerRadius(dp(c, radius));
+        return bg;
+    }
 
     /** 极简顶栏状态点语义色（对应 ThemeManager 暖纸白 / 墨绿深色双态色板）。 */
     public enum StatusDotTone {
@@ -1104,6 +1687,7 @@ public final class UnifiedHarnessShellController {
 
         private ThemeManager palette;
         private UnifiedSessionDrawerController.FilterTab filter = UnifiedSessionDrawerController.FilterTab.ALL;
+        private CrossHostDrawerFilter crossHostFilter = CrossHostDrawerFilter.ALL;
         private List<UnifiedSessionItem> spaces = Collections.emptyList();
         private List<DualSpeedMessage> messages = Collections.emptyList();
         private Map<String, ContextualActionCard> actions = Collections.emptyMap();
@@ -1392,8 +1976,66 @@ public final class UnifiedHarnessShellController {
         }
 
         private void renderDrawer() {
-            drawerController.renderDrawerInto(drawer, spaces, filter, viewStateStore.loadRecentSpaceIds(),
-                    activeSession == null ? "" : activeSession.id, palette, this);
+            List<RecentSpacesStore.SpaceEntry> projected = new ArrayList<>(spaces.size());
+            List<String> recents = viewStateStore.loadRecentSpaceIds();
+            for (UnifiedSessionItem item : spaces) {
+                if (item == null || item.id.isEmpty()) continue;
+                RecentSpacesStore.SpaceKind kind = RecentSpacesStore.SpaceKind.fromHarnessKind(item.spaceKind);
+                boolean pin = item.spaceKind == SpaceKind.DIRECT_LOCAL && recents.indexOf(item.id) == 0;
+                projected.add(RecentSpacesStore.SpaceEntry.builder(item.id, kind)
+                        .hostId(item.hostId)
+                        .sessionId(item.id)
+                        .workspaceDir(item.workspaceDir)
+                        .title(item.title)
+                        .subtitle(item.subtitle)
+                        .pinned(pin)
+                        .unreadCount(item.unreadCount)
+                        .busy(item.liveState == LiveState.WORKING)
+                        .needsAttention(item.needsHuman || item.liveState == LiveState.WAITING)
+                        .lastActivityMs(item.lastActiveMs)
+                        .build());
+            }
+            drawer.removeAllViews();
+            drawer.setOrientation(LinearLayout.VERTICAL);
+            drawer.setBackgroundColor(ink(palette.surface));
+            drawer.setPadding(dp(ctx, 12), dp(ctx, 8), dp(ctx, 12), dp(ctx, 8));
+
+            LinearLayout head = row(ctx);
+            TextView title = label(ctx, "全部会话", 17f, palette.textPrimary, palette);
+            title.setTypeface(Typeface.DEFAULT_BOLD);
+            title.setPaddingRelative(dp(ctx, 6), 0, 0, 0);
+            head.addView(title, weight());
+            head.addView(iconButton(ctx, MonoIcons.Icon.NEW_CHAT, "新建随身对话", palette.accentTextHex(),
+                    v -> onNewLocalChatRequested()));
+            drawer.addView(head);
+
+            ScrollView scroller = new ScrollView(ctx);
+            scroller.setVerticalScrollBarEnabled(false);
+            LinearLayout listBody = column(ctx);
+            scroller.addView(listBody, MATCH, WRAP);
+            drawer.addView(scroller, new LinearLayout.LayoutParams(MATCH, 0, 1f));
+
+            renderCrossHostEmbeddedSection(
+                    listBody,
+                    projected,
+                    crossHostFilter,
+                    "",
+                    activeSession == null ? "" : activeSession.id,
+                    palette,
+                    new GlobalSessionDrawerCallbacks() {
+                        @Override public void onSelectSpace(RecentSpacesStore.SpaceEntry entry) {
+                            if (entry == null) return;
+                            for (UnifiedSessionItem candidate : spaces) {
+                                if (candidate != null && candidate.id.equals(entry.spaceId)) {
+                                    onSessionSelected(candidate);
+                                    return;
+                                }
+                            }
+                        }
+                        @Override public void onFilterChanged(CrossHostDrawerFilter next) {
+                            crossHostFilter = next != null ? next : CrossHostDrawerFilter.ALL;
+                        }
+                    });
         }
 
         @Override public void onFilterSelected(UnifiedSessionDrawerController.FilterTab tab) { filter = tab; }

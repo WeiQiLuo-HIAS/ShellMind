@@ -176,7 +176,7 @@ final class EnhancedShareAndVisualController {
         String extracted = intent.getStringExtra(ScreenCircleOverlayActivity.EXTRA_EXTRACTED_TEXT);
         boolean autoDispatch = intent.getBooleanExtra(ScreenCircleOverlayActivity.EXTRA_AUTO_DISPATCH, true);
 
-        host.switchMainNavTab(MobileRedesignViews.TAB_ASSISTANT);
+        host.openLocalAssistantChat(null);
 
         if (ScreenCircleOverlayActivity.VISUAL_ACTION_TODO.equals(action)) {
             String noteText = (extracted != null && !extracted.trim().isEmpty())

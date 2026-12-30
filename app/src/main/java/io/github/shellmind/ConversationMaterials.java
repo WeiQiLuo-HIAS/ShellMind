@@ -166,12 +166,186 @@ final class ConversationMaterials {
         }
         void remove(){file.delete();}
     }
+    static final class RestorableFile {
+        final File file;
+        final String name;
+        final String mimeType;
+        final String kind;
+
+        RestorableFile(File file, String name, String mimeType, String kind) {
+            this.file = file;
+            this.name = name == null ? "" : name.trim();
+            this.mimeType = mimeType == null ? "" : mimeType.trim();
+            this.kind = kind == null ? "" : kind.trim();
+        }
+    }
+
+    private static String detectBinaryMimeByMagic(File file) {
+        if (file == null || !file.isFile()) return "";
+        long len = file.length();
+        if (len < 12L) return "";
+        try (RandomAccessFile in = new RandomAccessFile(file, "r")) {
+            byte[] head = readAt(in, 0, (int) Math.min(len, 16L));
+            String headHex = hex(head);
+            String marker = new String(head, StandardCharsets.ISO_8859_1);
+            if (len >= 45L && headHex.startsWith("89504e470d0a1a0a") && marker.endsWith("IHDR")) {
+                return "image/png";
+            }
+            if (len >= 16L && headHex.startsWith("ffd8ff")) {
+                return "image/jpeg";
+            }
+            if (len >= 20L && marker.startsWith("RIFF") && marker.startsWith("WEBP", 8)) {
+                return "image/webp";
+            }
+            if (marker.startsWith("%PDF-")) {
+                return "application/pdf";
+            }
+        } catch (Throwable ignored) {}
+        return "";
+    }
+
+    private static String extensionForDetectedMime(String mime) {
+        if ("image/png".equals(mime)) return ".png";
+        if ("image/jpeg".equals(mime)) return ".jpg";
+        if ("image/webp".equals(mime)) return ".webp";
+        if ("application/pdf".equals(mime)) return ".pdf";
+        return "";
+    }
+
+    private static String sanitizeRestorableName(String rawName, String fallbackFileName) {
+        String candidate = rawName == null ? "" : rawName.trim();
+        if (candidate.isEmpty() && fallbackFileName != null) {
+            candidate = fallbackFileName.trim();
+        }
+        candidate = candidate.replace('\\', '/');
+        int slash = candidate.lastIndexOf('/');
+        if (slash >= 0) {
+            candidate = candidate.substring(slash + 1);
+        }
+        candidate = candidate.replaceAll("[\\\\/:*?\"<>|\\x00-\\x1f\\x7f]", "_").trim();
+        while (candidate.startsWith(".")) {
+            candidate = candidate.substring(1).trim();
+        }
+        if (candidate.length() > 140) {
+            int dot = candidate.lastIndexOf('.');
+            String ext = (dot > 0 && candidate.length() - dot <= 10) ? candidate.substring(dot) : "";
+            int keep = Math.max(1, 140 - ext.length());
+            candidate = candidate.substring(0, keep) + ext;
+        }
+        return candidate;
+    }
+
+    private static String replaceOrAppendExtension(String cleanName, String ext, String fallbackBase) {
+        String base = cleanName;
+        if (base == null || base.isEmpty()) {
+            base = fallbackBase;
+        } else {
+            int dot = base.lastIndexOf('.');
+            if (dot > 0 && base.length() - dot <= 10) {
+                base = base.substring(0, dot);
+            }
+            if (base.isEmpty()) base = fallbackBase;
+        }
+        int maxBase = Math.max(1, 140 - ext.length());
+        if (base.length() > maxBase) {
+            base = base.substring(0, maxBase);
+        }
+        return base + ext;
+    }
+
+    private static String[] resolveRestorableNameAndMime(RestorableFile src) {
+        String cleanName = sanitizeRestorableName(src.name, src.file != null ? src.file.getName() : "");
+        String detectedMime = detectBinaryMimeByMagic(src.file);
+        if (!detectedMime.isEmpty()) {
+            // 原名与实际魔数完全一致时严格保留原文件名与 MIME
+            if (!cleanName.isEmpty()) {
+                try {
+                    String resolved = type(cleanName, detectedMime);
+                    return new String[]{cleanName, resolved};
+                } catch (IllegalStateException ignored) {}
+            }
+            // 本地压缩副本格式与原后缀不同（如 PNG 压缩存成 JPEG）时对齐扩展名，确保重发严格通过校验
+            String ext = extensionForDetectedMime(detectedMime);
+            String fallbackBase = detectedMime.startsWith("image/") ? "image" : "document";
+            String alignedName = replaceOrAppendExtension(cleanName, ext, fallbackBase);
+            return new String[]{alignedName, detectedMime};
+        }
+        String hint = src.mimeType;
+        if (!cleanName.isEmpty()) {
+            try {
+                String resolved = type(cleanName, hint);
+                return new String[]{cleanName, resolved};
+            } catch (IllegalStateException ignored) {}
+        }
+        String lowKind = src.kind.toLowerCase(Locale.ROOT);
+        if ("text".equals(lowKind) || (hint != null && hint.toLowerCase(Locale.ROOT).startsWith("text/"))) {
+            String alignedName = replaceOrAppendExtension(cleanName, ".txt", "note");
+            return new String[]{alignedName, "text/plain"};
+        }
+        return new String[]{cleanName, hint};
+    }
+
+    /**
+     * 从本机现存副本文件批量拷贝并校验为可发送的 Material Item（可在后台线程安全执行）。
+     * 严格保留原文件名、MIME、kind、魔数与大小限制；若全部文件缺失返回空列表。
+     */
+    static List<Item> copyLocalFilesToItems(
+            File cacheRoot,
+            List<RestorableFile> sources,
+            int existingCount,
+            int existingBytes
+    ) throws Exception {
+        if (sources == null || sources.isEmpty()) {
+            return new ArrayList<>();
+        }
+        check(cacheRoot != null && (cacheRoot.isDirectory() || cacheRoot.mkdirs()), "本机无法暂存，请检查可用空间。");
+        int remainingBytes = Math.max(0, TOTAL - Math.max(0, existingBytes));
+        int maxAdditional = Math.max(0, FILES - Math.max(0, existingCount));
+        List<Item> restored = new ArrayList<>();
+        IllegalStateException firstValidationError = null;
+        try {
+            for (RestorableFile src : sources) {
+                if (src == null || src.file == null || !src.file.isFile() || src.file.length() <= 0L) {
+                    continue;
+                }
+                check(restored.size() < maxAdditional, "一次最多 8 份资料。");
+                String[] nameAndMime = resolveRestorableNameAndMime(src);
+                try (FileInputStream in = new FileInputStream(src.file)) {
+                    Item item = Item.copy(cacheRoot, nameAndMime[0], nameAndMime[1], in, remainingBytes);
+                    restored.add(item);
+                    remainingBytes -= item.size;
+                } catch (IllegalStateException validationErr) {
+                    if (firstValidationError == null) {
+                        firstValidationError = validationErr;
+                    }
+                }
+            }
+            if (restored.isEmpty() && firstValidationError != null) {
+                throw firstValidationError;
+            }
+            return restored;
+        } catch (Exception err) {
+            for (Item item : restored) {
+                item.remove();
+            }
+            throw err;
+        }
+    }
+
     static final class Draft {
         private final List<Item> items=new ArrayList<>();
         private Attempt last;
         int count(){return items.size();}
         int bytes(){int total=0; for(Item item:items)total+=item.size;return total;}
         List<Item> items(){return new ArrayList<>(items);}
+        int restoreFromLocalFiles(File cacheRoot, List<RestorableFile> sources) throws Exception {
+            List<Item> restored = copyLocalFilesToItems(cacheRoot, sources, count(), bytes());
+            if (restored.isEmpty()) {
+                return 0;
+            }
+            add(restored);
+            return restored.size();
+        }
         void add(List<Item> incoming) {
             try {
                 check(items.size()+incoming.size()<=FILES,"一次最多 8 份资料。");

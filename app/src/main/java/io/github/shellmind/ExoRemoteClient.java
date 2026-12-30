@@ -3421,6 +3421,14 @@ public class ExoRemoteClient {
         return ExoMemorySyncClient.buildMemoryProposePayload(domain, title, content);
     }
 
+    public static JSONObject buildMemoryProposePayload(
+            String domain, String title, String content,
+            String sourceRoomId, String sourceThreadId, String sourceMessageId) {
+        return ExoMemorySyncClient.buildMemoryProposePayload(
+                domain, title, content,
+                new ExoMemorySyncClient.MemorySourceProvenance(sourceRoomId, sourceThreadId, sourceMessageId));
+    }
+
     public static MemoryProposeResult proposeMemoryCardToDesktopUrl(
             Context ctx, String hubUrl, String token, String domain, String title, String content) {
         return ExoMemorySyncClient.proposeMemoryCardToDesktopUrl(ctx, hubUrl, token, domain, title, content);
@@ -3429,6 +3437,13 @@ public class ExoRemoteClient {
     public static MemoryProposeResult proposeMemoryCardToDesktop(
             Context ctx, String domain, String title, String content) {
         return ExoMemorySyncClient.proposeMemoryCardToDesktop(ctx, domain, title, content);
+    }
+
+    public static MemoryProposeResult proposeMemoryCardToDesktop(
+            Context ctx, String domain, String title, String content,
+            String sourceRoomId, String sourceThreadId, String sourceMessageId) {
+        return ExoMemorySyncClient.proposeMemoryCardToDesktop(
+                ctx, domain, title, content, sourceRoomId, sourceThreadId, sourceMessageId);
     }
 
     public static void proposeMemoryCardToDesktopAsync(
@@ -3486,14 +3501,43 @@ public class ExoRemoteClient {
         public final String summary;
         public final String category;
         public final boolean stale;
+        public final String sourceRoomId;
+        public final String sourceThreadId;
+        public final String sourceMessageId;
 
         public MemoryRef(String id, String path, String title, String summary, String category, boolean stale) {
+            this(id, path, title, summary, category, stale, "", "", "");
+        }
+
+        public MemoryRef(
+                String id,
+                String path,
+                String title,
+                String summary,
+                String category,
+                boolean stale,
+                String sourceRoomId,
+                String sourceThreadId,
+                String sourceMessageId
+        ) {
             this.id = id != null ? id.trim() : "";
             this.path = path != null ? path.trim() : "";
             this.title = title != null ? MonoIcons.stripColorEmoji(title).trim() : "";
             this.summary = summary != null ? MonoIcons.stripColorEmoji(summary).trim() : "";
             this.category = category != null ? MonoIcons.stripColorEmoji(category).trim() : "";
             this.stale = stale;
+            this.sourceRoomId = sourceRoomId != null ? sourceRoomId.trim() : "";
+            this.sourceThreadId = sourceThreadId != null ? sourceThreadId.trim() : "";
+            this.sourceMessageId = sourceMessageId != null ? sourceMessageId.trim() : "";
+        }
+
+        public boolean hasDiscussionSource() {
+            return !sourceRoomId.isEmpty() || !sourceThreadId.isEmpty() || !sourceMessageId.isEmpty();
+        }
+
+        public String sourceDisplayLabel() {
+            if (hasDiscussionSource()) return "来自讨论帖";
+            return "电脑同步";
         }
 
         public String displayTitle() {
@@ -3522,7 +3566,10 @@ public class ExoRemoteClient {
                     "desktop",
                     stale,
                     System.currentTimeMillis(),
-                    path
+                    path,
+                    sourceRoomId,
+                    sourceThreadId,
+                    sourceMessageId
             );
         }
     }
@@ -4332,8 +4379,8 @@ public class ExoRemoteClient {
         boolean safeFallback = idempotentRetryable || isIdempotentReadMethod(normMethod);
         String token = !host.token.isEmpty() ? host.token : (ctx != null ? ConfigManager.getHubToken(ctx) : "");
         int overrideReadMs = testEngineReadTimeoutMsOverride > 0 ? testEngineReadTimeoutMsOverride : customReadTimeoutMs;
-        int remReadMs = overrideReadMs > 0 ? overrideReadMs : 32_000;
-        int localReadMs = overrideReadMs > 0 ? overrideReadMs : 25_000;
+        int remReadMs = overrideReadMs > 0 ? overrideReadMs : DEFAULT_SEND_REMOTE_READ_TIMEOUT_MS;
+        int localReadMs = overrideReadMs > 0 ? overrideReadMs : DEFAULT_SEND_USB_LAN_READ_TIMEOUT_MS;
 
         String lastErr = "unreachable";
         int lastStatus = 0;
@@ -4610,6 +4657,35 @@ public class ExoRemoteClient {
         return false;
     }
 
+    public static final int DEFAULT_SEND_USB_LAN_READ_TIMEOUT_MS = 26_000;
+    public static final int DEFAULT_SEND_REMOTE_READ_TIMEOUT_MS = 32_000;
+    static final int DEFAULT_USB_READ_TIMEOUT_MS = 12_000;
+    static final int DEFAULT_LAN_READ_TIMEOUT_MS = 15_000;
+    static final int DEFAULT_REMOTE_READ_TIMEOUT_MS = 22_000;
+
+    static boolean isCriticalSendPost(String method, String path) {
+        if (!"POST".equalsIgnoreCase(method != null ? method.trim() : "")) return false;
+        String p = path != null ? path.trim() : "";
+        return p.startsWith("/api/exoskeleton/mobile/chat")
+                || p.startsWith("/api/exoskeleton/mobile/room")
+                || p.startsWith("/api/exoskeleton/thought")
+                || p.startsWith("/api/exoskeleton/project-room")
+                || p.startsWith("/api/exoskeleton/mobile/materials");
+    }
+
+    static int resolveEngineReadTimeoutMs(String channel, String method, String path, int customReadTimeoutMs) {
+        if (testEngineReadTimeoutMsOverride > 0) return testEngineReadTimeoutMsOverride;
+        if (customReadTimeoutMs > 0) return customReadTimeoutMs;
+        boolean criticalSend = isCriticalSendPost(method, path);
+        if (ExoHostProfileStore.CHANNEL_USB.equals(channel)) {
+            return criticalSend ? DEFAULT_SEND_USB_LAN_READ_TIMEOUT_MS : DEFAULT_USB_READ_TIMEOUT_MS;
+        }
+        if (ExoHostProfileStore.CHANNEL_LAN.equals(channel)) {
+            return criticalSend ? DEFAULT_SEND_USB_LAN_READ_TIMEOUT_MS : DEFAULT_LAN_READ_TIMEOUT_MS;
+        }
+        return criticalSend ? DEFAULT_SEND_REMOTE_READ_TIMEOUT_MS : DEFAULT_REMOTE_READ_TIMEOUT_MS;
+    }
+
     private static EngineJsonResponse requestEngineJsonInternal(
             Context ctx,
             ExoHostProfileStore.HostProfile hostProfile,
@@ -4643,7 +4719,6 @@ public class ExoRemoteClient {
         String curNetKey = ExoConnectionResilienceEngine.resolveCurrentNetworkKey(ctx);
         boolean usbDetectedForHost = isUsbDirectDetectedForHost(host.hostId);
         String usbOriginForHost = pinnedPost ? "" : getLastDetectedUsbOriginForHost(host.hostId);
-        int overrideReadMs = testEngineReadTimeoutMsOverride > 0 ? testEngineReadTimeoutMsOverride : customReadTimeoutMs;
 
         // 统一选路规划：同网络获胜首跳优先 -> USB -> LAN（非纯蜂窝且未熔断）-> REMOTE(E2EE)
         List<ExoConnectionResilienceEngine.CandidateEndpoint> plan =
@@ -4660,7 +4735,8 @@ public class ExoRemoteClient {
 
             EngineJsonResponse r;
             if (ExoHostProfileStore.CHANNEL_USB.equals(cand.channel)) {
-                int usbReadMs = overrideReadMs > 0 ? overrideReadMs : 12_000;
+                int usbReadMs = resolveEngineReadTimeoutMs(
+                        ExoHostProfileStore.CHANNEL_USB, normMethod, normPath, customReadTimeoutMs);
                 if (host.hasE2ee()) {
                     r = executeE2eeEngineRequestOnChannel(
                             ctx, cand.url, host.e2eeKey, host.keyId, token,
@@ -4677,7 +4753,8 @@ public class ExoRemoteClient {
                             ExoHostProfileStore.CHANNEL_USB, 450, usbReadMs);
                 }
             } else if (ExoHostProfileStore.CHANNEL_LAN.equals(cand.channel)) {
-                int lanReadMs = overrideReadMs > 0 ? overrideReadMs : 15_000;
+                int lanReadMs = resolveEngineReadTimeoutMs(
+                        ExoHostProfileStore.CHANNEL_LAN, normMethod, normPath, customReadTimeoutMs);
                 r = host.hasE2ee()
                         ? executeE2eeEngineRequestOnChannel(
                                 ctx, cand.url, host.e2eeKey, host.keyId, token,
@@ -4686,7 +4763,8 @@ public class ExoRemoteClient {
                                 ctx, cand.url, normMethod, normPath, bodyJson, token,
                                 ExoHostProfileStore.CHANNEL_LAN, 700, lanReadMs);
             } else {
-                int remReadMs = overrideReadMs > 0 ? overrideReadMs : 22_000;
+                int remReadMs = resolveEngineReadTimeoutMs(
+                        ExoHostProfileStore.CHANNEL_REMOTE, normMethod, normPath, customReadTimeoutMs);
                 boolean isPublicPlainHttp = ExoE2eeCrypto.isPublicPlainHttpUrl(cand.url);
                 if (!host.hasE2ee() && (isPublicPlainHttp || remoteE2eeOnly)) {
                     lastErr = "e2ee_required_for_public_frp";
@@ -5275,11 +5353,20 @@ public class ExoRemoteClient {
         public final byte[] bytes;
         public final boolean isImage;
         public final boolean isPdf;
+        public final boolean isHtml;
         public final String error;
 
         public DesktopFileDownloadResult(
                 boolean ok, String fileId, String name, String mime, byte[] bytes,
                 boolean isImage, boolean isPdf, String error
+        ) {
+            this(ok, fileId, name, mime, bytes, isImage, isPdf,
+                    ExoMobileFilesClient.isHtmlHint(name, mime), error);
+        }
+
+        public DesktopFileDownloadResult(
+                boolean ok, String fileId, String name, String mime, byte[] bytes,
+                boolean isImage, boolean isPdf, boolean isHtml, String error
         ) {
             this.ok = ok;
             this.fileId = fileId != null ? fileId : "";
@@ -5288,6 +5375,7 @@ public class ExoRemoteClient {
             this.bytes = bytes != null ? bytes : new byte[0];
             this.isImage = isImage;
             this.isPdf = isPdf;
+            this.isHtml = isHtml;
             this.error = error != null ? error : "";
         }
     }
@@ -5323,7 +5411,37 @@ public class ExoRemoteClient {
     }
 
     static List<MemoryRef> parseMemoryRefs(JSONArray arr) {
-        return ExoApprovalAndStatusClient.parseMemoryRefs(arr);
+        List<MemoryRef> out = new ArrayList<>();
+        if (arr == null) return out;
+        java.util.Set<String> seen = new java.util.LinkedHashSet<>();
+        for (int i = 0; i < arr.length(); i++) {
+            Object raw = arr.opt(i);
+            if (raw == null || JSONObject.NULL.equals(raw)) continue;
+            if (raw instanceof JSONObject) {
+                JSONObject o = (JSONObject) raw;
+                String id = o.optString("id", o.optString("cardId", "")).trim();
+                String path = o.optString("path", o.optString("remotePath", "")).trim();
+                String title = o.optString("title", o.optString("label", "")).trim();
+                String summary = o.optString("summary",
+                        o.optString("excerpt", o.optString("text", o.optString("content", "")))).trim();
+                String category = o.optString("category", o.optString("domain", "")).trim();
+                boolean stale = o.optBoolean("stale", false);
+                String srcRoomId = DualMemoryVault.extractProvenanceField(o, "sourceRoomId", "roomId");
+                String srcThreadId = DualMemoryVault.extractProvenanceField(o, "sourceThreadId", "threadId");
+                String srcMessageId = DualMemoryVault.extractProvenanceField(o, "sourceMessageId", "messageId");
+                if (id.isEmpty() && path.isEmpty() && title.isEmpty() && summary.isEmpty()) continue;
+                String key = !path.isEmpty() ? path : (!id.isEmpty() ? id : (title + "|" + summary));
+                if (!seen.add(key)) continue;
+                out.add(new MemoryRef(id, path, title, summary, category, stale,
+                        srcRoomId, srcThreadId, srcMessageId));
+            } else {
+                String s = MonoIcons.stripColorEmoji(String.valueOf(raw)).trim();
+                if (s.isEmpty() || !seen.add(s)) continue;
+                String path = s.startsWith("cortex/") ? s : "";
+                out.add(new MemoryRef(s, path, s, s, "电脑记忆", false));
+            }
+        }
+        return out;
     }
 
     static List<String> parseResolvedApprovalIds(JSONArray arr) {

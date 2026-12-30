@@ -122,6 +122,98 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 : ACCESS_MODE_LABEL_STANDARD;
     }
 
+    static final String EXTRA_OPEN_SPACE_KIND = "sm_open_space_kind";
+    static final String EXTRA_OPEN_HOST_ID = "sm_open_host_id";
+    static final String EXTRA_OPEN_SESSION_ID = "sm_open_session_id";
+    static final String EXTRA_OPEN_WORKSPACE_DIR = "sm_open_workspace_dir";
+    static final String EXTRA_OPEN_TITLE = "sm_open_title";
+
+    static final String BACK_EXIT_TOAST_TEXT = "再划一次退出随身外骨骼";
+    static final String DRAFT_SAVED_TOAST_TEXT = "草稿已暂存，点顶部第 1 条即可继续";
+    static final long DOUBLE_BACK_EXIT_WINDOW_MS = 2000L;
+
+    enum StageMode {
+        TAB_ROOT,
+        LOCAL_CHAT,
+        REMOTE_CHAT,
+        ROOM_CHAT
+    }
+
+    enum BackAction {
+        CLOSE_OVERLAY,
+        EXIT_CHAT_TO_MESSAGES,
+        SWITCH_TO_MESSAGES_TAB,
+        PROMPT_DOUBLE_BACK_EXIT,
+        EXIT_APP
+    }
+
+    static Intent createOpenDirectSessionIntent(Context ctx, RemoteCodexChat.Target target) {
+        Intent intent = new Intent(ctx, MainActivity.class);
+        intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        intent.putExtra(EXTRA_OPEN_SPACE_KIND, RecentSpacesStore.SpaceKind.DIRECT_HOST.wire);
+        if (target != null) {
+            intent.putExtra(EXTRA_OPEN_HOST_ID, target.hostId);
+            intent.putExtra(EXTRA_OPEN_SESSION_ID, target.session);
+            intent.putExtra(EXTRA_OPEN_WORKSPACE_DIR, target.workspace);
+            intent.putExtra(EXTRA_OPEN_TITLE, target.title);
+        }
+        return intent;
+    }
+
+    static Intent createOpenRoomIntent(Context ctx, String workspaceDir, String title) {
+        Intent intent = new Intent(ctx, MainActivity.class);
+        intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        String dir = workspaceDir == null ? "" : workspaceDir.trim();
+        RecentSpacesStore.SpaceKind kind = "@all".equals(dir)
+                ? RecentSpacesStore.SpaceKind.GLOBAL_ROOM
+                : RecentSpacesStore.SpaceKind.PROJECT_ROOM;
+        intent.putExtra(EXTRA_OPEN_SPACE_KIND, kind.wire);
+        intent.putExtra(EXTRA_OPEN_WORKSPACE_DIR, dir);
+        if (title != null && !title.trim().isEmpty()) {
+            intent.putExtra(EXTRA_OPEN_TITLE, title.trim());
+        }
+        return intent;
+    }
+
+    /**
+     * 方案 B 统一 4 层侧滑返回状态机（纯 JVM 可单测）：
+     * 层级 1：关闭子浮层（快切面板 / 嵌入式聊天内子浮层 / 抽屉 / + 栏 / 右预览）；
+     * 层级 2：活跃聊天画布（随身 / 电脑原会话 / 群聊）无损退回 Tab 0「消息」统一列表；
+     * 层级 3：「百宝箱」/「我的」Tab 回到 Tab 0「消息」；
+     * 层级 4：已在 Tab 0「消息」根视图 -> 2 秒内再划一次退出应用。
+     */
+    static BackAction resolveUnifiedBackAction(
+            boolean hasQuickSwitcher,
+            boolean hasEmbeddedInnerOverlay,
+            boolean drawerOpen,
+            boolean plusSheetOpen,
+            boolean rightPreviewOpen,
+            StageMode stageMode,
+            String activeNavTab,
+            long nowMs,
+            long lastExitPromptMs
+    ) {
+        if (hasQuickSwitcher || hasEmbeddedInnerOverlay || drawerOpen || plusSheetOpen || rightPreviewOpen) {
+            return BackAction.CLOSE_OVERLAY;
+        }
+        if (stageMode != null && stageMode != StageMode.TAB_ROOT) {
+            return BackAction.EXIT_CHAT_TO_MESSAGES;
+        }
+        if (!MobileRedesignViews.TAB_MESSAGES.equals(MobileRedesignViews.normalizeNavTab(activeNavTab))) {
+            return BackAction.SWITCH_TO_MESSAGES_TAB;
+        }
+        if (lastExitPromptMs > 0L && nowMs >= lastExitPromptMs
+                && (nowMs - lastExitPromptMs) <= DOUBLE_BACK_EXIT_WINDOW_MS) {
+            return BackAction.EXIT_APP;
+        }
+        return BackAction.PROMPT_DOUBLE_BACK_EXIT;
+    }
+
+    /** 空白欢迎态以外收起输入框上方与百宝箱重复的固定快捷胶囊，把手机聊天视野留给对话流。 */
+    static boolean shouldShowAssistantQuickChips(int timelineEventCount) {
+        return timelineEventCount <= 0;
+    }
+
     UnifiedHarnessShellController harnessShellController;
     final UnifiedSessionDrawerController unifiedSessionDrawerController = new UnifiedSessionDrawerController();
     UnifiedSessionDrawerController.FilterTab activeUnifiedDrawerFilter = UnifiedSessionDrawerController.FilterTab.ALL;
@@ -132,6 +224,35 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
     private boolean applyingRestoredDraft = false;
     private boolean syncingSpaceFromRoomDialog = false;
     private ProjectRoomDialog activeProjectRoomDialog = null;
+    private RemoteConversationPane activeEmbeddedRemotePane = null;
+    private android.app.Dialog activeQuickSwitcherDialog = null;
+    private StageMode activeStageMode = StageMode.TAB_ROOT;
+    private long lastBackExitPromptMs = 0L;
+    private Object onBackInvokedCallbackObj = null;
+    private boolean recentSpacesRefreshScheduled = false;
+    private final Runnable recentSpacesRefreshRunnable = () -> {
+        recentSpacesRefreshScheduled = false;
+        if (!isFinishing() && !isDestroyed() && this.activeStageMode == StageMode.TAB_ROOT
+                && MobileRedesignViews.TAB_MESSAGES.equals(this.activeNavTab)) {
+            refreshRedesignChromeAndPages();
+        }
+    };
+    private final RecentSpacesStore.Listener recentSpacesListener = () -> {
+        if (isFinishing() || isDestroyed()) return;
+        if (this.activeStageMode != StageMode.TAB_ROOT
+                || !MobileRedesignViews.TAB_MESSAGES.equals(this.activeNavTab)) {
+            return;
+        }
+        android.view.View anchor = getWindow() != null ? getWindow().getDecorView() : null;
+        if (anchor != null) {
+            if (!recentSpacesRefreshScheduled) {
+                recentSpacesRefreshScheduled = true;
+                anchor.post(recentSpacesRefreshRunnable);
+            }
+        } else {
+            new android.os.Handler(android.os.Looper.getMainLooper()).post(recentSpacesRefreshRunnable);
+        }
+    };
     private volatile boolean remoteConversationPaneOpen = false;
     private volatile boolean bgVirtualDisplayTaskActive = false;
     private volatile boolean pendingPreserveRouteAfterModelSave = false;
@@ -249,7 +370,23 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             boolean mobileDrawerOpen,
             boolean rightPreviewCoveringChat
     ) {
-        if (!MobileRedesignViews.TAB_ASSISTANT.equals(MobileRedesignViews.normalizeNavTab(activeNavTab))) {
+        return computeChatPaneVisible(
+                StageMode.LOCAL_CHAT, activeNavTab, projectRoomDialogShowing,
+                remoteConversationPaneShowing, mobileDrawerOpen, rightPreviewCoveringChat);
+    }
+
+    static boolean computeChatPaneVisible(
+            StageMode stageMode,
+            String activeNavTab,
+            boolean projectRoomDialogShowing,
+            boolean remoteConversationPaneShowing,
+            boolean mobileDrawerOpen,
+            boolean rightPreviewCoveringChat
+    ) {
+        if (stageMode != StageMode.LOCAL_CHAT) {
+            return false;
+        }
+        if (!MobileRedesignViews.TAB_MESSAGES.equals(MobileRedesignViews.normalizeNavTab(activeNavTab))) {
             return false;
         }
         if (projectRoomDialogShowing || remoteConversationPaneShowing) {
@@ -302,34 +439,24 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         }
     }
 
-    private void restoreUnifiedShellFocusToActiveLocalSession() {
-        if (harnessShellController == null || isFinishing() || isDestroyed()) return;
-        HarnessSessionStore.SessionMeta active = HarnessSessionStore.ensureActiveSession(this);
-        if (active == null) return;
-        HarnessV2Contracts.UnifiedSessionItem cur = harnessShellController.getActiveSession();
-        final HarnessV2Contracts.LocalViewState[] restoredHolder = {null};
-        if (cur == null || cur.spaceKind != HarnessV2Contracts.SpaceKind.DIRECT_LOCAL || !active.id.equals(cur.id)) {
-            runInsideRoomDialogSpaceSync(() ->
-                    restoredHolder[0] = harnessShellController.selectSpace(buildLocalUnifiedSessionItem(active)));
-        } else {
-            restoredHolder[0] = harnessShellController.getViewStateStore().loadViewState(active.id);
-        }
-        if (restoredHolder[0] != null) {
-            restoreLocalViewStateIntoMainCanvas(restoredHolder[0]);
-        }
-    }
-
     void onProjectRoomDialogDismissed(ProjectRoomDialog dlg) {
         if (activeProjectRoomDialog == dlg) {
             activeProjectRoomDialog = null;
         }
-        restoreUnifiedShellFocusToActiveLocalSession();
+        if (activeStageMode == StageMode.ROOM_CHAT) {
+            activeStageMode = StageMode.TAB_ROOT;
+            applySingleCanvasStageChrome();
+        }
         updateChatForegroundVisible();
     }
 
     void onRemoteConversationPaneDismissed() {
         remoteConversationPaneOpen = false;
-        restoreUnifiedShellFocusToActiveLocalSession();
+        activeEmbeddedRemotePane = null;
+        if (activeStageMode == StageMode.REMOTE_CHAT) {
+            activeStageMode = StageMode.TAB_ROOT;
+            applySingleCanvasStageChrome();
+        }
         updateChatForegroundVisible();
     }
 
@@ -369,19 +496,35 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             {"recipes", "应用配方"}
     };
 
-    private FrameLayout rootContainer;
-    private LinearLayout mainSplitContainer, tabletDrawerHost, chatPane, topBar, btnConnPill;
+    private FrameLayout rootContainer, activeChatStageHost;
+    private LinearLayout mainSplitContainer, tabletDrawerHost, chatPane, topBar, topBarCenterWrap, topBarRight, btnConnPill;
+    private LinearLayout topBarPcStatusPill;
+    private View topBarPcStatusDot;
+    private TextView tvTopBarPcStatus;
     LinearLayout shareIntakeContainer, layoutMessages, composerWrap, plusSheet, bottomBar, btnVoiceSend;
     private LinearLayout layoutAssembledDeck;
     private LinearLayout assistantPageContainer, pairedUpdateBannerHost, bgStealthMicroCardHost, quickActionChipsHost;
     private volatile PairedUpdate.Manifest availablePairedUpdate;
     private volatile String notifiedPairedUpdateIdentity = "";
     private LinearLayout roomsPageContainer, toolboxPageContainer, mePageContainer, bottomNavBar;
+    private FrameLayout tabContentFrame;
     private ScrollView roomsPageScroll, toolboxPageScroll, mePageScroll;
     private View bottomNavDivider;
-    private TextView tvPageTitle;
+    private TextView tvPageTitle, btnBackToInbox;
     private ImageView btnCapsuleToggle;
-    private String activeNavTab = MobileRedesignViews.TAB_ASSISTANT;
+    private String activeNavTab = MobileRedesignViews.TAB_MESSAGES;
+    private String activeMessagesFilter = QuickSpaceSwitcherSheet.FILTER_ALL;
+    private String activeMessagesSearchQuery = "";
+    private UnifiedHarnessShellController.CrossHostDrawerFilter activeCrossHostDrawerFilter =
+            UnifiedHarnessShellController.CrossHostDrawerFilter.ALL;
+    private static final String PREF_USER_UNPINNED_SPACES = "sm_user_unpinned_spaces_v1";
+    private final java.util.Map<String, String> localMessagePreviewCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private volatile boolean wifiConnectedCached = false;
+    private volatile boolean hotspotActiveCached = false;
+    private volatile long lastNetworkStateProbeMs = 0L;
+    private final AtomicBoolean networkStateProbeInFlight = new AtomicBoolean(false);
+    private static final long NETWORK_STATE_CACHE_TTL_MS = 8_000L;
     private String activeRoomsSegment = MobileRedesignViews.ROOMS_SEG_GROUPS;
     private String activeDirectHostId = "codex";
     private boolean roomsProjectsLoading = false;
@@ -391,6 +534,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
     private boolean directTargetsExpanded = false;
     private String directTargetsError = "";
     private List<RemoteCodexChat.Target> cachedDirectTargets = Collections.emptyList();
+    private volatile long lastBackgroundWarmupMs = 0L;
     private final java.util.concurrent.atomic.AtomicInteger roomsFetchGen = new java.util.concurrent.atomic.AtomicInteger(0);
     private final java.util.concurrent.atomic.AtomicInteger directFetchGen = new java.util.concurrent.atomic.AtomicInteger(0);
     LinearLayout tabletPreviewPane, previewHeader, layoutTabPanel, mobileDrawerHost;
@@ -530,6 +674,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
     private final Runnable liveVaultDeckRefreshRunnable = () -> {
         if (isFinishing() || isDestroyed()) return;
         refreshDrawerData();
+        warmupAllSpacesInBackgroundAsync(false);
         refreshRedesignChromeAndPages();
         if (isModulePaneVisible() && "memory".equals(activeSideTab)) {
             renderActiveTabPanel();
@@ -635,6 +780,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        RichContentViewerDialog.installGlobalHook();
         setContentView(R.layout.activity_main);
 
         PrivilegeExecutor.init(this);
@@ -662,9 +808,14 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         tabletDrawerHost = findViewById(R.id.tabletDrawerHost);
         tabletDrawerDivider = findViewById(R.id.tabletDrawerDivider);
         chatPane = findViewById(R.id.chatPane);
+        activeChatStageHost = findViewById(R.id.activeChatStageHost);
+        tabContentFrame = findViewById(R.id.tabContentFrame);
         topBar = findViewById(R.id.topBar);
+        topBarCenterWrap = findViewById(R.id.topBarCenterWrap);
+        topBarRight = findViewById(R.id.topBarRight);
         topBarDivider = findViewById(R.id.topBarDivider);
         btnDrawerToggle = findViewById(R.id.btnDrawerToggle);
+        btnBackToInbox = findViewById(R.id.btnBackToInbox);
         btnConnPill = findViewById(R.id.btnConnPill);
         viewConnDot = findViewById(R.id.viewConnDot);
         tvConnStatus = findViewById(R.id.tvConnStatus);
@@ -672,8 +823,37 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         btnCapsuleToggle = findViewById(R.id.btnCapsuleToggle);
         btnPreviewToggle = findViewById(R.id.btnPreviewToggle);
         btnNewSession = findViewById(R.id.btnNewSession);
+        setupTopBarCenterAndPcStatusPill();
+        if (topBar != null) {
+            topBar.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> alignTopBarTitleStrictlyCentered());
+        }
         assistantPageContainer = findViewById(R.id.assistantPageContainer);
         pairedUpdateBannerHost = findViewById(R.id.pairedUpdateBannerHost);
+        RichContentViewerDialog.setDefaultFeedbackListener((previewTitle, targetItemName, feedbackText) -> {
+            String formatted = RichContentViewerDialog.formatFeedbackMessage(previewTitle, targetItemName, feedbackText);
+            if (formatted == null || formatted.trim().isEmpty()) return;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (activeEmbeddedRemotePane != null && activeEmbeddedRemotePane.submitExternalFeedback(formatted)) {
+                    Toast.makeText(getApplicationContext(), "修改意见已发送给当前会话", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                if (etInput != null) {
+                    etInput.setText(formatted);
+                    etInput.setSelection(formatted.length());
+                    submitInputFromWorkbench();
+                    Toast.makeText(getApplicationContext(), "修改意见已发送", Toast.LENGTH_SHORT).show();
+                }
+            });
+        });
+        SelfUpdateOrchestrator.setBannerListener(snap -> runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed() || pairedUpdateBannerHost == null) return;
+            if (snap != null) {
+                SelfUpdateOrchestrator.renderReadyUpdateBanner(MainActivity.this, pairedUpdateBannerHost, theme);
+            } else {
+                refreshRedesignChromeAndPages();
+            }
+        }));
         bgStealthMicroCardHost = findViewById(R.id.bgStealthMicroCardHost);
         quickActionChipsHost = findViewById(R.id.quickActionChipsHost);
         layoutAssembledDeck = findViewById(R.id.layoutAssembledDeck);
@@ -750,11 +930,20 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         if (btnDrawerToggle != null) {
             btnDrawerToggle.setOnClickListener(v -> toggleMobileDrawer());
         }
+        if (btnBackToInbox != null) {
+            btnBackToInbox.setOnClickListener(v -> exitActiveChatToMessagesList());
+        }
         if (drawerScrim != null) {
             drawerScrim.setOnClickListener(v -> closeMobileDrawer());
         }
         if (btnConnPill != null) {
-            btnConnPill.setOnClickListener(v -> showAgentHostSwitcherDialog());
+            btnConnPill.setOnClickListener(v -> {
+                if (activeStageMode == StageMode.LOCAL_CHAT) {
+                    openUnifiedQuickSwitcherFromLocalChat();
+                } else {
+                    showAgentHostSwitcherDialog();
+                }
+            });
         }
         if (btnNewSession != null) {
             btnNewSession.setOnClickListener(v -> createAndSwitchNewSession());
@@ -806,11 +995,14 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         }
 
         initUnifiedHarnessShellController();
+        registerUnifiedBackInvokedCallback();
+        RecentSpacesStore.global(this).addListener(recentSpacesListener);
 
         desktopConnectedCached = false;
         applyTheme();
         updateTopConnectionPill();
-        switchMainNavTab(MobileRedesignViews.TAB_ASSISTANT);
+        ensureLocalAssistantSeededInRecentSpaces();
+        switchMainNavTab(MobileRedesignViews.TAB_MESSAGES);
         applyResponsiveLayoutChrome();
         applySplitPaneLayout(false);
 
@@ -818,6 +1010,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         restoreOrSyncUnifiedShellSession();
         renderActiveHarnessTimeline();
         refreshDrawerData();
+        refreshRedesignChromeAndPages();
         FeedbackController.setBargeInCallback(() -> runOnUiThread(() -> {
             if (!isFinishing() && !isDestroyed() && !UniversalVoiceEngine.isListening()) {
                 startChatVoiceCapture(false);
@@ -825,7 +1018,8 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         }));
         handleIncomingTabIntent(getIntent());
 
-        // 冷启动主线程减负：将非首帧必须的重磁盘/包扫描与远程探测错峰延后到首帧绘制之后执行
+        // 冷启动主线程减负：网络/热点探测与非首帧必须的磁盘/包扫描全部切到后台线程异步执行并缓存
+        refreshNetworkStateCacheAsync(true);
         View decorForDeferred = getWindow() != null ? getWindow().getDecorView() : rootContainer;
         Runnable deferredWarmup = () -> {
             if (isFinishing() || isDestroyed()) return;
@@ -848,27 +1042,133 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         }
     }
 
+    /**
+     * 提取 exo://pair... 深链接（兼容 ACTION_VIEW、无 action 直带 URI 及大小写变体），
+     * 避免 MainActivity 在前后台运行收到深链时被静默忽略。
+     */
+    static String extractExoPairDeepLink(Intent intent) {
+        if (intent == null) return "";
+        Uri dataUri = intent.getData();
+        if (dataUri != null) {
+            String scheme = dataUri.getScheme();
+            String host = dataUri.getHost();
+            String raw = dataUri.toString();
+            if ("exo".equalsIgnoreCase(scheme)) {
+                if ("pair".equalsIgnoreCase(host)) {
+                    return raw != null ? raw.trim() : "";
+                }
+                String ssp = dataUri.getSchemeSpecificPart();
+                if (ssp != null) {
+                    String lowSsp = ssp.trim().toLowerCase(Locale.ROOT);
+                    if (lowSsp.startsWith("pair") || lowSsp.startsWith("//pair")) {
+                        return raw != null ? raw.trim() : "";
+                    }
+                }
+            }
+        }
+        String dataStr = intent.getDataString();
+        if (dataStr != null) {
+            String trimmed = dataStr.trim();
+            if (trimmed.toLowerCase(Locale.ROOT).startsWith("exo://pair")) {
+                return trimmed;
+            }
+        }
+        return "";
+    }
+
+    private void handleExoPairDeepLinkIntent(Intent intent) {
+        final String pairUri = extractExoPairDeepLink(intent);
+        if (pairUri.isEmpty()) return;
+        // 消费掉 data 防止配置变更或二次触发重复导入
+        try {
+            intent.setData(null);
+        } catch (Throwable ignored) {}
+        Runnable runImport = () -> {
+            if (isFinishing() || isDestroyed()) return;
+            if (mobileDrawerOpen) {
+                closeMobileDrawer();
+            }
+            if (activeQuickSwitcherDialog != null && activeQuickSwitcherDialog.isShowing()) {
+                try { activeQuickSwitcherDialog.dismiss(); } catch (Throwable ignored) {}
+                activeQuickSwitcherDialog = null;
+            }
+            if (activeStageMode == StageMode.REMOTE_CHAT || activeStageMode == StageMode.ROOM_CHAT) {
+                detachAnyEmbeddedChatControllers();
+                activeStageMode = StageMode.TAB_ROOT;
+                activeNavTab = MobileRedesignViews.TAB_MESSAGES;
+                applySingleCanvasStageChrome();
+            }
+            if (AutoStealthGuard.isLevel1ManualStealthActive(this)) {
+                toastLong("已收到电脑配对链接，当前处于隐私隐身模式，退出隐身后点「连接电脑」即可完成配对");
+                refreshRedesignChromeAndPages();
+                return;
+            }
+            boolean ok = importExoPairUriAndConnect(pairUri, true);
+            if (ok) {
+                refreshNetworkStateCacheAsync(true);
+                refreshPairConnectDialogIfNeeded(false);
+                warmupAllSpacesInBackgroundAsync(true);
+                refreshRedesignChromeAndPages();
+            }
+        };
+        if (rootContainer != null) {
+            rootContainer.post(runImport);
+        } else {
+            runImport.run();
+        }
+    }
+
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        if (intent == null) return;
         setIntent(intent);
         handleIncomingTabIntent(intent);
     }
 
     private void handleIncomingTabIntent(Intent intent) {
-        if (intent != null && Intent.ACTION_VIEW.equals(intent.getAction()) && intent.getData() != null) {
-            Uri dataUri = intent.getData();
-            if ("exo".equalsIgnoreCase(dataUri.getScheme()) && "pair".equalsIgnoreCase(dataUri.getHost())) {
-                importExoPairUriAndConnect(dataUri.toString(), true);
-            }
+        if (intent != null && !extractExoPairDeepLink(intent).isEmpty()) {
+            handleExoPairDeepLinkIntent(intent);
         }
         if (intent != null && ShareIntakeHelper.isSupportedShareIntent(intent)) {
             handleEnhancedShareIntent(intent);
         }
+        if (intent != null && intent.hasExtra(EXTRA_OPEN_SPACE_KIND)) {
+            final String kindWire = intent.getStringExtra(EXTRA_OPEN_SPACE_KIND);
+            final String hostIdExtra = intent.getStringExtra(EXTRA_OPEN_HOST_ID);
+            final String sessionIdExtra = intent.getStringExtra(EXTRA_OPEN_SESSION_ID);
+            final String workspaceDirExtra = intent.getStringExtra(EXTRA_OPEN_WORKSPACE_DIR);
+            final String titleExtra = intent.getStringExtra(EXTRA_OPEN_TITLE);
+            intent.removeExtra(EXTRA_OPEN_SPACE_KIND);
+            Runnable openRoutedSpace = () -> {
+                if (isFinishing() || isDestroyed()) return;
+                RecentSpacesStore.SpaceKind kind = RecentSpacesStore.SpaceKind.fromWire(kindWire);
+                ExoHostProfileStore.HostProfile activeHost = ExoHostProfileStore.getActiveHost(this);
+                if (kind == RecentSpacesStore.SpaceKind.LOCAL) {
+                    openLocalAssistantChat(sessionIdExtra);
+                } else if (kind == RecentSpacesStore.SpaceKind.DIRECT_HOST) {
+                    RemoteCodexChat.Target routedTarget = (hostIdExtra != null && sessionIdExtra != null
+                            && !hostIdExtra.trim().isEmpty() && !sessionIdExtra.trim().isEmpty())
+                            ? new RemoteCodexChat.Target(hostIdExtra, sessionIdExtra,
+                                    workspaceDirExtra != null ? workspaceDirExtra : "",
+                                    titleExtra != null ? titleExtra : "")
+                            : null;
+                    showDesktopPane(activeHost,
+                            hostIdExtra != null && !hostIdExtra.trim().isEmpty() ? hostIdExtra : "codex",
+                            routedTarget);
+                } else {
+                    String dir = workspaceDirExtra != null ? workspaceDirExtra.trim() : "";
+                    boolean projOnly = kind == RecentSpacesStore.SpaceKind.PROJECT_ROOM && !"@all".equals(dir);
+                    openProjectRoomDirect(activeHost, dir, projOnly);
+                }
+            };
+            if (rootContainer != null) rootContainer.post(openRoutedSpace);
+            else openRoutedSpace.run();
+        }
         if (intent != null && ProcessTextActivity.ACTION_CONTINUE_IN_CHAT.equals(intent.getAction())) {
             String prefill = intent.getStringExtra(ProcessTextActivity.EXTRA_PREFILL_PROMPT);
             if (prefill != null && !prefill.trim().isEmpty()) {
-                switchMainNavTab(MobileRedesignViews.TAB_ASSISTANT);
+                openLocalAssistantChat(null);
                 if (etInput != null) {
                     etInput.setText(prefill.trim());
                     etInput.setSelection(etInput.getText().length());
@@ -892,6 +1192,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 if (rootContainer != null) rootContainer.post(openMemo);
                 else openMemo.run();
             }
+        }
+        if (intent != null && AdaptiveCameraLauncher.handleNewIntentIfVisualCapture(this, intent)) {
+            return;
         }
         if (intent != null && ScreenCircleOverlayActivity.ACTION_VISUAL_ASK_RESULT.equals(intent.getAction())) {
             handleVisualAskResultIntent(intent);
@@ -997,9 +1300,8 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 edgeTouchStartY = ev.getY();
                 edgeSwipeConsumed = false;
                 boolean insideHoriz = isTouchInsideHorizontalScrollable(rootContainer, ev.getRawX(), ev.getRawY());
-                int sysGestureLeft = getSystemGestureLeftInsetPx();
-                edgeSwipeTracking = shouldTrackEdgeDrawerOpen(
-                        mobileDrawerOpen, edgeTouchStartX, sysGestureLeft, dp(28), insideHoriz);
+                // 方案 B：关闭与 Android 15 全面屏侧滑返回打架的左边缘打开抽屉拦截（顶栏按钮打开左抽屉，仅保留已开抽屉左滑关闭）
+                edgeSwipeTracking = false;
                 drawerCloseSwipeTracking = mobileDrawerOpen && !insideHoriz;
             } else if (edgeSwipeConsumed) {
                 if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
@@ -1009,13 +1311,6 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             } else if (action == MotionEvent.ACTION_MOVE) {
                 float dx = ev.getX() - edgeTouchStartX;
                 float dy = Math.abs(ev.getY() - edgeTouchStartY);
-                if (edgeSwipeTracking && dx > dp(48) && dx > dy * 1.4f) {
-                    edgeSwipeTracking = false;
-                    edgeSwipeConsumed = true;
-                    dispatchCancelEventToChildren(ev);
-                    openMobileDrawer();
-                    return true;
-                }
                 if (drawerCloseSwipeTracking && dx < -dp(56) && Math.abs(dx) > dy * 1.4f) {
                     drawerCloseSwipeTracking = false;
                     edgeSwipeConsumed = true;
@@ -1032,9 +1327,46 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         return super.dispatchTouchEvent(ev);
     }
 
+    private void registerUnifiedBackInvokedCallback() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                android.window.OnBackInvokedCallback cb = this::handleUnifiedBackPress;
+                getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                        android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, cb);
+                onBackInvokedCallbackObj = cb;
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private void unregisterUnifiedBackInvokedCallback() {
+        if (Build.VERSION.SDK_INT >= 33 && onBackInvokedCallbackObj instanceof android.window.OnBackInvokedCallback) {
+            try {
+                getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(
+                        (android.window.OnBackInvokedCallback) onBackInvokedCallbackObj);
+            } catch (Throwable ignored) {}
+            onBackInvokedCallbackObj = null;
+        }
+    }
+
     @Override
     public void onBackPressed() {
-        if (harnessShellController != null && harnessShellController.handleBackPress()) {
+        handleUnifiedBackPress();
+    }
+
+    /** 方案 B 统一四层无损侧滑返回中枢（Android 15 OnBackInvokedCallback 与 onBackPressed 共用）。 */
+    void handleUnifiedBackPress() {
+        // 层级 1：先关内部子浮层（快切面板 / 嵌入式聊天的内部抽屉、讨论串、子弹窗 / 左抽屉 / + 栏 / 右预览）
+        if (activeQuickSwitcherDialog != null && activeQuickSwitcherDialog.isShowing()) {
+            try { activeQuickSwitcherDialog.dismiss(); } catch (Throwable ignored) {}
+            activeQuickSwitcherDialog = null;
+            return;
+        }
+        if (activeStageMode == StageMode.REMOTE_CHAT && activeEmbeddedRemotePane != null
+                && activeEmbeddedRemotePane.handleBackPress()) {
+            return;
+        }
+        if (activeStageMode == StageMode.ROOM_CHAT && activeProjectRoomDialog != null
+                && activeProjectRoomDialog.handleBackPress()) {
             return;
         }
         if (mobileDrawerOpen) {
@@ -1049,11 +1381,36 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             closeRightPreviewPane();
             return;
         }
-        if (!MobileRedesignViews.TAB_ASSISTANT.equals(activeNavTab)) {
-            switchMainNavTab(MobileRedesignViews.TAB_ASSISTANT);
+        if (activeStageMode == StageMode.LOCAL_CHAT
+                && harnessShellController != null && harnessShellController.handleBackPress()) {
             return;
         }
-        super.onBackPressed();
+
+        long nowMs = System.currentTimeMillis();
+        BackAction action = resolveUnifiedBackAction(
+                false, false, false, false, false,
+                activeStageMode, activeNavTab, nowMs, lastBackExitPromptMs);
+        switch (action) {
+            case EXIT_CHAT_TO_MESSAGES:
+                lastBackExitPromptMs = 0L;
+                exitActiveChatToMessagesList();
+                return;
+            case SWITCH_TO_MESSAGES_TAB:
+                lastBackExitPromptMs = 0L;
+                switchMainNavTab(MobileRedesignViews.TAB_MESSAGES);
+                return;
+            case PROMPT_DOUBLE_BACK_EXIT:
+                lastBackExitPromptMs = nowMs;
+                toast(BACK_EXIT_TOAST_TEXT);
+                return;
+            case EXIT_APP:
+                lastBackExitPromptMs = 0L;
+                finish();
+                return;
+            case CLOSE_OVERLAY:
+            default:
+                return;
+        }
     }
 
     @Override
@@ -1083,7 +1440,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         boolean roomShowing = activeProjectRoomDialog != null && activeProjectRoomDialog.isShowing();
         boolean previewCovering = rightPreviewOpen && !isDualPaneActive();
         return computeChatPaneVisible(
-                activeNavTab, roomShowing, remoteConversationPaneOpen, mobileDrawerOpen, previewCovering);
+                activeStageMode, activeNavTab, roomShowing, remoteConversationPaneOpen, mobileDrawerOpen, previewCovering);
     }
 
     private boolean isModulePaneVisible() {
@@ -1360,6 +1717,12 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         }
         activityVisible = true;
         sActivityVisible = true;
+        if (activeEmbeddedRemotePane != null) {
+            activeEmbeddedRemotePane.setHostResumed(true);
+        }
+        if (activeProjectRoomDialog != null) {
+            activeProjectRoomDialog.setHostResumed(true);
+        }
         updateChatForegroundVisible();
         UiLayoutInspector.registerForeground(this);
         CommandCoordinator.attachSink(this);
@@ -1371,6 +1734,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 ExoRemoteClient.startOrEnsureMobileWorkerLoop(getApplicationContext());
                 RemoteRelayCommandPoller.ensureSyncedWithHostState(getApplicationContext());
                 ExoStreamHub.ensureSyncedWithHostState(getApplicationContext());
+                SelfUpdateOrchestrator.pollAndPreDownloadIfPaired(getApplicationContext(), false);
                 if (!ExoStreamHub.isStreamConnected()) {
                     // 息屏 Doze 唤醒回前台时立即打断退避或半开僵死连接，秒级拉起全双工加密直连
                     ExoStreamHub.notifyNetworkChanged(getApplicationContext());
@@ -1378,6 +1742,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 ExoRemoteClient.registerNetworkChangeListener(getApplicationContext(), () -> runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed() || !activityVisible) return;
                     if (AutoStealthGuard.isLevel1ManualStealthActive(MainActivity.this)) return;
+                    refreshNetworkStateCacheAsync(true);
+                    AppExecutors.runIo(() -> ExoConnectionResilienceEngine.forceResetCircuitAndReprobeAllChannels(
+                            getApplicationContext(), null));
                     RemoteRelayCommandPoller.notifyNetworkChanged(getApplicationContext());
                     ExoStreamHub.notifyNetworkChanged(getApplicationContext());
                     probeDesktopConnectionStatusAsync();
@@ -1386,6 +1753,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                         activeExoProbeRunner.run();
                     }
                 }));
+                refreshNetworkStateCacheAsync(true);
                 if (!offlineDemoController.isActive()) {
                     ExoHostProfileStore.HostProfile savedHost = ExoHostProfileStore.getActiveHost(getApplicationContext());
                     boolean alreadyConnected = usbConnectedCached || desktopConnectedCached || remoteEngineOnlineCached;
@@ -1412,6 +1780,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         updateVoiceSendButtonUi();
         refreshTimelineFromDiskIfStale();
         refreshDrawerData();
+        warmupAllSpacesInBackgroundAsync(false);
         refreshRedesignChromeAndPages();
         syncActiveRealtimeApprovalsUi();
         List<ExoRemoteClient.EngineQuestion> pendingPushed = CommandCoordinator.getPendingRemoteQuestions(getApplicationContext());
@@ -1453,6 +1822,13 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
     protected void onPause() {
         activityVisible = false;
         sActivityVisible = false;
+        if (activeEmbeddedRemotePane != null) {
+            activeEmbeddedRemotePane.setHostResumed(false);
+        }
+        if (activeProjectRoomDialog != null) {
+            activeProjectRoomDialog.setHostResumed(false);
+        }
+        persistActiveLocalChatDraftAndScroll();
         stopActiveVoiceCaptureSafely();
         if (harnessShellController != null) {
             harnessShellController.flushLocalViewState();
@@ -1480,7 +1856,17 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
     @Override
     protected void onDestroy() {
+        AdaptiveCameraLauncher.clearPendingSessions();
+        RichContentViewerDialog.setDefaultFeedbackListener(null);
+        SelfUpdateOrchestrator.setBannerListener(null);
         stopActiveVoiceCaptureSafely();
+        unregisterUnifiedBackInvokedCallback();
+        RecentSpacesStore.global(this).removeListener(recentSpacesListener);
+        if (activeQuickSwitcherDialog != null && activeQuickSwitcherDialog.isShowing()) {
+            try { activeQuickSwitcherDialog.dismiss(); } catch (Throwable ignored) {}
+        }
+        activeQuickSwitcherDialog = null;
+        detachAnyEmbeddedChatControllers();
         if (harnessShellController != null) {
             harnessShellController.release();
         }
@@ -1552,7 +1938,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             }
             activeTab = "chat";
             rightPreviewOpen = false;
-            switchMainNavTab(MobileRedesignViews.TAB_ASSISTANT);
+            openLocalAssistantChat(null);
             applySplitPaneLayout(false);
             return;
         }
@@ -4954,8 +5340,11 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
     // ==================== Chat 台面欢迎卡与消息流 ====================
 
+    private boolean welcomeCardShowingBootstrap = false;
+
     private void addWelcomeCard() {
         boolean needsInitialSetup = AiBootstrapCoordinator.shouldShowInitialBootstrap(this);
+        welcomeCardShowingBootstrap = needsInitialSetup;
 
         LinearLayout emptyWrap = new LinearLayout(this);
         emptyWrap.setTag("welcome_card");
@@ -5407,6 +5796,8 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             startActivity(new Intent(this, DesktopReportActivity.class));
         } else if (FeatureActionCatalog.ACTION_PROJECT_ROOM.equals(actionId)) {
             openProjectRoom(ExoHostProfileStore.getActiveHost(this));
+        } else if (FeatureActionCatalog.ACTION_MULTI_BRAIN_TOPIC.equals(actionId)) {
+            showMultiBrainTopicEntryDialog();
         } else if (FeatureActionCatalog.ACTION_APP_UPDATE.equals(actionId)) {
             showAboutAndUpdateDialog();
         } else if (FeatureActionCatalog.ACTION_TURN_REPLIES.equals(actionId)) {
@@ -5914,6 +6305,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (AdaptiveCameraLauncher.handleActivityResult(this, requestCode, resultCode, data)) return;
         if(PairedUpdate.activityResult(this,requestCode,resultCode))return;
         if (conversationState != null && conversationState.picker.result(requestCode,resultCode,data)) return;
         if (requestCode == REQ_PICK_IMAGE && resultCode == RESULT_OK && data != null && data.getData() != null) {
@@ -7130,6 +7522,154 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             layoutMessages.addView(card);
             scrollToBottom();
         });
+    }
+
+    @Override
+    public void onMultiBrainTopicReady(LocalUtilityToolPack.MultiBrainTopicResult result) {
+        if (result == null) return;
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed() || layoutMessages == null) return;
+            if (result.ok && !result.roomId.isEmpty()) {
+                String label = result.title.isEmpty() ? "打开议题群聊" : ("打开「" + result.title + "」");
+                addInlineGentlePillAction(label, v -> {
+                    ExoHostProfileStore.HostProfile host = ExoHostProfileStore.getActiveHost(MainActivity.this);
+                    openProjectRoomDirect(host, result.roomId, !"@all".equals(result.roomId));
+                });
+            } else if (result.offline) {
+                addInlineGentlePillAction("存为本机待讨论备忘", v -> {
+                    String topic = result.title.isEmpty() ? "待讨论议题" : result.title;
+                    String note = lastSubmittedUserDraft != null && !lastSubmittedUserDraft.trim().isEmpty()
+                            ? lastSubmittedUserDraft.trim() : topic;
+                    DualMemoryVault.addPocketItem(MainActivity.this, "errand", topic, note, 48);
+                    toast("已记入本机临时备忘，连电脑后可一键发起");
+                });
+                addInlineGentlePillAction("去连接电脑", v -> showPairConnectDialog());
+            }
+        });
+    }
+
+    private void showMultiBrainTopicEntryDialog() {
+        final ExoHostProfileStore.HostProfile activeHost = ExoHostProfileStore.getActiveHost(this);
+        final boolean desktopReady = captureCurrentConnectionSnapshot().isEngineConnected()
+                && PairedUpdate.hasEncryptedUpdateChannel(activeHost);
+        int textPrimary = ThemeManager.parseColorSafe(theme.textPrimary, Color.BLACK);
+        int textSub = ThemeManager.parseColorSafe(theme.textSecondary, Color.GRAY);
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(18), dp(16), dp(18), dp(10));
+
+        TextView tvTitle = new TextView(this);
+        tvTitle.setText("多脑讨论 / 发起自由议题");
+        tvTitle.setTextColor(textPrimary);
+        tvTitle.setTextSize(16f);
+        tvTitle.setTypeface(null, Typeface.BOLD);
+        box.addView(tvTitle);
+
+        TextView tvSub = new TextView(this);
+        tvSub.setText(desktopReady
+                ? "无需绑定项目，写下问题即可拉起电脑在线助手一起讨论。"
+                : "当前仅手机单脑在线，暂无法拉起多台电脑助手；可先存为本机待讨论备忘，或连接电脑后再发起。");
+        tvSub.setTextColor(textSub);
+        tvSub.setTextSize(12f);
+        tvSub.setPadding(0, dp(4), 0, dp(10));
+        box.addView(tvSub);
+
+        final EditText etTopic = makeStyledEdit("", "输入想让多个助手一起讨论的问题…", false);
+        etTopic.setMinLines(2);
+        box.addView(etTopic);
+
+        final boolean[] anonymousRef = {false};
+        final Button[] modeBtnRef = new Button[2];
+        if (desktopReady) {
+            LinearLayout modeRow = new LinearLayout(this);
+            modeRow.setOrientation(LinearLayout.HORIZONTAL);
+            modeRow.setBaselineAligned(false);
+            LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            mLp.topMargin = dp(8);
+            modeRow.setLayoutParams(mLp);
+
+            final Runnable syncModeBtns = () -> {
+                boolean anon = anonymousRef[0];
+                if (modeBtnRef[0] != null) {
+                    modeBtnRef[0].setText(anon ? "普通多脑讨论" : "当前：普通多脑讨论");
+                }
+                if (modeBtnRef[1] != null) {
+                    modeBtnRef[1].setText(anon ? "当前：匿名讨论（需电脑端支持）" : "匿名讨论（需电脑端支持）");
+                }
+            };
+            modeBtnRef[0] = makeActionBtn("当前：普通多脑讨论", theme.accentSoftHex(), theme.accentTextHex());
+            applyBtnHeightSpec(modeBtnRef[0], 36, 8, 5);
+            modeBtnRef[0].setTextSize(11.8f);
+            modeBtnRef[0].setOnClickListener(v -> {
+                anonymousRef[0] = false;
+                syncModeBtns.run();
+            });
+            LinearLayout.LayoutParams b0Lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+            b0Lp.setMarginEnd(dp(6));
+            modeRow.addView(modeBtnRef[0], b0Lp);
+
+            modeBtnRef[1] = makeActionBtn("匿名讨论（需电脑端支持）", theme.surface, theme.textPrimary);
+            applyBtnHeightSpec(modeBtnRef[1], 36, 8, 5);
+            modeBtnRef[1].setTextSize(11.8f);
+            modeBtnRef[1].setOnClickListener(v -> {
+                anonymousRef[0] = true;
+                syncModeBtns.run();
+            });
+            modeRow.addView(modeBtnRef[1], new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            box.addView(modeRow);
+        }
+
+        final AlertDialog[] dlgRef = new AlertDialog[1];
+        AlertDialog.Builder b = createThemedDialogBuilder()
+                .setView(box)
+                .setNegativeButton("取消", null);
+        if (desktopReady) {
+            b.setPositiveButton("发起讨论", (d, w) -> {
+                String question = etTopic.getText().toString().trim();
+                if (question.isEmpty()) {
+                    toast("请先写下要讨论的问题");
+                    return;
+                }
+                toast("正在发起免项目多脑议题…");
+                final boolean anon = anonymousRef[0];
+                AppExecutors.runIo(() -> {
+                    LocalUtilityToolPack.MultiBrainTopicRequest req =
+                            new LocalUtilityToolPack.MultiBrainTopicRequest(
+                                    question,
+                                    anon,
+                                    NaturalIntentBridge.extractPreferredModelHints(question),
+                                    "",
+                                    "",
+                                    LocalUtilityToolPack.DEFAULT_DELEGATE_TIMEOUT_MS);
+                    LocalUtilityToolPack.DesktopTransportPort port =
+                            LocalUtilityToolPack.pairedDesktop(getApplicationContext(), activeHost, Collections.emptyList());
+                    LocalUtilityToolPack.MultiBrainTopicResult res =
+                            LocalUtilityToolPack.startMultiBrainTopic(req, port);
+                    runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        switchTab("chat");
+                        removeWelcomeCardIfPresent();
+                        addBubble("我", question, true);
+                        addBubble("多脑自由议题", CommandCoordinator.formatMultiBrainTopicReplyMarkdown(res), false);
+                        onMultiBrainTopicReady(res);
+                    });
+                });
+            });
+        } else {
+            b.setPositiveButton("存为待讨论备忘", (d, w) -> {
+                String question = etTopic.getText().toString().trim();
+                if (question.isEmpty()) {
+                    toast("请先写下要记的议题");
+                    return;
+                }
+                DualMemoryVault.addPocketItem(this, "errand", "待讨论议题", question, 48);
+                toast("已存为本机待讨论备忘，连电脑后可一键拉群");
+            });
+            b.setNeutralButton("连接电脑", (d, w) -> showPairConnectDialog());
+        }
+        dlgRef[0] = showThemedDialog(b);
     }
 
     @Override
@@ -9033,6 +9573,39 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 layoutMessages.removeViewAt(i);
             }
         }
+        welcomeCardShowingBootstrap = false;
+        if (lastRenderedTimelineCount == 0) {
+            lastRenderedTimelineCount = 1;
+        }
+        updateAssistantQuickChipsVisibility();
+    }
+
+    private void refreshWelcomeCardStateIfNeeded() {
+        if (layoutMessages == null) return;
+        int welcomeCount = 0;
+        int otherCount = 0;
+        for (int i = 0; i < layoutMessages.getChildCount(); i++) {
+            View child = layoutMessages.getChildAt(i);
+            if ("welcome_card".equals(child.getTag())) {
+                welcomeCount++;
+            } else {
+                otherCount++;
+            }
+        }
+        if (welcomeCount == 0) return;
+        if (otherCount > 0) {
+            removeWelcomeCardIfPresent();
+            return;
+        }
+        boolean needsInitialSetup = AiBootstrapCoordinator.shouldShowInitialBootstrap(this);
+        if (welcomeCardShowingBootstrap && !needsInitialSetup) {
+            for (int i = layoutMessages.getChildCount() - 1; i >= 0; i--) {
+                if ("welcome_card".equals(layoutMessages.getChildAt(i).getTag())) {
+                    layoutMessages.removeViewAt(i);
+                }
+            }
+            addWelcomeCard();
+        }
     }
 
     private void runCommandWithCurrentContext(String prompt) {
@@ -9474,8 +10047,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         if (ExoRemoteClient.isUsbDirectDetected() || host.hasUsb()) {
             return true;
         }
-        if (host.hasLan() && (WirelessAdbPairer.isWifiConnected(ctx)
-                || ExoRemoteClient.isMobileHotspotActive(ctx))) {
+        // 使用后台异步缓存的 Wi-Fi/热点状态，严禁在主线程调用 reflectIsWifiApEnabled 造成掉帧
+        refreshNetworkStateCacheAsync(false);
+        if (host.hasLan() && (wifiConnectedCached || hotspotActiveCached || WirelessAdbPairer.isWifiConnected(ctx))) {
             return true;
         }
         return host.hasRemoteEngine() && isGeneralNetworkConnected(ctx);
@@ -9522,6 +10096,8 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         reconcileEngineQuestionsWithServer(
                 status.questions, status.recentlyResolvedApprovals);
         refreshSecondaryHostsDecisionsAsync();
+        warmupAllSpacesInBackgroundAsync(true);
+        refreshWelcomeCardStateIfNeeded();
     }
 
     private void refreshSecondaryHostsDecisionsAsync() {
@@ -10076,7 +10652,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         wrap.setOrientation(LinearLayout.VERTICAL);
 
         TextView tvQuickRemote = new TextView(this);
-        tvQuickRemote.setText("单独遥控电脑会话（直接进单会话，无需绑定项目）");
+        tvQuickRemote.setText("直达电脑原会话");
         tvQuickRemote.setTextColor(ThemeManager.parseColorSafe(theme.textSecondary, Color.GRAY));
         tvQuickRemote.setTextSize(12f);
         tvQuickRemote.setTypeface(null, Typeface.BOLD);
@@ -10107,6 +10683,342 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
     private final java.util.Map<String,RemoteConversationState> conversationStates = new java.util.HashMap<>();
     private RemoteConversationState conversationState;
+
+    private void detachAnyEmbeddedChatControllers() {
+        if (activeEmbeddedRemotePane != null) {
+            try {
+                activeEmbeddedRemotePane.detachEmbedded();
+            } catch (Throwable ignored) {}
+            activeEmbeddedRemotePane = null;
+        }
+        remoteConversationPaneOpen = false;
+        if (activeProjectRoomDialog != null) {
+            try {
+                activeProjectRoomDialog.detachEmbedded();
+            } catch (Throwable ignored) {}
+            activeProjectRoomDialog = null;
+        }
+        if (activeChatStageHost != null) {
+            activeChatStageHost.removeAllViews();
+        }
+    }
+
+    private RemoteConversationPane.QuickSwitcherCallback createEmbeddedQuickSwitcherCallback() {
+        return new RemoteConversationPane.QuickSwitcherCallback() {
+            @Override
+            public void onSwitchSpace(RecentSpacesStore.SpaceEntry entry) {
+                openSpaceEntryInSingleCanvas(entry);
+            }
+
+            @Override
+            public void onLongPressSpace(RecentSpacesStore.SpaceEntry entry) {
+                showSpaceLongPressMenuDialog(entry);
+            }
+
+            @Override
+            public void onReturnToInbox() {
+                exitActiveChatToMessagesList();
+            }
+
+            @Override
+            public void onNewLocalChat() {
+                createAndSwitchNewSession();
+            }
+
+            @Override
+            public void onManageLocalSessions() {
+                showSessionManagerDialog();
+            }
+
+            @Override
+            public void onCreateTopicRoom() {
+                openCreateTopicRoomFlow();
+            }
+        };
+    }
+
+    private void applySingleCanvasStageChrome() {
+        boolean embeddedFullStage = activeStageMode == StageMode.REMOTE_CHAT
+                || activeStageMode == StageMode.ROOM_CHAT;
+        boolean inLocalChat = activeStageMode == StageMode.LOCAL_CHAT;
+        boolean inTabRoot = activeStageMode == StageMode.TAB_ROOT;
+
+        if (activeChatStageHost != null) {
+            activeChatStageHost.setVisibility(embeddedFullStage ? View.VISIBLE : View.GONE);
+        }
+        if (topBar != null) {
+            topBar.setVisibility(embeddedFullStage ? View.GONE : View.VISIBLE);
+        }
+        if (topBarDivider != null) {
+            topBarDivider.setVisibility(embeddedFullStage ? View.GONE : View.VISIBLE);
+        }
+        if (tabContentFrame != null) {
+            tabContentFrame.setVisibility(embeddedFullStage ? View.GONE : View.VISIBLE);
+        }
+        if (bottomNavBar != null) {
+            bottomNavBar.setVisibility(inTabRoot ? View.VISIBLE : View.GONE);
+        }
+        if (bottomNavDivider != null) {
+            bottomNavDivider.setVisibility(inTabRoot ? View.VISIBLE : View.GONE);
+        }
+        if (assistantPageContainer != null) {
+            assistantPageContainer.setVisibility(inLocalChat ? View.VISIBLE : View.GONE);
+        }
+        if (roomsPageScroll != null) {
+            roomsPageScroll.setVisibility(inTabRoot && MobileRedesignViews.TAB_MESSAGES.equals(activeNavTab)
+                    ? View.VISIBLE : View.GONE);
+        }
+        if (toolboxPageScroll != null) {
+            toolboxPageScroll.setVisibility(inTabRoot && MobileRedesignViews.TAB_TOOLBOX.equals(activeNavTab)
+                    ? View.VISIBLE : View.GONE);
+        }
+        if (mePageScroll != null) {
+            mePageScroll.setVisibility(inTabRoot && MobileRedesignViews.TAB_ME.equals(activeNavTab)
+                    ? View.VISIBLE : View.GONE);
+        }
+        updateChatForegroundVisible();
+    }
+
+    void openSpaceEntryInSingleCanvas(RecentSpacesStore.SpaceEntry entry) {
+        if (entry == null) return;
+        if (entry.spaceKind == RecentSpacesStore.SpaceKind.LOCAL) {
+            openLocalAssistantChat(entry.sessionId);
+            return;
+        }
+        ExoHostProfileStore.HostProfile host = ExoHostProfileStore.getActiveHost(this);
+        if (host == null) {
+            toastLong("请先在“我的电脑”连接已配对的电脑。");
+            showPairConnectDialog();
+            return;
+        }
+        if (entry.spaceKind == RecentSpacesStore.SpaceKind.DIRECT_HOST) {
+            String hid = !entry.hostId.isEmpty() ? entry.hostId : "codex";
+            RemoteCodexChat.Target matched = findCachedDirectTarget(hid, entry.sessionId);
+            if (matched == null && !entry.sessionId.isEmpty()) {
+                matched = new RemoteCodexChat.Target(hid, entry.sessionId, entry.workspaceDir, entry.title);
+            }
+            showDesktopPane(host, hid, matched);
+            return;
+        }
+        String wsDir = !entry.workspaceDir.isEmpty() ? entry.workspaceDir : "@all";
+        boolean projOnly = entry.spaceKind == RecentSpacesStore.SpaceKind.PROJECT_ROOM && !"@all".equals(wsDir);
+        openProjectRoomDirect(host, wsDir, projOnly);
+    }
+
+    void openLocalAssistantChat(String sessionId) {
+        detachAnyEmbeddedChatControllers();
+        if (sessionId != null && !sessionId.trim().isEmpty()) {
+            HarnessSessionStore.SessionMeta active = HarnessSessionStore.ensureActiveSession(this);
+            if (active == null || !sessionId.trim().equals(active.id)) {
+                HarnessSessionStore.switchSession(this, sessionId.trim());
+                CommandCoordinator.reloadActiveSessionIntoMemory(this);
+                renderActiveHarnessTimeline();
+            }
+        }
+        activeStageMode = StageMode.LOCAL_CHAT;
+        activeNavTab = MobileRedesignViews.TAB_MESSAGES;
+        if (plusSheetOpen) setPlusSheetOpen(false);
+
+        HarnessSessionStore.SessionMeta meta = HarnessSessionStore.ensureActiveSession(this);
+        if (meta != null) {
+            String sid = RecentSpacesStore.localSpaceId(meta.id);
+            String title = resolveLocalAssistantEntryTitle(meta);
+            RecentSpacesStore store = RecentSpacesStore.global(this);
+            store.recordVisit(RecentSpacesStore.SpaceEntry.builder(sid, RecentSpacesStore.SpaceKind.LOCAL)
+                    .sessionId(meta.id)
+                    .title(title)
+                    .subtitle(resolveLocalAssistantEntrySubtitle(meta))
+                    .pinned(true)
+                    .lastActivityMs(meta.updatedAt > 0L ? meta.updatedAt : System.currentTimeMillis())
+                    .build());
+            if (harnessShellController != null) {
+                HarnessV2Contracts.LocalViewState restored = harnessShellController.selectSpace(
+                        buildLocalUnifiedSessionItem(meta));
+                restoreLocalViewStateIntoMainCanvas(restored);
+            }
+            if (etInput != null && etInput.getText().toString().isEmpty()) {
+                String cachedDraft = store.getDraftText(sid);
+                if (!cachedDraft.isEmpty()) {
+                    applyingRestoredDraft = true;
+                    try {
+                        etInput.setText(cachedDraft);
+                        etInput.setSelection(cachedDraft.length());
+                    } finally {
+                        applyingRestoredDraft = false;
+                    }
+                }
+            }
+        }
+        applySingleCanvasStageChrome();
+        refreshTimelineFromDiskIfStale();
+        refreshWelcomeCardStateIfNeeded();
+        updateAssistantQuickChipsVisibility();
+        refreshRedesignChromeAndPages();
+    }
+
+    private void persistActiveLocalChatDraftAndScroll() {
+        if (activeStageMode != StageMode.LOCAL_CHAT) return;
+        int scrollY = scrollView != null ? Math.max(0, scrollView.getScrollY()) : 0;
+        syncCurrentLocalViewStateToShell(scrollY);
+        HarnessSessionStore.SessionMeta meta = HarnessSessionStore.ensureActiveSession(this);
+        if (meta != null) {
+            String sid = RecentSpacesStore.localSpaceId(meta.id);
+            String draft = etInput != null && etInput.getText() != null ? etInput.getText().toString() : "";
+            RecentSpacesStore store = RecentSpacesStore.global(this);
+            store.updateScroll(sid, scrollY, "");
+            store.updateDraft(sid, draft);
+        }
+    }
+
+    void exitActiveChatToMessagesList() {
+        boolean hadDraft = false;
+        if (activeStageMode == StageMode.LOCAL_CHAT) {
+            persistActiveLocalChatDraftAndScroll();
+            hadDraft = etInput != null && etInput.getText() != null && !etInput.getText().toString().trim().isEmpty();
+        } else if (activeStageMode == StageMode.REMOTE_CHAT && activeEmbeddedRemotePane != null) {
+            hadDraft = activeEmbeddedRemotePane.hasUnsentDraft();
+        } else if (activeStageMode == StageMode.ROOM_CHAT && activeProjectRoomDialog != null) {
+            hadDraft = activeProjectRoomDialog.hasUnsentDraft();
+        }
+        // 无损保存后卸载嵌入式控制器，绝不调用任何洗回本地会话的方法！
+        detachAnyEmbeddedChatControllers();
+        if (plusSheetOpen) setPlusSheetOpen(false);
+        activeStageMode = StageMode.TAB_ROOT;
+        activeNavTab = MobileRedesignViews.TAB_MESSAGES;
+        applySingleCanvasStageChrome();
+        refreshRedesignChromeAndPages();
+        if (hadDraft) {
+            toast(DRAFT_SAVED_TOAST_TEXT);
+        }
+    }
+
+    /**
+     * 跨端全局会话秒切抽屉统一入口（供随身助理、Codex/反重力/DSH 单聊与项目群聊共同调用）：
+     * 顶部自带「全部 / 随身 / 群聊 / 反重力 / Codex / DSH」6 组快捷分组标签，
+     * 允许用户在任意单聊或群聊中 1 步秒切到其他软件、项目群聊或随身助理，底部无「回信」工程按钮。
+     */
+    void openGlobalSessionDrawer(String currentSpaceId) {
+        if (isFinishing() || isDestroyed()) return;
+        if (activeStageMode == StageMode.LOCAL_CHAT) {
+            persistActiveLocalChatDraftAndScroll();
+        }
+        String resolvedCurrentId = currentSpaceId != null ? currentSpaceId.trim() : "";
+        if (resolvedCurrentId.isEmpty()) {
+            if (activeStageMode == StageMode.LOCAL_CHAT) {
+                HarnessSessionStore.SessionMeta meta = HarnessSessionStore.ensureActiveSession(this);
+                if (meta != null) resolvedCurrentId = RecentSpacesStore.localSpaceId(meta.id);
+            } else if (activeStageMode == StageMode.REMOTE_CHAT && activeEmbeddedRemotePane != null) {
+                resolvedCurrentId = activeEmbeddedRemotePane.getCurrentSpaceId();
+            } else if (activeStageMode == StageMode.ROOM_CHAT && activeProjectRoomDialog != null) {
+                resolvedCurrentId = activeProjectRoomDialog.getCurrentSpaceId();
+            }
+        }
+        final String effectiveCurrentId = resolvedCurrentId;
+        List<RecentSpacesStore.SpaceEntry> spaces = buildUnifiedMessagesEntriesSnapshot();
+        if (activeQuickSwitcherDialog != null && activeQuickSwitcherDialog.isShowing()) {
+            try { activeQuickSwitcherDialog.dismiss(); } catch (Throwable ignored) {}
+        }
+        activeQuickSwitcherDialog = UnifiedHarnessShellController.showGlobalSessionDrawerDialog(
+                this,
+                currentTheme(),
+                effectiveCurrentId,
+                spaces,
+                UnifiedHarnessShellController.CrossHostDrawerFilter.ALL,
+                new UnifiedHarnessShellController.GlobalSessionDrawerCallbacks() {
+                    @Override
+                    public void onSelectSpace(RecentSpacesStore.SpaceEntry entry) {
+                        activeQuickSwitcherDialog = null;
+                        if (entry != null && !entry.spaceId.equals(effectiveCurrentId)) {
+                            openSpaceEntryInSingleCanvas(entry);
+                        }
+                    }
+
+                    @Override
+                    public void onLongClickSpace(RecentSpacesStore.SpaceEntry entry) {
+                        activeQuickSwitcherDialog = null;
+                        showSpaceLongPressMenuDialog(entry);
+                    }
+
+                    @Override
+                    public void onReturnToInbox() {
+                        activeQuickSwitcherDialog = null;
+                        exitActiveChatToMessagesList();
+                    }
+
+                    @Override
+                    public void onNewLocalChat() {
+                        activeQuickSwitcherDialog = null;
+                        createAndSwitchNewSession();
+                    }
+
+                    @Override
+                    public void onRefreshRequested() {
+                        activeQuickSwitcherDialog = null;
+                        warmupAllSpacesInBackgroundAsync(true);
+                        toast("正在同步最新会话与群聊");
+                    }
+
+                    @Override
+                    public void onDismissed() {
+                        activeQuickSwitcherDialog = null;
+                    }
+                }
+        );
+    }
+
+    /**
+     * 非侵入桥接单聊嵌入舞台中的会话抽屉入口：
+     * 1) 将旧版单软件「会话列表」按钮统一转接到跨端全局 6 组秒切抽屉（允许从 Codex 私聊 1 步直切群聊或随身助理）；
+     * 2) 隐藏旧版抽屉底部工程味的「回信」按钮，不修改禁区文件。
+     */
+    private void bridgeLegacyPaneDrawerToGlobal(View rootView) {
+        if (rootView == null) return;
+        CharSequence cd = rootView.getContentDescription();
+        if (cd != null && "会话列表".contentEquals(cd)) {
+            rootView.setOnClickListener(v -> openGlobalSessionDrawer(
+                    activeEmbeddedRemotePane != null ? activeEmbeddedRemotePane.getCurrentSpaceId() : ""));
+        }
+        if (rootView instanceof Button) {
+            CharSequence txt = ((Button) rootView).getText();
+            if (txt != null && "回信".contentEquals(txt.toString().trim())) {
+                rootView.setVisibility(View.GONE);
+            }
+        }
+        if (rootView instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) rootView;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                bridgeLegacyPaneDrawerToGlobal(vg.getChildAt(i));
+            }
+        }
+    }
+
+    private void openUnifiedQuickSwitcherFromLocalChat() {
+        if (isFinishing() || isDestroyed()) return;
+        persistActiveLocalChatDraftAndScroll();
+        HarnessSessionStore.SessionMeta meta = HarnessSessionStore.ensureActiveSession(this);
+        String currentSpaceId = meta != null ? RecentSpacesStore.localSpaceId(meta.id) : "";
+        openGlobalSessionDrawer(currentSpaceId);
+    }
+
+    private void openCreateTopicRoomFlow() {
+        ExoHostProfileStore.HostProfile host = ExoHostProfileStore.getActiveHost(this);
+        if (host == null) {
+            toastLong("请先连接已配对的电脑，再新建多助手话题群。");
+            showPairConnectDialog();
+            return;
+        }
+        openProjectRoomDirect(host, "@all", false);
+        if (activeProjectRoomDialog != null) {
+            if (activeChatStageHost != null) {
+                activeChatStageHost.post(() -> {
+                    if (activeProjectRoomDialog != null && activeProjectRoomDialog.isShowing()) {
+                        activeProjectRoomDialog.openCreateTopicDialogFromHost();
+                    }
+                });
+            }
+        }
+    }
+
     void showDesktopPane(ExoHostProfileStore.HostProfile host,String hostId,RemoteCodexChat.Target target) {
         if ("reports".equals(hostId)) {
             startActivity(new Intent(this,DesktopReportActivity.class));
@@ -10114,21 +11026,31 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         }
         if (host == null) { toastLong("请先在“我的电脑”连接已配对的电脑。"); return; }
         String key = RemoteTurnStore.pairKey(host);
-        conversationState = conversationStates.computeIfAbsent(key,k->new RemoteConversationState());
+        conversationState = conversationStates.computeIfAbsent(key, k -> {
+            RemoteConversationState s = new RemoteConversationState();
+            s.attachPersistence(getSharedPreferences("shellmind_remote_conv_state_v1", Context.MODE_PRIVATE));
+            return s;
+        });
         if ("all".equals(hostId) || "project".equals(hostId)) {
             openProjectRoomDirect(host, "", "project".equals(hostId));
             return;
         }
+        persistActiveLocalChatDraftAndScroll();
+        detachAnyEmbeddedChatControllers();
+        if (plusSheetOpen) setPlusSheetOpen(false);
+        activeStageMode = StageMode.REMOTE_CHAT;
         remoteConversationPaneOpen = true;
+        applySingleCanvasStageChrome();
+        RemoteConversationPane pane = new RemoteConversationPane(this, host, conversationState);
+        activeEmbeddedRemotePane = pane;
+        pane.attachEmbedded(
+                activeChatStageHost,
+                hostId,
+                target,
+                this::exitActiveChatToMessagesList,
+                createEmbeddedQuickSwitcherCallback());
+        bridgeLegacyPaneDrawerToGlobal(activeChatStageHost);
         updateChatForegroundVisible();
-        new RemoteConversationPane(this, host, conversationState, roomDest -> {
-            remoteConversationPaneOpen = false;
-            if ("all".equals(roomDest) || "project".equals(roomDest)) {
-                openProjectRoomDirect(host, "", "project".equals(roomDest));
-                return;
-            }
-            onRemoteConversationPaneDismissed();
-        }).open(hostId, target);
     }
 
     void openProjectRoomDirect(ExoHostProfileStore.HostProfile host, String initialDir, boolean projectOnly) {
@@ -10137,13 +11059,30 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             return;
         }
         String key = RemoteTurnStore.pairKey(host);
-        conversationState = conversationStates.computeIfAbsent(key, k -> new RemoteConversationState());
-        if (activeProjectRoomDialog != null && activeProjectRoomDialog.isShowing()) {
-            activeProjectRoomDialog.dismiss();
+        conversationState = conversationStates.computeIfAbsent(key, k -> {
+            RemoteConversationState s = new RemoteConversationState();
+            s.attachPersistence(getSharedPreferences("shellmind_remote_conv_state_v1", Context.MODE_PRIVATE));
+            return s;
+        });
+        persistActiveLocalChatDraftAndScroll();
+        detachAnyEmbeddedChatControllers();
+        if (plusSheetOpen) setPlusSheetOpen(false);
+        String targetDir = initialDir != null ? initialDir.trim() : "";
+        if (targetDir.isEmpty() && !projectOnly) {
+            targetDir = "@all";
         }
-        ProjectRoomDialog dlg = new ProjectRoomDialog(this, host, projectOnly, initialDir, conversationState, harnessShellController);
-        activeProjectRoomDialog = dlg;
-        dlg.show();
+        List<ProjectRoomClient.Project> cachedProjects = RecentSpacesStore.global(this).loadRoomProjects(key);
+        ProjectRoomClient.Project preloaded = ProjectRoomDialog.resolvePreloadedProject(null, targetDir, cachedProjects);
+        activeStageMode = StageMode.ROOM_CHAT;
+        applySingleCanvasStageChrome();
+        ProjectRoomDialog room = new ProjectRoomDialog(this, host, projectOnly, targetDir, conversationState, harnessShellController);
+        activeProjectRoomDialog = room;
+        room.attachEmbedded(
+                activeChatStageHost,
+                preloaded,
+                targetDir,
+                this::exitActiveChatToMessagesList,
+                createEmbeddedQuickSwitcherCallback());
         updateChatForegroundVisible();
     }
 
@@ -10335,6 +11274,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         List<HarnessSessionStore.TimelineEvent> events = HarnessSessionStore.loadTimelineEvents(this, meta.id);
         lastRenderedTimelineCount = events.size();
         lastRenderedLastEventTs = events.isEmpty() ? 0L : events.get(events.size() - 1).ts;
+        updateAssistantQuickChipsVisibility();
         if (events.isEmpty()) {
             addWelcomeCard();
             userScrolledUp = false;
@@ -10395,7 +11335,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             harnessShellController.selectSpace(buildLocalUnifiedSessionItem(next));
         }
         if (!"chat".equals(activeTab)) switchTab("chat");
-        else if (!MobileRedesignViews.TAB_ASSISTANT.equals(activeNavTab)) switchMainNavTab(MobileRedesignViews.TAB_ASSISTANT);
+        else openLocalAssistantChat(next != null ? next.id : null);
         renderActiveHarnessTimeline();
         refreshDrawerData();
         Toast.makeText(getApplicationContext(),
@@ -10403,7 +11343,13 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 Toast.LENGTH_SHORT).show();
     }
 
-    private void showSessionManagerDialog() {
+    private void updateAssistantQuickChipsVisibility() {
+        if (quickActionChipsHost == null) return;
+        quickActionChipsHost.setVisibility(
+                shouldShowAssistantQuickChips(lastRenderedTimelineCount) ? View.VISIBLE : View.GONE);
+    }
+
+    void showSessionManagerDialog() {
         pocketAndMemoryDialogController.showSessionManagerDialog();
     }
 
@@ -10801,6 +11747,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             final List<ExoRemoteClient.MemoryRef> memoryRefs,
             final List<HarnessSessionStore.Attachment> attachments
     ) {
+        removeWelcomeCardIfPresent();
         final String associatedUserPrompt = lastTrackedUserPrompt;
         final String cleanSender = MonoIcons.stripColorEmoji(sender != null ? sender : "");
         final String rawText = text != null ? text : "";
@@ -11619,10 +12566,46 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         return ExoRemoteClient.isUsbDirectDetected() || usbConnectedCached;
     }
 
+    /**
+     * 后台异步探测并缓存 Wi-Fi 与手机个人热点状态，彻底根除主线程调用
+     * reflectIsWifiApEnabled / NetworkInterface.getNetworkInterfaces() 导致的冷启动与刷新卡顿。
+     */
+    private void refreshNetworkStateCacheAsync(boolean force) {
+        long now = System.currentTimeMillis();
+        if (!force && lastNetworkStateProbeMs > 0L && (now - lastNetworkStateProbeMs) < NETWORK_STATE_CACHE_TTL_MS) {
+            return;
+        }
+        if (!networkStateProbeInFlight.compareAndSet(false, true)) {
+            return;
+        }
+        final Context app = getApplicationContext();
+        AppExecutors.runIo(() -> {
+            try {
+                boolean wifi = app != null && WirelessAdbPairer.isWifiConnected(app);
+                boolean hotspot = app != null && ExoRemoteClient.isMobileHotspotActive(app);
+                boolean changed = (wifi != wifiConnectedCached) || (hotspot != hotspotActiveCached);
+                wifiConnectedCached = wifi;
+                hotspotActiveCached = hotspot;
+                lastNetworkStateProbeMs = System.currentTimeMillis();
+                if (changed) {
+                    runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        updateTopConnectionPill();
+                    });
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                networkStateProbeInFlight.set(false);
+            }
+        });
+    }
+
     ConnectionStateEngine.Snapshot captureCurrentConnectionSnapshot() {
+        refreshNetworkStateCacheAsync(false);
         boolean stealth = AutoStealthGuard.isLevel1ManualStealthActive(this);
-        ExoHostProfileStore.HostProfile activeHost = ExoHostProfileStore.getActiveHost(this);
-        boolean hasPairedOrHost = ConfigManager.isExoPaired(this)
+        Context app = getApplicationContext() != null ? getApplicationContext() : this;
+        ExoHostProfileStore.HostProfile activeHost = ExoHostProfileStore.getActiveHost(app);
+        boolean hasPairedOrHost = ConfigManager.isExoPaired(app)
                 || (activeHost != null && activeHost.hasAnyEndpoint());
         boolean streamLive = !stealth && ExoStreamHub.isStreamConnected();
         String streamChannel = streamLive ? ExoStreamHub.getActiveChannel() : "";
@@ -11642,22 +12625,153 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         }
         String desktopName = activeHost != null && !activeHost.hostName.isEmpty()
                 ? activeHost.hostName
-                : ConfigManager.getDesktopName(this);
+                : ConfigManager.getDesktopName(app);
+        boolean wifiNow = wifiConnectedCached;
+        boolean hotspotNow = hotspotActiveCached;
+        boolean localModelReady = false;
+        try {
+            localModelReady = SecureCredentialStore.hasSlotApiKey(app, "primary")
+                    || SecureCredentialStore.hasSlotApiKey(app, "helper")
+                    || !ModelProfileManager.getApiKeyForSlot(app, "primary").isEmpty()
+                    || !getApiKey().isEmpty();
+        } catch (Throwable ignored) {}
+        boolean overlayPerm = WirelessAdbPairer.canDrawOverlays(app);
+        boolean notifPerm = WirelessAdbPairer.hasNotificationPermission(app);
+        boolean devOpts = WirelessAdbPairer.isDeveloperOptionsEnabled(app);
+        boolean usagePerm = AutoStealthGuard.hasUsageStatsPermission(app);
+        String precomputedCode = ConfigManager.ensurePrecomputedPairCode(app);
+
         if (stealth) {
             return ConnectionStateEngine.evaluate(
                     ConnectionStateEngine.RawInputs.builder()
-                            .wifiConnected(WirelessAdbPairer.isWifiConnected(this))
-                            .hotspotActive(ExoRemoteClient.isMobileHotspotActive(this))
-                            .localModelConfigured(!ModelProfileManager.getApiKeyForSlot(this, "primary").isEmpty()
-                                    || !getApiKey().isEmpty())
-                            .overlayPermGranted(WirelessAdbPairer.canDrawOverlays(this))
-                            .notifPermGranted(WirelessAdbPairer.hasNotificationPermission(this))
-                            .devOptionsEnabled(WirelessAdbPairer.isDeveloperOptionsEnabled(this))
-                            .usageStatsPermGranted(AutoStealthGuard.hasUsageStatsPermission(this))
-                            .precomputedPairCode(ConfigManager.ensurePrecomputedPairCode(this))
+                            .wifiConnected(wifiNow)
+                            .hotspotActive(hotspotNow)
+                            .localModelConfigured(localModelReady)
+                            .overlayPermGranted(overlayPerm)
+                            .notifPermGranted(notifPerm)
+                            .devOptionsEnabled(devOpts)
+                            .usageStatsPermGranted(usagePerm)
+                            .precomputedPairCode(precomputedCode)
                             .build());
         }
-        return ConnectionStateEngine.capture(this, desktopOnline, remoteOnline, discoveredUrl, desktopName);
+
+        boolean usbTunnelReady = !ConfigManager.getEphemeralUsbHubUrl().isEmpty()
+                || ConfigManager.isUsbLoopbackUrl(discoveredUrl)
+                || ExoRemoteClient.isUsbDirectDetected();
+        boolean desktopPaired = ConfigManager.isExoPaired(app);
+        List<ExoHostProfileStore.HostProfile> hosts = ExoHostProfileStore.listHosts(app);
+        int savedHostCount = hosts.size();
+        boolean remoteEngineConfigured = false;
+        String activeHostName = "";
+        String selectedAgentHostId = "";
+        String selectedAgentHostLabel = "";
+        String remoteEndpointUrl = "";
+        String remoteTransportLabel = "";
+        if (activeHost != null) {
+            activeHostName = activeHost.hostName;
+            if (desktopName.isEmpty()) desktopName = activeHost.hostName;
+            remoteEngineConfigured = activeHost.hasRemoteEngine();
+            if (activeHost.hasToken() || activeHost.hasAnyEndpoint()) {
+                desktopPaired = true;
+            }
+            if (desktopOnline || remoteOnline) {
+                selectedAgentHostId = activeHost.selectedAgentHostId;
+                selectedAgentHostLabel = activeHost.selectedAgentHostName;
+            }
+            String activeEndpoint = ExoRemoteClient.getLastActiveEngineEndpoint();
+            String streamEndpoint = ExoStreamHub.getActiveEndpointUrl();
+            if (ExoStreamHub.isStreamConnected() && !streamEndpoint.isEmpty()) {
+                remoteEndpointUrl = streamEndpoint;
+                String streamLbl = ExoStreamHub.getActiveTransportLabel();
+                if (!streamLbl.isEmpty()) remoteTransportLabel = streamLbl;
+            } else if (remoteOnline && !activeEndpoint.isEmpty()) {
+                remoteEndpointUrl = activeEndpoint;
+            } else if (!activeHost.primaryFrpUrl().isEmpty()) {
+                remoteEndpointUrl = activeHost.primaryFrpUrl();
+            } else {
+                remoteEndpointUrl = activeHost.primaryRemoteUrl();
+            }
+            if (!activeHost.customFrpUrl.isEmpty()
+                    && (activeHost.customFrpUrl.equals(remoteEndpointUrl) || !remoteOnline)) {
+                remoteTransportLabel = "frp";
+            }
+        }
+        boolean remoteChannelConfigured = false;
+        String remoteChannelLabel = RemoteWebChannelManager.DEFAULT_LABEL;
+        RemoteWebChannelManager.Config remoteCfg = RemoteWebChannelManager.loadConfig(app);
+        if (remoteCfg != null) {
+            remoteChannelConfigured = remoteCfg.hasValidUrl();
+            remoteChannelLabel = remoteCfg.effectiveLabel();
+        }
+        boolean bgDisplayReady = BgBrowserRelayController.isBgDisplayReady(app);
+        boolean fullDuplexActive = ExoStreamHub.isStreamConnected();
+        boolean relayPollingNow = !fullDuplexActive && RemoteRelayCommandPoller.isActiveRunning();
+
+        long lastRecentMs = 0L;
+        long verifiedNowMs = 0L;
+        long engineVerifiedAt = ExoRemoteClient.getLastVerifiedEngineOnlineAtMs();
+        ExoConnectionResilienceEngine.DiagnosticReport latestDiag =
+                ExoConnectionResilienceEngine.global().getLatestDiagnostic();
+        if (activeHost != null) {
+            lastRecentMs = Math.max(
+                    activeHost.lastOnlineAtMs,
+                    ExoConnectionResilienceEngine.global().getLastVerifiedAtMsForHost(activeHost.hostId));
+            String verifiedHostId = ExoRemoteClient.getLastActiveEngineHostId();
+            if (!verifiedHostId.isEmpty() && !activeHost.hostId.equals(verifiedHostId)) {
+                engineVerifiedAt = 0L;
+            }
+        } else {
+            lastRecentMs = ConfigManager.getHubLastOnlineAt(app);
+        }
+        lastRecentMs = Math.max(lastRecentMs, engineVerifiedAt);
+        if (desktopOnline || remoteOnline) {
+            verifiedNowMs = engineVerifiedAt > 0L ? engineVerifiedAt : lastRecentMs;
+            lastRecentMs = Math.max(lastRecentMs, verifiedNowMs);
+        }
+
+        return ConnectionStateEngine.evaluate(
+                ConnectionStateEngine.RawInputs.builder()
+                        .wifiConnected(wifiNow)
+                        .hotspotActive(hotspotNow)
+                        .usbTunnelReady(usbTunnelReady)
+                        .desktopPaired(desktopPaired)
+                        .desktopOnline(desktopOnline)
+                        .desktopName(desktopName)
+                        .discoveredLanUrl(discoveredUrl)
+                        .remoteChannelConfigured(remoteChannelConfigured)
+                        .remoteChannelLabel(remoteChannelLabel)
+                        .localModelConfigured(localModelReady)
+                        .bgDisplayReady(bgDisplayReady)
+                        .overlayPermGranted(overlayPerm)
+                        .notifPermGranted(notifPerm)
+                        .devOptionsEnabled(devOpts)
+                        .usageStatsPermGranted(usagePerm)
+                        .precomputedPairCode(precomputedCode)
+                        .remoteEngineConfigured(remoteEngineConfigured)
+                        .remoteEngineOnline(remoteOnline)
+                        .activeHostName(activeHostName)
+                        .selectedAgentHostId(selectedAgentHostId)
+                        .selectedAgentHostLabel(selectedAgentHostLabel)
+                        .savedHostCount(savedHostCount)
+                        .remoteEndpointUrl(remoteEndpointUrl)
+                        .remoteTransportLabel(remoteTransportLabel)
+                        .fullDuplexStreamActive(fullDuplexActive)
+                        .relayPollingActive(relayPollingNow)
+                        .lastRecentlyReachableAtMs(lastRecentMs)
+                        .verifiedOnlineAtMs(verifiedNowMs)
+                        .diagnosticReport(latestDiag)
+                        .build());
+    }
+
+    static final String INPUT_HINT_NEED_AI_OR_OFFLINE = "接入 AI，或直接试试离线功能…";
+    static final String INPUT_HINT_DESKTOP_AUTO = "向随身外骨骼发消息…";
+
+    static String formatDesktopRouteInputHint(String hostChip) {
+        String clean = hostChip != null ? hostChip.trim() : "";
+        if (clean.isEmpty() || "自动".equals(clean) || "自动分派".equals(clean)) {
+            return INPUT_HINT_DESKTOP_AUTO;
+        }
+        return "给 " + clean + " 发消息…";
     }
 
     void updateTopConnectionPill() {
@@ -11697,7 +12811,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             } else {
                 displayTitle = "选助手 / 接入 AI ▾";
                 displayDotHex = ThemeManager.SEMANTIC_AMBER;
-                inputHint = "点上方接入 AI，或直接试离线功能…";
+                inputHint = INPUT_HINT_NEED_AI_OR_OFFLINE;
             }
         } else {
             ExoHostProfileStore.HostProfile activeHost = ExoHostProfileStore.getActiveHost(this);
@@ -11712,7 +12826,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                     ? activeHost.shortLabel()+" · " : "";
             displayTitle = activeLabel+"电脑 · " + hostChip + " ▾";
             displayDotHex = ThemeManager.SEMANTIC_GREEN;
-            inputHint = "给 " + hostChip + " 发消息…";
+            inputHint = formatDesktopRouteInputHint(hostChip);
         }
 
         GradientDrawable pillBg = new GradientDrawable();
@@ -12157,7 +13271,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 .setTitle("后台小屏办事")
                 .setItems(items, (d, which) -> {
                     if (which == 0) {
-                        switchMainNavTab(MobileRedesignViews.TAB_ASSISTANT);
+                        openLocalAssistantChat(null);
                         if (etInput != null) {
                             etInput.setText("帮我在后台小屏打开");
                             etInput.setSelection(etInput.getText().length());
@@ -12262,6 +13376,10 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
      */
     private void showDesktopFilesBrowserDialog() {
         desktopFilesBrowserDialog.show();
+    }
+
+    void openDesktopFilesPushedTab() {
+        desktopFilesBrowserDialog.showPushedPreviews();
     }
 
     private void showPhotoNeedPcPromptCard() {
@@ -12661,36 +13779,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
         if (unifiedDrawerSessionHost != null) {
             unifiedDrawerSessionHost.setVisibility(View.VISIBLE);
-            unifiedSessionDrawerController.renderDrawerInto(
-                    unifiedDrawerSessionHost,
-                    visibleUnified,
-                    UnifiedSessionDrawerController.FilterTab.ALL,
-                    Collections.emptyList(),
-                    getActiveUnifiedSpaceId(),
-                    theme,
-                    new UnifiedSessionDrawerController.DrawerCallbacks() {
-                        @Override
-                        public void onFilterSelected(UnifiedSessionDrawerController.FilterTab filter) {
-                            activeUnifiedDrawerFilter = filter;
-                        }
-                        @Override
-                        public void onSessionSelected(HarnessV2Contracts.UnifiedSessionItem item) {
-                            closeMobileDrawer();
-                            onUnifiedDrawerSessionSelected(item);
-                        }
-                        @Override
-                        public void onNewLocalChatRequested() {
-                            closeMobileDrawer();
-                            createAndSwitchNewSession();
-                        }
-                        @Override
-                        public void onUtilityActionSelected(UnifiedSessionDrawerController.UtilityAction action) {
-                            closeMobileDrawer();
-                            onUnifiedUtilityActionSelected(action);
-                        }
-                    },
-                    UnifiedSessionDrawerController.RenderOptions.embeddedInMainDrawer()
-            );
+            renderCrossHostDrawerSectionInMainDrawer(rawQuery, visibleUnified);
         }
 
         drawerHistoryList.removeAllViews();
@@ -12998,12 +14087,76 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         }
     }
 
+    private void renderCrossHostDrawerSectionInMainDrawer(
+            String searchQuery,
+            List<HarnessV2Contracts.UnifiedSessionItem> asyncSearchSubset
+    ) {
+        if (unifiedDrawerSessionHost == null || theme == null) return;
+        List<RecentSpacesStore.SpaceEntry> allEntries = buildUnifiedMessagesEntriesSnapshot();
+        List<RecentSpacesStore.SpaceEntry> targetEntries = allEntries;
+        if (asyncSearchSubset != null && searchQuery != null && !searchQuery.trim().isEmpty()) {
+            java.util.HashSet<String> matchedIds = new java.util.HashSet<>();
+            for (HarnessV2Contracts.UnifiedSessionItem item : asyncSearchSubset) {
+                if (item != null && !item.id.isEmpty()) matchedIds.add(item.id);
+            }
+            List<RecentSpacesStore.SpaceEntry> filtered = new ArrayList<>();
+            for (RecentSpacesStore.SpaceEntry e : allEntries) {
+                if (e == null) continue;
+                boolean hit = matchedIds.contains(e.sessionId)
+                        || matchedIds.contains(e.workspaceDir)
+                        || matchedIds.contains(e.spaceId)
+                        || QuickSpaceSwitcherSheet.matchesQuery(e, searchQuery);
+                if (hit) filtered.add(e);
+            }
+            targetEntries = filtered;
+        }
+        String currentSpaceId = "";
+        if (activeStageMode == StageMode.LOCAL_CHAT) {
+            HarnessSessionStore.SessionMeta meta = HarnessSessionStore.ensureActiveSession(this);
+            if (meta != null) currentSpaceId = RecentSpacesStore.localSpaceId(meta.id);
+        } else if (activeStageMode == StageMode.REMOTE_CHAT && activeEmbeddedRemotePane != null) {
+            currentSpaceId = activeEmbeddedRemotePane.getCurrentSpaceId();
+        } else if (activeStageMode == StageMode.ROOM_CHAT && activeProjectRoomDialog != null) {
+            currentSpaceId = activeProjectRoomDialog.getCurrentSpaceId();
+        }
+        UnifiedHarnessShellController.renderCrossHostEmbeddedSection(
+                unifiedDrawerSessionHost,
+                targetEntries,
+                (searchQuery != null && !searchQuery.trim().isEmpty())
+                        ? UnifiedHarnessShellController.CrossHostDrawerFilter.ALL
+                        : activeCrossHostDrawerFilter,
+                searchQuery != null ? searchQuery : "",
+                currentSpaceId,
+                theme,
+                new UnifiedHarnessShellController.GlobalSessionDrawerCallbacks() {
+                    @Override
+                    public void onSelectSpace(RecentSpacesStore.SpaceEntry entry) {
+                        closeMobileDrawer();
+                        openSpaceEntryInSingleCanvas(entry);
+                    }
+
+                    @Override
+                    public void onLongClickSpace(RecentSpacesStore.SpaceEntry entry) {
+                        closeMobileDrawer();
+                        showSpaceLongPressMenuDialog(entry);
+                    }
+
+                    @Override
+                    public void onFilterChanged(UnifiedHarnessShellController.CrossHostDrawerFilter filter) {
+                        if (filter != null) {
+                            activeCrossHostDrawerFilter = filter;
+                        }
+                    }
+                });
+    }
+
     void refreshDrawerData() {
         if (drawerSearchQuery != null && !drawerSearchQuery.trim().isEmpty()) {
             scheduleAsyncDrawerSearch();
             return;
         }
         mainDrawerController.refreshDrawerData();
+        renderCrossHostDrawerSectionInMainDrawer("", null);
     }
 
     private void toggleMobileDrawer() {
@@ -13228,9 +14381,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             } catch (Throwable ignored) {}
         }
         pairConnectDialogController.dismissIfShowing();
-        if (!MobileRedesignViews.TAB_ASSISTANT.equals(activeNavTab)) {
-            switchMainNavTab(MobileRedesignViews.TAB_ASSISTANT);
-        }
+        openLocalAssistantChat(null);
         updateChatForegroundVisible();
     }
 
@@ -13616,38 +14767,23 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         Toast.makeText(getApplicationContext(), msg, Toast.LENGTH_LONG).show();
     }
 
-    // ==================== ShellMind v4.3.0 底部 4-Tab 调度与快捷交互闭环 ====================
+    // ==================== 方案 B 单一主画布 3-Tab 调度、多宿主分桶预热与统一消息列表 ====================
 
     void switchMainNavTab(String rawTabId) {
         String next = MobileRedesignViews.normalizeNavTab(rawTabId);
+        if (activeStageMode != StageMode.TAB_ROOT) {
+            persistActiveLocalChatDraftAndScroll();
+            detachAnyEmbeddedChatControllers();
+            activeStageMode = StageMode.TAB_ROOT;
+        }
         activeNavTab = next;
-        if (plusSheetOpen && !MobileRedesignViews.TAB_ASSISTANT.equals(next)) {
+        if (plusSheetOpen) {
             setPlusSheetOpen(false);
         }
-        if (assistantPageContainer != null) {
-            assistantPageContainer.setVisibility(
-                    MobileRedesignViews.TAB_ASSISTANT.equals(next) ? View.VISIBLE : View.GONE);
-        }
-        if (roomsPageScroll != null) {
-            roomsPageScroll.setVisibility(
-                    MobileRedesignViews.TAB_ROOMS.equals(next) ? View.VISIBLE : View.GONE);
-        }
-        if (toolboxPageScroll != null) {
-            toolboxPageScroll.setVisibility(
-                    MobileRedesignViews.TAB_TOOLBOX.equals(next) ? View.VISIBLE : View.GONE);
-        }
-        if (mePageScroll != null) {
-            mePageScroll.setVisibility(
-                    MobileRedesignViews.TAB_ME.equals(next) ? View.VISIBLE : View.GONE);
-        }
-        updateChatForegroundVisible();
+        applySingleCanvasStageChrome();
         refreshRedesignChromeAndPages();
-        if (MobileRedesignViews.TAB_ROOMS.equals(next)) {
-            if (MobileRedesignViews.ROOMS_SEG_GROUPS.equals(activeRoomsSegment)) {
-                fetchRoomsProjectsForTabAsync();
-            } else {
-                fetchDirectTargetsForTabAsync(activeDirectHostId);
-            }
+        if (MobileRedesignViews.TAB_MESSAGES.equals(next)) {
+            warmupAllSpacesInBackgroundAsync(false);
         }
     }
 
@@ -13661,13 +14797,21 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             MobileRedesignViews.renderBottomNavBar(this, bottomNavBar, theme, activeNavTab, cb);
         }
         if (pairedUpdateBannerHost != null) {
-            MobileRedesignViews.renderPairedUpdateBanner(this, pairedUpdateBannerHost, st, cb);
+            if (SelfUpdateOrchestrator.getReadyUpdate() != null) {
+                SelfUpdateOrchestrator.renderReadyUpdateBanner(this, pairedUpdateBannerHost, theme);
+            } else {
+                MobileRedesignViews.renderPairedUpdateBanner(this, pairedUpdateBannerHost, st, cb);
+            }
         }
         if (bgStealthMicroCardHost != null) {
             MobileRedesignViews.renderBgStealthMicroCard(this, bgStealthMicroCardHost, st, cb);
         }
         if (quickActionChipsHost != null) {
-            MobileRedesignViews.renderQuickActionChipsBar(this, quickActionChipsHost, st, cb);
+            if (shouldShowAssistantQuickChips(lastRenderedTimelineCount)) {
+                MobileRedesignViews.renderQuickActionChipsBar(this, quickActionChipsHost, st, cb);
+            } else {
+                quickActionChipsHost.setVisibility(View.GONE);
+            }
         }
         if (quickScenesStripHost != null) {
             quickScenesDialogController.renderCollapsibleQuickScenesStrip(
@@ -13679,35 +14823,145 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                                 quickScenesStripHost, false, null);
                     });
         }
-        if (MobileRedesignViews.TAB_ROOMS.equals(activeNavTab) && roomsPageContainer != null) {
-            MobileRedesignViews.renderRoomsPage(this, roomsPageContainer, st, cb);
-        } else if (MobileRedesignViews.TAB_TOOLBOX.equals(activeNavTab) && toolboxPageContainer != null) {
-            MobileRedesignViews.renderToolboxPage(this, toolboxPageContainer, st, cb);
-        } else if (MobileRedesignViews.TAB_ME.equals(activeNavTab) && mePageContainer != null) {
-            MobileRedesignViews.renderMePage(this, mePageContainer, st, cb);
+        if (activeStageMode == StageMode.TAB_ROOT) {
+            if (MobileRedesignViews.TAB_MESSAGES.equals(activeNavTab) && roomsPageContainer != null) {
+                MobileRedesignViews.renderRoomsPage(this, roomsPageContainer, st, cb);
+            } else if (MobileRedesignViews.TAB_TOOLBOX.equals(activeNavTab) && toolboxPageContainer != null) {
+                MobileRedesignViews.renderToolboxPage(this, toolboxPageContainer, st, cb);
+            } else if (MobileRedesignViews.TAB_ME.equals(activeNavTab) && mePageContainer != null) {
+                MobileRedesignViews.renderMePage(this, mePageContainer, st, cb);
+            }
+        }
+    }
+
+    private void setupTopBarCenterAndPcStatusPill() {
+        if (topBarCenterWrap == null) return;
+        topBarCenterWrap.setOrientation(LinearLayout.VERTICAL);
+        topBarCenterWrap.setGravity(Gravity.CENTER);
+        if (tvPageTitle != null) {
+            tvPageTitle.setGravity(Gravity.CENTER);
+        }
+        if (topBarPcStatusPill != null) return;
+
+        topBarPcStatusPill = new LinearLayout(this);
+        topBarPcStatusPill.setOrientation(LinearLayout.HORIZONTAL);
+        topBarPcStatusPill.setBaselineAligned(false);
+        topBarPcStatusPill.setGravity(Gravity.CENTER_VERTICAL);
+        topBarPcStatusPill.setPadding(dp(8), dp(2), dp(8), dp(2));
+        topBarPcStatusPill.setClickable(true);
+        topBarPcStatusPill.setFocusable(true);
+        topBarPcStatusPill.setContentDescription("电脑连接状态，点击配对或自检");
+        topBarPcStatusPill.setOnClickListener(v -> showPairConnectDialog());
+
+        topBarPcStatusDot = new View(this);
+        int dotPx = dp(6);
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dotPx, dotPx);
+        dlp.setMarginEnd(dp(5));
+        topBarPcStatusPill.addView(topBarPcStatusDot, dlp);
+
+        tvTopBarPcStatus = new TextView(this);
+        tvTopBarPcStatus.setText("独立模式");
+        tvTopBarPcStatus.setTextSize(10.8f);
+        tvTopBarPcStatus.setSingleLine(true);
+        tvTopBarPcStatus.setIncludeFontPadding(false);
+        topBarPcStatusPill.addView(tvTopBarPcStatus);
+
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        plp.topMargin = dp(2);
+        topBarPcStatusPill.setVisibility(View.GONE);
+        topBarCenterWrap.addView(topBarPcStatusPill, plp);
+    }
+
+    /**
+     * 像素级对称补偿顶栏左右控件宽度差异，确保「消息」「随身百宝箱」「我与设备」
+     * 在深/浅色模式与不同右侧按钮显隐状态下均严格水平居中。
+     */
+    private void alignTopBarTitleStrictlyCentered() {
+        if (topBar == null || topBarCenterWrap == null) return;
+        int leftW = 0;
+        if (btnDrawerToggle != null && btnDrawerToggle.getVisibility() == View.VISIBLE) {
+            leftW += btnDrawerToggle.getWidth() > 0 ? btnDrawerToggle.getWidth() : dp(36);
+        }
+        if (btnBackToInbox != null && btnBackToInbox.getVisibility() == View.VISIBLE) {
+            leftW += btnBackToInbox.getWidth() > 0 ? btnBackToInbox.getWidth() : dp(36);
+        }
+        int rightW = 0;
+        if (topBarRight != null && topBarRight.getVisibility() == View.VISIBLE) {
+            rightW = topBarRight.getWidth();
+            if (rightW <= 0) {
+                if (btnCapsuleToggle != null && btnCapsuleToggle.getVisibility() == View.VISIBLE) rightW += dp(38);
+                if (btnPreviewToggle != null && btnPreviewToggle.getVisibility() == View.VISIBLE) rightW += dp(38);
+                if (btnNewSession != null && btnNewSession.getVisibility() == View.VISIBLE) rightW += dp(36);
+            }
+        }
+        int totalW = topBar.getWidth();
+        int maxComp = totalW > 0 ? Math.max(0, totalW / 4) : dp(72);
+        int padStart = Math.min(maxComp, Math.max(0, rightW - leftW));
+        int padEnd = Math.min(maxComp, Math.max(0, leftW - rightW));
+        if (topBarCenterWrap.getPaddingStart() != padStart || topBarCenterWrap.getPaddingEnd() != padEnd) {
+            topBarCenterWrap.setPaddingRelative(padStart, 0, padEnd, 0);
         }
     }
 
     private void refreshTopBarForActiveNavTab() {
         if (theme == null) return;
-        boolean isAssistant = MobileRedesignViews.TAB_ASSISTANT.equals(activeNavTab);
+        boolean inLocalChat = activeStageMode == StageMode.LOCAL_CHAT;
+        boolean inMessagesHome = activeStageMode == StageMode.TAB_ROOT
+                && MobileRedesignViews.TAB_MESSAGES.equals(activeNavTab);
+        if (btnBackToInbox != null) {
+            btnBackToInbox.setVisibility(inLocalChat ? View.VISIBLE : View.GONE);
+            btnBackToInbox.setTextColor(ThemeManager.parseColorSafe(theme.textPrimary, Color.BLACK));
+        }
+        if (btnDrawerToggle != null) {
+            btnDrawerToggle.setVisibility(!inLocalChat && !isDualPaneActive() ? View.VISIBLE : View.GONE);
+        }
         if (btnConnPill != null) {
-            btnConnPill.setVisibility(isAssistant ? View.VISIBLE : View.GONE);
+            btnConnPill.setVisibility(inLocalChat ? View.VISIBLE : View.GONE);
         }
         if (tvPageTitle != null) {
-            tvPageTitle.setVisibility(isAssistant ? View.GONE : View.VISIBLE);
+            tvPageTitle.setVisibility(inLocalChat ? View.GONE : View.VISIBLE);
             tvPageTitle.setText(MobileRedesignViews.resolveTopBarTitle(activeNavTab));
             tvPageTitle.setTextColor(ThemeManager.parseColorSafe(theme.textPrimary, Color.BLACK));
+            tvPageTitle.setGravity(Gravity.CENTER);
+        }
+        if (topBarPcStatusPill != null && topBarPcStatusDot != null && tvTopBarPcStatus != null) {
+            topBarPcStatusPill.setVisibility(inMessagesHome ? View.VISIBLE : View.GONE);
+            if (inMessagesHome) {
+                boolean stealth = AutoStealthGuard.isLevel1ManualStealthActive(this);
+                boolean pcOnline = !stealth && (desktopConnectedCached || usbConnectedCached
+                        || remoteEngineOnlineCached || ExoStreamHub.isStreamConnected());
+                String pillBgHex = pcOnline ? theme.accentSoftHex() : theme.inputBg;
+                String pillFgHex = pcOnline ? theme.accentTextHex() : theme.textSecondary;
+                String dotHex = stealth ? ThemeManager.SEMANTIC_AMBER
+                        : (pcOnline ? ThemeManager.SEMANTIC_GREEN : theme.textMuted);
+                String statusText = stealth ? "隐私隐身" : (pcOnline ? "电脑在线" : "独立模式");
+                GradientDrawable pillBg = new GradientDrawable();
+                pillBg.setColor(ThemeManager.parseColorSafe(pillBgHex, Color.LTGRAY));
+                pillBg.setCornerRadius(dp(99));
+                topBarPcStatusPill.setBackground(pillBg);
+
+                GradientDrawable dotBg = new GradientDrawable();
+                dotBg.setShape(GradientDrawable.OVAL);
+                dotBg.setColor(ThemeManager.parseColorSafe(dotHex, Color.GRAY));
+                topBarPcStatusDot.setBackground(dotBg);
+
+                tvTopBarPcStatus.setText(statusText);
+                tvTopBarPcStatus.setTextColor(ThemeManager.parseColorSafe(pillFgHex, Color.GRAY));
+                tvTopBarPcStatus.setTypeface(null, pcOnline ? Typeface.BOLD : Typeface.NORMAL);
+            }
         }
         if (btnNewSession != null) {
-            btnNewSession.setVisibility(isAssistant ? View.VISIBLE : View.GONE);
+            btnNewSession.setVisibility(inLocalChat ? View.VISIBLE : View.GONE);
         }
         if (btnCapsuleToggle != null) {
-            btnCapsuleToggle.setVisibility(isAssistant ? View.VISIBLE : View.GONE);
+            btnCapsuleToggle.setVisibility(inLocalChat || MobileRedesignViews.TAB_MESSAGES.equals(activeNavTab)
+                    ? View.VISIBLE : View.GONE);
             boolean showing = OverlayHudManager.isShowingAny();
             int iconColor = ThemeManager.parseColorSafe(
                     showing ? theme.accent : theme.textSecondary, Color.GRAY);
-            btnCapsuleToggle.setImageDrawable(MonoIcons.create(this, MonoIcons.Icon.CAPSULE, 19, iconColor));
+            btnCapsuleToggle.setImageDrawable(OverlayHudManager.createFloatingOrbIcon(this, 20, iconColor, showing));
+            btnCapsuleToggle.setContentDescription(showing ? "AI 悬浮随叫球（已开启）" : "开启 AI 悬浮随叫球");
             if (showing) {
                 GradientDrawable bg = new GradientDrawable();
                 bg.setColor(ThemeManager.parseColorSafe(theme.accentSoftHex(), Color.LTGRAY));
@@ -13717,6 +14971,365 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 btnCapsuleToggle.setBackground(null);
             }
         }
+        if (topBar != null) {
+            alignTopBarTitleStrictlyCentered();
+            topBar.post(this::alignTopBarTitleStrictlyCentered);
+        }
+    }
+
+    private String currentPairKey() {
+        ExoHostProfileStore.HostProfile host = ExoHostProfileStore.getActiveHost(this);
+        return host != null ? RemoteTurnStore.pairKey(host) : "";
+    }
+
+    private boolean isSpaceExplicitlyUnpinned(String spaceId) {
+        if (spaceId == null || spaceId.trim().isEmpty()) return false;
+        try {
+            SharedPreferences sp = getSharedPreferences("shellmind_cfg", Context.MODE_PRIVATE);
+            Set<String> set = sp != null ? sp.getStringSet(PREF_USER_UNPINNED_SPACES, null) : null;
+            return set != null && set.contains(spaceId.trim());
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void setSpaceExplicitlyUnpinned(String spaceId, boolean unpinned) {
+        if (spaceId == null || spaceId.trim().isEmpty()) return;
+        try {
+            SharedPreferences sp = getSharedPreferences("shellmind_cfg", Context.MODE_PRIVATE);
+            if (sp == null) return;
+            Set<String> existing = sp.getStringSet(PREF_USER_UNPINNED_SPACES, null);
+            Set<String> next = existing != null ? new LinkedHashSet<>(existing) : new LinkedHashSet<>();
+            if (unpinned) next.add(spaceId.trim());
+            else next.remove(spaceId.trim());
+            sp.edit().putStringSet(PREF_USER_UNPINNED_SPACES, next).apply();
+        } catch (Throwable ignored) {}
+    }
+
+    private String resolveLocalAssistantEntryTitle(HarnessSessionStore.SessionMeta meta) {
+        if (meta != null && meta.title != null && !meta.title.trim().isEmpty()
+                && !HarnessSessionStore.DEFAULT_SESSION_TITLE.equals(meta.title.trim())) {
+            return "随身助理 · " + meta.title.trim();
+        }
+        return "随身助理";
+    }
+
+    private String resolveLocalAssistantLatestMessagePreview(HarnessSessionStore.SessionMeta meta) {
+        if (meta == null || meta.id == null || meta.id.trim().isEmpty()) return "";
+        if (meta.messageCount <= 0) return "";
+        String cacheKey = meta.id + "@" + meta.updatedAt + ":" + meta.messageCount;
+        String cached = localMessagePreviewCache.get(cacheKey);
+        if (cached != null) return cached;
+        String found = "";
+        try {
+            List<HarnessSessionStore.TimelineEvent> tail = HarnessSessionStore.loadTimelineWindow(this, meta.id, 10);
+            for (int i = tail.size() - 1; i >= 0; i--) {
+                HarnessSessionStore.TimelineEvent ev = tail.get(i);
+                if (ev == null) continue;
+                if (!HarnessSessionStore.TYPE_ASSISTANT.equals(ev.type)
+                        && !HarnessSessionStore.TYPE_USER.equals(ev.type)) {
+                    continue;
+                }
+                String body = ev.body != null ? ev.body.trim() : "";
+                if (!body.isEmpty()) {
+                    String plain = MarkdownRenderer.toPlainSummary(body);
+                    plain = plain.replace('\r', ' ').replace('\n', ' ').replaceAll("\\s+", " ").trim();
+                    if (!plain.isEmpty()) {
+                        found = plain.length() > 72 ? plain.substring(0, 72) + "…" : plain;
+                        break;
+                    }
+                } else if (ev.attachments != null && !ev.attachments.isEmpty()) {
+                    HarnessSessionStore.Attachment first = ev.attachments.get(0);
+                    found = first != null && !first.displayName.isEmpty()
+                            ? ("[附件] " + first.displayName)
+                            : "[图片/文件]";
+                    break;
+                }
+            }
+        } catch (Throwable ignored) {}
+        if (localMessagePreviewCache.size() > 64) {
+            localMessagePreviewCache.clear();
+        }
+        localMessagePreviewCache.put(cacheKey, found);
+        return found;
+    }
+
+    private String resolveLocalAssistantEntrySubtitle(HarnessSessionStore.SessionMeta meta) {
+        if (meta != null) {
+            if (HarnessSessionStore.STATUS_RUNNING.equals(meta.status)) return "正在回复中…";
+            if (HarnessSessionStore.STATUS_WAITING_HUMAN.equals(meta.status)) return "等待你确认下一步";
+            String latestPreview = resolveLocalAssistantLatestMessagePreview(meta);
+            if (!latestPreview.isEmpty()) return latestPreview;
+        }
+        return "手机随时在线 · 语音、识屏与离线可用";
+    }
+
+    private String resolveDirectTargetBestPreview(String pairKey, RemoteCodexChat.Target target) {
+        if (target == null) return "";
+        if (pairKey != null && !pairKey.isEmpty()) {
+            RemoteConversationState st = conversationStates.get(pairKey);
+            if (st != null) {
+                List<RemoteCodexChat.Message> cachedMsgs = st.getCachedMessages(target.key());
+                if (cachedMsgs != null && !cachedMsgs.isEmpty()) {
+                    for (int i = cachedMsgs.size() - 1; i >= 0; i--) {
+                        RemoteCodexChat.Message m = cachedMsgs.get(i);
+                        if (m == null) continue;
+                        String raw = m.text != null ? m.text.trim() : "";
+                        if (!raw.isEmpty()) {
+                            String plain = MarkdownRenderer.toPlainSummary(raw);
+                            plain = plain.replace('\r', ' ').replace('\n', ' ').replaceAll("\\s+", " ").trim();
+                            if (!plain.isEmpty()) {
+                                return plain.length() > 72 ? plain.substring(0, 72) + "…" : plain;
+                            }
+                        } else if (m.attachments != null && !m.attachments.isEmpty()) {
+                            RemoteCodexChat.Attachment att = m.attachments.get(0);
+                            return att != null && !att.name.isEmpty() ? ("[附件] " + att.name) : "[图片/文件]";
+                        }
+                    }
+                }
+            }
+        }
+        return MobileRedesignViews.resolveDirectTargetMessagePreview(target);
+    }
+
+    private void ensureLocalAssistantSeededInRecentSpaces() {
+        HarnessSessionStore.SessionMeta active = HarnessSessionStore.ensureActiveSession(this);
+        if (active == null) return;
+        RecentSpacesStore store = RecentSpacesStore.global(this);
+        String sid = RecentSpacesStore.localSpaceId(active.id);
+        RecentSpacesStore.SpaceEntry existing = store.getSpace(sid);
+        String nextTitle = resolveLocalAssistantEntryTitle(active);
+        String nextSubtitle = resolveLocalAssistantEntrySubtitle(active);
+        boolean nextBusy = HarnessSessionStore.STATUS_RUNNING.equals(active.status);
+        boolean nextAttn = HarnessSessionStore.STATUS_WAITING_HUMAN.equals(active.status);
+        long metaTs = active.updatedAt > 0L ? active.updatedAt : active.createdAt;
+        if (existing == null) {
+            long ts = metaTs > 0L ? metaTs : System.currentTimeMillis();
+            store.upsertSpace(RecentSpacesStore.SpaceEntry.builder(sid, RecentSpacesStore.SpaceKind.LOCAL)
+                    .sessionId(active.id)
+                    .title(nextTitle)
+                    .subtitle(nextSubtitle)
+                    .pinned(true)
+                    .lastVisitedMs(ts)
+                    .lastActivityMs(ts)
+                    .busy(nextBusy)
+                    .needsAttention(nextAttn)
+                    .build());
+        } else {
+            long nextActivity = Math.max(existing.lastActivityMs, metaTs);
+            if (nextTitle.equals(existing.title)
+                    && nextSubtitle.equals(existing.subtitle)
+                    && nextBusy == existing.busy
+                    && nextAttn == existing.needsAttention
+                    && nextActivity == existing.lastActivityMs) {
+                return;
+            }
+            store.upsertSpace(existing.toBuilder()
+                    .title(nextTitle)
+                    .subtitle(nextSubtitle)
+                    .busy(nextBusy)
+                    .needsAttention(nextAttn)
+                    .lastActivityMs(nextActivity)
+                    .build());
+        }
+    }
+
+    /** 组装 Tab 0「消息」与跨端抽屉共用的 4 类平等统一空间列表（纯只读快照，随身助理置顶第 1 + 核心活跃群聊自动置顶）。 */
+    List<RecentSpacesStore.SpaceEntry> buildUnifiedMessagesEntriesSnapshot() {
+        RecentSpacesStore store = RecentSpacesStore.global(this);
+        String pk = currentPairKey();
+
+        List<RecentSpacesStore.SpaceEntry> base = new ArrayList<>(store.listOrderedSpacesForPair(pk));
+        java.util.LinkedHashMap<String, RecentSpacesStore.SpaceEntry> byId = new java.util.LinkedHashMap<>();
+        for (RecentSpacesStore.SpaceEntry e : base) {
+            if (e != null && !e.spaceId.isEmpty()) {
+                byId.put(e.spaceId, e);
+            }
+        }
+        // 合并全部手机本地随身对话（不限于当前 1 条），并清理账本中已删除的僵尸 LOCAL 条目（纯只读快照，绝不在此写盘）
+        HarnessSessionStore.SessionMeta activeLocal = HarnessSessionStore.ensureActiveSession(this);
+        final String activeLocalId = activeLocal != null ? activeLocal.id : "";
+        final String primaryLocalSpaceId = !activeLocalId.isEmpty() ? RecentSpacesStore.localSpaceId(activeLocalId) : "";
+        List<HarnessSessionStore.SessionMeta> allLocalSessions = HarnessSessionStore.listSessions(this);
+        if ((allLocalSessions == null || allLocalSessions.isEmpty()) && activeLocal != null) {
+            allLocalSessions = Collections.singletonList(activeLocal);
+        }
+        java.util.HashSet<String> validLocalSpaceIds = new java.util.HashSet<>();
+        if (allLocalSessions != null) {
+            for (HarnessSessionStore.SessionMeta localMeta : allLocalSessions) {
+                if (localMeta != null && localMeta.id != null && !localMeta.id.trim().isEmpty()) {
+                    validLocalSpaceIds.add(RecentSpacesStore.localSpaceId(localMeta.id));
+                }
+            }
+        }
+        java.util.Iterator<java.util.Map.Entry<String, RecentSpacesStore.SpaceEntry>> it = byId.entrySet().iterator();
+        while (it.hasNext()) {
+            RecentSpacesStore.SpaceEntry candidate = it.next().getValue();
+            if (candidate != null && candidate.spaceKind == RecentSpacesStore.SpaceKind.LOCAL
+                    && !validLocalSpaceIds.contains(candidate.spaceId)) {
+                it.remove();
+            }
+        }
+        if (allLocalSessions != null) {
+            for (HarnessSessionStore.SessionMeta localMeta : allLocalSessions) {
+                if (localMeta == null || localMeta.id == null || localMeta.id.trim().isEmpty()) continue;
+                String localSid = RecentSpacesStore.localSpaceId(localMeta.id);
+                RecentSpacesStore.SpaceEntry existingLocal = byId.get(localSid);
+                String localTitle = resolveLocalAssistantEntryTitle(localMeta);
+                String localSubtitle = resolveLocalAssistantEntrySubtitle(localMeta);
+                boolean localBusy = HarnessSessionStore.STATUS_RUNNING.equals(localMeta.status);
+                boolean localAttn = HarnessSessionStore.STATUS_WAITING_HUMAN.equals(localMeta.status);
+                long localTs = localMeta.updatedAt > 0L ? localMeta.updatedAt : localMeta.createdAt;
+                boolean isDefaultActive = localMeta.id.equals(activeLocalId);
+                boolean shouldPinLocal = isDefaultActive
+                        ? !isSpaceExplicitlyUnpinned(localSid)
+                        : (existingLocal != null && existingLocal.pinned);
+                if (existingLocal == null) {
+                    byId.put(localSid, RecentSpacesStore.SpaceEntry.builder(localSid, RecentSpacesStore.SpaceKind.LOCAL)
+                            .sessionId(localMeta.id)
+                            .title(localTitle)
+                            .subtitle(localSubtitle)
+                            .pinned(shouldPinLocal)
+                            .lastVisitedMs(localTs)
+                            .lastActivityMs(localTs)
+                            .busy(localBusy)
+                            .needsAttention(localAttn)
+                            .build());
+                } else {
+                    byId.put(localSid, existingLocal.toBuilder()
+                            .title(localTitle)
+                            .subtitle(localSubtitle)
+                            .pinned(existingLocal.pinned || shouldPinLocal)
+                            .busy(localBusy)
+                            .needsAttention(localAttn)
+                            .lastActivityMs(Math.max(existingLocal.lastActivityMs, localTs))
+                            .build());
+                }
+            }
+        }
+
+        // 合并群聊热缓存：已连电脑且存在活跃项目群聊时，自动置顶核心群聊（最多 2 个：当前活跃项目群 + 全员大群），不再沉底
+        boolean pcOnlineNow = desktopConnectedCached || usbConnectedCached
+                || remoteEngineOnlineCached || ExoStreamHub.isStreamConnected();
+        if (!pk.isEmpty()) {
+            List<ProjectRoomClient.Project> cachedRooms = store.loadRoomProjects(pk);
+            if ((cachedRooms == null || cachedRooms.isEmpty()) && cachedRoomProjects != null && !cachedRoomProjects.isEmpty()) {
+                cachedRooms = cachedRoomProjects;
+            }
+            // 选出最核心的活跃项目群（优先 active==true，其次最近活跃）
+            String coreProjectDir = "";
+            long bestProjAt = -1L;
+            if (cachedRooms != null) {
+                for (ProjectRoomClient.Project p : cachedRooms) {
+                    if (p == null || p.dir.isEmpty() || "@all".equals(p.dir)) continue;
+                    if (p.active) {
+                        coreProjectDir = p.dir;
+                        break;
+                    }
+                    if (p.lastAtMs > bestProjAt) {
+                        bestProjAt = p.lastAtMs;
+                        coreProjectDir = p.dir;
+                    }
+                }
+                for (ProjectRoomClient.Project p : cachedRooms) {
+                    if (p == null || p.dir.isEmpty()) continue;
+                    boolean isGlobal = "@all".equals(p.dir);
+                    String sid = isGlobal
+                            ? RecentSpacesStore.globalRoomSpaceId(pk)
+                            : RecentSpacesStore.roomSpaceId(pk, p.dir);
+                    boolean isCoreRoom = isGlobal || p.dir.equals(coreProjectDir);
+                    boolean autoPinRoom = (pcOnlineNow || p.active || p.unreadCount > 0)
+                            && isCoreRoom
+                            && !isSpaceExplicitlyUnpinned(sid);
+                    String roomPreview = !p.lastPreview.isEmpty()
+                            ? MarkdownRenderer.toPlainSummary(p.lastPreview)
+                            : (p.memberCount > 0 ? p.memberCount + " 位助手在线 · 群聊" : "点击进入群聊");
+                    RecentSpacesStore.SpaceEntry existingRoom = byId.get(sid);
+                    if (existingRoom == null) {
+                        byId.put(sid, RecentSpacesStore.SpaceEntry.builder(
+                                        sid, isGlobal ? RecentSpacesStore.SpaceKind.GLOBAL_ROOM : RecentSpacesStore.SpaceKind.PROJECT_ROOM)
+                                .pairKey(pk)
+                                .workspaceDir(p.dir)
+                                .title(MobileRedesignViews.sanitizeRoomTitle(p))
+                                .subtitle(roomPreview)
+                                .pinned(autoPinRoom)
+                                .unreadCount(p.unreadCount)
+                                .lastActivityMs(p.lastAtMs)
+                                .build());
+                    } else {
+                        String bestSub = !p.lastPreview.isEmpty() ? roomPreview : existingRoom.subtitle;
+                        byId.put(sid, existingRoom.toBuilder()
+                                .title(MobileRedesignViews.sanitizeRoomTitle(p))
+                                .subtitle(bestSub)
+                                .pinned(existingRoom.pinned || autoPinRoom)
+                                .unreadCount(Math.max(existingRoom.unreadCount, p.unreadCount))
+                                .lastActivityMs(Math.max(existingRoom.lastActivityMs, p.lastAtMs))
+                                .build());
+                    }
+                }
+            }
+            // 合并 3 个电脑软件的独立分桶会话缓存（antigravity / codex / dsh 互不清空），优先填充真实消息摘要
+            for (String hid : MobileRedesignViews.DIRECT_HOST_IDS) {
+                List<RemoteCodexChat.Target> targets = store.loadHostTargets(pk, hid);
+                for (RemoteCodexChat.Target t : targets) {
+                    if (t == null || t.session.isEmpty()) continue;
+                    String sid = RecentSpacesStore.directSpaceId(pk, t.hostId, t.session);
+                    String cleanTitle = MobileRedesignViews.sanitizeDirectTargetTitle(t);
+                    String realPreview = resolveDirectTargetBestPreview(pk, t);
+                    RecentSpacesStore.SpaceEntry existingDirect = byId.get(sid);
+                    if (existingDirect == null) {
+                        byId.put(sid, RecentSpacesStore.SpaceEntry.builder(sid, RecentSpacesStore.SpaceKind.DIRECT_HOST)
+                                .pairKey(pk)
+                                .hostId(t.hostId)
+                                .sessionId(t.session)
+                                .workspaceDir(t.workspace)
+                                .title(cleanTitle)
+                                .subtitle(realPreview)
+                                .busy(t.isRunning())
+                                .needsAttention(t.isWaiting())
+                                .lastActivityMs(t.updatedAtMs)
+                                .build());
+                    } else {
+                        String nextSub = !realPreview.isEmpty() ? realPreview : existingDirect.subtitle;
+                        byId.put(sid, existingDirect.toBuilder()
+                                .title(cleanTitle)
+                                .subtitle(nextSub)
+                                .busy(t.isRunning())
+                                .needsAttention(t.isWaiting())
+                                .lastActivityMs(Math.max(existingDirect.lastActivityMs, t.updatedAtMs))
+                                .build());
+                    }
+                }
+            }
+        }
+
+        List<RecentSpacesStore.SpaceEntry> out = new ArrayList<>(byId.values());
+        out.sort((a, b) -> {
+            if (a == b) return 0;
+            if (a == null) return 1;
+            if (b == null) return -1;
+            if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
+            if (a.pinned) {
+                // 置顶区双核铁律：豆包手机级「随身助理」永远稳居第 1 位，其后紧跟核心群聊与其他置顶项
+                boolean aPrimaryLocal = !primaryLocalSpaceId.isEmpty() && primaryLocalSpaceId.equals(a.spaceId);
+                boolean bPrimaryLocal = !primaryLocalSpaceId.isEmpty() && primaryLocalSpaceId.equals(b.spaceId);
+                if (aPrimaryLocal != bPrimaryLocal) return aPrimaryLocal ? -1 : 1;
+                boolean aRoom = a.spaceKind == RecentSpacesStore.SpaceKind.PROJECT_ROOM
+                        || a.spaceKind == RecentSpacesStore.SpaceKind.GLOBAL_ROOM;
+                boolean bRoom = b.spaceKind == RecentSpacesStore.SpaceKind.PROJECT_ROOM
+                        || b.spaceKind == RecentSpacesStore.SpaceKind.GLOBAL_ROOM;
+                if (aRoom != bRoom) return aRoom ? -1 : 1;
+                long actA = Math.max(a.lastActivityMs, a.lastVisitedMs);
+                long actB = Math.max(b.lastActivityMs, b.lastVisitedMs);
+                if (actA != actB) return Long.compare(actB, actA);
+            } else {
+                long actA = Math.max(a.lastActivityMs, a.lastVisitedMs);
+                long actB = Math.max(b.lastActivityMs, b.lastVisitedMs);
+                if (actA != actB) return Long.compare(actB, actA);
+            }
+            return a.spaceId.compareTo(b.spaceId);
+        });
+        return out;
     }
 
     private MobileRedesignViews.UiStateSnapshot buildRedesignStateSnapshot() {
@@ -13725,10 +15338,12 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         st.theme = theme != null ? theme : ThemeManager.load(this);
         st.connSnap = snap;
         st.hubAlive = ShizukuCompatHub.isHubAlive();
+        int activeBgDisplayId = PrivilegeExecutor.getActiveBgDisplayId();
+        st.bgVirtualDisplayCreated = activeBgDisplayId > 0;
         st.bgTaskActive = resolveRealBgStealthTaskActive(
                 CommandCoordinator.isAgentLoopRunning(),
                 bgVirtualDisplayTaskActive,
-                PrivilegeExecutor.getActiveBgDisplayId(),
+                activeBgDisplayId,
                 st.hubAlive || snap.bgDisplayReady);
         st.overlayShowing = OverlayHudManager.isShowingAny();
         st.overlayPermGranted = snap.overlayBallGate != null && snap.overlayBallGate.isReady();
@@ -13766,11 +15381,357 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         st.fullAccessModeEnabled = AccessPolicyManager.isFullAccessEnabled(this);
         st.exoRouteMode = MobileRedesignViews.normalizeRouteModeKey(ConfigManager.getExoRouteMode(this));
         st.ttsMode = ConfigManager.getTtsMode(this);
+        st.messagesFilter = activeMessagesFilter;
+        st.messagesSearchQuery = activeMessagesSearchQuery;
+        st.messagesSyncing = roomsProjectsLoading || directTargetsLoading;
+        st.unifiedSpaces = buildUnifiedMessagesEntriesSnapshot();
         PairedUpdate.Manifest liveUpdate = availablePairedUpdate != null && availablePairedUpdate.newer()
                 ? availablePairedUpdate
                 : PairedUpdate.getCachedAvailableUpdate(activeHost);
         st.availablePairedUpdate = st.developerModeEnabled ? liveUpdate : null;
         return st;
+    }
+
+    private void showMessagesNewMenuDialog() {
+        if (isFinishing() || isDestroyed()) return;
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(8), dp(16), dp(8));
+
+        final AlertDialog[] dlgRef = new AlertDialog[1];
+        Runnable addBtn = null;
+        String[][] actions = {
+                {"new_local", "新建随身对话", "开启一段新的手机独立 AI 对话"},
+                {"manage_local", "管理 / 删除本机对话", "查看全部手机本地对话，支持重命名、清空或删除"},
+                {"new_topic", "新建话题群聊", "免选项目目录，邀请电脑端助手一起讨论"},
+                {"open_all", "进入全员活跃大群", "与电脑端全部在线助手同群协作"},
+                {"replies", "原会话回信箱", "查收离开后电脑原会话的正式答复"}
+        };
+        for (String[] act : actions) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.VERTICAL);
+            row.setPadding(dp(12), dp(10), dp(12), dp(10));
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(ThemeManager.parseColorSafe(theme.bg, Color.WHITE));
+            bg.setStroke(Math.max(1, dp(1) / 2), ThemeManager.parseColorSafe(theme.border, Color.LTGRAY));
+            bg.setCornerRadius(dp(12));
+            row.setBackground(bg);
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            rlp.bottomMargin = dp(8);
+            row.setLayoutParams(rlp);
+
+            TextView tvT = new TextView(this);
+            tvT.setText(act[1]);
+            tvT.setTextSize(14.2f);
+            tvT.setTypeface(null, Typeface.BOLD);
+            tvT.setTextColor(ThemeManager.parseColorSafe(theme.textPrimary, Color.BLACK));
+            row.addView(tvT);
+
+            TextView tvS = new TextView(this);
+            tvS.setText(act[2]);
+            tvS.setTextSize(11.8f);
+            tvS.setTextColor(ThemeManager.parseColorSafe(theme.textSecondary, Color.GRAY));
+            tvS.setPadding(0, dp(2), 0, 0);
+            row.addView(tvS);
+
+            row.setOnClickListener(v -> {
+                if (dlgRef[0] != null) dlgRef[0].dismiss();
+                if ("new_local".equals(act[0])) {
+                    createAndSwitchNewSession();
+                } else if ("manage_local".equals(act[0])) {
+                    showSessionManagerDialog();
+                } else if ("new_topic".equals(act[0])) {
+                    openCreateTopicRoomFlow();
+                } else if ("open_all".equals(act[0])) {
+                    openProjectRoomDirect(ExoHostProfileStore.getActiveHost(MainActivity.this), "@all", false);
+                } else if ("replies".equals(act[0])) {
+                    startActivity(TurnReplyAlerts.open(MainActivity.this, ""));
+                }
+            });
+            box.addView(row);
+        }
+        dlgRef[0] = showThemedDialog(createThemedDialogBuilder()
+                .setTitle("新建或直达")
+                .setView(box)
+                .setNegativeButton("取消", null));
+    }
+
+    private String resolveLocalSessionIdFromEntry(RecentSpacesStore.SpaceEntry entry) {
+        if (entry == null) return "";
+        if (entry.sessionId != null && !entry.sessionId.trim().isEmpty()) {
+            return entry.sessionId.trim();
+        }
+        String sid = entry.spaceId != null ? entry.spaceId.trim() : "";
+        if (sid.startsWith("local:")) {
+            return sid.substring("local:".length()).trim();
+        }
+        return sid;
+    }
+
+    void syncLocalSessionTitleToRecentSpaces(String sessionId, String newRawTitle) {
+        if (sessionId == null || sessionId.trim().isEmpty()) return;
+        HarnessSessionStore.SessionMeta meta = HarnessSessionStore.getSessionMeta(this, sessionId.trim());
+        RecentSpacesStore store = RecentSpacesStore.global(this);
+        String spaceId = RecentSpacesStore.localSpaceId(sessionId.trim());
+        RecentSpacesStore.SpaceEntry existing = store.getSpace(spaceId);
+        String displayTitle = meta != null
+                ? resolveLocalAssistantEntryTitle(meta)
+                : ((newRawTitle == null || newRawTitle.trim().isEmpty()
+                        || HarnessSessionStore.DEFAULT_SESSION_TITLE.equals(newRawTitle.trim()))
+                        ? "随身助理"
+                        : ("随身助理 · " + newRawTitle.trim()));
+        if (existing != null) {
+            store.upsertSpace(existing.toBuilder()
+                    .title(displayTitle)
+                    .lastActivityMs(Math.max(existing.lastActivityMs, System.currentTimeMillis()))
+                    .build());
+        } else if (meta != null) {
+            store.upsertSpace(RecentSpacesStore.SpaceEntry.builder(spaceId, RecentSpacesStore.SpaceKind.LOCAL)
+                    .sessionId(meta.id)
+                    .title(displayTitle)
+                    .subtitle(resolveLocalAssistantEntrySubtitle(meta))
+                    .lastActivityMs(meta.updatedAt > 0L ? meta.updatedAt : System.currentTimeMillis())
+                    .build());
+        }
+    }
+
+    private void showRenameLocalSessionDialog(String sessionId, String fallbackTitle) {
+        if (sessionId == null || sessionId.trim().isEmpty() || isFinishing() || isDestroyed()) return;
+        final String targetId = sessionId.trim();
+        HarnessSessionStore.SessionMeta meta = HarnessSessionStore.getSessionMeta(this, targetId);
+        String initialTitle = meta != null && meta.title != null && !meta.title.trim().isEmpty()
+                ? meta.title.trim()
+                : (fallbackTitle != null ? fallbackTitle.trim() : "");
+        LinearLayout rBox = new LinearLayout(this);
+        rBox.setOrientation(LinearLayout.VERTICAL);
+        rBox.setPadding(dp(18), dp(12), dp(18), dp(6));
+        EditText etName = makeStyledEdit(initialTitle, "输入新对话标题", false);
+        etName.setSingleLine(true);
+        rBox.addView(etName);
+        showThemedDialog(createThemedDialogBuilder()
+                .setTitle("重命名对话")
+                .setView(rBox)
+                .setPositiveButton("保存", (d, w) -> {
+                    String nt = etName.getText() != null ? etName.getText().toString().trim() : "";
+                    if (nt.isEmpty()) {
+                        toast("标题不能为空");
+                        return;
+                    }
+                    boolean ok = HarnessSessionStore.renameSession(MainActivity.this, targetId, nt);
+                    if (ok) {
+                        syncLocalSessionTitleToRecentSpaces(targetId, nt);
+                        syncSessionBarFromDiskQuietly();
+                        refreshDrawerData();
+                        refreshRedesignChromeAndPages();
+                        toast("已重命名为「" + nt + "」");
+                    } else {
+                        toast("未能更新该对话标题");
+                    }
+                })
+                .setNegativeButton("取消", null));
+    }
+
+    private void confirmAndClearLocalSessionMessages(String sessionId, String displayTitle) {
+        if (sessionId == null || sessionId.trim().isEmpty() || isFinishing() || isDestroyed()) return;
+        final String targetId = sessionId.trim();
+        showThemedDialog(createThemedDialogBuilder()
+                .setTitle("清空聊天记录")
+                .setMessage("确定清空「" + displayTitle + "」内的全部聊天记录吗？对话条目本身会保留。")
+                .setPositiveButton("确定清空", (d, w) -> {
+                    if (CommandCoordinator.isAgentLoopRunning()) {
+                        toast("当前有任务执行中，请先停止再清空记录");
+                        return;
+                    }
+                    HarnessSessionStore.clearSessionMessages(MainActivity.this, targetId);
+                    String spaceId = RecentSpacesStore.localSpaceId(targetId);
+                    RecentSpacesStore store = RecentSpacesStore.global(MainActivity.this);
+                    store.updateDraft(spaceId, "");
+                    HarnessSessionStore.SessionMeta active = HarnessSessionStore.ensureActiveSession(MainActivity.this);
+                    if (active != null && targetId.equals(active.id)) {
+                        CommandCoordinator.reloadActiveSessionIntoMemory(MainActivity.this);
+                        renderActiveHarnessTimeline();
+                    }
+                    ensureLocalAssistantSeededInRecentSpaces();
+                    refreshDrawerData();
+                    refreshRedesignChromeAndPages();
+                    toast("已清空该对话的聊天记录");
+                })
+                .setNegativeButton("取消", null));
+    }
+
+    void confirmAndDeleteLocalSession(String sessionId, String displayTitle, Runnable onDeleted) {
+        if (sessionId == null || sessionId.trim().isEmpty() || isFinishing() || isDestroyed()) return;
+        final String targetId = sessionId.trim();
+        String label = (displayTitle == null || displayTitle.trim().isEmpty()) ? "此对话" : displayTitle.trim();
+        showThemedDialog(createThemedDialogBuilder()
+                .setTitle("删除此对话")
+                .setMessage("确定永久删除「" + label + "」及其本机聊天记录吗？删除后无法恢复。")
+                .setPositiveButton("确认删除", (d, w) -> {
+                    if (deleteLocalSessionAndSyncUi(targetId) && onDeleted != null) {
+                        onDeleted.run();
+                    }
+                })
+                .setNegativeButton("取消", null));
+    }
+
+    boolean deleteLocalSessionAndSyncUi(String sessionId) {
+        if (sessionId == null || sessionId.trim().isEmpty()) return false;
+        if (CommandCoordinator.isAgentLoopRunning()) {
+            toast("任务执行中，请先停止再删除对话");
+            return false;
+        }
+        String targetId = sessionId.trim();
+        HarnessSessionStore.SessionMeta prevActive = HarnessSessionStore.ensureActiveSession(this);
+        boolean deletedWasActive = prevActive != null && targetId.equals(prevActive.id);
+
+        String deletedSpaceId = RecentSpacesStore.localSpaceId(targetId);
+        HarnessSessionStore.SessionMeta nextActive = HarnessSessionStore.deleteSession(this, targetId);
+        RecentSpacesStore store = RecentSpacesStore.global(this);
+        store.remove(deletedSpaceId);
+        ensureLocalAssistantSeededInRecentSpaces();
+
+        if (deletedWasActive) {
+            CommandCoordinator.reloadActiveSessionIntoMemory(this);
+            if (etInput != null) {
+                applyingRestoredDraft = true;
+                try {
+                    etInput.setText("");
+                } finally {
+                    applyingRestoredDraft = false;
+                }
+            }
+            if (harnessShellController != null && nextActive != null) {
+                runInsideRoomDialogSpaceSync(() ->
+                        harnessShellController.selectSpace(buildLocalUnifiedSessionItem(nextActive)));
+            }
+            renderActiveHarnessTimeline();
+        }
+        syncSessionBarFromDiskQuietly();
+        refreshDrawerData();
+        refreshRedesignChromeAndPages();
+        toast(deletedWasActive ? "已删除对话并切换到可用对话" : "已删除该本机对话");
+        return true;
+    }
+
+    void showLocalSessionLongPressMenuById(String sessionId) {
+        if (sessionId == null || sessionId.trim().isEmpty()) return;
+        String targetId = sessionId.trim();
+        RecentSpacesStore store = RecentSpacesStore.global(this);
+        String spaceId = RecentSpacesStore.localSpaceId(targetId);
+        RecentSpacesStore.SpaceEntry entry = store.getSpace(spaceId);
+        if (entry == null) {
+            HarnessSessionStore.SessionMeta meta = HarnessSessionStore.getSessionMeta(this, targetId);
+            if (meta == null) return;
+            entry = RecentSpacesStore.SpaceEntry.builder(spaceId, RecentSpacesStore.SpaceKind.LOCAL)
+                    .sessionId(meta.id)
+                    .title(resolveLocalAssistantEntryTitle(meta))
+                    .subtitle(resolveLocalAssistantEntrySubtitle(meta))
+                    .lastActivityMs(meta.updatedAt > 0L ? meta.updatedAt : meta.createdAt)
+                    .build();
+        }
+        showSpaceLongPressMenuDialog(entry);
+    }
+
+    void showUnifiedDrawerSessionLongPressMenu(HarnessV2Contracts.UnifiedSessionItem item) {
+        if (item == null || isFinishing() || isDestroyed()) return;
+        if (item.spaceKind == HarnessV2Contracts.SpaceKind.DIRECT_LOCAL) {
+            showLocalSessionLongPressMenuById(item.id);
+            return;
+        }
+        String pk = currentPairKey();
+        RecentSpacesStore store = RecentSpacesStore.global(this);
+        String spaceId;
+        RecentSpacesStore.SpaceKind mappedKind;
+        if (item.spaceKind == HarnessV2Contracts.SpaceKind.DIRECT_HOST) {
+            spaceId = RecentSpacesStore.directSpaceId(pk, item.hostId, item.id);
+            mappedKind = RecentSpacesStore.SpaceKind.DIRECT_HOST;
+        } else if (item.spaceKind == HarnessV2Contracts.SpaceKind.GLOBAL_ROOM || "@all".equals(item.workspaceDir)) {
+            spaceId = RecentSpacesStore.globalRoomSpaceId(pk);
+            mappedKind = RecentSpacesStore.SpaceKind.GLOBAL_ROOM;
+        } else {
+            String dir = !item.workspaceDir.isEmpty() ? item.workspaceDir : item.id;
+            spaceId = RecentSpacesStore.roomSpaceId(pk, dir);
+            mappedKind = RecentSpacesStore.SpaceKind.PROJECT_ROOM;
+        }
+        RecentSpacesStore.SpaceEntry entry = store.getSpace(spaceId);
+        if (entry == null) {
+            entry = RecentSpacesStore.SpaceEntry.builder(spaceId, mappedKind)
+                    .pairKey(pk)
+                    .hostId(item.hostId)
+                    .sessionId(item.id)
+                    .workspaceDir(item.workspaceDir)
+                    .title(item.title)
+                    .subtitle(item.subtitle)
+                    .lastActivityMs(item.lastActiveMs)
+                    .build();
+        }
+        showSpaceLongPressMenuDialog(entry);
+    }
+
+    void showSpaceLongPressMenuDialog(RecentSpacesStore.SpaceEntry entry) {
+        if (entry == null || isFinishing() || isDestroyed()) return;
+        RecentSpacesStore store = RecentSpacesStore.global(this);
+        // 先确保已落盘进账本，再允许置顶/取消置顶
+        if (store.getSpace(entry.spaceId) == null) {
+            store.upsertSpace(entry);
+        }
+        String cleanTitle = QuickSpaceSwitcherSheet.cleanTitleFor(entry);
+        String pinActionLabel = entry.pinned ? "取消置顶" : "置顶此对话";
+        if (entry.spaceKind == RecentSpacesStore.SpaceKind.LOCAL) {
+            final String localSessionId = resolveLocalSessionIdFromEntry(entry);
+            String[] localLabels = new String[]{
+                    pinActionLabel,
+                    "重命名对话",
+                    "清空聊天记录",
+                    "删除此对话",
+                    "新开随身对话"
+            };
+            showThemedDialog(createThemedDialogBuilder()
+                    .setTitle(cleanTitle)
+                    .setItems(localLabels, (d, which) -> {
+                        if (which == 0) {
+                            boolean nextPinned = !entry.pinned;
+                            setSpaceExplicitlyUnpinned(entry.spaceId, !nextPinned);
+                            store.setPinned(entry.spaceId, nextPinned);
+                            toast(nextPinned ? "已置顶到列表顶部" : "已取消置顶");
+                            refreshRedesignChromeAndPages();
+                        } else if (which == 1) {
+                            showRenameLocalSessionDialog(localSessionId, cleanTitle);
+                        } else if (which == 2) {
+                            confirmAndClearLocalSessionMessages(localSessionId, cleanTitle);
+                        } else if (which == 3) {
+                            confirmAndDeleteLocalSession(localSessionId, cleanTitle, null);
+                        } else if (which == 4) {
+                            createAndSwitchNewSession();
+                        }
+                    })
+                    .setNegativeButton("取消", null));
+            return;
+        }
+
+        List<String> labels = new ArrayList<>();
+        labels.add(pinActionLabel);
+        labels.add("新开随身对话");
+        labels.add("从最近列表移除");
+        showThemedDialog(createThemedDialogBuilder()
+                .setTitle(cleanTitle)
+                .setItems(labels.toArray(new String[0]), (d, which) -> {
+                    if (which == 0) {
+                        boolean nextPinned = !entry.pinned;
+                        setSpaceExplicitlyUnpinned(entry.spaceId, !nextPinned);
+                        store.setPinned(entry.spaceId, nextPinned);
+                        toast(nextPinned ? "已置顶到列表顶部" : "已取消置顶");
+                        refreshRedesignChromeAndPages();
+                    } else if (which == 1) {
+                        createAndSwitchNewSession();
+                    } else if (which == 2) {
+                        store.remove(entry.spaceId);
+                        toast("已从最近列表移除");
+                        refreshRedesignChromeAndPages();
+                    }
+                })
+                .setNegativeButton("取消", null));
     }
 
     private int countActivePocketItems() {
@@ -13808,31 +15769,44 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             @Override public void onQuickChipPocket() { showPocketManagerDialog(); }
             @Override public void onQuickChipPrivacy() { showPrivacyAndStealthDialog(); }
             @Override public void onQuickChipRepeatLast() { triggerRepeatLastHabitOrPrompt(); }
+            @Override public void onMessagesFilterChanged(String filterKey) {
+                activeMessagesFilter = filterKey != null ? filterKey : QuickSpaceSwitcherSheet.FILTER_ALL;
+                refreshRedesignChromeAndPages();
+            }
+            @Override public void onMessagesSearchChanged(String query) {
+                activeMessagesSearchQuery = query != null ? query : "";
+                refreshRedesignChromeAndPages();
+            }
+            @Override public void onMessagesNewClicked() {
+                showMessagesNewMenuDialog();
+            }
+            @Override public void onMessagesSpaceClicked(RecentSpacesStore.SpaceEntry entry) {
+                openSpaceEntryInSingleCanvas(entry);
+            }
+            @Override public void onMessagesSpaceLongClicked(RecentSpacesStore.SpaceEntry entry) {
+                showSpaceLongPressMenuDialog(entry);
+            }
             @Override public void onRoomsSegmentChanged(String segment) {
                 activeRoomsSegment = MobileRedesignViews.ROOMS_SEG_DIRECT.equals(segment)
                         ? MobileRedesignViews.ROOMS_SEG_DIRECT
                         : MobileRedesignViews.ROOMS_SEG_GROUPS;
                 refreshRedesignChromeAndPages();
-                if (MobileRedesignViews.ROOMS_SEG_GROUPS.equals(activeRoomsSegment)) {
-                    fetchRoomsProjectsForTabAsync();
-                } else {
-                    fetchDirectTargetsForTabAsync(activeDirectHostId);
-                }
+                warmupAllSpacesInBackgroundAsync(true);
             }
             @Override public void onDirectHostSelected(String hostId) {
                 activeDirectHostId = hostId != null ? hostId : "codex";
-                cachedDirectTargets = Collections.emptyList();
+                // 绝不清空其他宿主的独立分桶缓存！直接先读对应分桶热缓存，后台再静默刷新
+                String pk = currentPairKey();
+                cachedDirectTargets = !pk.isEmpty()
+                        ? RecentSpacesStore.global(MainActivity.this).loadHostTargets(pk, activeDirectHostId)
+                        : Collections.emptyList();
                 directTargetsExpanded = false;
                 directTargetsError = "";
                 refreshRedesignChromeAndPages();
                 fetchDirectTargetsForTabAsync(activeDirectHostId);
             }
             @Override public void onRefreshRoomsData() {
-                if (MobileRedesignViews.ROOMS_SEG_GROUPS.equals(activeRoomsSegment)) {
-                    fetchRoomsProjectsForTabAsync();
-                } else {
-                    fetchDirectTargetsForTabAsync(activeDirectHostId);
-                }
+                warmupAllSpacesInBackgroundAsync(true);
             }
             @Override public void onOpenAllRoom() {
                 openProjectRoomDirect(ExoHostProfileStore.getActiveHost(MainActivity.this), "@all", false);
@@ -13900,6 +15874,62 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         };
     }
 
+    /**
+     * 连线成功与 onResume 时后台静默并发预热：
+     * 1. 拉取群列表写入 RecentSpacesStore.saveRoomProjects(pairKey, ...)；
+     * 2. 分别拉取 antigravity / codex / dsh 三个宿主的原会话列表并独立分桶写入 saveHostTargets(pairKey, hostId, ...)；
+     * 绝不因切换某一个软件而清空其他软件的缓存！
+     */
+    void warmupAllSpacesInBackgroundAsync(boolean force) {
+        if (offlineDemoController.isActive() || AutoStealthGuard.isLevel1ManualStealthActive(this)) return;
+        final ExoHostProfileStore.HostProfile host = ExoHostProfileStore.getActiveHost(this);
+        if (host == null || !host.hasAnyEndpoint()) return;
+        long now = System.currentTimeMillis();
+        if (!force && (now - lastBackgroundWarmupMs) < 15_000L) {
+            return;
+        }
+        lastBackgroundWarmupMs = now;
+        fetchRoomsProjectsForTabAsync();
+        for (final String hid : MobileRedesignViews.DIRECT_HOST_IDS) {
+            fetchDirectTargetsIntoBucketAsync(host, hid);
+        }
+    }
+
+    private void fetchDirectTargetsIntoBucketAsync(final ExoHostProfileStore.HostProfile host, final String hostId) {
+        if (host == null || hostId == null || hostId.isEmpty()) return;
+        final String pk = RemoteTurnStore.pairKey(host);
+        AppExecutors.runIo(() -> {
+            try {
+                List<RemoteCodexChat.Target> list = new RemoteCodexChat(getApplicationContext(), host).list(hostId);
+                RecentSpacesStore store = RecentSpacesStore.global(getApplicationContext());
+                store.saveHostTargets(pk, hostId, list);
+                for (RemoteCodexChat.Target t : list) {
+                    if (t == null || t.session.isEmpty()) continue;
+                    String sid = RecentSpacesStore.directSpaceId(pk, t.hostId, t.session);
+                    RecentSpacesStore.SpaceEntry existing = store.getSpace(sid);
+                    if (existing != null) {
+                        String nextPreview = resolveDirectTargetBestPreview(pk, t);
+                        store.updateLiveStatus(
+                                sid,
+                                !nextPreview.isEmpty() ? nextPreview : existing.subtitle,
+                                existing.unreadCount,
+                                t.isRunning(),
+                                t.isWaiting(),
+                                t.updatedAtMs);
+                    }
+                }
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (hostId.equals(activeDirectHostId)) {
+                        cachedDirectTargets = list;
+                    }
+                    syncUnifiedSessionsSnapshotToCoordinator();
+                    refreshRedesignChromeAndPages();
+                });
+            } catch (Throwable ignored) {}
+        });
+    }
+
     private void fetchRoomsProjectsForTabAsync() {
         final ExoHostProfileStore.HostProfile host = ExoHostProfileStore.getActiveHost(this);
         if (host == null || !host.hasAnyEndpoint()) {
@@ -13909,6 +15939,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             refreshRedesignChromeAndPages();
             return;
         }
+        final String pk = RemoteTurnStore.pairKey(host);
         final int gen = roomsFetchGen.incrementAndGet();
         roomsProjectsLoading = true;
         roomsProjectsError = "";
@@ -13918,10 +15949,29 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             String err = "";
             try {
                 list = new ProjectRoomClient(getApplicationContext(), host).loadProjects();
+                RecentSpacesStore store = RecentSpacesStore.global(getApplicationContext());
+                store.saveRoomProjects(pk, list);
+                for (ProjectRoomClient.Project p : list) {
+                    if (p == null || p.dir.isEmpty()) continue;
+                    boolean isGlobal = "@all".equals(p.dir);
+                    String sid = isGlobal
+                            ? RecentSpacesStore.globalRoomSpaceId(pk)
+                            : RecentSpacesStore.roomSpaceId(pk, p.dir);
+                    store.upsertSpace(RecentSpacesStore.SpaceEntry.builder(
+                                    sid, isGlobal ? RecentSpacesStore.SpaceKind.GLOBAL_ROOM : RecentSpacesStore.SpaceKind.PROJECT_ROOM)
+                            .pairKey(pk)
+                            .workspaceDir(p.dir)
+                            .title(MobileRedesignViews.sanitizeRoomTitle(p))
+                            .subtitle(!p.lastPreview.isEmpty() ? p.lastPreview
+                                    : (p.memberCount > 0 ? p.memberCount + " 位成员 · 群聊" : "点击进入群聊"))
+                            .unreadCount(p.unreadCount)
+                            .lastActivityMs(p.lastAtMs)
+                            .build());
+                }
             } catch (Exception e) {
                 err = e instanceof IllegalStateException && e.getMessage() != null
                         ? e.getMessage()
-                        : "当前暂未连通电脑，可先点「去连接电脑」或回到本地助理聊。";
+                        : "当前暂未连通电脑，可先点「去连接电脑」或先用随身助理聊。";
             }
             final List<ProjectRoomClient.Project> finalList = list;
             final String finalErr = err;
@@ -13947,6 +15997,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             refreshRedesignChromeAndPages();
             return;
         }
+        final String pk = RemoteTurnStore.pairKey(host);
         final int gen = directFetchGen.incrementAndGet();
         directTargetsLoading = true;
         directTargetsError = "";
@@ -13956,6 +16007,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             String err = "";
             try {
                 list = new RemoteCodexChat(getApplicationContext(), host).list(hostId);
+                RecentSpacesStore.global(getApplicationContext()).saveHostTargets(pk, hostId, list);
             } catch (Exception e) {
                 err = e instanceof IllegalStateException && e.getMessage() != null
                         ? e.getMessage()
@@ -13986,14 +16038,14 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         }
         if (OverlayHudManager.isShowingAny()) {
             OverlayHudManager.toggleHud(this);
-            toast("已关闭悬浮随叫胶囊");
+            toast("已关闭 AI 悬浮随叫球");
         } else {
             if (AutoStealthGuard.isTrueStealthActive(this)) {
-                toast("当前处于隐私隐身模式，请先退出隐身再开启悬浮胶囊");
+                toast("当前处于隐私隐身模式，请先退出隐身再开启 AI 悬浮球");
                 return;
             }
             OverlayHudManager.showCapsule(this);
-            toast("已开启悬浮随叫胶囊");
+            toast(OverlayHudManager.buildFloatingOrbEnabledHint());
         }
         refreshRedesignChromeAndPages();
     }
@@ -14007,7 +16059,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
     }
 
     void triggerRepeatLastHabitOrPrompt() {
-        switchMainNavTab(MobileRedesignViews.TAB_ASSISTANT);
+        openLocalAssistantChat(null);
         if (lastTrackedUserPrompt != null && !lastTrackedUserPrompt.trim().isEmpty()) {
             String repeatPrompt = "照上次的来：" + lastTrackedUserPrompt.trim();
             CommandCoordinator.dispatchAsync(this, repeatPrompt, false);
@@ -14055,8 +16107,8 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                                 CommandCoordinator.reloadActiveSessionIntoMemory(MainActivity.this);
                                 renderActiveHarnessTimeline();
                             }
-                            if (!MobileRedesignViews.TAB_ASSISTANT.equals(activeNavTab)) {
-                                switchMainNavTab(MobileRedesignViews.TAB_ASSISTANT);
+                            if (activeStageMode != StageMode.LOCAL_CHAT) {
+                                openLocalAssistantChat(item.id);
                             }
                             if (restoredState != null) {
                                 restoreLocalViewStateIntoMainCanvas(restoredState);
@@ -14164,13 +16216,16 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         if (harnessShellController == null) return;
         List<HarnessV2Contracts.UnifiedSessionItem> all = buildUnifiedSessionItemsSnapshot();
         HarnessSessionStore.SessionMeta active = HarnessSessionStore.ensureActiveSession(this);
-        if (active != null) {
-            HarnessV2Contracts.LocalViewState restored =
-                    harnessShellController.selectSpace(buildLocalUnifiedSessionItem(active));
-            restoreLocalViewStateIntoMainCanvas(restored);
-        } else if (!all.isEmpty()) {
-            harnessShellController.restoreLastSession(all);
-        }
+        // 静默同步本地会话账本与草稿/滚动位，绝不在冷启动自动抢切出 Tab 0「消息」首页
+        runInsideRoomDialogSpaceSync(() -> {
+            if (active != null) {
+                HarnessV2Contracts.LocalViewState restored =
+                        harnessShellController.selectSpace(buildLocalUnifiedSessionItem(active));
+                restoreLocalViewStateIntoMainCanvas(restored);
+            } else if (!all.isEmpty()) {
+                harnessShellController.restoreLastSession(all);
+            }
+        });
         syncUnifiedSessionsSnapshotToCoordinator();
     }
 
@@ -14201,6 +16256,10 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         if (cur == null || cur.spaceKind != HarnessV2Contracts.SpaceKind.DIRECT_LOCAL) return;
         String draft = etInput != null ? etInput.getText().toString() : "";
         harnessShellController.updateCurrentLocalDraftAndScroll(Math.max(0, scrollY), draft, "", "");
+        RecentSpacesStore store = RecentSpacesStore.global(this);
+        String sid = RecentSpacesStore.localSpaceId(cur.id);
+        store.updateScroll(sid, Math.max(0, scrollY), "");
+        store.updateDraft(sid, draft);
         syncUnifiedSessionsSnapshotToCoordinator();
     }
 
@@ -14289,41 +16348,74 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         }
         boolean pcOnline = desktopConnectedCached || usbConnectedCached || remoteEngineOnlineCached
                 || ExoStreamHub.isStreamConnected();
+        String pk = currentPairKey();
+        RecentSpacesStore store = RecentSpacesStore.global(this);
+        java.util.HashSet<String> seenDirect = new java.util.HashSet<>();
+        if (!pk.isEmpty()) {
+            for (String hid : MobileRedesignViews.DIRECT_HOST_IDS) {
+                for (RemoteCodexChat.Target t : store.loadHostTargets(pk, hid)) {
+                    if (t == null || t.session == null || t.session.isEmpty()) continue;
+                    if (!seenDirect.add(t.hostId + "|" + t.session)) continue;
+                    HarnessV2Contracts.LiveState state = !pcOnline
+                            ? HarnessV2Contracts.LiveState.OFFLINE
+                            : (t.isRunning() ? HarnessV2Contracts.LiveState.WORKING
+                                    : (t.isWaiting() ? HarnessV2Contracts.LiveState.WAITING : HarnessV2Contracts.LiveState.REPLIED));
+                    items.add(new HarnessV2Contracts.UnifiedSessionItem(
+                            t.session,
+                            HarnessV2Contracts.SpaceKind.DIRECT_HOST,
+                            t.hostId,
+                            MobileRedesignViews.sanitizeDirectTargetTitle(t),
+                            resolveDirectTargetBestPreview(pk, t),
+                            t.workspace,
+                            state,
+                            t.isWaiting(),
+                            0,
+                            t.updatedAtMs
+                    ));
+                }
+            }
+        }
         if (cachedDirectTargets != null) {
             for (RemoteCodexChat.Target t : cachedDirectTargets) {
                 if (t == null || t.session == null || t.session.isEmpty()) continue;
+                if (!seenDirect.add(t.hostId + "|" + t.session)) continue;
                 HarnessV2Contracts.LiveState state = !pcOnline
                         ? HarnessV2Contracts.LiveState.OFFLINE
-                        : (t.isRunning() ? HarnessV2Contracts.LiveState.WORKING : HarnessV2Contracts.LiveState.REPLIED);
+                        : (t.isRunning() ? HarnessV2Contracts.LiveState.WORKING
+                                : (t.isWaiting() ? HarnessV2Contracts.LiveState.WAITING : HarnessV2Contracts.LiveState.REPLIED));
                 items.add(new HarnessV2Contracts.UnifiedSessionItem(
                         t.session,
                         HarnessV2Contracts.SpaceKind.DIRECT_HOST,
                         t.hostId,
-                        t.title,
-                        t.subtitle(),
+                        MobileRedesignViews.sanitizeDirectTargetTitle(t),
+                        resolveDirectTargetBestPreview(pk, t),
                         t.workspace,
                         state,
-                        false,
+                        t.isWaiting(),
                         0,
                         t.updatedAtMs
                 ));
             }
         }
-        if (cachedRoomProjects != null) {
-            for (ProjectRoomClient.Project p : cachedRoomProjects) {
+        List<ProjectRoomClient.Project> rooms = !pk.isEmpty() ? store.loadRoomProjects(pk) : Collections.emptyList();
+        if ((rooms == null || rooms.isEmpty()) && cachedRoomProjects != null) {
+            rooms = cachedRoomProjects;
+        }
+        if (rooms != null) {
+            for (ProjectRoomClient.Project p : rooms) {
                 if (p == null || p.dir == null || p.dir.isEmpty()) continue;
                 boolean isGlobal = "@all".equals(p.dir);
                 boolean isCustomGroup = p.isCustomGroup;
                 String sub = !pcOnline
                         ? "电脑离线"
                         : (!p.lastPreview.isEmpty()
-                            ? p.lastPreview
+                            ? MarkdownRenderer.toPlainSummary(p.lastPreview)
                             : (isGlobal ? "全员协作大群" : (isCustomGroup ? "自建群聊" : "项目小群")));
                 items.add(new HarnessV2Contracts.UnifiedSessionItem(
                         p.dir,
                         isGlobal ? HarnessV2Contracts.SpaceKind.GLOBAL_ROOM : HarnessV2Contracts.SpaceKind.PROJECT_ROOM,
                         "",
-                        p.title,
+                        MobileRedesignViews.sanitizeRoomTitle(p),
                         sub,
                         p.dir,
                         pcOnline ? HarnessV2Contracts.LiveState.REPLIED : HarnessV2Contracts.LiveState.OFFLINE,
@@ -14347,11 +16439,28 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
     }
 
     private RemoteCodexChat.Target findCachedDirectTarget(String hostId, String sessionId) {
-        if (cachedDirectTargets == null || sessionId == null) return null;
-        for (RemoteCodexChat.Target t : cachedDirectTargets) {
-            if (t != null && sessionId.equals(t.session)
-                    && (hostId == null || hostId.isEmpty() || hostId.equals(t.hostId))) {
-                return t;
+        if (sessionId == null || sessionId.isEmpty()) return null;
+        String pk = currentPairKey();
+        if (!pk.isEmpty()) {
+            RecentSpacesStore store = RecentSpacesStore.global(this);
+            if (hostId != null && !hostId.isEmpty()) {
+                for (RemoteCodexChat.Target t : store.loadHostTargets(pk, hostId)) {
+                    if (t != null && sessionId.equals(t.session)) return t;
+                }
+            } else {
+                for (String hid : MobileRedesignViews.DIRECT_HOST_IDS) {
+                    for (RemoteCodexChat.Target t : store.loadHostTargets(pk, hid)) {
+                        if (t != null && sessionId.equals(t.session)) return t;
+                    }
+                }
+            }
+        }
+        if (cachedDirectTargets != null) {
+            for (RemoteCodexChat.Target t : cachedDirectTargets) {
+                if (t != null && sessionId.equals(t.session)
+                        && (hostId == null || hostId.isEmpty() || hostId.equals(t.hostId))) {
+                    return t;
+                }
             }
         }
         return null;

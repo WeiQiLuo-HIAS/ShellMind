@@ -34,6 +34,20 @@ final class RemoteCodexChat {
             "^\\s*(?:[A-Za-z]:[\\\\/]|\\\\\\\\|/(?:Users|home|var|tmp|mnt|opt)/).+$");
     private static final Pattern RELAY_HEADER_LINE = Pattern.compile(
             "^【(?:外骨骼来信|本会话发出)(?:\\s*·\\s*[^】]+)?】\\s*\\r?\\n");
+    private static final Pattern MOBILE_TIME_PREFIX = Pattern.compile(
+            "^来自手机\\s*[·•]\\s*\\d{4}[/-]\\d{1,2}[/-]\\d{1,2}\\s+\\d{1,2}:\\d{2}(?::\\d{2})?\\s*");
+    private static final Pattern RELAY_ENVELOPE_SENDER = Pattern.compile(
+            "收到来自\\s*([^\\s，,。：:的\\r\\n]{1,48})\\s*的(?:协作消息|协作转达|转达|来信)");
+    private static final Pattern RELAY_BRACKET_SENDER = Pattern.compile(
+            "^【外骨骼来信\\s*[·•]\\s*([^】]{1,48})】");
+    private static final Pattern RELAY_DELIVERY_ID = Pattern.compile(
+            "(?i)deliveryId\\s*[=：:]\\s*([A-Za-z0-9_.:-]{3,80})");
+    private static final Pattern RELAY_ACK_TAIL_LINE = Pattern.compile(
+            "(?i)^\\s*(?:请按\\s*deliveryId|请使用\\s*deliveryId|请核对并签收|核对并签收|签收后|收到后请按|deliveryId\\s*[=：:]|ack\\s*[=：:]|roomId\\s*[=：:]|sessionId\\s*[=：:]|workspaceDir\\s*[=：:]|requestId\\s*[=：:]|请调用\\s*exo_bus|请通过\\s*exo_bus).*$");
+    private static final Pattern RELAY_PROJECT_HEADER_LINE = Pattern.compile(
+            "^\\s*外骨骼项目[^\\r\\n]*收到来自[^\\r\\n]*的(?:协作消息|协作转达|转达|来信)[^\\r\\n]*$");
+    private static final Pattern RELAY_BODY_MARKER = Pattern.compile(
+            "^\\s*(?:消息内容|协作内容|转达内容|正文|内容)\\s*[：:]\\s*");
     private static final DateTimeFormatter FMT_HM = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT);
     private static final DateTimeFormatter FMT_MD = DateTimeFormatter.ofPattern("MM-dd", Locale.ROOT);
     private static final DateTimeFormatter FMT_YMD = DateTimeFormatter.ofPattern("yyyy-MM-dd", Locale.ROOT);
@@ -139,7 +153,8 @@ final class RemoteCodexChat {
     }
 
     static String compactSummaryTitle(String summary) {
-        String s = cleanText(summary).replace('\r', ' ').replace('\n', ' ').replaceAll("\\s+", " ");
+        String cleaned = MarkdownRenderer.toPlainSummary(cleanText(summary));
+        String s = cleaned.replace('\r', ' ').replace('\n', ' ').replaceAll("\\s+", " ").trim();
         if (s.isEmpty() || RAW_UUID_PATTERN.matcher(s).matches() || RAW_HEX_ID_PATTERN.matcher(s).matches()) {
             return "";
         }
@@ -165,9 +180,15 @@ final class RemoteCodexChat {
         return s.contains("WAITING") || s.contains("PENDING");
     }
 
+    static boolean isUnknownState(String rawState) {
+        String s = cleanText(rawState).toUpperCase(Locale.ROOT);
+        return s.contains("UNKNOWN");
+    }
+
     static String formatStateLabel(String rawState) {
         if (isRunningState(rawState)) return "运行中";
         if (isWaitingState(rawState)) return "待确认";
+        if (isUnknownState(rawState)) return "待核实";
         String s = cleanText(rawState).toUpperCase(Locale.ROOT);
         if (s.contains("ERROR") || s.contains("FAIL")) return "异常";
         return "空闲";
@@ -323,34 +344,61 @@ final class RemoteCodexChat {
             String id = !rawSid.isEmpty() ? rawSid : rawId;
             String dir = cleanText(o.optString("workspaceDir", o.optString("workspace", "")));
             if (id.isEmpty() || id.startsWith("ws:") || id.startsWith("strm_") || id.length() > 120 || dir.length() > 400
-                    || !seen.add(dir + "\n" + id)) continue;
+                    || !seen.add(ProjectRoomClient.normalizeWorkspaceDir(dir) + "\n" + id)) continue;
             String title = cleanText(o.optString("title", o.optString("name", "")));
             String runState = cleanText(o.optString("runState", o.optString("status", "")));
             String updatedAt = optTimeString(o);
             String projectName = cleanText(o.optString("projectName", o.optString("project", "")));
-            String summary = cleanText(o.optString("summary", o.optString("preview", "")));
+            String summary = cleanText(o.optString("lastMessagePreview",
+                    o.optString("summary", o.optString("preview", ""))));
             items.add(new Target(hostId, id, dir, title, runState, updatedAt, projectName, summary));
         }
         return sortTargets(items);
     }
 
+    static String sanitizeStatusText(String raw) {
+        if (raw == null || raw.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (Character.isISOControl(c)) continue;
+            sb.append(c);
+        }
+        String cleaned = sb.toString().trim();
+        if (cleaned.length() > 80) {
+            cleaned = cleaned.substring(0, 80).trim();
+        }
+        return cleaned;
+    }
+
     static final class Receipt {
         final String requestId, deliveryId, state, reply;
-        final boolean completed, terminal, readConfirmed;
+        final boolean completed, terminal, readConfirmed, replyUnavailable;
         final String wake;
+        final String statusText;
         Receipt(String requestId, String deliveryId, String state, String reply, boolean completed, boolean terminal) {
-            this(requestId,deliveryId,state,reply,completed,terminal,false,"");
+            this(requestId, deliveryId, state, reply, completed, terminal, false, "", false, "");
         }
         Receipt(String requestId, String deliveryId, String state, String reply, boolean completed, boolean terminal,
-                boolean readConfirmed,String wake) {
-            this.wake=wake;
-            this.readConfirmed=readConfirmed;
+                boolean readConfirmed, String wake) {
+            this(requestId, deliveryId, state, reply, completed, terminal, readConfirmed, wake, false, "");
+        }
+        Receipt(String requestId, String deliveryId, String state, String reply, boolean completed, boolean terminal,
+                boolean readConfirmed, String wake, boolean replyUnavailable) {
+            this(requestId, deliveryId, state, reply, completed, terminal, readConfirmed, wake, replyUnavailable, "");
+        }
+        Receipt(String requestId, String deliveryId, String state, String reply, boolean completed, boolean terminal,
+                boolean readConfirmed, String wake, boolean replyUnavailable, String statusText) {
+            this.wake = wake;
+            this.readConfirmed = readConfirmed;
             this.requestId = requestId;
             this.deliveryId = deliveryId;
             this.state = state;
             this.reply = reply;
             this.completed = completed;
             this.terminal = terminal;
+            this.replyUnavailable = replyUnavailable;
+            this.statusText = sanitizeStatusText(statusText);
         }
         static Receipt pending(String requestId, String deliveryId) {
             return new Receipt(requestId, deliveryId, "pending", "", false, false);
@@ -363,7 +411,8 @@ final class RemoteCodexChat {
             return !waitingForId() && !unconfirmed() && !"failed".equals(state) && !"rejected".equals(state);
         }
         String title() {
-            if (completed) return "原对话已回复";
+            if ("completed_no_reply".equals(state)) return "本轮已结束";
+            if (completed) return reply.isEmpty() ? "本轮已结束" : "原对话已回复";
             switch(state) {
                 case "queued": return "已排队，待签收";
                 case "accepted": return "宿主已受理，待签收";
@@ -373,7 +422,9 @@ final class RemoteCodexChat {
                 case "done": return "已办结，未另附回复";
                 case "unknown": return "尚未核实这次投递";
             }
-            if ("failed".equals(state) || "rejected".equals(state)) return "电脑未能完成这次请求";
+            if ("failed".equals(state) || "rejected".equals(state)) {
+                return !statusText.isEmpty() ? statusText : "原对话未能完成这次处理";
+            }
             if ("unavailable".equals(state)) return "暂时无法核对原对话";
             if (!reply.isEmpty()) return "原对话正在回复";
             return deliveryId.isEmpty() ? "等待电脑确认投递" : "已投递，等待原对话回复";
@@ -403,11 +454,14 @@ final class RemoteCodexChat {
     static JSONObject scoped(Target t, JSONObject request, String scope) throws Exception {
         if(request.has("receiptScope"))throw new IllegalStateException("不能重复指定查收标记。");
         if(scope.isEmpty())return request;
+        Object reqWs = request.opt("workspaceDir");
+        boolean wsOk = (t.workspace.isEmpty() && (reqWs == null || JSONObject.NULL.equals(reqWs) || "".equals(reqWs)))
+                || (reqWs instanceof String && ProjectRoomClient.sameWorkspaceDir(t.workspace, (String) reqWs));
         if(!t.ready() || "codex".equals(t.hostId) || !scope.matches("[0-9a-f]{64}")
                 || (!request.has("targetHostId") && !request.has("hostId"))
                 || (request.has("targetHostId") && !t.hostId.equals(request.opt("targetHostId")))
                 || (request.has("hostId") && !t.hostId.equals(request.opt("hostId")))
-                || !t.workspace.equals(request.opt("workspaceDir")) || !t.session.equals(request.opt("sessionId")))
+                || !wsOk || !t.session.equals(request.opt("sessionId")))
             throw new IllegalStateException("查收标记与目标不一致，已停止发送。");
         return request.put("receiptScope",scope);
     }
@@ -417,7 +471,7 @@ final class RemoteCodexChat {
         if (expected == null || expected.isEmpty()) {
             return raw == null || JSONObject.NULL.equals(raw) || "".equals(raw);
         }
-        return expected.equals(raw);
+        return (raw instanceof String) && ProjectRoomClient.sameWorkspaceDir(expected, (String) raw);
     }
 
     private static Receipt readRelay(Target target,Receipt previous,JSONObject data) {
@@ -451,20 +505,44 @@ final class RemoteCodexChat {
         String delivery = data.optString("deliveryId", "").trim();
         if (!data.optBoolean("ok", false) || !"codex".equals(data.optString("hostId"))
                 || !target.session.equals(sid) || !target.session.equals(data.optString("conversationId", sid))
-                || !target.workspace.equals(data.optString("workspaceDir", target.workspace))
+                || !ProjectRoomClient.sameWorkspaceDir(target.workspace, data.optString("workspaceDir", target.workspace))
                 || !previous.requestId.equals(data.optString("requestId", previous.requestId))
                 || delivery.isEmpty() || (!previous.deliveryId.isEmpty() && !previous.deliveryId.equals(delivery))
                 || data.optString("deliveryStatus", "").startsWith("created_")) {
             throw new IllegalStateException("电脑回执与所选对话不一致，已停止显示和发送。");
         }
         String state = data.optString("state", "");
+        String deliveryStatus = data.optString("deliveryStatus", "");
         String reply = data.optString("reply", "");
         if(reply.trim().isEmpty())reply="";
         boolean partial = data.optBoolean("partial", false);
         boolean failed = "failed".equals(state) || "rejected".equals(state);
-        boolean complete = !failed && !partial && !reply.isEmpty() && ("replied".equals(state)
-                || data.optBoolean("completed", false));
-        return new Receipt(previous.requestId, delivery, state, complete || partial ? reply : "", complete, complete || failed);
+        boolean noReply = !failed && ("completed_no_reply".equals(state)
+                || "completed_no_reply".equals(deliveryStatus)
+                || data.optBoolean("noReply", false));
+        boolean replyUnavailable = !failed && data.optBoolean("replyUnavailable", false);
+        boolean confirmedCompleted = !failed && !partial && (data.optBoolean("completed", false) || "replied".equals(state) || noReply);
+        boolean complete = confirmedCompleted && (!reply.isEmpty() || noReply || replyUnavailable);
+        String resolvedState = !failed && noReply && reply.isEmpty() ? "completed_no_reply" : state;
+        boolean missingReply = complete && reply.isEmpty() && !noReply && replyUnavailable;
+        String resolvedStatusText = "";
+        if (failed) {
+            Object rawStatusText = data.opt("statusText");
+            String parsedStatusText = rawStatusText instanceof String ? sanitizeStatusText((String) rawStatusText) : "";
+            if (parsedStatusText.isEmpty()) {
+                Object rawReason = data.opt("reason");
+                String reason = rawReason instanceof String ? cleanText((String) rawReason) : "";
+                if ("turn_interrupted".equals(reason)) {
+                    parsedStatusText = "原对话已停止本次处理";
+                } else if ("turn_failed".equals(reason)) {
+                    parsedStatusText = "原对话执行失败";
+                }
+            }
+            resolvedStatusText = parsedStatusText;
+        }
+        return new Receipt(previous.requestId, delivery, resolvedState,
+                !failed && (complete || partial) && !reply.isEmpty() ? reply : "", complete, complete || failed,
+                false, "", missingReply, resolvedStatusText);
     }
 
     static final class Attachment {
@@ -520,6 +598,14 @@ final class RemoteCodexChat {
             return "";
         }
 
+        static boolean isGenericAttachmentName(String rawName) {
+            String n = cleanText(rawName).toLowerCase(Locale.ROOT);
+            if (n.isEmpty()) return true;
+            return "图片".equals(n) || "附件".equals(n) || "文件".equals(n)
+                    || "image".equals(n) || "img".equals(n) || "photo".equals(n)
+                    || "picture".equals(n) || "attachment".equals(n) || "file".equals(n);
+        }
+
         boolean sameLogicalAttachment(Attachment other) {
             if (other == null) return false;
             if (!sha256.isEmpty() && !other.sha256.isEmpty()) {
@@ -528,29 +614,36 @@ final class RemoteCodexChat {
             if (!attachmentId.isEmpty() && !other.attachmentId.isEmpty()) {
                 return attachmentId.equals(other.attachmentId);
             }
-            if (!mediaToken.isEmpty() && !other.mediaToken.isEmpty()) {
-                return mediaToken.equals(other.mediaToken);
-            }
             if (!remoteUrl.isEmpty() && !other.remoteUrl.isEmpty()) {
                 return remoteUrl.equals(other.remoteUrl);
             }
-            // 若两者分别携带不同的显式远程身份（例如同名两张图但 id/url 不同），绝不能误合并
-            if ((!attachmentId.isEmpty() && !other.attachmentId.isEmpty() && !attachmentId.equals(other.attachmentId))
-                    || (!remoteUrl.isEmpty() && !other.remoteUrl.isEmpty() && !remoteUrl.equals(other.remoteUrl))) {
-                return false;
+            if (!mediaToken.isEmpty() && !other.mediaToken.isEmpty() && mediaToken.equals(other.mediaToken)) {
+                return true;
             }
+            if (!localPath.isEmpty() && localPath.equals(other.localPath)) {
+                return true;
+            }
+            // 电脑重启后同一张图的 mediaToken 会变化：当无冲突 sha256 / attachmentId / remoteUrl 时，
+            // 若非泛称真实文件名一致且大小兼容，判定为同一逻辑附件（由 mergeWith 保留新 mediaToken 并继承旧 localPath）。
+            boolean conflictingMediaToken = !mediaToken.isEmpty() && !other.mediaToken.isEmpty()
+                    && !mediaToken.equals(other.mediaToken);
             if (!name.isEmpty() && name.equalsIgnoreCase(other.name)) {
-                if (sizeBytes <= 0L || other.sizeBytes <= 0L || sizeBytes == other.sizeBytes) {
+                boolean sizeCompatible = sizeBytes <= 0L || other.sizeBytes <= 0L || sizeBytes == other.sizeBytes;
+                if (sizeCompatible && (!conflictingMediaToken || !isGenericAttachmentName(name))) {
                     return true;
                 }
             }
-            return !localPath.isEmpty() && localPath.equals(other.localPath);
+            return false;
         }
 
         Attachment mergeWith(Attachment fallback) {
             if (fallback == null) return this;
             String mergedId = !attachmentId.isEmpty() ? attachmentId : fallback.attachmentId;
-            String mergedName = !name.isEmpty() ? name : fallback.name;
+            String mergedName = (!name.isEmpty() && !isGenericAttachmentName(name))
+                    ? name
+                    : (!fallback.name.isEmpty() && !isGenericAttachmentName(fallback.name)
+                            ? fallback.name
+                            : (!name.isEmpty() ? name : fallback.name));
             String mergedMime = !mimeType.isEmpty() ? mimeType : fallback.mimeType;
             String mergedKind = !kind.isEmpty() ? kind : fallback.kind;
             long mergedSize = sizeBytes > 0 ? sizeBytes : fallback.sizeBytes;
@@ -733,6 +826,192 @@ final class RemoteCodexChat {
         return RELAY_HEADER_LINE.matcher(text).replaceFirst("").trim();
     }
 
+    /** 剥离电脑/中继注入的「来自手机 · yyyy-MM-dd HH:mm(:ss)」时间前缀。 */
+    static String stripMobileTimePrefix(String text) {
+        if (text == null || text.isEmpty()) return "";
+        String normalized = text.replace("\r\n", "\n").trim();
+        return MOBILE_TIME_PREFIX.matcher(normalized).replaceFirst("").trim();
+    }
+
+    /** 统一归一化用户消息文本，供 pendingSync / 乐观气泡 / 服务端历史去重比对。 */
+    static String normalizeUserTextForDedup(String text) {
+        if (text == null || text.isEmpty()) return "";
+        String s = text.replace("\r\n", "\n").trim();
+        for (int i = 0; i < 3; i++) {
+            String next = stripMobileTimePrefix(stripRelayHeaderPrefix(s));
+            if (next.equals(s)) break;
+            s = next;
+        }
+        return s.replaceAll("[ \\t]+", " ").replaceAll("\\n{3,}", "\n\n").trim();
+    }
+
+    /** 内部协作转达信封脱壳元数据（纯 JVM 可测）。 */
+    static final class RelayMeta {
+        final boolean isInternalRelay;
+        final String senderName;
+        final String projectName;
+        final String deliveryId;
+        final String cleanBody;
+
+        RelayMeta(boolean isInternalRelay, String senderName, String projectName, String deliveryId, String cleanBody) {
+            this.isInternalRelay = isInternalRelay;
+            this.senderName = cleanText(senderName);
+            this.projectName = cleanText(projectName);
+            this.deliveryId = cleanText(deliveryId);
+            this.cleanBody = cleanBody == null ? "" : cleanBody.trim();
+        }
+
+        String displayHeader() {
+            String who = !senderName.isEmpty() ? senderName : "协作伙伴";
+            return "来自 " + who + " 的协作转达";
+        }
+
+        JSONObject toJson() {
+            JSONObject o = new JSONObject();
+            try {
+                o.put("isInternalRelay", isInternalRelay);
+                if (!senderName.isEmpty()) o.put("senderName", senderName);
+                if (!projectName.isEmpty()) o.put("projectName", projectName);
+                if (!deliveryId.isEmpty()) o.put("deliveryId", deliveryId);
+                if (!cleanBody.isEmpty()) o.put("cleanBody", cleanBody);
+            } catch (Throwable ignored) {}
+            return o;
+        }
+
+        static RelayMeta fromJson(JSONObject o) {
+            if (o == null) return null;
+            boolean internal = o.optBoolean("isInternalRelay", o.optBoolean("internalRelay", false));
+            if (!internal) return null;
+            String sender = prettifyRelaySenderName(o.optString("senderName",
+                    o.optString("fromLabel", o.optString("fromHost", o.optString("sender", "")))));
+            String project = cleanText(o.optString("projectName", o.optString("project", "")));
+            String delId = cleanText(o.optString("deliveryId", ""));
+            String body = o.optString("cleanBody", o.optString("body", ""));
+            return new RelayMeta(true, sender, project, delId, body);
+        }
+    }
+
+    static String prettifyRelaySenderName(String raw) {
+        String s = cleanText(raw);
+        if (s.isEmpty()) return "";
+        s = DualSpeedGroupTimelineView.cleanHumanParticipantName(s);
+        if (s.isEmpty()) s = cleanText(raw);
+        String low = s.toLowerCase(Locale.ROOT);
+        if ("antigravity".equals(low) || "反重力".equals(s)) return "Antigravity";
+        if ("codex".equals(low)) return "Codex";
+        if ("dsh".equals(low)) return "DSH";
+        if ("claude".equals(low)) return "Claude";
+        return s;
+    }
+
+    /**
+     * 识别并脱壳内部协作转达信封（同时支持后端显式 relayMeta 与原始协议信封文本自动识别）。
+     * 返回 null 表示普通人类消息，不触发脱壳。
+     */
+    static RelayMeta parseInternalRelayEnvelope(String rawText, JSONObject rawItemJson) {
+        JSONObject metaObj = rawItemJson != null ? rawItemJson.optJSONObject("relayMeta") : null;
+        RelayMeta explicit = RelayMeta.fromJson(metaObj);
+        String text = rawText == null ? "" : rawText.replace("\r\n", "\n").trim();
+
+        boolean looksLikeEnvelope = explicit != null;
+        if (!looksLikeEnvelope && !text.isEmpty()) {
+            boolean hasProjectRelay = text.contains("外骨骼项目")
+                    && (text.contains("收到来自") || text.contains("协作消息") || text.contains("协作转达"));
+            boolean hasDeliveryAck = (text.contains("deliveryId=") || text.contains("deliveryId：") || text.contains("deliveryId:"))
+                    && (text.contains("核对并签收") || text.contains("签收") || text.contains("协作消息") || text.contains("外骨骼"));
+            boolean hasRelayHeader = RELAY_BRACKET_SENDER.matcher(text).find()
+                    && (text.contains("deliveryId") || text.contains("签收") || text.contains("协作"));
+            looksLikeEnvelope = hasProjectRelay || hasDeliveryAck || hasRelayHeader;
+        }
+        if (!looksLikeEnvelope) {
+            return null;
+        }
+
+        String sender = explicit != null ? explicit.senderName : "";
+        String project = explicit != null ? explicit.projectName : "";
+        String deliveryId = explicit != null ? explicit.deliveryId : "";
+        String cleanBody = explicit != null ? explicit.cleanBody : "";
+
+        if (sender.isEmpty()) {
+            java.util.regex.Matcher m1 = RELAY_ENVELOPE_SENDER.matcher(text);
+            if (m1.find()) {
+                sender = prettifyRelaySenderName(m1.group(1));
+            } else {
+                java.util.regex.Matcher m2 = RELAY_BRACKET_SENDER.matcher(text);
+                if (m2.find()) {
+                    sender = prettifyRelaySenderName(m2.group(1));
+                }
+            }
+        }
+        if (deliveryId.isEmpty()) {
+            java.util.regex.Matcher dm = RELAY_DELIVERY_ID.matcher(text);
+            if (dm.find()) {
+                deliveryId = cleanText(dm.group(1));
+            }
+        }
+        if (cleanBody.isEmpty() && !text.isEmpty()) {
+            cleanBody = extractCleanRelayBody(text);
+        }
+        if (cleanBody.isEmpty()) {
+            cleanBody = stripRelayHeaderPrefix(text);
+        }
+        return new RelayMeta(true, sender, project, deliveryId, cleanBody);
+    }
+
+    private static String extractCleanRelayBody(String normalizedText) {
+        if (normalizedText == null || normalizedText.isEmpty()) return "";
+        String s = RELAY_HEADER_LINE.matcher(normalizedText).replaceFirst("").trim();
+        String[] lines = s.split("\n", -1);
+        List<String> kept = new ArrayList<>();
+        boolean inFooterNoise = false;
+        for (String rawLine : lines) {
+            String line = rawLine == null ? "" : rawLine;
+            String trim = line.trim();
+            if (trim.isEmpty()) {
+                if (!kept.isEmpty() && !inFooterNoise) {
+                    kept.add("");
+                }
+                continue;
+            }
+            if (RELAY_PROJECT_HEADER_LINE.matcher(trim).matches()) {
+                continue;
+            }
+            if (RELAY_ACK_TAIL_LINE.matcher(trim).matches()) {
+                inFooterNoise = true;
+                continue;
+            }
+            if (trim.contains("deliveryId=") && (trim.contains("签收") || trim.contains("核对"))) {
+                inFooterNoise = true;
+                continue;
+            }
+            if (inFooterNoise && (trim.startsWith("请") || trim.startsWith("-") || trim.startsWith("•"))
+                    && (trim.contains("签收") || trim.contains("deliveryId") || trim.contains("回执") || trim.contains("exo_bus"))) {
+                continue;
+            }
+            inFooterNoise = false;
+            String strippedMarker = RELAY_BODY_MARKER.matcher(trim).replaceFirst("");
+            if (kept.isEmpty() && !strippedMarker.equals(trim)) {
+                if (!strippedMarker.trim().isEmpty()) {
+                    kept.add(strippedMarker.trim());
+                }
+                continue;
+            }
+            kept.add(line);
+        }
+        while (!kept.isEmpty() && kept.get(kept.size() - 1).trim().isEmpty()) {
+            kept.remove(kept.size() - 1);
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < kept.size(); i++) {
+            if (i > 0) sb.append('\n');
+            sb.append(kept.get(i));
+        }
+        String result = sb.toString().trim();
+        // 剥离单行末尾附带的「请按 deliveryId=... 核对并签收...」尾巴
+        result = result.replaceAll("(?i)[\\s。；;]*请按\\s*deliveryId\\s*[=：:][^\\n]*$", "").trim();
+        return result;
+    }
+
     private static String leafNameFromPath(String pathLine) {
         String s = cleanText(pathLine).replace('\\', '/');
         int idx = s.lastIndexOf('/');
@@ -817,52 +1096,153 @@ final class RemoteCodexChat {
         return dedupeAttachments(out);
     }
 
+    /**
+     * 以最新服务端权威附件列表为基准合并旧缓存附件：
+     * 仅从 previous 为同逻辑附件补全 localPath / sha256 等字段，绝不将旧列表中失效 mediaToken 的幽灵项额外追加造成裂变。
+     */
+    static List<Attachment> mergeAuthoritativeAttachments(List<Attachment> authoritative, List<Attachment> previous) {
+        List<Attachment> cleanAuth = dedupeAttachments(authoritative);
+        if (cleanAuth.isEmpty()) {
+            return dedupeAttachments(previous);
+        }
+        List<Attachment> cleanPrev = dedupeAttachments(previous);
+        if (cleanPrev.isEmpty()) {
+            return cleanAuth;
+        }
+        List<Attachment> out = new ArrayList<>(cleanAuth.size());
+        boolean[] used = new boolean[cleanPrev.size()];
+        for (int i = 0; i < cleanAuth.size(); i++) {
+            Attachment base = cleanAuth.get(i);
+            Attachment matched = null;
+            int matchedIdx = -1;
+            for (int j = 0; j < cleanPrev.size(); j++) {
+                if (used[j]) continue;
+                Attachment cand = cleanPrev.get(j);
+                if (base.sameLogicalAttachment(cand)) {
+                    matched = cand;
+                    matchedIdx = j;
+                    break;
+                }
+            }
+            if (matched == null && cleanAuth.size() == cleanPrev.size() && !used[i]) {
+                Attachment cand = cleanPrev.get(i);
+                boolean noIdentityConflict =
+                        (base.sha256.isEmpty() || cand.sha256.isEmpty() || base.sha256.equalsIgnoreCase(cand.sha256))
+                        && (base.attachmentId.isEmpty() || cand.attachmentId.isEmpty() || base.attachmentId.equals(cand.attachmentId))
+                        && (base.remoteUrl.isEmpty() || cand.remoteUrl.isEmpty() || base.remoteUrl.equals(cand.remoteUrl));
+                boolean namesCompatible = base.name.isEmpty() || cand.name.isEmpty()
+                        || Attachment.isGenericAttachmentName(base.name)
+                        || Attachment.isGenericAttachmentName(cand.name)
+                        || base.name.equalsIgnoreCase(cand.name);
+                if (base.kind.equals(cand.kind) && noIdentityConflict && namesCompatible) {
+                    matched = cand;
+                    matchedIdx = i;
+                }
+            }
+            if (matched != null) {
+                used[matchedIdx] = true;
+                out.add(base.mergeWith(matched));
+            } else {
+                out.add(base);
+            }
+        }
+        return dedupeAttachments(out);
+    }
+
     static final class Message {
         final String id, role, phase, text, hostName, requestId, deliveryId;
         final List<Attachment> attachments;
+        final boolean pendingSync;
+        final RelayMeta relayMeta;
         Message(String id, String role, String phase, String text, String hostName) {
-            this(id,role,phase,text,hostName,"","",java.util.Collections.emptyList());
+            this(id,role,phase,text,hostName,"","",java.util.Collections.emptyList(),false,null);
         }
         Message(String id,String role,String phase,String text,String hostName,String requestId,String deliveryId) {
-            this(id,role,phase,text,hostName,requestId,deliveryId,java.util.Collections.emptyList());
+            this(id,role,phase,text,hostName,requestId,deliveryId,java.util.Collections.emptyList(),false,null);
         }
         Message(String id,String role,String phase,String text,String hostName,String requestId,String deliveryId,
                 List<Attachment> attachments) {
-            this.requestId=requestId;
-            this.deliveryId=deliveryId;
-            this.hostName = hostName;
-            this.id = id;
-            this.role = role;
-            this.phase = phase;
-            this.text = text;
+            this(id,role,phase,text,hostName,requestId,deliveryId,attachments,false,null);
+        }
+        Message(String id,String role,String phase,String text,String hostName,String requestId,String deliveryId,
+                List<Attachment> attachments, boolean pendingSync) {
+            this(id,role,phase,text,hostName,requestId,deliveryId,attachments,pendingSync,null);
+        }
+        Message(String id,String role,String phase,String text,String hostName,String requestId,String deliveryId,
+                List<Attachment> attachments, boolean pendingSync, RelayMeta relayMeta) {
+            this.requestId=requestId == null ? "" : requestId;
+            this.deliveryId=deliveryId == null ? "" : deliveryId;
+            this.hostName = hostName == null ? "" : hostName;
+            this.id = id == null ? "" : id;
+            this.role = role == null ? "" : role;
+            this.phase = phase == null ? "" : phase;
+            this.text = text == null ? "" : text;
             this.attachments = dedupeAttachments(attachments);
+            this.pendingSync = pendingSync;
+            this.relayMeta = relayMeta != null
+                    ? relayMeta
+                    : ("user".equals(this.role) ? parseInternalRelayEnvelope(this.text, null) : null);
+        }
+        boolean isInternalRelay() {
+            return relayMeta != null && relayMeta.isInternalRelay;
+        }
+        String relaySenderLabel() {
+            return relayMeta != null ? relayMeta.displayHeader() : "来自协作伙伴的协作转达";
+        }
+        String relayDisplayBody() {
+            if (relayMeta != null && !relayMeta.cleanBody.isEmpty()) {
+                return relayMeta.cleanBody;
+            }
+            return text;
         }
         Message withAttachments(List<Attachment> extra) {
             if (extra == null || extra.isEmpty()) return this;
             List<Attachment> merged = this.attachments.isEmpty()
                     ? dedupeAttachments(extra)
                     : mergeAttachmentLists(this.attachments, extra);
-            return new Message(id, role, phase, text, hostName, requestId, deliveryId, merged);
+            return new Message(id, role, phase, text, hostName, requestId, deliveryId, merged, pendingSync, relayMeta);
+        }
+        Message withInheritedReceipt(String inheritedRequestId, String inheritedDeliveryId, List<Attachment> extra) {
+            String nextReq = !this.requestId.isEmpty()
+                    ? this.requestId
+                    : (inheritedRequestId != null ? inheritedRequestId : "");
+            String nextDel = !this.deliveryId.isEmpty()
+                    ? this.deliveryId
+                    : (inheritedDeliveryId != null ? inheritedDeliveryId : "");
+            List<Attachment> merged = (extra == null || extra.isEmpty())
+                    ? this.attachments
+                    : (this.attachments.isEmpty() ? dedupeAttachments(extra) : mergeAttachmentLists(this.attachments, extra));
+            if (nextReq.equals(this.requestId) && nextDel.equals(this.deliveryId) && merged == this.attachments) {
+                return this;
+            }
+            return new Message(id, role, phase, text, hostName, nextReq, nextDel, merged, pendingSync, relayMeta);
         }
         /**
          * 切网续拉/刷新收到同一 messageId 的修订版时原地合并：
-         * 采用最新修正正文与非空回执标识，同时按 sha256/mediaToken 合并保留全部附件、不丢图不重复。
+         * 当 incoming 为最新页且自带权威附件列表时，以 incoming.attachments 为唯一真值并从旧缓存补全 localPath/sha256，
+         * 绝不把旧缓存中已失效 mediaToken 的附件额外追加回列表造成翻倍裂变。
          */
         Message mergeRevision(Message incoming, boolean incomingIsOlderPage) {
             if (incoming == null) return this;
             if (incomingIsOlderPage) {
-                List<Attachment> mergedAtt = mergeAttachmentLists(this.attachments, incoming.attachments);
+                List<Attachment> mergedAtt = !this.attachments.isEmpty()
+                        ? mergeAuthoritativeAttachments(this.attachments, incoming.attachments)
+                        : dedupeAttachments(incoming.attachments);
                 String req = !this.requestId.isEmpty() ? this.requestId : incoming.requestId;
                 String del = !this.deliveryId.isEmpty() ? this.deliveryId : incoming.deliveryId;
-                return new Message(this.id, this.role, this.phase, this.text, this.hostName, req, del, mergedAtt);
+                RelayMeta nextRelay = this.relayMeta != null ? this.relayMeta : incoming.relayMeta;
+                return new Message(this.id, this.role, this.phase, this.text, this.hostName, req, del, mergedAtt, this.pendingSync, nextRelay);
             }
             String nextText = !incoming.text.isEmpty() ? incoming.text : this.text;
             String nextPhase = !incoming.phase.isEmpty() ? incoming.phase : this.phase;
             String nextHost = !incoming.hostName.isEmpty() ? incoming.hostName : this.hostName;
             String nextReq = !incoming.requestId.isEmpty() ? incoming.requestId : this.requestId;
             String nextDel = !incoming.deliveryId.isEmpty() ? incoming.deliveryId : this.deliveryId;
-            List<Attachment> mergedAtt = mergeAttachmentLists(incoming.attachments, this.attachments);
-            return new Message(incoming.id, incoming.role, nextPhase, nextText, nextHost, nextReq, nextDel, mergedAtt);
+            List<Attachment> mergedAtt = !incoming.attachments.isEmpty()
+                    ? mergeAuthoritativeAttachments(incoming.attachments, this.attachments)
+                    : dedupeAttachments(this.attachments);
+            RelayMeta nextRelay = incoming.relayMeta != null ? incoming.relayMeta : this.relayMeta;
+            return new Message(incoming.id, incoming.role, nextPhase, nextText, nextHost, nextReq, nextDel, mergedAtt, incoming.pendingSync, nextRelay);
         }
         Message retainVerified(Message previous) {
             // A quiet refresh intentionally omits receipt metadata. Keep it only for
@@ -871,13 +1251,78 @@ final class RemoteCodexChat {
                     || !"user".equals(role) || !role.equals(previous.role)
                     || id.isEmpty() || !id.equals(previous.id) || !phase.equals(previous.phase)
                     || !text.equals(previous.text) || !hostName.equals(previous.hostName))return this;
-            if (!attachments.isEmpty() && previous.attachments.isEmpty()) {
+            if ((!attachments.isEmpty() && previous.attachments.isEmpty()) || previous.pendingSync != pendingSync) {
                 return new Message(previous.id, previous.role, previous.phase, previous.text,
-                        previous.hostName, previous.requestId, previous.deliveryId, attachments);
+                        previous.hostName, previous.requestId, previous.deliveryId,
+                        attachments.isEmpty() ? previous.attachments : attachments, pendingSync,
+                        relayMeta != null ? relayMeta : previous.relayMeta);
             }
             return previous;
         }
+        JSONObject toCacheJson() {
+            JSONObject o = new JSONObject();
+            try {
+                o.put("id", id);
+                o.put("role", role);
+                o.put("phase", phase);
+                o.put("text", text);
+                if (!hostName.isEmpty()) o.put("hostName", hostName);
+                if (!requestId.isEmpty()) o.put("requestId", requestId);
+                if (!deliveryId.isEmpty()) o.put("deliveryId", deliveryId);
+                if (pendingSync) o.put("pendingSync", true);
+                if (relayMeta != null && relayMeta.isInternalRelay) {
+                    o.put("relayMeta", relayMeta.toJson());
+                }
+                if (!attachments.isEmpty()) {
+                    JSONArray arr = new JSONArray();
+                    for (Attachment a : attachments) {
+                        if (a == null) continue;
+                        JSONObject ao = new JSONObject();
+                        if (!a.attachmentId.isEmpty()) ao.put("attachmentId", a.attachmentId);
+                        if (!a.name.isEmpty()) ao.put("name", a.name);
+                        if (!a.kind.isEmpty()) ao.put("kind", a.kind);
+                        if (!a.mimeType.isEmpty()) ao.put("mimeType", a.mimeType);
+                        if (a.sizeBytes > 0L) ao.put("sizeBytes", a.sizeBytes);
+                        if (!a.mediaToken.isEmpty()) ao.put("mediaToken", a.mediaToken);
+                        if (!a.sha256.isEmpty()) ao.put("sha256", a.sha256);
+                        if (!a.localPath.isEmpty()) ao.put("localPath", a.localPath);
+                        if (!a.remoteUrl.isEmpty()) ao.put("remoteUrl", a.remoteUrl);
+                        arr.put(ao);
+                    }
+                    o.put("attachments", arr);
+                }
+            } catch (Throwable ignored) {}
+            return o;
+        }
+        static Message fromCacheJson(JSONObject o) {
+            if (o == null) return null;
+            String id = cleanText(o.optString("id", ""));
+            String role = cleanText(o.optString("role", ""));
+            String phase = cleanText(o.optString("phase", ""));
+            String text = o.optString("text", "");
+            if (id.isEmpty() || role.isEmpty()) return null;
+            List<Attachment> atts = new ArrayList<>();
+            JSONArray arr = o.optJSONArray("attachments");
+            for (int i = 0; arr != null && i < arr.length(); i++) {
+                Attachment a = Attachment.fromJson(arr.optJSONObject(i));
+                if (a != null) atts.add(a);
+            }
+            RelayMeta rm = RelayMeta.fromJson(o.optJSONObject("relayMeta"));
+            return new Message(
+                    id,
+                    role,
+                    phase,
+                    text,
+                    o.optString("hostName", ""),
+                    o.optString("requestId", ""),
+                    o.optString("deliveryId", ""),
+                    atts,
+                    o.optBoolean("pendingSync", false),
+                    rm
+            );
+        }
         String label() {
+            if (isInternalRelay()) return relaySenderLabel();
             if ("user".equals(role)) return "你";
             return hostName + ("commentary".equals(phase) ? " · 工作进展" : " · 回复");
         }
@@ -885,17 +1330,19 @@ final class RemoteCodexChat {
 
     static final class Page {
         final List<Message> messages = new ArrayList<>();
-        final String nextCursor, notice;
+        final String nextCursor, notice, runState, statusText;
         final boolean receiptSupported;
         Page(Target target, JSONObject response) {
             if (!response.optBoolean("ok", false) || !target.hostId.equals(response.optString("hostId"))
                     || !target.session.equals(response.optString("sessionId"))
-                    || !target.workspace.equals(response.optString("workspaceDir", ""))) {
+                    || !ProjectRoomClient.sameWorkspaceDir(target.workspace, response.optString("workspaceDir", ""))) {
                 throw new IllegalStateException("返回的历史不属于所选对话，已停止显示。");
             }
             receiptSupported="codex".equals(target.hostId) || Boolean.TRUE.equals(response.opt("receiptSupported"));
             notice = response.optString("notice", "").isEmpty() && "relay".equals(response.optString("scope"))
                     ? "本页只显示与这条会话有关的外骨骼交流。" : response.optString("notice", "");
+            runState = cleanText(response.optString("runState", ""));
+            statusText = cleanText(response.optString("statusText", ""));
             JSONArray entries = response.optJSONArray("messages");
             if (entries == null) throw new IllegalStateException("电脑没有提供可识别的对话记录。");
             nextCursor = response.isNull("nextCursor") ? "" : response.optString("nextCursor", "");
@@ -928,9 +1375,12 @@ final class RemoteCodexChat {
                     }
                 }
                 if (!visibleText.trim().isEmpty() || !mergedAttachments.isEmpty()) {
+                    RelayMeta relayMeta = user
+                            ? parseInternalRelayEnvelope(visibleText, item)
+                            : RelayMeta.fromJson(item.optJSONObject("relayMeta"));
                     messages.add(new Message(id, role, phase, visibleText, target.hostName(),
                             item.optString("requestId", ""), item.optString("deliveryId", ""),
-                            mergedAttachments));
+                            mergedAttachments, item.optBoolean("pendingSync", false), relayMeta));
                 }
             }
         }
@@ -1064,7 +1514,7 @@ final class RemoteCodexChat {
                 || "history".equals(body.optString("action"))
                 || "receipt".equals(body.optString("action"));
         ExoRemoteClient.EngineJsonResponse response = ExoRemoteClient.requestEngineJsonOverPairedE2ee(
-                app, freshHost, body == null ? "GET" : "POST", path, body, 24000, idempotent);
+                app, freshHost, body == null ? "GET" : "POST", path, body, idempotent ? 24000 : 0, idempotent);
         if (!response.ok || !response.encrypted || response.data == null || !response.data.optBoolean("ok", false)) {
             int status = response.status;
             if ("stealth_active".equals(response.error)) throw new IllegalStateException("隐身期间不会连接电脑。");
@@ -1190,9 +1640,22 @@ final class RemoteCodexChat {
                 && !r.deliveryId.trim().isEmpty() && r.deliveryId.equals(data.opt("deliveryId"))
                 && data.opt("state") instanceof String && r.state.equals(data.opt("state"))
                 && data.opt("deliveryStatus") instanceof String && !data.optString("deliveryStatus").isEmpty()
-                && (!r.completed || ("replied".equals(r.state) && Boolean.TRUE.equals(data.opt("completed"))
+                && (!("failed".equals(r.state) || "rejected".equals(r.state))
+                    || (r.terminal && !r.completed && !r.replyUnavailable && r.reply.isEmpty()))
+                && (!r.replyUnavailable || (r.completed && Boolean.TRUE.equals(data.opt("replyUnavailable"))
+                    && "replied".equals(r.state) && r.reply.trim().isEmpty()))
+                && (!r.completed || (Boolean.TRUE.equals(data.opt("completed"))
                     && Boolean.FALSE.equals(data.opt("partial")) && !data.optString("deliveryStatus").startsWith("failed")
-                    && data.opt("reply") instanceof String && !r.reply.trim().isEmpty()));
+                    && (
+                        ("replied".equals(r.state) && !r.replyUnavailable
+                            && data.opt("reply") instanceof String && !r.reply.trim().isEmpty())
+                        || ("completed_no_reply".equals(r.state) && !r.replyUnavailable && r.reply.trim().isEmpty()
+                            && (Boolean.TRUE.equals(data.opt("noReply"))
+                                || "completed_no_reply".equals(data.optString("deliveryStatus"))
+                                || "completed_no_reply".equals(data.optString("state"))))
+                        || ("replied".equals(r.state) && r.replyUnavailable && r.reply.trim().isEmpty()
+                            && Boolean.TRUE.equals(data.opt("replyUnavailable")))
+                    )));
     }
     private Receipt storeAnswer(Target t,Receipt route,JSONObject data) {
         ExoHostProfileStore.HostProfile freshHost = pairedComputer();
@@ -1201,7 +1664,14 @@ final class RemoteCodexChat {
         if(r.terminal && !verified)
             throw new IllegalStateException("原请求尚未核实，已保留原编号，请查回执，不要重发。");
         Receipt result=receipts.update(t,r);
-        if(result==r && verified)TurnReplyAlerts.record(app,freshHost,t,r,false);
+        boolean hasVisibleReply = r.completed && !r.replyUnavailable && !r.reply.trim().isEmpty()
+                && !"completed_no_reply".equals(r.state)
+                && !Boolean.TRUE.equals(data.opt("replyUnavailable"));
+        boolean shouldSettleIndex = hasVisibleReply
+                || ("completed_no_reply".equals(r.state) && !r.replyUnavailable
+                    && !Boolean.TRUE.equals(data.opt("replyUnavailable")))
+                || ("failed".equals(r.state) || "rejected".equals(r.state));
+        if(result==r && verified && shouldSettleIndex)TurnReplyAlerts.record(app,freshHost,t,r,false);
         return result;
     }
 

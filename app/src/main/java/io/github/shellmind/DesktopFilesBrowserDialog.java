@@ -106,6 +106,14 @@ final class DesktopFilesBrowserDialog {
     }
 
     void show() {
+        show("");
+    }
+
+    void showPushedPreviews() {
+        show("pushed");
+    }
+
+    void show(String initialKind) {
         if (host.isFinishing() || host.isDestroyed()) return;
         final ExoHostProfileStore.HostProfile activeHost = ExoHostProfileStore.getActiveHost(host.getApplicationContext());
         if (activeHost == null || !activeHost.hasAnyEndpoint()) {
@@ -125,7 +133,7 @@ final class DesktopFilesBrowserDialog {
         root.setPadding(host.dp(18), host.dp(16), host.dp(18), host.dp(10));
 
         TextView tvTitle = new TextView(host);
-        tvTitle.setText("电脑文件");
+        tvTitle.setText("电脑文件与推送成品");
         tvTitle.setTextColor(textPrimary);
         tvTitle.setTextSize(16f);
         tvTitle.setTypeface(null, Typeface.BOLD);
@@ -133,16 +141,17 @@ final class DesktopFilesBrowserDialog {
 
         TextView tvSub = new TextView(host);
         tvSub.setText(initialOnline
-                ? "直接查看电脑里最近的图片、PDF 和文档，点一下就能看。"
+                ? "可按分类翻找电脑近期文件，或在「电脑推送」里集中查看跨项目成品。"
                 : "当前暂未连上电脑，下面显示手机里已缓存的最近文件。");
         tvSub.setTextColor(textSub);
         tvSub.setTextSize(12f);
         tvSub.setPadding(0, host.dp(4), 0, host.dp(10));
         root.addView(tvSub);
 
-        final String[] currentKind = {""};
+        final String normalizedInitKind = initialKind != null ? initialKind.trim() : "";
+        final String[] currentKind = {normalizedInitKind};
         final TextView tvStatus = new TextView(host);
-        tvStatus.setText(initialOnline ? "正在读取电脑近期文件…" : "正在读取手机里已缓存的文件…");
+        tvStatus.setText(initialOnline ? "正在读取电脑文件…" : "正在读取手机里已缓存的文件…");
         tvStatus.setTextColor(textMuted);
         tvStatus.setTextSize(12f);
         tvStatus.setPadding(0, host.dp(6), 0, host.dp(8));
@@ -155,28 +164,35 @@ final class DesktopFilesBrowserDialog {
         listScroll.addView(listBox);
 
         final Runnable[] reloadRef = new Runnable[1];
+        android.widget.HorizontalScrollView filterScroll = new android.widget.HorizontalScrollView(host);
+        filterScroll.setHorizontalScrollBarEnabled(false);
         LinearLayout filterRow = new LinearLayout(host);
         filterRow.setOrientation(LinearLayout.HORIZONTAL);
         filterRow.setBaselineAligned(false);
-        String[][] filters = {{"全部", ""}, {"图片", "image"}, {"PDF", "pdf"}, {"文档", "doc"}};
-        float[] filterWeights = {1f, 1f, 1f, 1f};
+        String[][] filters = {
+                {"电脑推送", "pushed"},
+                {"全部", ""},
+                {"图片", "image"},
+                {"PDF", "pdf"},
+                {"文档", "doc"}
+        };
         final List<Button> filterBtns = new ArrayList<>();
         for (int i = 0; i < filters.length; i++) {
             final int idx = i;
             final String lbl = filters[i][0];
             final String k = filters[i][1];
-            boolean initSel = (i == 0);
+            boolean initSel = k.equals(normalizedInitKind);
             Button fb = host.makeActionBtn(lbl,
                     initSel ? theme.primaryBtnBg : theme.surface,
                     initSel ? theme.primaryBtnFg : theme.textPrimary);
-            fb.setTextSize(11.5f);
+            fb.setTextSize(11.6f);
             fb.setSingleLine(true);
             fb.setEllipsize(null);
             fb.setMinWidth(0);
             fb.setMinimumWidth(0);
-            host.applyBtnHeightSpec(fb, 34, 4, 4);
+            host.applyBtnHeightSpec(fb, 34, 10, 4);
             LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(
-                    0, LinearLayout.LayoutParams.WRAP_CONTENT, filterWeights[i]);
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
             if (i < filters.length - 1) flp.setMarginEnd(host.dp(6));
             fb.setLayoutParams(flp);
             filterBtns.add(fb);
@@ -200,7 +216,8 @@ final class DesktopFilesBrowserDialog {
             });
             filterRow.addView(fb);
         }
-        root.addView(filterRow);
+        filterScroll.addView(filterRow);
+        root.addView(filterScroll);
         root.addView(tvStatus);
         root.addView(listScroll);
 
@@ -258,9 +275,107 @@ final class DesktopFilesBrowserDialog {
                 renderOfflineCacheRef[0].run();
                 return;
             }
+            final String kindReq = currentKind[0];
+            if ("pushed".equals(kindReq)) {
+                tvStatus.setText("正在经加密通道聚合读取全机电脑推送成品…");
+                listBox.removeAllViews();
+                AppExecutors.runIo(() -> {
+                    ExoMobileFilesClient.PushedPreviewsResult pvRes =
+                            ExoMobileFilesClient.fetchPushedPreviews(host.getApplicationContext(), activeHost, "", 40);
+                    host.runOnUiThread(() -> {
+                        if (host.isFinishing() || host.isDestroyed()) return;
+                        listBox.removeAllViews();
+                        if (!pvRes.ok) {
+                            tvSub.setText("当前暂未连上电脑，暂时无法读取跨项目推送成品。");
+                            tvStatus.setText(!pvRes.error.isEmpty() ? pvRes.error : "请检查电脑连接后重试");
+                            return;
+                        }
+                        if (!pvRes.channelUsed.isEmpty()) {
+                            host.notifyEngineChannelSuccess(pvRes.channelUsed);
+                        }
+                        tvSub.setText("汇总展示电脑各项目推送的交互画廊、图集、PDF 与文档，点一下直接查看。");
+                        if (pvRes.items.isEmpty()) {
+                            tvStatus.setText("电脑端暂未推送任何成品版本");
+                            return;
+                        }
+                        tvStatus.setText("共 " + pvRes.items.size() + " 份电脑推送成品，点一下直接打开");
+                        int accentText = ThemeManager.parseColorSafe(theme.accentTextHex(), textPrimary);
+                        int accentSoft = ThemeManager.parseColorSafe(theme.accentSoftHex(), surfaceColor);
+                        for (final ExoMobileFilesClient.PushedPreviewItem item : pvRes.items) {
+                            LinearLayout row = new LinearLayout(host);
+                            row.setOrientation(LinearLayout.VERTICAL);
+                            row.setPadding(host.dp(12), host.dp(10), host.dp(12), host.dp(10));
+                            GradientDrawable rBg = new GradientDrawable();
+                            rBg.setColor(surfaceColor);
+                            rBg.setStroke(Math.max(1, host.dp(1) / 2),
+                                    item.isCurrent ? ThemeManager.parseColorSafe(theme.accent, borderColor) : borderColor);
+                            rBg.setCornerRadius(host.dp(11));
+                            row.setBackground(rBg);
+                            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                            rlp.bottomMargin = host.dp(7);
+                            row.setLayoutParams(rlp);
+
+                            LinearLayout topLine = new LinearLayout(host);
+                            topLine.setOrientation(LinearLayout.HORIZONTAL);
+                            topLine.setBaselineAligned(false);
+                            topLine.setGravity(Gravity.CENTER_VERTICAL);
+
+                            TextView tvName = new TextView(host);
+                            tvName.setText("[" + item.kindBadgeLabel() + "] " + item.displayTitle());
+                            tvName.setTextColor(textPrimary);
+                            tvName.setTextSize(13.2f);
+                            tvName.setTypeface(null, Typeface.BOLD);
+                            tvName.setLayoutParams(new LinearLayout.LayoutParams(
+                                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                            topLine.addView(tvName);
+
+                            if (item.isCurrent) {
+                                TextView badge = new TextView(host);
+                                badge.setText("最新");
+                                badge.setTextColor(accentText);
+                                badge.setTextSize(10.6f);
+                                badge.setTypeface(null, Typeface.BOLD);
+                                badge.setPadding(host.dp(7), host.dp(2), host.dp(7), host.dp(2));
+                                GradientDrawable bBg = new GradientDrawable();
+                                bBg.setColor(accentSoft);
+                                bBg.setCornerRadius(host.dp(99));
+                                badge.setBackground(bBg);
+                                LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                                        LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                                blp.setMarginStart(host.dp(6));
+                                topLine.addView(badge, blp);
+                            }
+                            row.addView(topLine);
+
+                            StringBuilder meta = new StringBuilder();
+                            if (!item.workspaceName.isEmpty()) {
+                                meta.append(item.workspaceName);
+                            }
+                            if (!item.registeredAt.isEmpty()) {
+                                if (meta.length() > 0) meta.append(" · ");
+                                meta.append(formatShortIsoTime(item.registeredAt));
+                            }
+                            if (item.primarySize > 0L) {
+                                if (meta.length() > 0) meta.append(" · ");
+                                meta.append(PushedPreviewLauncher.formatSize(item.primarySize));
+                            }
+                            TextView tvMeta = new TextView(host);
+                            tvMeta.setText(meta.length() > 0 ? meta.toString() : "点击直接预览");
+                            tvMeta.setTextColor(textMuted);
+                            tvMeta.setTextSize(11.3f);
+                            tvMeta.setPadding(0, host.dp(3), 0, 0);
+                            row.addView(tvMeta);
+
+                            row.setOnClickListener(v -> PushedPreviewLauncher.openPushedPreview(host, item, theme));
+                            listBox.addView(row);
+                        }
+                    });
+                });
+                return;
+            }
             tvStatus.setText("正在经加密通道读取电脑文件列表…");
             listBox.removeAllViews();
-            final String kindReq = currentKind[0];
             AppExecutors.runIo(() -> {
                 ExoRemoteClient.DesktopFileListResult res =
                         ExoRemoteClient.listDesktopRecentFiles(host.getApplicationContext(), activeHost, "", kindReq);
@@ -335,6 +450,20 @@ final class DesktopFilesBrowserDialog {
             dlgBuilder.setNeutralButton("重新连接电脑", (d, w) -> host.openPairConnectDialog());
         }
         host.showThemedDialog(dlgBuilder);
+    }
+
+    private static String formatShortIsoTime(String iso) {
+        if (iso == null) return "";
+        String s = iso.trim();
+        if (s.isEmpty()) return "";
+        try {
+            java.time.Instant inst = java.time.Instant.parse(s);
+            return java.time.format.DateTimeFormatter.ofPattern("MM-dd HH:mm", Locale.ROOT)
+                    .withZone(java.time.ZoneId.systemDefault())
+                    .format(inst);
+        } catch (Throwable ignored) {
+            return s.length() > 16 ? s.substring(0, 16).replace('T', ' ') : s;
+        }
     }
 
     private void openCachedDesktopFileAsync(final File cachedFile) {

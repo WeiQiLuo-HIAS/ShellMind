@@ -77,6 +77,20 @@ final class MainDrawerController {
         tvHead.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         headRow.addView(tvHead);
 
+        TextView btnManageSessions = new TextView(host);
+        btnManageSessions.setText("管理");
+        btnManageSessions.setTextColor(textSub);
+        btnManageSessions.setTextSize(12.2f);
+        btnManageSessions.setTypeface(null, Typeface.BOLD);
+        btnManageSessions.setPadding(host.dp(8), host.dp(6), host.dp(6), host.dp(6));
+        btnManageSessions.setContentDescription("管理或删除本机对话");
+        btnManageSessions.setOnClickListener(v -> {
+            closeMobileDrawer();
+            host.showSessionManagerDialog();
+        });
+        headRow.addView(btnManageSessions, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
         ImageView btnDrawerNew = new ImageView(host);
         btnDrawerNew.setImageDrawable(MonoIcons.create(host, MonoIcons.Icon.NEW_CHAT, 17,
                 ThemeManager.parseColorSafe(theme.accentTextHex(), textSub)));
@@ -390,6 +404,12 @@ final class MainDrawerController {
                         public void onSessionSelected(HarnessV2Contracts.UnifiedSessionItem item) {
                             closeMobileDrawer();
                             host.onUnifiedDrawerSessionSelected(item);
+                        }
+
+                        @Override
+                        public void onSessionLongClicked(HarnessV2Contracts.UnifiedSessionItem item) {
+                            closeMobileDrawer();
+                            host.showUnifiedDrawerSessionLongPressMenu(item);
                         }
 
                         @Override

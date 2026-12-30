@@ -82,6 +82,7 @@ public final class TurnReplyActivity extends Activity {
     }
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
+        RichContentViewerDialog.installGlobalHook();
         theme=ThemeManager.load(this);
         LinearLayout root=new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -169,6 +170,57 @@ public final class TurnReplyActivity extends Activity {
         list.removeAllViews();
         scroll.scrollTo(0,0);
     }
+    /** 成果找回互通：解析关联的讨论帖/群聊 roomId（支持显式 roomId/topicId 以及免目录 group-* 与项目群）。 */
+    static String resolveAssociatedRoomId(
+            RemoteCodexChat.Target target,
+            String explicitRoomId,
+            String explicitTopicId
+    ) {
+        String room = explicitRoomId == null ? "" : explicitRoomId.trim();
+        if (!room.isEmpty()) return room;
+        String topic = explicitTopicId == null ? "" : explicitTopicId.trim();
+        if (!topic.isEmpty()) return topic;
+        if (target == null) return "";
+        String ws = target.workspace == null ? "" : target.workspace.trim();
+        if (ws.isEmpty()) return "";
+        return ws;
+    }
+
+    /** 面向人类的干净来源标识（零十六进制裸编号，区分自由话题、全员大群、项目讨论与单聊会话）。 */
+    static String formatCleanSourceLabel(RemoteCodexChat.Target target, String roomId) {
+        String cleanRoom = roomId == null ? "" : roomId.trim();
+        if ("@all".equals(cleanRoom)) {
+            return "来源：全员大群";
+        }
+        if (cleanRoom.startsWith("group-")) {
+            String rawTitle = target != null ? (!target.projectName.isEmpty() ? target.projectName : target.title) : "";
+            String cleanTitle = ProjectRoomDialog.cleanHumanRoomTitle(rawTitle, cleanRoom);
+            return cleanTitle.isEmpty() || "话题群聊".equals(cleanTitle)
+                    ? "来源：自由话题讨论"
+                    : ("来源：自由话题 · " + cleanTitle);
+        }
+        if (!cleanRoom.isEmpty()) {
+            String rawTitle = target != null && !target.projectName.isEmpty() ? target.projectName : "";
+            String cleanTitle = ProjectRoomDialog.cleanHumanRoomTitle(rawTitle, cleanRoom);
+            if (!cleanTitle.isEmpty() && !"话题群聊".equals(cleanTitle)) {
+                return "来源：项目讨论 · " + cleanTitle;
+            }
+        }
+        if (target != null) {
+            String hostName = target.hostName();
+            if (!hostName.isEmpty() && !DualSpeedGroupTimelineView.isSystemGeneratedCode(hostName)) {
+                return "来源：" + hostName + " 对话";
+            }
+        }
+        return "来源：原会话回信";
+    }
+
+    static String formatCleanComputerLabel(HostProfile host) {
+        if (host == null) return "配对电脑";
+        String name = host.displayName();
+        return name.isEmpty() ? "配对电脑" : name;
+    }
+
     private void showList() {
         if(!live() || index==null){invalid();return;}
         detailPending=false;
@@ -176,8 +228,8 @@ public final class TurnReplyActivity extends Activity {
         beginPage("原会话回信");
         boolean enabled=index.enabled();
         boolean available=TurnReplyAlerts.available(this);
-        list.addView(text(computer.shortLabel()+" · "+(enabled?"回信提醒已开启":"已暂停自动查收"),17));
-        list.addView(text(enabled ? "连接可用时，按原编号查收近 48 小时的任务。系统暂停连接时会延后。"
+        list.addView(text(formatCleanComputerLabel(computer)+" · "+(enabled?"回信提醒已开启":"已暂停自动查收"),17));
+        list.addView(text(enabled ? "连接可用时，自动查收近 48 小时的任务回信。系统暂停连接时会延后。"
                 : "仍可点下面的记录逐条核对，或从原会话查看。",14));
         list.addView(button(enabled?"暂停这台电脑的回信提醒":"开启这台电脑的回信提醒",()->{
             if(!live()){invalid();return;}
@@ -212,8 +264,10 @@ public final class TurnReplyActivity extends Activity {
             if(r.answer && !r.seen)status="有新回信";
             else if(!r.closed && r.expired(System.currentTimeMillis()))status+=" · 仅手动";
         } catch(RuntimeException e){status="待核对原件";}
+        String assocRoomId = resolveAssociatedRoomId(r.target, "", "");
+        String cleanSource = formatCleanSourceLabel(r.target, assocRoomId);
         return r.target.hostName()+"  ·  "+status+"\n"+r.target.label()+"\n"
-                +WHEN.format(Instant.ofEpochMilli(r.at))+"  ·  "+shortId(r.request);
+                +WHEN.format(Instant.ofEpochMilli(r.at))+"  ·  "+cleanSource;
     }
     // Keep the existing button, scroll position and focus. entries() reads local records only.
     private void refreshRow(String id) {
@@ -230,7 +284,6 @@ public final class TurnReplyActivity extends Activity {
         } catch(RuntimeException ignored){}
         row.setText("待核对原件，请返回列表重新查看");
     }
-    private static String shortId(String id){return id.substring(Math.max(0,id.length()-8));}
     private void detail(String id) {
         if(!live()){invalid();return;}
         selected=id;
@@ -245,22 +298,34 @@ public final class TurnReplyActivity extends Activity {
             return;
         }
         final Ref r=row;
-        list.addView(text(computer.shortLabel()+"  ·  "+r.target.hostName()+"\n"+r.target.label()
-                +"\n"+WHEN.format(Instant.ofEpochMilli(r.at))+"  ·  请求 "+r.request,14));
+        final String assocRoomId = resolveAssociatedRoomId(r.target, "", "");
+        final String sourceLabel = formatCleanSourceLabel(r.target, assocRoomId);
+        list.addView(text(formatCleanComputerLabel(computer)+"  ·  "+r.target.hostName()+"\n"+r.target.label()
+                +"\n"+WHEN.format(Instant.ofEpochMilli(r.at))+"  ·  "+sourceLabel,14));
         final TextView status=text("正在向原电脑核对这次请求…",16);
-        final TextView body=text("",16);
-        body.setTextIsSelectable(true);
+        final LinearLayout bodyBox=new LinearLayout(this);
+        bodyBox.setOrientation(LinearLayout.VERTICAL);
+        bodyBox.setPadding(dp(6),dp(8),dp(6),dp(8));
         list.addView(status);
         Button refresh=button("只查原件",()->detail(id));
         refresh.setEnabled(false);
         list.addView(refresh);
         Button open=button("进入原会话",()->{
             if(!live()){invalid();return;}
-            new RemoteConversationPane(this,computer,conversations).open(r.target.hostId,r.target);
+            startActivity(MainActivity.createOpenDirectSessionIntent(this, r.target));
+            finish();
         });
         open.setEnabled(false);
         list.addView(open);
-        list.addView(body);
+        if (!assocRoomId.isEmpty()) {
+            Button openRoom = button("查看关联讨论", () -> {
+                if (!live()) { invalid(); return; }
+                startActivity(MainActivity.createOpenRoomIntent(this, assocRoomId, ""));
+                finish();
+            });
+            list.addView(openRoom);
+        }
+        list.addView(bodyBox);
         int generation=revision;
         new Thread(()->{
             Receipt result=null;
@@ -277,9 +342,14 @@ public final class TurnReplyActivity extends Activity {
                     return;
                 }
                 open.setEnabled(true);
-                status.setText(reply.title()+"\n投递 "+reply.deliveryId);
-                if(reply.completed)body.setText(reply.reply);
-                else if(!reply.reply.isEmpty())body.setText("中间进度\n"+reply.reply);
+                status.setText(reply.title());
+                if(reply.completed) {
+                    MarkdownRenderer.renderInto(this, bodyBox, reply.reply, theme, 14.5f, theme.textPrimary);
+                } else if(!reply.reply.isEmpty()) {
+                    MarkdownRenderer.renderInto(this, bodyBox, "**中间进度**\n\n" + reply.reply, theme, 14.5f, theme.textPrimary);
+                } else {
+                    bodyBox.removeAllViews();
+                }
                 TurnReplyAlerts.record(this,computer,r.target,reply,true);
             });
         },"sm-open-answer").start();

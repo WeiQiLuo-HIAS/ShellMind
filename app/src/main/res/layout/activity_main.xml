@@ -6,7 +6,7 @@
     android:background="@color/sm_bg"
     android:fitsSystemWindows="true">
 
-    <!-- 主三段容器：平板常驻左抽屉 + 4-Tab 主幕 + 按需右侧预览画板 -->
+    <!-- 主三段容器：平板常驻左抽屉 + 单一主画布（3-Tab 消息/百宝箱/我的 + 全高嵌入式聊天舞台） + 按需右侧预览画板 -->
     <LinearLayout
         android:id="@+id/mainSplitContainer"
         android:layout_width="match_parent"
@@ -31,7 +31,7 @@
             android:background="@color/sm_border"
             android:visibility="gone" />
 
-        <!-- 主幕：极简单行顶栏 + 4-Tab 舞台 + 底部固定 4-Tab 导航栏 -->
+        <!-- 主幕：极简单行顶栏 + 3-Tab 舞台 / 嵌入式聊天画布 + 底部固定 3-Tab 导航栏 -->
         <LinearLayout
             android:id="@+id/chatPane"
             android:layout_width="0dp"
@@ -40,7 +40,16 @@
             android:orientation="vertical"
             android:background="@color/sm_bg">
 
-            <!-- 极简单行顶栏（左抽屉 + 中模型/页面标题胶囊 + 右悬浮胶囊状态与新对话） -->
+            <!-- 全高嵌入式聊天舞台（挂载电脑原会话与群聊，零全屏弹窗） -->
+            <FrameLayout
+                android:id="@+id/activeChatStageHost"
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1"
+                android:background="@color/sm_bg"
+                android:visibility="gone" />
+
+            <!-- 极简单行顶栏（左抽屉/返回消息列表 + 中当前对话快切胶囊或页面标题 + 右悬浮胶囊与新对话） -->
             <LinearLayout
                 android:id="@+id/topBar"
                 android:layout_width="match_parent"
@@ -63,6 +72,24 @@
                     android:contentDescription="打开抽屉"
                     android:clickable="true"
                     android:focusable="true" />
+
+                <TextView
+                    android:id="@+id/btnBackToInbox"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:minWidth="36dp"
+                    android:minHeight="36dp"
+                    android:padding="4dp"
+                    android:gravity="center"
+                    android:text="←"
+                    android:textColor="@color/sm_text"
+                    android:textSize="18sp"
+                    android:textStyle="bold"
+                    android:includeFontPadding="false"
+                    android:contentDescription="返回消息列表"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:visibility="gone" />
 
                 <LinearLayout
                     android:id="@+id/topBarCenterWrap"
@@ -166,19 +193,20 @@
                 android:layout_height="1px"
                 android:background="@color/sm_border" />
 
-            <!-- 4-Tab 中央内容舞台 -->
+            <!-- 3-Tab 中央内容舞台（统一消息列表 / 随身聊天舞台 / 百宝箱 / 我的） -->
             <FrameLayout
                 android:id="@+id/tabContentFrame"
                 android:layout_width="match_parent"
                 android:layout_height="0dp"
                 android:layout_weight="1">
 
-                <!-- Tab 0: 助理首屏（免 Root 独立大脑对话 + 云端升级卡 + 后台副屏微卡 + 快捷胶囊 + 语音直通） -->
+                <!-- 随身助理单一主画布聊天舞台（点击消息列表中的随身助理原地进入） -->
                 <LinearLayout
                     android:id="@+id/assistantPageContainer"
                     android:layout_width="match_parent"
                     android:layout_height="match_parent"
-                    android:orientation="vertical">
+                    android:orientation="vertical"
+                    android:visibility="gone">
 
                     <!-- 电脑端发布新版时自动浮出的云端静默升级醒目卡片（无新版时完全 GONE） -->
                     <LinearLayout
@@ -417,7 +445,7 @@
                     </LinearLayout>
                 </LinearLayout>
 
-                <!-- Tab 1: 群聊（大群 + 项目小群 + 电脑原会话直聊） -->
+                <!-- Tab 0: 统一消息列表首页（随身助理 + 电脑原会话 + 群聊 4 类平等混排） -->
                 <ScrollView
                     android:id="@+id/roomsPageScroll"
                     android:layout_width="match_parent"
@@ -425,7 +453,7 @@
                     android:fillViewport="true"
                     android:scrollbars="none"
                     android:overScrollMode="never"
-                    android:visibility="gone">
+                    android:visibility="visible">
 
                     <LinearLayout
                         android:id="@+id/roomsPageContainer"
@@ -434,7 +462,7 @@
                         android:orientation="vertical" />
                 </ScrollView>
 
-                <!-- Tab 2: 百宝箱（6 项手机独立能力 + 3 项电脑联动加分项） -->
+                <!-- Tab 1: 百宝箱（6 项手机独立能力 + 3 项电脑联动加分项） -->
                 <ScrollView
                     android:id="@+id/toolboxPageScroll"
                     android:layout_width="match_parent"
@@ -451,7 +479,7 @@
                         android:orientation="vertical" />
                 </ScrollView>
 
-                <!-- Tab 3: 我的（4 卡片系统级控制台） -->
+                <!-- Tab 2: 我的（4 卡片系统级控制台） -->
                 <ScrollView
                     android:id="@+id/mePageScroll"
                     android:layout_width="match_parent"
@@ -476,7 +504,7 @@
                 android:layout_height="1px"
                 android:background="@color/sm_border" />
 
-            <!-- 底部固定 4-Tab 导航栏（助理 / 群聊 / 百宝箱 / 我的） -->
+            <!-- 底部固定 3-Tab 导航栏（消息 / 百宝箱 / 我的） -->
             <LinearLayout
                 android:id="@+id/bottomNavBar"
                 android:layout_width="match_parent"

@@ -186,7 +186,7 @@ final class QuickScenesDialogController {
         if ("camera_vision".equals(scene.actionHint)) {
             host.launchUnifiedCameraEntry(false);
         } else {
-            host.switchMainNavTab(MobileRedesignViews.TAB_ASSISTANT);
+            host.openLocalAssistantChat(null);
             host.removeWelcomeCardIfPresent();
             CommandCoordinator.dispatchAsync(host, scene.prompt, false);
         }

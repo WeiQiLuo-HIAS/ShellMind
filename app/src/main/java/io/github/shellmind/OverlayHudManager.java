@@ -6,11 +6,14 @@ import android.content.Context;
 import android.content.Intent;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.ColorFilter;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
 import android.os.Looper;
@@ -197,7 +200,29 @@ public class OverlayHudManager {
     private static volatile boolean manualVoiceStop = false;
     private static int savedRestingY = -1;
     private static volatile String currentStatusBadge = "AI 助手待命";
-    private static volatile String currentDetailText = "请直接说话，或点右上 [⌨ 键盘] 文字输入";
+    private static volatile String currentDetailText = "直接开口说话，点右上可切键盘或识屏";
+
+    /**
+     * 开启悬浮随叫球时的直观轻引导文案（对标豆包手机随叫体验）。
+     */
+    public static String buildFloatingOrbEnabledHint() {
+        return "已开启 AI 悬浮球：轻点直接说话，长按可识屏或边看边问";
+    }
+
+    /**
+     * 统一高辨识度「AI 悬浮语音随叫球」矢量图标：
+     * 圆形外环 + 中心三柱声波 + 右上角四芒 AI 微星，与贴边悬浮球保持同一套视觉语言，
+     * 彻底避免旧版横胶囊图标被误认为「链接/链条」。
+     */
+    public static Drawable createFloatingOrbIcon(Context ctx, int sizeDp, int color, boolean active) {
+        float density = 1f;
+        if (ctx != null && ctx.getResources() != null && ctx.getResources().getDisplayMetrics() != null) {
+            density = ctx.getResources().getDisplayMetrics().density;
+        }
+        int sizePx = Math.max(1, Math.round(sizeDp * density));
+        float strokePx = Math.max(1f, 1.55f * density);
+        return new FloatingOrbIconDrawable(sizePx, strokePx, color, active);
+    }
 
     public static boolean isShowingAny() {
         return showingL0 || showingL1 || showingL0QuickTray;
@@ -918,15 +943,15 @@ public class OverlayHudManager {
         header.addView(btnToggleKeyboard);
 
         TextView btnToWorkbench = new TextView(app);
-        btnToWorkbench.setText("↗ 台面");
-        btnToWorkbench.setTextColor(Color.parseColor("#38BDF8"));
+        btnToWorkbench.setText("主界面");
+        btnToWorkbench.setTextColor(Color.parseColor("#7AD4BC"));
         btnToWorkbench.setTextSize(11.5f);
         btnToWorkbench.setTypeface(null, Typeface.BOLD);
         btnToWorkbench.setMaxLines(1);
         btnToWorkbench.setSingleLine(true);
         btnToWorkbench.setPadding(dp(app, 8), dp(app, 5), dp(app, 8), dp(app, 5));
         GradientDrawable wbChip = new GradientDrawable();
-        wbChip.setColor(Color.parseColor("#162336"));
+        wbChip.setColor(Color.parseColor("#162B25"));
         wbChip.setCornerRadius(dp(app, 10));
         btnToWorkbench.setBackground(wbChip);
         LinearLayout.LayoutParams wblp = new LinearLayout.LayoutParams(
@@ -943,9 +968,9 @@ public class OverlayHudManager {
         });
         header.addView(btnToWorkbench);
 
-        // 防误触合并设计：大号独立 [↘ 收起(长按关)] 胶囊（单击=安全缩回悬浮球，长按0.6s=彻底关闭悬浮球）
+        // 防误触合并设计：大号独立 [收起 · 长按关] 胶囊（单击=安全缩回悬浮球，长按0.6s=彻底关闭悬浮球）
         TextView btnCollapseOrClose = new TextView(app);
-        btnCollapseOrClose.setText("↘ 收起(长按关)");
+        btnCollapseOrClose.setText("收起 · 长按关");
         btnCollapseOrClose.setTextColor(Color.parseColor("#F1F5F9"));
         btnCollapseOrClose.setTextSize(11.5f);
         btnCollapseOrClose.setTypeface(null, Typeface.BOLD);
@@ -953,8 +978,8 @@ public class OverlayHudManager {
         btnCollapseOrClose.setSingleLine(true);
         btnCollapseOrClose.setPadding(dp(app, 9), dp(app, 5), dp(app, 9), dp(app, 5));
         GradientDrawable colChip = new GradientDrawable();
-        colChip.setColor(Color.parseColor("#262C3F"));
-        colChip.setStroke(1, Color.parseColor("#475569"));
+        colChip.setColor(Color.parseColor("#232A38"));
+        colChip.setStroke(1, Color.parseColor("#3E4A5E"));
         colChip.setCornerRadius(dp(app, 10));
         btnCollapseOrClose.setBackground(colChip);
         btnCollapseOrClose.setOnClickListener(v -> showCapsule(app));
@@ -1775,26 +1800,140 @@ public class OverlayHudManager {
     }
 
     /**
-     * 38dp × 38dp 极简暗黑玻璃灵动悬浮球（零多余文字，单击直听，双击撤回）
+     * 顶栏与百宝箱共用的「AI 悬浮语音球」矢量图标：圆环 + 居中三柱声波 + 右上四芒微星。
+     */
+    private static final class FloatingOrbIconDrawable extends Drawable {
+        private final int sizePx;
+        private final boolean active;
+        private final Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint haloPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        FloatingOrbIconDrawable(int sizePx, float strokePx, int color, boolean active) {
+            this.sizePx = sizePx;
+            this.active = active;
+
+            ringPaint.setStyle(Paint.Style.STROKE);
+            ringPaint.setStrokeCap(Paint.Cap.ROUND);
+            ringPaint.setStrokeJoin(Paint.Join.ROUND);
+            ringPaint.setStrokeWidth(strokePx);
+            ringPaint.setColor(color);
+
+            fillPaint.setStyle(Paint.Style.FILL);
+            fillPaint.setColor(color);
+
+            haloPaint.setStyle(Paint.Style.FILL);
+            haloPaint.setColor(Color.argb(active ? 34 : 14, Color.red(color), Color.green(color), Color.blue(color)));
+        }
+
+        @Override
+        public int getIntrinsicWidth() {
+            return sizePx;
+        }
+
+        @Override
+        public int getIntrinsicHeight() {
+            return sizePx;
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            Rect b = getBounds();
+            float w = b.width() > 0 ? b.width() : sizePx;
+            float h = b.height() > 0 ? b.height() : sizePx;
+            float s = Math.min(w, h) / 24f;
+            float ox = b.left + (w - 24f * s) * 0.5f;
+            float oy = b.top + (h - 24f * s) * 0.5f;
+
+            canvas.save();
+            canvas.translate(ox, oy);
+
+            // 1. 悬浮球外环与柔光底（在右上角四芒星附近留出优雅缺口）
+            float cx = 11.4f * s;
+            float cy = 12.6f * s;
+            float rad = 7.9f * s;
+            if (active) {
+                canvas.drawCircle(cx, cy, rad, haloPaint);
+            }
+            RectF arcRect = new RectF(cx - rad, cy - rad, cx + rad, cy + rad);
+            canvas.drawArc(arcRect, -22f, 304f, false, ringPaint);
+
+            // 2. 中心三柱声波（直观表达语音随叫 AI 球）
+            float barW = Math.max(1.6f, 1.75f * s);
+            float r = barW * 0.5f;
+            float gap = 3.25f * s;
+            float hMid = 7.6f * s;
+            float hSide = 4.2f * s;
+            canvas.drawRoundRect(cx - barW / 2f, cy - hMid / 2f, cx + barW / 2f, cy + hMid / 2f, r, r, fillPaint);
+            canvas.drawRoundRect(cx - gap - barW / 2f, cy - hSide / 2f, cx - gap + barW / 2f, cy + hSide / 2f, r, r, fillPaint);
+            canvas.drawRoundRect(cx + gap - barW / 2f, cy - hSide / 2f, cx + gap + barW / 2f, cy + hSide / 2f, r, r, fillPaint);
+
+            // 3. 右上角精致四芒 AI 微星
+            float sx = 18.6f * s;
+            float sy = 5.4f * s;
+            float sr = 3.1f * s;
+            float ir = 0.72f * s;
+            Path star = new Path();
+            star.moveTo(sx, sy - sr);
+            star.quadTo(sx + ir * 0.5f, sy - ir * 0.5f, sx + sr, sy);
+            star.quadTo(sx + ir * 0.5f, sy + ir * 0.5f, sx, sy + sr);
+            star.quadTo(sx - ir * 0.5f, sy + ir * 0.5f, sx - sr, sy);
+            star.quadTo(sx - ir * 0.5f, sy - ir * 0.5f, sx, sy - sr);
+            star.close();
+            canvas.drawPath(star, fillPaint);
+
+            canvas.restore();
+        }
+
+        @Override
+        public void setAlpha(int alpha) {
+            ringPaint.setAlpha(alpha);
+            fillPaint.setAlpha(alpha);
+            haloPaint.setAlpha(Math.min(alpha, active ? 34 : 14));
+        }
+
+        @Override
+        public void setColorFilter(ColorFilter colorFilter) {
+            ringPaint.setColorFilter(colorFilter);
+            fillPaint.setColorFilter(colorFilter);
+            haloPaint.setColorFilter(colorFilter);
+        }
+
+        @Override
+        public int getOpacity() {
+            return PixelFormat.TRANSLUCENT;
+        }
+    }
+
+    /**
+     * 38dp × 38dp 极简暗黑玻璃灵动悬浮球（零多余文字，单击直听，双击撤回，长按识屏）
      */
     private static class FloatingBallView extends View {
         private final Paint bgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint glowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint corePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint starPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint undoDotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private boolean undoAvailable = false;
 
         FloatingBallView(Context ctx, int accentColor) {
             super(ctx);
             bgPaint.setStyle(Paint.Style.FILL);
-            bgPaint.setColor(Color.parseColor("#D910141F"));
+            bgPaint.setColor(Color.parseColor("#E610151C"));
+
+            glowPaint.setStyle(Paint.Style.FILL);
+            glowPaint.setColor(Color.argb(38, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor)));
 
             ringPaint.setStyle(Paint.Style.STROKE);
-            ringPaint.setStrokeWidth(dp(ctx, 2));
+            ringPaint.setStrokeWidth(Math.max(2f, dp(ctx, 2) * 0.85f));
             ringPaint.setColor(accentColor);
 
             corePaint.setStyle(Paint.Style.FILL);
             corePaint.setColor(accentColor);
+
+            starPaint.setStyle(Paint.Style.FILL);
+            starPaint.setColor(Color.argb(235, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor)));
 
             undoDotPaint.setStyle(Paint.Style.FILL);
             undoDotPaint.setColor(Color.parseColor("#4ADE80"));
@@ -1813,9 +1952,10 @@ public class OverlayHudManager {
             float rad = Math.min(cx, cy) - dp(getContext(), 2);
 
             canvas.drawCircle(cx, cy, rad, bgPaint);
+            canvas.drawCircle(cx, cy, rad * 0.78f, glowPaint);
             canvas.drawCircle(cx, cy, rad, ringPaint);
 
-            // 中心精致三柱声波微标
+            // 中心精致三柱声波微标（与顶栏 AI 悬浮球图标同源）
             float barW = dp(getContext(), 2);
             float gap = dp(getContext(), 4);
             float hMid = dp(getContext(), 11);
@@ -1824,9 +1964,24 @@ public class OverlayHudManager {
             canvas.drawRoundRect(cx - gap - barW, cy - hSide / 2f, cx - gap, cy + hSide / 2f, barW, barW, corePaint);
             canvas.drawRoundRect(cx + gap, cy - hSide / 2f, cx + gap + barW, cy + hSide / 2f, barW, barW, corePaint);
 
-            // 若有可双击撤回快照，右上角点亮一枚 5dp 翠绿微星提示点
+            // 右上角精致四芒 AI 微星；若有可双击撤回快照，切为翠绿提醒点
+            float sx = cx + rad * 0.62f;
+            float sy = cy - rad * 0.62f;
             if (undoAvailable) {
-                canvas.drawCircle(cx + rad * 0.65f, cy - rad * 0.65f, dp(getContext(), 3), undoDotPaint);
+                canvas.drawCircle(sx, sy, dp(getContext(), 3), undoDotPaint);
+            } else {
+                float sr = dp(getContext(), 3);
+                Path star = new Path();
+                star.moveTo(sx, sy - sr);
+                star.lineTo(sx + sr * 0.35f, sy - sr * 0.35f);
+                star.lineTo(sx + sr, sy);
+                star.lineTo(sx + sr * 0.35f, sy + sr * 0.35f);
+                star.lineTo(sx, sy + sr);
+                star.lineTo(sx - sr * 0.35f, sy + sr * 0.35f);
+                star.lineTo(sx - sr, sy);
+                star.lineTo(sx - sr * 0.35f, sy - sr * 0.35f);
+                star.close();
+                canvas.drawPath(star, starPaint);
             }
         }
     }

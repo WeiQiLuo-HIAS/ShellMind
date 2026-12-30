@@ -56,6 +56,139 @@ public class ShellMindAccessibilityService extends AccessibilityService {
     private static volatile String observedAssistantPackage = "";
     private static volatile long assistantObservationSeq = 0L;
 
+    // ==================== 严格门控的受控自更新安装辅助会话 ====================
+    public static final long MAX_SELF_UPDATE_ASSIST_TIMEOUT_MS = 30_000L;
+    private static final long SELF_UPDATE_CLICK_COOLDOWN_MS = 850L;
+    private static final int MAX_SELF_UPDATE_CLICKS_PER_SESSION = 6;
+
+    public interface SelfUpdateAssistCallback {
+        void onAssistStep(String stage, String detail);
+        void onAssistEnded(boolean completed, String reason);
+    }
+
+    private static final Object SELF_UPDATE_ASSIST_LOCK = new Object();
+    private static volatile boolean selfUpdateAssistArmed = false;
+    private static volatile String selfUpdateExpectedSha256 = "";
+    private static volatile String selfUpdatePairedHostId = "";
+    private static volatile long selfUpdateDeadlineMs = 0L;
+    private static volatile long selfUpdateLastClickAtMs = 0L;
+    private static volatile int selfUpdateClickCount = 0;
+    private static volatile SelfUpdateAssistCallback selfUpdateCallback = null;
+
+    private static final String[] SELF_UPDATE_INSTALL_CONFIRM_LABELS = {
+            "继续安装", "仍要安装", "了解风险并继续", "确认安装", "立即安装", "允许本次安装",
+            "更新", "安装", "Install", "Update"
+    };
+    private static final String[] SELF_UPDATE_FINISH_OPEN_LABELS = {
+            "打开", "启动", "完成", "Open", "Done"
+    };
+
+    /** 判断包名是否属于系统安装器（仅允许在系统安装器窗口内响应受控自更新）。 */
+    static boolean isSystemPackageInstallerPackage(String pkg) {
+        if (pkg == null || pkg.trim().isEmpty()) return false;
+        String p = pkg.trim().toLowerCase(Locale.ROOT);
+        if ("io.github.shellmind".equals(p)) return false;
+        return p.contains("packageinstaller")
+                || p.contains("appinstaller")
+                || "com.oplus.appdetail".equals(p)
+                || "com.coloros.appdetail".equals(p)
+                || "com.heytap.appdetail".equals(p)
+                || "com.miui.securitycenter".equals(p);
+    }
+
+    /** 硬门控：仅确认当前安装器窗口明确针对 ShellMind (io.github.shellmind) 本身时才放行。 */
+    static boolean windowTextTargetsShellMind(String combinedWindowText) {
+        if (combinedWindowText == null || combinedWindowText.trim().isEmpty()) return false;
+        String lower = combinedWindowText.toLowerCase(Locale.ROOT);
+        return lower.contains("shellmind") || lower.contains("io.github.shellmind");
+    }
+
+    /** 严格白名单匹配受控自更新动作按钮文案，绝不触碰权限弹窗或支付/无关按钮。 */
+    static String matchControlledSelfUpdateButtonAction(String rawLabel) {
+        if (rawLabel == null) return "";
+        String clean = rawLabel.trim();
+        if (clean.isEmpty() || clean.length() > 16) return "";
+        if (isPaymentConfirmText(clean) || "payment_blocked".equals(classifyGuardState(false, clean))) {
+            return "";
+        }
+        for (String fin : SELF_UPDATE_FINISH_OPEN_LABELS) {
+            if (clean.equalsIgnoreCase(fin)) {
+                return "finish_open";
+            }
+        }
+        for (String conf : SELF_UPDATE_INSTALL_CONFIRM_LABELS) {
+            if (clean.equalsIgnoreCase(conf)) {
+                return "confirm_install";
+            }
+        }
+        return "";
+    }
+
+    /**
+     * 开启限时受控的 ShellMind 自身覆盖安装辅助会话：
+     * 必须同时提供已通过校验的 64 位 SHA-256 与已配对电脑 hostId，最长 30 秒后自动失效退出。
+     */
+    public static boolean armSelfUpdateInstallAssist(
+            String expectedSha256Hex,
+            String pairedHostId,
+            long timeoutMs,
+            SelfUpdateAssistCallback callback
+    ) {
+        String sha = expectedSha256Hex != null ? expectedSha256Hex.trim().toLowerCase(Locale.ROOT) : "";
+        String hostId = pairedHostId != null ? pairedHostId.trim() : "";
+        if (!sha.matches("^[0-9a-f]{64}$") || hostId.isEmpty()) {
+            return false;
+        }
+        long clampedTimeout = Math.max(5_000L, Math.min(MAX_SELF_UPDATE_ASSIST_TIMEOUT_MS,
+                timeoutMs > 0L ? timeoutMs : MAX_SELF_UPDATE_ASSIST_TIMEOUT_MS));
+        synchronized (SELF_UPDATE_ASSIST_LOCK) {
+            selfUpdateExpectedSha256 = sha;
+            selfUpdatePairedHostId = hostId;
+            selfUpdateDeadlineMs = System.currentTimeMillis() + clampedTimeout;
+            selfUpdateLastClickAtMs = 0L;
+            selfUpdateClickCount = 0;
+            selfUpdateCallback = callback;
+            selfUpdateAssistArmed = true;
+        }
+        if (callback != null) {
+            try {
+                callback.onAssistStep("armed", "已开启 30 秒受控自更新安装辅助（仅针对 ShellMind）");
+            } catch (Throwable ignored) {}
+        }
+        return true;
+    }
+
+    public static void disarmSelfUpdateInstallAssist(String reason) {
+        SelfUpdateAssistCallback cb;
+        boolean wasArmed;
+        synchronized (SELF_UPDATE_ASSIST_LOCK) {
+            wasArmed = selfUpdateAssistArmed;
+            cb = selfUpdateCallback;
+            selfUpdateAssistArmed = false;
+            selfUpdateExpectedSha256 = "";
+            selfUpdatePairedHostId = "";
+            selfUpdateDeadlineMs = 0L;
+            selfUpdateLastClickAtMs = 0L;
+            selfUpdateClickCount = 0;
+            selfUpdateCallback = null;
+        }
+        if (wasArmed && cb != null) {
+            boolean done = "completed".equals(reason);
+            try {
+                cb.onAssistEnded(done, reason != null ? reason : "disarmed");
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    public static boolean isSelfUpdateInstallAssistArmed() {
+        if (!selfUpdateAssistArmed) return false;
+        if (System.currentTimeMillis() > selfUpdateDeadlineMs) {
+            disarmSelfUpdateInstallAssist("timeout");
+            return false;
+        }
+        return true;
+    }
+
     private static final String[] TRANSIENT_ASSISTANT_PROMPTS = {
             "正在听", "请说话", "聆听中", "思考中", "正在思考", "点击说话", "按住说话",
             "正在聆听", "长按说话"
@@ -595,6 +728,138 @@ public class ShellMindAccessibilityService extends AccessibilityService {
                     observeAssistantCandidates(pkg, candidates);
                 }
             }
+            if (selfUpdateAssistArmed && isSystemPackageInstallerPackage(pkg)) {
+                handleControlledSelfUpdateInstallerEvent(pkg);
+            }
+        }
+    }
+
+    private void handleControlledSelfUpdateInstallerEvent(String installerPkg) {
+        if (!isSelfUpdateInstallAssistArmed()) return;
+        long now = System.currentTimeMillis();
+        synchronized (SELF_UPDATE_ASSIST_LOCK) {
+            if (!selfUpdateAssistArmed) return;
+            if (now > selfUpdateDeadlineMs) {
+                // 超时立即退出监控
+                disarmSelfUpdateInstallAssist("timeout");
+                return;
+            }
+            if (selfUpdateClickCount >= MAX_SELF_UPDATE_CLICKS_PER_SESSION) {
+                disarmSelfUpdateInstallAssist("max_clicks_reached");
+                return;
+            }
+            if (now - selfUpdateLastClickAtMs < SELF_UPDATE_CLICK_COOLDOWN_MS) {
+                return;
+            }
+        }
+        // 绝不绕过支付/密码敏感窗口红线
+        if (scanSensitiveAcrossAllWindows() != null) {
+            disarmSelfUpdateInstallAssist("sensitive_screen_blocked");
+            return;
+        }
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+        if (root == null) return;
+        try {
+            try { root.refresh(); } catch (Throwable ignored) {}
+            String rootPkg = root.getPackageName() != null ? root.getPackageName().toString() : installerPkg;
+            if (!isSystemPackageInstallerPackage(rootPkg)) return;
+
+            List<String> allTexts = new ArrayList<>();
+            collectVisibleNodeTexts(root, allTexts, new int[]{240});
+            StringBuilder joined = new StringBuilder();
+            for (String s : allTexts) {
+                if (joined.length() > 0) joined.append(' ');
+                joined.append(s);
+            }
+            // 硬门控：仅确认当前安装器界面明确属于 ShellMind 本身
+            if (!windowTextTargetsShellMind(joined.toString())) {
+                return;
+            }
+
+            AccessibilityNodeInfo matchedBtn = findControlledSelfUpdateButtonNode(root, new int[]{260});
+            if (matchedBtn == null) return;
+            try {
+                String label = matchedBtn.getText() != null && matchedBtn.getText().length() > 0
+                        ? matchedBtn.getText().toString().trim()
+                        : (matchedBtn.getContentDescription() != null
+                                ? matchedBtn.getContentDescription().toString().trim() : "");
+                String actionKind = matchControlledSelfUpdateButtonAction(label);
+                if (actionKind.isEmpty()) return;
+
+                boolean clicked = clickNodeOrClickableParent(matchedBtn);
+                if (!clicked) return;
+
+                SelfUpdateAssistCallback cb;
+                synchronized (SELF_UPDATE_ASSIST_LOCK) {
+                    selfUpdateLastClickAtMs = System.currentTimeMillis();
+                    selfUpdateClickCount++;
+                    cb = selfUpdateCallback;
+                }
+                if (cb != null) {
+                    try {
+                        cb.onAssistStep(actionKind, "已受控确认系统安装器按钮「" + label + "」");
+                    } catch (Throwable ignored) {}
+                }
+                if ("finish_open".equals(actionKind)) {
+                    // 安装完成并已点击「打开 / 完成」，立刻自动退出监控
+                    disarmSelfUpdateInstallAssist("completed");
+                }
+            } finally {
+                if (matchedBtn != root) {
+                    recycleNodeQuietly(matchedBtn);
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            recycleNodeQuietly(root);
+        }
+    }
+
+    private AccessibilityNodeInfo findControlledSelfUpdateButtonNode(AccessibilityNodeInfo node, int[] budget) {
+        if (node == null || budget[0] <= 0) return null;
+        budget[0]--;
+        if (!node.isVisibleToUser() || !node.isEnabled() || node.isPassword()) return null;
+
+        String text = node.getText() != null ? node.getText().toString().trim() : "";
+        String desc = node.getContentDescription() != null ? node.getContentDescription().toString().trim() : "";
+        String matchedAction = matchControlledSelfUpdateButtonAction(!text.isEmpty() ? text : desc);
+        if (!matchedAction.isEmpty()) {
+            return node;
+        }
+        int count = node.getChildCount();
+        for (int i = 0; i < count && budget[0] > 0; i++) {
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child == null) continue;
+            AccessibilityNodeInfo hit = findControlledSelfUpdateButtonNode(child, budget);
+            if (hit != null) {
+                if (hit != child) recycleNodeQuietly(child);
+                return hit;
+            }
+            recycleNodeQuietly(child);
+        }
+        return null;
+    }
+
+    private boolean clickNodeOrClickableParent(AccessibilityNodeInfo target) {
+        if (target == null || target.isPassword()) return false;
+        if (target.isClickable() && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+            return true;
+        }
+        List<AccessibilityNodeInfo> parents = new ArrayList<>();
+        try {
+            AccessibilityNodeInfo cur = target.getParent();
+            int depth = 0;
+            while (cur != null && depth < 4) {
+                parents.add(cur);
+                if (cur.isClickable() && cur.isEnabled() && !cur.isPassword()) {
+                    return cur.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+                }
+                cur = cur.getParent();
+                depth++;
+            }
+            return false;
+        } finally {
+            recycleNodeListQuietly(parents, null);
         }
     }
 
@@ -616,6 +881,7 @@ public class ShellMindAccessibilityService extends AccessibilityService {
 
     @Override
     public void onDestroy() {
+        disarmSelfUpdateInstallAssist("service_destroyed");
         if (instance == this) {
             instance = null;
         }

@@ -308,7 +308,32 @@ final class ExoMemorySyncClient {
         return !detail.isEmpty() ? detail : "propose_failed";
     }
 
+    static final class MemorySourceProvenance {
+        final String sourceRoomId;
+        final String sourceThreadId;
+        final String sourceMessageId;
+
+        MemorySourceProvenance(String sourceRoomId, String sourceThreadId, String sourceMessageId) {
+            this.sourceRoomId = sourceRoomId != null ? sourceRoomId.trim() : "";
+            this.sourceThreadId = sourceThreadId != null ? sourceThreadId.trim() : "";
+            this.sourceMessageId = sourceMessageId != null ? sourceMessageId.trim() : "";
+        }
+
+        boolean isEmpty() {
+            return sourceRoomId.isEmpty() && sourceThreadId.isEmpty() && sourceMessageId.isEmpty();
+        }
+    }
+
     static JSONObject buildMemoryProposePayload(String domain, String title, String content) {
+        return buildMemoryProposePayload(domain, title, content, null);
+    }
+
+    static JSONObject buildMemoryProposePayload(
+            String domain,
+            String title,
+            String content,
+            MemorySourceProvenance provenance
+    ) {
         String cleanDomain = (domain != null && !domain.trim().isEmpty()) ? domain.trim() : "mobile-preferences";
         String cleanTitle = (title != null && !title.trim().isEmpty()) ? title.trim() : "手机端偏好记录";
         String cleanContent = content != null ? content.trim() : "";
@@ -323,6 +348,17 @@ final class ExoMemorySyncClient {
             payload.put("summary", cleanContent);
             payload.put("source", "shellmind-mobile");
             payload.put("actor", "human");
+            if (provenance != null && !provenance.isEmpty()) {
+                if (!provenance.sourceRoomId.isEmpty()) {
+                    payload.put("sourceRoomId", provenance.sourceRoomId);
+                }
+                if (!provenance.sourceThreadId.isEmpty()) {
+                    payload.put("sourceThreadId", provenance.sourceThreadId);
+                }
+                if (!provenance.sourceMessageId.isEmpty()) {
+                    payload.put("sourceMessageId", provenance.sourceMessageId);
+                }
+            }
         } catch (Throwable err) {
             ExoRemoteClient.logWarn(LOG_AREA, "buildMemoryProposePayload", err);
         }
@@ -336,6 +372,18 @@ final class ExoMemorySyncClient {
             String domain,
             String title,
             String content
+    ) {
+        return proposeMemoryCardToDesktopUrl(ctx, hubUrl, token, domain, title, content, null);
+    }
+
+    static ExoRemoteClient.MemoryProposeResult proposeMemoryCardToDesktopUrl(
+            Context ctx,
+            String hubUrl,
+            String token,
+            String domain,
+            String title,
+            String content,
+            MemorySourceProvenance provenance
     ) {
         if (content == null || content.trim().isEmpty()) {
             return new ExoRemoteClient.MemoryProposeResult(false, true, 0, "empty_content");
@@ -352,7 +400,7 @@ final class ExoMemorySyncClient {
             headers.put("Authorization", "Bearer " + token.trim());
         }
         try {
-            JSONObject payload = buildMemoryProposePayload(domain, title, content);
+            JSONObject payload = buildMemoryProposePayload(domain, title, content, provenance);
             ExoRemoteClient.HttpWireResponse resp = ExoRemoteClient.executeHttpRequest(
                     ctx, endpoint, "POST", headers,
                     payload.toString().getBytes(StandardCharsets.UTF_8), 2000, 3500);
@@ -386,6 +434,30 @@ final class ExoMemorySyncClient {
             String title,
             String content
     ) {
+        return proposeMemoryCardToDesktop(ctx, domain, title, content, null);
+    }
+
+    static ExoRemoteClient.MemoryProposeResult proposeMemoryCardToDesktop(
+            Context ctx,
+            String domain,
+            String title,
+            String content,
+            String sourceRoomId,
+            String sourceThreadId,
+            String sourceMessageId
+    ) {
+        return proposeMemoryCardToDesktop(
+                ctx, domain, title, content,
+                new MemorySourceProvenance(sourceRoomId, sourceThreadId, sourceMessageId));
+    }
+
+    static ExoRemoteClient.MemoryProposeResult proposeMemoryCardToDesktop(
+            Context ctx,
+            String domain,
+            String title,
+            String content,
+            MemorySourceProvenance provenance
+    ) {
         if (ctx == null || ConfigManager.isCleanShieldStealthActive(ctx)) {
             return new ExoRemoteClient.MemoryProposeResult(false, true, 0, "offline_or_unpaired");
         }
@@ -395,7 +467,7 @@ final class ExoMemorySyncClient {
         // 优先走多通道外骨骼引擎（自动路由 USB / 局域网 / 4G 远程 E2EE），失败再按安全边界回退旧单机 hubUrl
         ExoHostProfileStore.HostProfile activeHost = resolveMemorySyncHostProfile(ctx);
         if (activeHost != null && activeHost.hasAnyEndpoint()) {
-            JSONObject payload = buildMemoryProposePayload(domain, title, content);
+            JSONObject payload = buildMemoryProposePayload(domain, title, content, provenance);
             ExoRemoteClient.EngineJsonResponse er = ExoRemoteClient.requestEngineJson(
                     ctx, activeHost, "POST", "/api/exoskeleton/memory/propose", payload);
             if (er.ok) {
@@ -429,7 +501,7 @@ final class ExoMemorySyncClient {
         }
         String hubUrl = ConfigManager.getEffectiveHubUrl(ctx);
         String token = ConfigManager.getHubToken(ctx);
-        return proposeMemoryCardToDesktopUrl(ctx, hubUrl, token, domain, title, content);
+        return proposeMemoryCardToDesktopUrl(ctx, hubUrl, token, domain, title, content, provenance);
     }
 
     static void proposeMemoryCardToDesktopAsync(
@@ -438,6 +510,16 @@ final class ExoMemorySyncClient {
             String title,
             String content
     ) {
+        proposeMemoryCardToDesktopAsync(ctx, domain, title, content, null);
+    }
+
+    static void proposeMemoryCardToDesktopAsync(
+            Context ctx,
+            String domain,
+            String title,
+            String content,
+            MemorySourceProvenance provenance
+    ) {
         if (ctx == null || content == null || content.trim().isEmpty()) return;
         final Context appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
         if (!canSyncDesktopMemory(appCtx)) {
@@ -445,7 +527,8 @@ final class ExoMemorySyncClient {
         }
         ExoRemoteClient.BOOTSTRAP_SYNC_EXECUTOR.execute(() -> {
             try {
-                ExoRemoteClient.MemoryProposeResult res = proposeMemoryCardToDesktop(appCtx, domain, title, content);
+                ExoRemoteClient.MemoryProposeResult res = proposeMemoryCardToDesktop(
+                        appCtx, domain, title, content, provenance);
                 if (res != null && !res.synced && res.httpCode >= 400) {
                     ExoRemoteClient.logWarn(LOG_AREA, "proposeMemoryCardToDesktopAsync",
                             new RuntimeException("http=" + res.httpCode + " msg=" + res.message));

@@ -33,6 +33,9 @@ import static io.github.shellmind.RemoteCodexChat.Target;
 final class RemoteAttachmentStore {
 
     static final int MAX_SAVED_IMAGE_EDGE_PX = 1280;
+    static final long MAX_DECODE_PIXELS = 2_000_000L;
+    static final int MAX_DECODE_EDGE_PX = 2048;
+    private static final int MIN_PROTECTED_SHORT_EDGE_PX = 96;
     private static final int MAX_RECORDS_PER_SESSION = 60;
     private static final int MAX_TOTAL_RECORDS = 300;
     private static final int MAX_RAW_FALLBACK_BYTES = 10 * 1024 * 1024;
@@ -191,6 +194,8 @@ final class RemoteAttachmentStore {
                 } else {
                     localCopyPath = item.file.getAbsolutePath();
                 }
+            } else if (item.file != null && item.file.isFile()) {
+                localCopyPath = item.file.getAbsolutePath();
             }
             saved.add(new Attachment(
                     item.name,
@@ -438,17 +443,42 @@ final class RemoteAttachmentStore {
         }
     }
 
+    /**
+     * 计算安全的 2 的幂次降采样率：
+     * 1. 硬限制解码后总像素 <= 2_000_000 且最大单边 <= 2048，防 OOM 与 GPU 纹理上限；
+     * 2. 在未超过内存上限时，绝不把超宽/超长截图的短边压低于 Math.max(96, min(reqW, reqH) / 2)，
+     *    保障 650×64、1080×120 等细长横幅截图保持 inSampleSize = 1 锐利清晰。
+     */
     static int calculateInSampleSize(int rawWidth, int rawHeight, int reqWidth, int reqHeight) {
+        if (rawWidth <= 0 || rawHeight <= 0) return 1;
+        int safeReqW = Math.max(1, reqWidth);
+        int safeReqH = Math.max(1, reqHeight);
+        int minReq = Math.min(safeReqW, safeReqH);
+        int minShortEdge = Math.max(MIN_PROTECTED_SHORT_EDGE_PX, minReq / 2);
+        int shortEdge = Math.min(rawWidth, rawHeight);
+        int longEdge = Math.max(rawWidth, rawHeight);
+
         int inSampleSize = 1;
-        if (rawHeight > reqHeight || rawWidth > reqWidth) {
+        if (rawHeight > safeReqH || rawWidth > safeReqW) {
             int halfHeight = rawHeight / 2;
             int halfWidth = rawWidth / 2;
-            while ((halfHeight / inSampleSize) >= reqHeight && (halfWidth / inSampleSize) >= reqWidth) {
+            while ((halfHeight / inSampleSize) >= safeReqH && (halfWidth / inSampleSize) >= safeReqW) {
                 inSampleSize *= 2;
             }
-            while ((rawHeight / inSampleSize) > reqHeight * 2 || (rawWidth / inSampleSize) > reqWidth * 2) {
-                inSampleSize *= 2;
+            while ((rawHeight / inSampleSize) > safeReqH * 2 || (rawWidth / inSampleSize) > safeReqW * 2) {
+                int nextSample = inSampleSize * 2;
+                long curPixels = (long) (rawWidth / inSampleSize) * (long) (rawHeight / inSampleSize);
+                int curMaxEdge = longEdge / inSampleSize;
+                boolean withinMemoryBudget = curPixels <= MAX_DECODE_PIXELS && curMaxEdge <= MAX_DECODE_EDGE_PX;
+                if (withinMemoryBudget && (shortEdge / nextSample) < minShortEdge) {
+                    break;
+                }
+                inSampleSize = nextSample;
             }
+        }
+        while (((long) (rawWidth / inSampleSize) * (long) (rawHeight / inSampleSize)) > MAX_DECODE_PIXELS
+                || (longEdge / inSampleSize) > MAX_DECODE_EDGE_PX) {
+            inSampleSize *= 2;
         }
         return Math.max(1, inSampleSize);
     }

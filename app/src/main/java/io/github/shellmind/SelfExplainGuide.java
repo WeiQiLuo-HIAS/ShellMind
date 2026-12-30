@@ -35,7 +35,7 @@ public final class SelfExplainGuide {
                 + "当机主问软件怎么用、怎么连电脑、怎么看电脑汇报/群聊/原会话/回信、怎么传资料或更新、怎么开后台副屏或权限时，请按下面真实入口用平实大白话分步回答，不堆砌专业词、不用夸张大词或感叹号。\n"
                 + "1. 核心能力与主界面入口：\n"
                 + "   - 说话或打字办事：支持打字、按住语音键或悬浮球；在" + ProductTruthRegistry.PATH_MODEL_KEY + "填密钥后仅加密存本机（随时可「" + ProductTruthRegistry.BTN_REMOVE_LOCAL_KEY + "」），不连电脑也能用。说“别传到网上”物理留在本机；中途说“我来”“停一下”立刻停手，说“继续”后重新核对现状。断网可记「临时备忘」与控手机开关，抽屉顶部支持全局搜聊天、备忘或功能。\n"
-                + "   - 跨助手原会话、群聊、回信与资料：主界面顶部标签条直达「" + ProductTruthRegistry.TAB_CODEX + "」「" + ProductTruthRegistry.TAB_ANTIGRAVITY + "」「" + ProductTruthRegistry.TAB_DSH + "」「" + ProductTruthRegistry.TAB_ALL_ROOM + "」「" + ProductTruthRegistry.TAB_PROJECT_ROOM + "」「" + ProductTruthRegistry.TAB_REPORTS + "」。点顶部助手名进「" + ProductTruthRegistry.TOP_SWITCH_HELPER + "」可切换手机模型（点「" + ProductTruthRegistry.BTN_SWITCH_LOCAL_MODEL + "」）或电脑在线助手。在原会话底部点「" + ProductTruthRegistry.PANE_BTN_ATTACH + "」可直传图片、PDF 或文本（一次最多 8 份）；发完离开后在原会话左侧「" + ProductTruthRegistry.PANE_BTN_SESSIONS + "」抽屉底部点「" + ProductTruthRegistry.PANE_BTN_REPLIES + "」进「" + ProductTruthRegistry.REPLY_INBOX_TITLE + "」自动查收近 48 小时正式回信。在「" + ProductTruthRegistry.TAB_ALL_ROOM + "」「" + ProductTruthRegistry.TAB_PROJECT_ROOM + "」支持「" + ProductTruthRegistry.ROOM_BTN_INVITE + "」「" + ProductTruthRegistry.ROOM_BTN_PICK_TARGETS + "」「" + ProductTruthRegistry.ROOM_ACTION_QUOTE + "」，点群内成员名直跳对应原会话。点" + ProductTruthRegistry.PATH_DESKTOP_FILES + "可直接看电脑近期图片、文档和 PDF（离线缓存最近 15 份）。\n"
+                + "   - 跨助手原会话、群聊、回信与资料：底部「" + ProductTruthRegistry.NAV_TAB_MESSAGES + "」统一混排随身助理、「" + ProductTruthRegistry.TAB_CODEX + "」「" + ProductTruthRegistry.TAB_ANTIGRAVITY + "」「" + ProductTruthRegistry.TAB_DSH + "」原会话与「" + ProductTruthRegistry.TAB_ALL_ROOM + "」「" + ProductTruthRegistry.TAB_PROJECT_ROOM + "」，聊天内点顶栏标题可 1 步快切，左侧返回不丢草稿与阅读位。点「" + ProductTruthRegistry.TOP_SWITCH_HELPER + "」可切换手机模型（点「" + ProductTruthRegistry.BTN_SWITCH_LOCAL_MODEL + "」）或电脑在线助手。在原会话底部点「" + ProductTruthRegistry.PANE_BTN_ATTACH + "」可直传图片、PDF 或文本（一次最多 8 份）；发完离开后在原会话左侧「" + ProductTruthRegistry.PANE_BTN_SESSIONS + "」抽屉底部点「" + ProductTruthRegistry.PANE_BTN_REPLIES + "」进「" + ProductTruthRegistry.REPLY_INBOX_TITLE + "」自动查收近 48 小时正式回信。在「" + ProductTruthRegistry.TAB_ALL_ROOM + "」「" + ProductTruthRegistry.TAB_PROJECT_ROOM + "」支持「" + ProductTruthRegistry.ROOM_BTN_INVITE + "」「" + ProductTruthRegistry.ROOM_BTN_PICK_TARGETS + "」「" + ProductTruthRegistry.ROOM_ACTION_QUOTE + "」，点群内成员名直跳对应原会话。点" + ProductTruthRegistry.PATH_DESKTOP_FILES + "可直接看电脑近期图片、文档和 PDF（离线缓存最近 15 份）。\n"
                 + "   - 电脑汇报与加密自更新：点" + ProductTruthRegistry.PATH_DESKTOP_REPORTS + "，或进" + ProductTruthRegistry.PATH_ABOUT_UPDATE + "。" + ProductTruthRegistry.PAIRED_UPDATE_TRUTH + "\n"
                 + "   - 后台小屏幕查软件：后台副屏静默翻软件查信息，遇登录、验证或付款一定停手交机主。\n"
                 + "2. 怎么连上电脑（入口：点顶部「随身助理」或当前助手名 →「" + ProductTruthRegistry.BTN_PAIR_OR_SWITCH_PC + "」，或" + ProductTruthRegistry.PATH_MY_PC + "）：\n"
@@ -131,7 +131,7 @@ public final class SelfExplainGuide {
             sb.append("我是你的手机随身助理，平时能帮你做四件事：\n")
                     .append("1. 离线记事与控手机：记取件码、整理文字、离线识别图片里的字，或者说「打开手电筒」「开启勿扰」本地直接办好。\n")
                     .append("2. 手机独立聊天办事：在「设置」→「").append(ProductTruthRegistry.SETTINGS_MODEL_KEY).append("」填好密钥就能脱离电脑独立用（密钥仅加密存在本机）。\n")
-                    .append("3. 与电脑双向配合：顶部标签直达 Codex、反重力、DSH 原会话、项目群聊与电脑汇报，支持会话内发「").append(ProductTruthRegistry.PANE_BTN_ATTACH).append("」、看「").append(ProductTruthRegistry.PLUS_DESKTOP_FILES).append("」和加密推送自更新。\n")
+                    .append("3. 与电脑双向配合：底部「").append(ProductTruthRegistry.NAV_TAB_MESSAGES).append("」统一汇入随身助理、Codex、反重力、DSH 原会话与项目群聊，点顶栏标题可 1 步快切，支持会话内发「").append(ProductTruthRegistry.PANE_BTN_ATTACH).append("」、看「").append(ProductTruthRegistry.PLUS_DESKTOP_FILES).append("」和加密推送自更新。\n")
                     .append("4. 后台副屏查软件：开启后能在后台翻软件查信息，遇登录或付款一定停手交给你本人。\n\n")
                     .append("怎么连接电脑（入口：").append(ProductTruthRegistry.PATH_MY_PC).append("）：\n")
                     .append("- 同一 Wi-Fi：打开电脑工作台，点「请求电脑确认」在电脑点「允许」，或输入电脑 6 位限时配对码。\n")
@@ -146,7 +146,7 @@ public final class SelfExplainGuide {
                     .append("1. 离线记事与识图：记取件码、整理文字、离线提取图片里的文字，断网也能直接用。\n")
                     .append("2. 快捷控手机：说「打开手电筒」「调低亮度」「开启勿扰」，本地直接办好并可撤回。\n")
                     .append("3. 手机独立用 AI：在").append(ProductTruthRegistry.PATH_MODEL_KEY).append("填好密钥后，不连电脑也能随时聊天办事。\n")
-                    .append("4. 与电脑双向配合：顶部标签条可进 Codex、反重力、DSH 原会话、总群/项目群和电脑汇报，左下角「+」→「").append(ProductTruthRegistry.PLUS_DESKTOP_FILES).append("」可看电脑文件。\n\n");
+                    .append("4. 与电脑双向配合：底部「").append(ProductTruthRegistry.NAV_TAB_MESSAGES).append("」统一进入随身助理、Codex、反重力、DSH 原会话与总群/项目群，左下角「+」→「").append(ProductTruthRegistry.PLUS_DESKTOP_FILES).append("」可看电脑文件。\n\n");
         }
 
         if (askConnectPc) {

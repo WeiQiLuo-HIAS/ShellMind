@@ -8,6 +8,7 @@ import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
 import android.net.wifi.WifiManager;
 import android.os.Build;
+import android.os.Looper;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -50,8 +51,34 @@ import java.util.regex.Pattern;
 final class ExoPairingDiscoveryClient {
 
     private static final String LOG_AREA = "PairingDiscovery";
+    private static final long HOTSPOT_CACHE_TTL_MS = 2_500L;
+    private static final AtomicBoolean hotspotRefreshInFlight = new AtomicBoolean(false);
+    private static volatile boolean cachedHotspotActive = false;
+    private static volatile long cachedHotspotAtMs = 0L;
+    private static volatile boolean wifiApMethodResolved = false;
+    private static volatile java.lang.reflect.Method cachedWifiApMethod = null;
 
     private ExoPairingDiscoveryClient() {}
+
+    static void invalidateHotspotCache() {
+        cachedHotspotAtMs = 0L;
+    }
+
+    static void refreshHotspotCacheAsync(Context ctx) {
+        if (ctx == null) return;
+        final Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        if (!hotspotRefreshInFlight.compareAndSet(false, true)) return;
+        AppExecutors.runIo(() -> {
+            try {
+                boolean active = computeMobileHotspotActiveBlocking(app);
+                cachedHotspotActive = active;
+                cachedHotspotAtMs = System.currentTimeMillis();
+            } catch (Throwable ignored) {
+            } finally {
+                hotspotRefreshInFlight.set(false);
+            }
+        });
+    }
 
     static List<String> parseHubDiscoveryReply(String jsonBody, String senderIp, String localDeviceId) {
         Set<String> out = new LinkedHashSet<>();
@@ -164,19 +191,44 @@ final class ExoPairingDiscoveryClient {
     }
 
     static boolean isMobileHotspotActive(Context ctx) {
+        Looper mainLooper = Looper.getMainLooper();
+        boolean onMainThread = mainLooper != null && Looper.myLooper() == mainLooper;
+        long now = System.currentTimeMillis();
+        if (onMainThread) {
+            // 严禁在主线程触发 reflectIsWifiApEnabled 或枚举网卡造成掉帧：直接返回缓存并去重异步刷新
+            if (cachedHotspotAtMs <= 0L || (now - cachedHotspotAtMs) >= HOTSPOT_CACHE_TTL_MS) {
+                refreshHotspotCacheAsync(ctx);
+            }
+            return cachedHotspotActive;
+        }
+        // 后台线程：在 Android 真机上复用极短窗口缓存减少重复反射；纯 JVM 单测（mainLooper == null）每次直测保证确定性
+        if (mainLooper != null && cachedHotspotAtMs > 0L && (now - cachedHotspotAtMs) < 800L) {
+            return cachedHotspotActive;
+        }
+        boolean active = computeMobileHotspotActiveBlocking(ctx);
+        cachedHotspotActive = active;
+        cachedHotspotAtMs = now;
+        return active;
+    }
+
+    private static boolean computeMobileHotspotActiveBlocking(Context ctx) {
         if (ctx != null) {
             try {
-                WifiManager wm = (WifiManager) ctx.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+                WifiManager wm = (WifiManager) app.getSystemService(Context.WIFI_SERVICE);
                 if (wm != null) {
-                    java.lang.reflect.Method m = wm.getClass().getDeclaredMethod("isWifiApEnabled");
-                    m.setAccessible(true);
-                    Object res = m.invoke(wm);
-                    if (res instanceof Boolean && ((Boolean) res)) {
-                        return true;
+                    java.lang.reflect.Method m = resolveWifiApMethod(wm);
+                    if (m != null) {
+                        Object res = m.invoke(wm);
+                        if (res instanceof Boolean && ((Boolean) res)) {
+                            return true;
+                        }
                     }
                 }
             } catch (Throwable err) {
-                ExoRemoteClient.logWarn(LOG_AREA, "reflectIsWifiApEnabled", err);
+                // 反射受限后静默降级为网卡枚举，避免高频打印告警
+                wifiApMethodResolved = true;
+                cachedWifiApMethod = null;
             }
         }
         boolean wifiConnected = ctx != null && WirelessAdbPairer.isWifiConnected(ctx);
@@ -204,6 +256,27 @@ final class ExoPairingDiscoveryClient {
             ExoRemoteClient.logWarn(LOG_AREA, "scanHotspotInterfaces", err);
         }
         return false;
+    }
+
+    private static java.lang.reflect.Method resolveWifiApMethod(WifiManager wm) {
+        if (wifiApMethodResolved) {
+            return cachedWifiApMethod;
+        }
+        synchronized (ExoPairingDiscoveryClient.class) {
+            if (wifiApMethodResolved) {
+                return cachedWifiApMethod;
+            }
+            try {
+                java.lang.reflect.Method m = wm.getClass().getDeclaredMethod("isWifiApEnabled");
+                m.setAccessible(true);
+                cachedWifiApMethod = m;
+            } catch (Throwable ignored) {
+                cachedWifiApMethod = null;
+            } finally {
+                wifiApMethodResolved = true;
+            }
+            return cachedWifiApMethod;
+        }
     }
 
     static String buildScanNotFoundGuidance(boolean isHotspotActive) {
@@ -1910,5 +1983,188 @@ final class ExoPairingDiscoveryClient {
             }
         }
         return new ExoRemoteClient.AutoReconnectResult(false, null, null, discovered);
+    }
+
+    /**
+     * 全通道并发探测可用配对目标（供 6 位码与电脑确认配对零前置拦截使用）：
+     * 绝不因未连 Wi-Fi 就一刀切拒绝，而是同步并发探测三路通道：
+     * 1. USB 反向代理（http://127.0.0.1:18956 及已有回环口）；
+     * 2. 局域网已发现电脑（含实时 UDP 8956 重发现与已保存主机 LAN 地址）；
+     * 3. 已保存的公网中继地址（HostProfile.customFrpUrl / remoteUrls / ConfigManager 远程候选）。
+     * 返回按 USB -> LAN -> REMOTE 排序的所有可达基地址（规范化为 /api/workbench-v2）。
+     */
+    static List<String> discoverAllReachablePairingTargets(Context ctx, String explicitHint) {
+        if (ctx == null || ConfigManager.isCleanShieldStealthActive(ctx)) {
+            return Collections.emptyList();
+        }
+        final Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        final String token = ConfigManager.getHubToken(app);
+
+        final Set<String> usbCands = new LinkedHashSet<>();
+        final Set<String> lanCands = new LinkedHashSet<>();
+        final Set<String> remoteCands = new LinkedHashSet<>();
+
+        // 1) USB 反向代理候选
+        if (!ExoRemoteClient.testDisableLocalhostDefaultPortsDiscovery) {
+            usbCands.add("http://127.0.0.1:" + ExoRemoteClient.DEFAULT_ENGINE_PORT + "/api/workbench-v2");
+        }
+        String ephUsb = ExoRemoteClient.normalizeExoBaseUrl(ConfigManager.getEphemeralUsbHubUrl());
+        if (!ephUsb.isEmpty()) usbCands.add(ephUsb);
+        String lastUsb = ExoRemoteClient.normalizeExoBaseUrl(ExoRemoteClient.getLastDetectedUsbOrigin());
+        if (!lastUsb.isEmpty()) usbCands.add(lastUsb);
+
+        // 2) 显式提示 + 已缓存发现地址 + 已保存主机的 USB / LAN / REMOTE 地址
+        classifyPairingCandidate(explicitHint, usbCands, lanCands, remoteCands);
+        classifyPairingCandidate(ExoRemoteClient.getLastDiscoveredHubUrl(), usbCands, lanCands, remoteCands);
+        classifyPairingCandidate(ConfigManager.getHubUrl(app), usbCands, lanCands, remoteCands);
+        String savedCsv = ConfigManager.getHubCandidates(app);
+        if (savedCsv != null && !savedCsv.trim().isEmpty()) {
+            for (String item : savedCsv.split(",")) {
+                classifyPairingCandidate(item, usbCands, lanCands, remoteCands);
+            }
+        }
+        for (ExoRemoteClient.DiscoveredEngineHost d : ExoRemoteClient.getLastDiscoveredEngineHosts()) {
+            if (d == null) continue;
+            classifyPairingCandidate(d.usbUrl, usbCands, lanCands, remoteCands);
+            for (String u : d.lanUrls) classifyPairingCandidate(u, usbCands, lanCands, remoteCands);
+            for (String u : d.remoteUrls) classifyPairingCandidate(u, usbCands, lanCands, remoteCands);
+        }
+        for (ExoHostProfileStore.HostProfile h : ExoHostProfileStore.listHosts(app)) {
+            if (h == null) continue;
+            classifyPairingCandidate(h.usbUrl, usbCands, lanCands, remoteCands);
+            for (String u : h.lanUrls) classifyPairingCandidate(u, usbCands, lanCands, remoteCands);
+            classifyPairingCandidate(h.customFrpUrl, usbCands, lanCands, remoteCands);
+            for (String u : h.remoteUrls) classifyPairingCandidate(u, usbCands, lanCands, remoteCands);
+        }
+
+        // 3) 若可能存在局域网/热点接口，并发补跑一次快速 UDP 8956 重发现（不依赖 Wi-Fi 强门禁）
+        final Set<String> udpFreshLan = Collections.synchronizedSet(new LinkedHashSet<>());
+        final Set<String> udpFreshRemote = Collections.synchronizedSet(new LinkedHashSet<>());
+        final CountDownLatch udpLatch = new CountDownLatch(1);
+        boolean tryUdp = !ExoRemoteClient.isCellularOnlyWithoutLanOrHotspot(app)
+                || !ExoRemoteClient.listActiveLocalLanInterfaces().isEmpty();
+        if (tryUdp) {
+            AppExecutors.runIo(() -> {
+                try {
+                    List<ExoRemoteClient.DiscoveredEngineHost> fresh = discoverEnginesViaUdp8956(app, 900);
+                    for (ExoRemoteClient.DiscoveredEngineHost d : fresh) {
+                        if (d == null) continue;
+                        for (String u : d.lanUrls) {
+                            String norm = ExoRemoteClient.normalizeExoBaseUrl(u);
+                            if (!norm.isEmpty()) udpFreshLan.add(norm);
+                        }
+                        for (String u : d.remoteUrls) {
+                            String norm = ExoRemoteClient.normalizeExoBaseUrl(u);
+                            if (!norm.isEmpty()) udpFreshRemote.add(norm);
+                        }
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    udpLatch.countDown();
+                }
+            });
+        } else {
+            udpLatch.countDown();
+        }
+
+        // 先对已知三路候选并发探活
+        List<String> initialAll = new ArrayList<>();
+        initialAll.addAll(usbCands);
+        initialAll.addAll(lanCands);
+        initialAll.addAll(remoteCands);
+        Set<String> reachableOrdered = probeReachablePairingBasesConcurrent(app, initialAll, token, 1400L);
+
+        // 等待 UDP 8956 快速发现收口，若有新发现的 LAN/远程地址则立即追加探活
+        try {
+            udpLatch.await(1050L, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
+        List<String> extraFromUdp = new ArrayList<>();
+        for (String u : udpFreshLan) {
+            if (!initialAll.contains(u)) extraFromUdp.add(u);
+        }
+        for (String u : udpFreshRemote) {
+            if (!initialAll.contains(u)) extraFromUdp.add(u);
+        }
+        if (!extraFromUdp.isEmpty()) {
+            reachableOrdered.addAll(probeReachablePairingBasesConcurrent(app, extraFromUdp, token, 900L));
+        }
+
+        // 按 USB -> LAN -> REMOTE 重新整理顺序
+        List<String> outUsb = new ArrayList<>();
+        List<String> outLan = new ArrayList<>();
+        List<String> outRemote = new ArrayList<>();
+        for (String base : reachableOrdered) {
+            if (ConfigManager.isUsbLoopbackUrl(base)) {
+                outUsb.add(base);
+            } else if (ExoRemoteClient.isRfc1918PrivateLanHost(base)) {
+                outLan.add(base);
+            } else {
+                outRemote.add(base);
+            }
+        }
+        List<String> ordered = new ArrayList<>(outUsb.size() + outLan.size() + outRemote.size());
+        ordered.addAll(outUsb);
+        ordered.addAll(outLan);
+        ordered.addAll(outRemote);
+        return ordered;
+    }
+
+    private static void classifyPairingCandidate(
+            String raw,
+            Set<String> usbOut,
+            Set<String> lanOut,
+            Set<String> remoteOut
+    ) {
+        if (raw == null || raw.trim().isEmpty()) return;
+        String norm = ExoRemoteClient.normalizeExoBaseUrl(raw);
+        if (norm.isEmpty()) return;
+        if (ConfigManager.isUsbLoopbackUrl(norm)) {
+            usbOut.add(norm);
+        } else if (ExoRemoteClient.isRfc1918PrivateLanHost(norm)) {
+            lanOut.add(norm);
+        } else if (norm.startsWith("http://") || norm.startsWith("https://")) {
+            remoteOut.add(norm);
+        }
+    }
+
+    private static Set<String> probeReachablePairingBasesConcurrent(
+            Context ctx,
+            List<String> bases,
+            String token,
+            long budgetMs
+    ) {
+        Set<String> hits = new LinkedHashSet<>();
+        if (bases == null || bases.isEmpty()) return hits;
+        int threads = Math.max(1, Math.min(16, bases.size()));
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        CompletionService<ProbeHit> ecs = new ExecutorCompletionService<>(pool);
+        try {
+            for (final String base : bases) {
+                ecs.submit(() -> probeBaseStatus(ctx, base, token, true));
+            }
+            long deadline = System.currentTimeMillis() + Math.max(400L, budgetMs);
+            int remaining = bases.size();
+            while (remaining > 0) {
+                long rem = deadline - System.currentTimeMillis();
+                if (rem <= 0L) break;
+                Future<ProbeHit> f = ecs.poll(rem, TimeUnit.MILLISECONDS);
+                if (f == null) break;
+                remaining--;
+                try {
+                    ProbeHit h = f.get();
+                    if (h != null && h.base != null && !h.base.isEmpty()
+                            && (h.isAuthorized() || h.isAuthRequired())) {
+                        hits.add(h.base);
+                    }
+                } catch (Throwable ignored) {}
+            }
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        } finally {
+            pool.shutdownNow();
+        }
+        return hits;
     }
 }

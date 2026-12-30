@@ -1,10 +1,26 @@
-# ShellMind（随身外骨骼）架构设计蓝图 (`v3.3.0`)
+# ShellMind（随身外骨骼）架构设计蓝图 (`v4.6.1`)
 
-> 本文件描述 **ShellMind（随身外骨骼）`v3.3.0`** 的真实工程架构：2×3 满屏 6 标签驾驶舱、写后真值核验与诚实拒绝、Android 14/15 6/6 `appops` 授权与纯本机 SPAKE2 无线调试配对、零硬编码设备原生应用解析与 0 节点视觉兜底、零固定端口假设的动态端口协商与手机热点 SoftAP 发现、通用标准 Streamable-HTTP MCP (`/mcp`) 与自描述伴侣网关、以及电脑端 **[DSH 外骨骼工作台（dsh-exoskeleton）](https://github.com/WeiQiLuo-HIAS/dsh-exoskeleton)** 双层大脑隔离（`📱 随身主脑` + `🏃 外勤轻骑`）与 5 通道一键补救架构（Joint Contract v2）。
+> 本文件描述 **ShellMind（随身外骨骼）`v4.6.1`** 的真实工程架构：微信/Telegram 级 3-Tab 单一主画布（消息 / 百宝箱 / 我的）与 4 类平等空间统一账本（`RecentSpacesStore`）、聊天内 1 步快切（`QuickSpaceSwitcherSheet`）与 Android 15 四层无损侧滑返回、嵌入式原会话与群聊秒刷上屏（乐观气泡 + 发前滚底判定 + `room.updated` / `session.updated` 实时推送 + 讨论串新回复自动显形）、写后真值核验与诚实拒绝、Android 14/15 6/6 `appops` 授权与纯本机 SPAKE2 无线调试配对、零硬编码设备原生应用解析与 0 节点视觉兜底、通用标准 Streamable-HTTP MCP (`/mcp`) 与电脑端 **[DSH 外骨骼工作台（dsh-exoskeleton）](https://github.com/WeiQiLuo-HIAS/dsh-exoskeleton)** 全双工 E2EE 协同架构。
 
 ---
 
 ## 1. 设计哲学与核心定位
+
+### 人机协同的五个设计问题
+
+**内部能力越丰富，用户完成同一件事需要理解的东西应该越少。** 人说出愿望，Agent 负责组织工作。人可以随时看过程、补条件、改方向、停止和取回结果。即使不通过对话，也能从当前对象或常用入口找到相应操作。
+
+1. 它能独立解决什么问题？
+2. 其他功能能不能直接调用它？
+3. Agent 能不能通过自然的工作过程发现并使用它？
+4. 它产生的结果能不能被其他功能继续使用？
+5. 用户完全不知道这个功能叫什么，能不能仍然享受到它的价值？
+
+先看已有能力能否组合，缺的部分允许新做。为每项能力留下清楚的输入、可取回的结果和可替换的调用入口。用一次真实操作回答上面的问题，不给用户增加五项表单，也不要求 Agent 每次填报告。
+
+例如，用户选中一张图说“请几个人分别看看这版”。系统应沿用所选版本，按用户意愿邀请参与者，回到原处给出分歧与建议。用户再说“按第二个办法做”，才把决定和对应版本交给任务面板。用户无需事先知道怎么建群、开题或派单。
+
+### 平台定位与实现原则
 
 - **核心定位**：免 Root Android 原生多会话随身外骨骼 AI 助手、**通用自描述 MCP 手机伴侣** & **DSH 外骨骼工作台（`dsh-exoskeleton`）** 无线协同端，纯 Java 原生构建（零 Termux 依赖、零遥测上报、零商业包名硬编码、零固定端口硬编码假定）。
 - **四大设计哲学**：
@@ -15,11 +31,14 @@
 
 ---
 
-## 2. 2×3 满屏 6 标签驾驶舱 & 原生多会话调度底座 (`HarnessSessionStore`)
+## 2. 单一主画布 3-Tab 导航、统一消息列表 & 原生多会话调度底座 (`HarnessSessionStore` + `RecentSpacesStore`)
 
-- **2×3 满屏 6 标签驾驶舱 (`MainActivity`)**：
-  - 顶部导航采用 2 行 × 3 列无溢出网格布局：**`💬 AI 对话`**、**`🖥 电脑联动`**、**`🎛 快捷操作`**、**`🗂 能力清单`**、**`📒 备忘习惯`**、**`🩺 体检授权`**，窄屏手机无需横向滚动即可一屏直达全部核心能力。
-  - 底栏左下角内置 **`↩` 撤回按钮**，支持随时回滚最近一次本机状态快照（手电筒、亮度、静音、勿扰、隐身模式）。
+- **3-Tab 极简底部导航与单一主画布 (`MainActivity` + `MobileRedesignViews`)**：
+  - 底部固定 3 个平等标签：**消息**（统一消息列表首页：置顶区 + 最近活跃区混排随身助理、电脑原会话与项目群/大群，支持搜索、`+ 新建` 与 `全部 / 群聊 / 反重力 / Codex / 随身` 轻筛选胶囊，长按可置顶/取消置顶）、**百宝箱**（手机独立能力 + 电脑联动工具）、**我的**（4 卡片设置与连接控制台）。
+  - 点击任意对话或群聊均在 `MainActivity` 唯一 `Window` 内的主画布（`assistantPageContainer` / `activeChatStageHost`）以嵌入式 View 模式原地打开，隐藏底部导航栏；`RemoteConversationPane` 与 `ProjectRoomDialog` 均为一级嵌入式控制器，点击顶栏标题呼出 `QuickSpaceSwitcherSheet` 实现 1 步跨会话/群互切。
+  - 统一四层无损侧滑返回（Android 13+ `OnBackInvokedCallback` + `onBackPressed`）：层级 1 关闭内部浮层（快切面板 / 抽屉 / 讨论串 / `+` 栏 / 右预览）；层级 2 无损保存草稿、滚动位与热缓存后退回 Tab 0「消息」（绝不洗回本地会话）；层级 3 百宝箱/我的切回 Tab 0「消息」；层级 4 在消息首页 2 秒内再划一次退出应用防误退。
+  - `TurnReplyActivity` 与 `DesktopReportActivity` 点击进入原会话或关联讨论时通过 `EXTRA_OPEN_SPACE_*` Intent 路由回 `MainActivity` 单一主画布，保持全局零全屏割裂弹窗。
+  - 随身聊天空白欢迎态以外自动收起重复快捷胶囊，最大化手机聊天视野；底栏支持 `↩` 撤回最近一次本机状态快照。
 - **持久化目录结构**：
   - `files/harness_sessions/index.json`：维护全量会话元数据（`id`、`title`、状态 `idle/running/paused_checkpoint`、断点上下文 `checkpoint`、消息计数、时间戳）与 `activeSessionId`。
   - `files/harness_sessions/<sessionId>/timeline.jsonl`：单调追加渲染事件流（`user` / `thought` / `tool` / `checkpoint` / `assistant` / `system`），超大 base64 多模态附件落盘前外部归档，避免撑爆索引。

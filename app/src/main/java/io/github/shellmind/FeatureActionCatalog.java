@@ -17,6 +17,7 @@ public final class FeatureActionCatalog {
     public static final String ACTION_PAIR_PC = "pair_pc";
     public static final String ACTION_DESKTOP_REPORTS = "desktop_reports";
     public static final String ACTION_PROJECT_ROOM = "project_room";
+    public static final String ACTION_MULTI_BRAIN_TOPIC = "multi_brain_topic";
     public static final String ACTION_APP_UPDATE = "app_update";
     public static final String ACTION_TURN_REPLIES = "turn_replies";
     public static final String ACTION_PC_FILES = "pc_files";
@@ -71,6 +72,13 @@ public final class FeatureActionCatalog {
                     "打开总群或项目群，邀请会话、定向发送并点成员直跳原会话",
                     new String[]{"群聊", "项目群", "项目群聊", "总群", "拉群", "邀请会话", "群消息"},
                     new String[]{"打开项目群聊", "打开项目群", "打开总群", "项目群聊", "看群聊", "进项目群"}
+            ),
+            new ActionEntry(
+                    ACTION_MULTI_BRAIN_TOPIC,
+                    "多脑讨论 / 发起议题",
+                    "免绑项目，一句大白话拉几位助手一起讨论或匿名盲评一个问题",
+                    new String[]{"多脑", "多脑讨论", "自由议题", "发起议题", "匿名讨论", "自由帖", "盲评", "几个脑子", "多模型讨论", "话题讨论"},
+                    new String[]{"多脑讨论", "发起议题", "发起自由议题", "匿名讨论", "匿名讨论一下", "开个自由帖", "多找几个脑子想想", "找几个脑子想想", "叫几个ai一起讨论"}
             ),
             new ActionEntry(
                     ACTION_APP_UPDATE,

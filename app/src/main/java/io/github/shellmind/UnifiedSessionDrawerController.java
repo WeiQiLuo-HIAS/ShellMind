@@ -121,6 +121,8 @@ public final class UnifiedSessionDrawerController {
 
         void onSessionSelected(HarnessV2Contracts.UnifiedSessionItem item);
 
+        default void onSessionLongClicked(HarnessV2Contracts.UnifiedSessionItem item) {}
+
         void onNewLocalChatRequested();
 
         void onUtilityActionSelected(UtilityAction action);
@@ -590,6 +592,13 @@ public final class UnifiedSessionDrawerController {
         }
         line.addView(marks, WRAP, WRAP);
         clickable(line, v -> { if (callbacks != null) callbacks.onSessionSelected(item); });
+        line.setOnLongClickListener(v -> {
+            if (callbacks != null) {
+                callbacks.onSessionLongClicked(item);
+                return true;
+            }
+            return false;
+        });
         return line;
     }
 

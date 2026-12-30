@@ -100,11 +100,11 @@ public class M4MainShellAndDialogsAuditFixTest {
     public void routeThreeStatesAreStrictlyOneToOneAndSavingLocalKeyNeverLocksLocalOnly() {
         assertEquals(3, MobileRedesignViews.ROUTE_MODE_OPTIONS.length);
         assertEquals("local_only", MobileRedesignViews.ROUTE_MODE_OPTIONS[0][0]);
-        assertEquals("仅手机（local_only）", MobileRedesignViews.ROUTE_MODE_OPTIONS[0][1]);
+        assertEquals("仅用手机", MobileRedesignViews.ROUTE_MODE_OPTIONS[0][1]);
         assertEquals("auto", MobileRedesignViews.ROUTE_MODE_OPTIONS[1][0]);
-        assertEquals("智能协同·优先手机（auto）", MobileRedesignViews.ROUTE_MODE_OPTIONS[1][1]);
+        assertEquals("智能协同（优先手机）", MobileRedesignViews.ROUTE_MODE_OPTIONS[1][1]);
         assertEquals("prefer_exo", MobileRedesignViews.ROUTE_MODE_OPTIONS[2][0]);
-        assertEquals("优先电脑（prefer_exo）", MobileRedesignViews.ROUTE_MODE_OPTIONS[2][1]);
+        assertEquals("优先电脑", MobileRedesignViews.ROUTE_MODE_OPTIONS[2][1]);
 
         assertEquals("local_only", MobileRedesignViews.normalizeRouteModeKey("local_only"));
         assertEquals("auto", MobileRedesignViews.normalizeRouteModeKey("auto"));
@@ -113,9 +113,13 @@ public class M4MainShellAndDialogsAuditFixTest {
         assertEquals("prefer_exo", MobileRedesignViews.normalizeRouteModeKey("prefer_exo"));
         assertEquals("prefer_exo", MobileRedesignViews.normalizeRouteModeKey("desktop_first"));
 
-        assertEquals("仅手机（local_only）", MobileRedesignViews.formatRouteModeLabel("local_only"));
-        assertEquals("智能协同·优先手机（auto）", MobileRedesignViews.formatRouteModeLabel("auto"));
-        assertEquals("优先电脑（prefer_exo）", MobileRedesignViews.formatRouteModeLabel("prefer_exo"));
+        assertEquals("仅用手机", MobileRedesignViews.formatRouteModeLabel("local_only"));
+        assertEquals("智能协同（优先手机）", MobileRedesignViews.formatRouteModeLabel("auto"));
+        assertEquals("优先电脑", MobileRedesignViews.formatRouteModeLabel("prefer_exo"));
+        for (String[] opt : MobileRedesignViews.ROUTE_MODE_OPTIONS) {
+            assertFalse("User-facing route label must not expose internal enum: " + opt[1],
+                    opt[1].contains("local_only") || opt[1].contains("prefer_exo") || opt[1].contains("auto"));
+        }
 
         // 填写本地模型密钥后不再强行锁死 local_only
         assertEquals("auto", MainActivity.resolveRouteModeAfterSavingLocalKey("auto", true));
@@ -313,24 +317,25 @@ public class M4MainShellAndDialogsAuditFixTest {
         assertTrue("Active virtual display during agent loop should show running state",
                 MainActivity.resolveRealBgStealthTaskActive(true, false, 5, true));
 
-        // 2. isChatPaneVisible 按实际 Tab 与弹窗遮挡诚实返回
+        // 2. isChatPaneVisible 按单主画布阶段、Tab 与遮挡状态诚实返回
         assertTrue(MainActivity.computeChatPaneVisible(
-                MobileRedesignViews.TAB_ASSISTANT, false, false, false, false));
-        assertFalse(MainActivity.computeChatPaneVisible(
-                MobileRedesignViews.TAB_ROOMS, false, false, false, false));
+                MainActivity.StageMode.LOCAL_CHAT, MobileRedesignViews.TAB_MESSAGES, false, false, false, false));
+        assertFalse("Messages list root is not active local chat stage",
+                MainActivity.computeChatPaneVisible(
+                        MainActivity.StageMode.TAB_ROOT, MobileRedesignViews.TAB_MESSAGES, false, false, false, false));
         assertFalse(MainActivity.computeChatPaneVisible(
                 MobileRedesignViews.TAB_TOOLBOX, false, false, false, false));
         assertFalse(MainActivity.computeChatPaneVisible(
                 MobileRedesignViews.TAB_ME, false, false, false, false));
         assertFalse("ProjectRoomDialog covering chat must return false",
                 MainActivity.computeChatPaneVisible(
-                        MobileRedesignViews.TAB_ASSISTANT, true, false, false, false));
+                        MobileRedesignViews.TAB_MESSAGES, true, false, false, false));
         assertFalse("RemoteConversationPane covering chat must return false",
                 MainActivity.computeChatPaneVisible(
-                        MobileRedesignViews.TAB_ASSISTANT, false, true, false, false));
+                        MobileRedesignViews.TAB_MESSAGES, false, true, false, false));
         assertFalse("Open mobile drawer must return false",
                 MainActivity.computeChatPaneVisible(
-                        MobileRedesignViews.TAB_ASSISTANT, false, false, true, false));
+                        MobileRedesignViews.TAB_MESSAGES, false, false, true, false));
 
         // 3. 左边缘滑动避开横向滑动容器与 Android 10+ 系统手势区
         assertFalse(MainActivity.shouldTrackEdgeDrawerOpen(false, 10f, 0, 80, true));

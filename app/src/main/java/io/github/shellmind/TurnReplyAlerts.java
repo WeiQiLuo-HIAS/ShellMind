@@ -92,7 +92,7 @@ final class TurnReplyAlerts {
             TurnReplyIndex idx=index(ctx,host);
             TurnReplyIndex.Ref r=idx.finish(t,result,visible,System.currentTimeMillis());
             if(!reading)changed(id);
-            if(visible && result.completed)cancel(ctx,id);
+            if(visible && result.completed && !result.replyUnavailable)cancel(ctx,id);
             if(r!=null && allowed(ctx,host) && idx.enabled())post(ctx,host,r);
         } catch(RuntimeException ignored){ /* Receipt remains available even if Android refuses a notification. */ }
     }

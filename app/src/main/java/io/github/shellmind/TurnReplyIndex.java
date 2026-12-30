@@ -56,8 +56,14 @@ final class TurnReplyIndex {
             RemoteTurnStore.Entry found=null;
             for(RemoteTurnStore.Entry e:entries) {
                 if(!request.equals(e.route.requestId))continue;
-                if(found!=null || e.at<=0 || !e.messageHash.matches("[0-9a-f]{64}") ||
-                        (e.route.completed ? !e.replyHash.matches("[0-9a-f]{64}") : !e.replyHash.isEmpty()) ||
+                boolean allowEmptyDigest = ("completed_no_reply".equals(e.route.state) && !e.route.replyUnavailable)
+                        || ("replied".equals(e.route.state) && e.route.replyUnavailable);
+                boolean digestInvalid = e.route.completed
+                        ? (allowEmptyDigest
+                            ? !e.replyHash.isEmpty()
+                            : (e.route.replyUnavailable || !e.replyHash.matches("[0-9a-f]{64}")))
+                        : (!e.replyHash.isEmpty() || e.route.replyUnavailable);
+                if(found!=null || e.at<=0 || !e.messageHash.matches("[0-9a-f]{64}") || digestInvalid ||
                         (e.route.deliveryId.isEmpty() ? e.route.terminal : !safe(e.route.deliveryId,512)))
                     throw new IllegalStateException("本机原请求记录不完整或重复，请回原会话核对。");
                 found=e;
@@ -158,8 +164,11 @@ final class TurnReplyIndex {
     /** Only the first confirmed terminal answer may create a system notification. */
     Ref finish(Target t,Receipt receipt,boolean visible,long now) {
         if(!receipt.terminal || !safe(receipt.deliveryId,512))return null;
-        boolean finalAnswer=receipt.completed && !receipt.reply.trim().isEmpty() && "replied".equals(receipt.state);
-        if(!finalAnswer && !receipt.state.matches("done|rejected|failed"))return null;
+        boolean finalAnswer=receipt.completed && !receipt.replyUnavailable
+                && !receipt.reply.trim().isEmpty() && "replied".equals(receipt.state);
+        if(!finalAnswer && (receipt.replyUnavailable
+                || !receipt.state.matches("done|rejected|failed|completed_no_reply")
+                || (receipt.completed && ("failed".equals(receipt.state) || "rejected".equals(receipt.state)))))return null;
         synchronized(LOCK) {
             String id=token(pair,t,receipt.requestId);
             List<Ref> rows=restore();

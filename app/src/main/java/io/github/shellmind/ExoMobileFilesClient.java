@@ -19,8 +19,188 @@ import java.util.UUID;
 final class ExoMobileFilesClient {
 
     private static final String LOG_AREA = "MobileFiles";
+    static final int MAX_PREVIEW_DOWNLOAD_BYTES = 12 * 1024 * 1024;
 
     private ExoMobileFilesClient() {}
+
+    static boolean isHtmlHint(String name, String mime) {
+        String lowMime = mime == null ? "" : mime.trim().toLowerCase(java.util.Locale.ROOT);
+        if (lowMime.startsWith("text/html") || lowMime.contains("xhtml")) return true;
+        String lowName = name == null ? "" : name.trim().toLowerCase(java.util.Locale.ROOT);
+        return lowName.endsWith(".html") || lowName.endsWith(".htm");
+    }
+
+    static boolean isImageHint(String name, String mime) {
+        String lowMime = mime == null ? "" : mime.trim().toLowerCase(java.util.Locale.ROOT);
+        if (lowMime.startsWith("image/")) return true;
+        String lowName = name == null ? "" : name.trim().toLowerCase(java.util.Locale.ROOT);
+        return lowName.endsWith(".png") || lowName.endsWith(".jpg") || lowName.endsWith(".jpeg")
+                || lowName.endsWith(".webp") || lowName.endsWith(".gif") || lowName.endsWith(".bmp")
+                || lowName.endsWith(".svg");
+    }
+
+    static boolean isPdfHint(String name, String mime) {
+        String lowMime = mime == null ? "" : mime.trim().toLowerCase(java.util.Locale.ROOT);
+        if ("application/pdf".equals(lowMime)) return true;
+        String lowName = name == null ? "" : name.trim().toLowerCase(java.util.Locale.ROOT);
+        return lowName.endsWith(".pdf");
+    }
+
+    private static String extractWorkspaceLeaf(String workspaceDir) {
+        if (workspaceDir == null || workspaceDir.trim().isEmpty()) return "";
+        String norm = workspaceDir.trim().replace('\\', '/');
+        while (norm.endsWith("/") && norm.length() > 1) {
+            norm = norm.substring(0, norm.length() - 1);
+        }
+        int slash = norm.lastIndexOf('/');
+        return slash >= 0 ? norm.substring(slash + 1) : norm;
+    }
+
+    public static final class PushedPreviewFile {
+        public final String fileId;
+        public final String name;
+        public final String label;
+        public final String mime;
+        public final long size;
+        public final boolean isImage;
+        public final boolean isPdf;
+        public final boolean isHtml;
+
+        public PushedPreviewFile(
+                String fileId,
+                String name,
+                String label,
+                String mime,
+                long size,
+                boolean isImage,
+                boolean isPdf,
+                boolean isHtml
+        ) {
+            this.fileId = fileId != null ? fileId.trim() : "";
+            this.name = name != null ? name.trim() : "";
+            this.label = label != null ? label.trim() : "";
+            this.mime = mime != null && !mime.trim().isEmpty() ? mime.trim() : "application/octet-stream";
+            this.size = Math.max(0L, size);
+            this.isImage = isImage || isImageHint(this.name, this.mime);
+            this.isPdf = isPdf || isPdfHint(this.name, this.mime);
+            this.isHtml = isHtml || isHtmlHint(this.name, this.mime);
+        }
+
+        public String displayName() {
+            if (!label.isEmpty()) return label;
+            if (!name.isEmpty()) return name;
+            return "推送文件";
+        }
+    }
+
+    public static final class PushedPreviewItem {
+        public final String versionId;
+        public final String label;
+        public final String kind;
+        public final String workspaceDir;
+        public final String workspaceName;
+        public final String registeredAt;
+        public final boolean isCurrent;
+        public final boolean isApproved;
+        public final String primaryFileId;
+        public final String primaryName;
+        public final String primaryMime;
+        public final long primarySize;
+        public final boolean isHtml;
+        public final boolean isImage;
+        public final boolean isPdf;
+        public final List<PushedPreviewFile> files;
+
+        public PushedPreviewItem(
+                String versionId,
+                String label,
+                String kind,
+                String workspaceDir,
+                String workspaceName,
+                String registeredAt,
+                boolean isCurrent,
+                boolean isApproved,
+                String primaryFileId,
+                String primaryName,
+                String primaryMime,
+                long primarySize,
+                boolean isHtml,
+                boolean isImage,
+                boolean isPdf,
+                List<PushedPreviewFile> files
+        ) {
+            this.versionId = versionId != null ? versionId.trim() : "";
+            this.label = label != null ? label.trim() : "";
+            this.kind = kind != null ? kind.trim().toLowerCase(java.util.Locale.ROOT) : "";
+            this.workspaceDir = workspaceDir != null ? workspaceDir.trim() : "";
+            String wsName = workspaceName != null ? workspaceName.trim() : "";
+            this.workspaceName = !wsName.isEmpty() ? wsName : extractWorkspaceLeaf(this.workspaceDir);
+            this.registeredAt = registeredAt != null ? registeredAt.trim() : "";
+            this.isCurrent = isCurrent;
+            this.isApproved = isApproved;
+            List<PushedPreviewFile> safeFiles = files != null
+                    ? Collections.unmodifiableList(new ArrayList<>(files))
+                    : Collections.emptyList();
+            this.files = safeFiles;
+            PushedPreviewFile first = !safeFiles.isEmpty() ? safeFiles.get(0) : null;
+            this.primaryFileId = (primaryFileId != null && !primaryFileId.trim().isEmpty())
+                    ? primaryFileId.trim() : (first != null ? first.fileId : "");
+            this.primaryName = (primaryName != null && !primaryName.trim().isEmpty())
+                    ? primaryName.trim() : (first != null ? first.name : "");
+            this.primaryMime = (primaryMime != null && !primaryMime.trim().isEmpty())
+                    ? primaryMime.trim() : (first != null ? first.mime : "application/octet-stream");
+            this.primarySize = primarySize > 0L ? primarySize : (first != null ? first.size : 0L);
+            this.isHtml = isHtml || (first != null && first.isHtml)
+                    || isHtmlHint(this.primaryName, this.primaryMime)
+                    || "html".equals(this.kind) || "gallery".equals(this.kind);
+            this.isImage = isImage || (first != null && first.isImage)
+                    || isImageHint(this.primaryName, this.primaryMime)
+                    || "image".equals(this.kind) || "images".equals(this.kind);
+            this.isPdf = isPdf || (first != null && first.isPdf)
+                    || isPdfHint(this.primaryName, this.primaryMime)
+                    || "pdf".equals(this.kind);
+        }
+
+        public String displayTitle() {
+            if (!label.isEmpty()) return label;
+            if (!primaryName.isEmpty()) return primaryName;
+            if (!workspaceName.isEmpty()) return workspaceName + " 推送成品";
+            return "电脑推送成品";
+        }
+
+        public String kindBadgeLabel() {
+            if (isHtml) return "交互画廊";
+            if (isImage && files.size() > 1) return "图集 · " + files.size() + " 张";
+            if (isImage) return "图片";
+            if (isPdf) return "PDF";
+            if ("markdown".equals(kind) || "table".equals(kind)) return "精排文档";
+            return "文档";
+        }
+    }
+
+    public static final class PushedPreviewsResult {
+        public final boolean ok;
+        public final List<PushedPreviewItem> items;
+        public final String error;
+        public final String channelUsed;
+        public final boolean encrypted;
+
+        public PushedPreviewsResult(
+                boolean ok,
+                List<PushedPreviewItem> items,
+                String error,
+                String channelUsed,
+                boolean encrypted
+        ) {
+            this.ok = ok;
+            this.items = items != null
+                    ? Collections.unmodifiableList(new ArrayList<>(items))
+                    : Collections.emptyList();
+            this.error = error != null ? error.trim() : "";
+            this.channelUsed = channelUsed != null ? channelUsed.trim() : "";
+            this.encrypted = encrypted;
+        }
+    }
 
     static String stripDataUriPrefix(String raw) {
         if (raw == null) return "";
@@ -466,11 +646,137 @@ final class ExoMobileFilesClient {
         return new ExoRemoteClient.DesktopFileListResult(true, list, "", r.channelUsed, r.encrypted);
     }
 
+    static PushedPreviewsResult parsePushedPreviewsJson(
+            JSONObject data,
+            String channelUsed,
+            boolean encrypted,
+            String fallbackErr
+    ) {
+        if (data == null) {
+            return new PushedPreviewsResult(false, Collections.emptyList(),
+                    fallbackErr != null && !fallbackErr.trim().isEmpty() ? fallbackErr : "无法读取电脑推送成品",
+                    channelUsed, encrypted);
+        }
+        if (data.has("ok") && !data.optBoolean("ok", true)) {
+            String err = data.optString("error", fallbackErr != null ? fallbackErr : "无法读取电脑推送成品");
+            return new PushedPreviewsResult(false, Collections.emptyList(), err, channelUsed, encrypted);
+        }
+        JSONArray arr = data.optJSONArray("previews");
+        if (arr == null) arr = data.optJSONArray("items");
+        List<PushedPreviewItem> out = new ArrayList<>();
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                List<PushedPreviewFile> fileList = new ArrayList<>();
+                JSONArray fArr = o.optJSONArray("files");
+                if (fArr != null) {
+                    for (int j = 0; j < fArr.length(); j++) {
+                        JSONObject fo = fArr.optJSONObject(j);
+                        if (fo == null) continue;
+                        String ffid = fo.optString("fileId", fo.optString("id", "")).trim();
+                        String fname = fo.optString("name", "").trim();
+                        if (ffid.isEmpty() && fname.isEmpty()) continue;
+                        fileList.add(new PushedPreviewFile(
+                                ffid,
+                                fname,
+                                fo.optString("label", fo.optString("title", "")),
+                                fo.optString("mime", "application/octet-stream"),
+                                fo.optLong("size", 0L),
+                                fo.optBoolean("isImage", false),
+                                fo.optBoolean("isPdf", false),
+                                fo.optBoolean("isHtml", false)
+                        ));
+                    }
+                }
+                String verId = o.optString("versionId", o.optString("id", "")).trim();
+                String primaryFileId = o.optString("primaryFileId", o.optString("fileId", "")).trim();
+                if (verId.isEmpty() && primaryFileId.isEmpty() && fileList.isEmpty()) continue;
+                out.add(new PushedPreviewItem(
+                        verId,
+                        o.optString("label", o.optString("title", "")),
+                        o.optString("kind", o.optString("type", "")),
+                        o.optString("workspaceDir", o.optString("workspace", "")),
+                        o.optString("workspaceName", o.optString("projectName", "")),
+                        o.optString("registeredAt", o.optString("updatedAt", o.optString("createdAt", ""))),
+                        o.optBoolean("isCurrent", o.optBoolean("current", false)),
+                        o.optBoolean("isApproved", o.optBoolean("approved", false)),
+                        primaryFileId,
+                        o.optString("primaryName", o.optString("name", "")),
+                        o.optString("primaryMime", o.optString("mime", "")),
+                        o.optLong("primarySize", o.optLong("size", 0L)),
+                        o.optBoolean("isHtml", false),
+                        o.optBoolean("isImage", false),
+                        o.optBoolean("isPdf", false),
+                        fileList
+                ));
+            }
+        }
+        return new PushedPreviewsResult(true, out, "", channelUsed, encrypted);
+    }
+
+    static PushedPreviewsResult fetchPushedPreviews(
+            Context ctx,
+            String workspaceDir,
+            int limit
+    ) {
+        ExoHostProfileStore.HostProfile host = ctx != null
+                ? ExoHostProfileStore.getActiveHost(ctx.getApplicationContext())
+                : null;
+        return fetchPushedPreviews(ctx, host, workspaceDir, limit);
+    }
+
+    static PushedPreviewsResult fetchPushedPreviews(
+            Context ctx,
+            ExoHostProfileStore.HostProfile hostProfile,
+            String workspaceDir,
+            int limit
+    ) {
+        if (hostProfile == null || !hostProfile.hasAnyEndpoint()) {
+            return new PushedPreviewsResult(false, Collections.emptyList(), "尚未连接电脑", "", false);
+        }
+        JSONObject body = new JSONObject();
+        try {
+            if (workspaceDir != null && !workspaceDir.trim().isEmpty()) {
+                body.put("workspaceDir", workspaceDir.trim());
+            }
+            body.put("limit", limit > 0 ? Math.min(limit, 80) : 20);
+        } catch (Throwable err) {
+            ExoRemoteClient.logWarn(LOG_AREA, "buildFetchPushedPreviewsPayload", err);
+        }
+        ExoRemoteClient.EngineJsonResponse r = PairedUpdate.hasEncryptedUpdateChannel(hostProfile)
+                ? ExoRemoteClient.requestEngineJsonOverPairedE2ee(
+                        ctx, hostProfile, "POST", "/api/exoskeleton/mobile/previews", body, 25_000, true)
+                : ExoRemoteClient.requestEngineJsonForRelay(
+                        ctx, hostProfile, "POST", "/api/exoskeleton/mobile/previews", body, 25_000);
+        if (r == null || !r.ok || r.data == null) {
+            String err = (r != null && r.data != null)
+                    ? r.data.optString("error", r.error)
+                    : (r != null ? r.error : "无法读取电脑推送成品");
+            return new PushedPreviewsResult(false, Collections.emptyList(), err,
+                    r != null ? r.channelUsed : "", r != null && r.encrypted);
+        }
+        return parsePushedPreviewsJson(r.data, r.channelUsed, r.encrypted, r.error);
+    }
+
+    static ExoRemoteClient.DesktopFileDownloadResult downloadFile(
+            Context ctx,
+            String fileId
+    ) {
+        ExoHostProfileStore.HostProfile host = ctx != null
+                ? ExoHostProfileStore.getActiveHost(ctx.getApplicationContext())
+                : null;
+        return downloadDesktopFile(ctx, host, fileId);
+    }
+
     static ExoRemoteClient.DesktopFileDownloadResult downloadDesktopFile(
             Context ctx,
             ExoHostProfileStore.HostProfile hostProfile,
             String fileId
     ) {
+        if (hostProfile == null || !hostProfile.hasAnyEndpoint()) {
+            return new ExoRemoteClient.DesktopFileDownloadResult(false, fileId, "", "", new byte[0], false, false, false, "尚未连接电脑");
+        }
         JSONObject body = new JSONObject();
         try {
             body.put("fileId", fileId != null ? fileId.trim() : "");
@@ -486,27 +792,49 @@ final class ExoMobileFilesClient {
             String err = (r != null && r.data != null)
                     ? r.data.optString("error", r.error)
                     : (r != null ? r.error : "下载电脑文件失败");
-            return new ExoRemoteClient.DesktopFileDownloadResult(false, fileId, "", "", new byte[0], false, false, err);
+            return new ExoRemoteClient.DesktopFileDownloadResult(false, fileId, "", "", new byte[0], false, false, false, err);
         }
         JSONObject d = r.data;
+        String name = d.optString("name", "desktop_file");
+        String mime = d.optString("mime", "application/octet-stream");
+        boolean isHtml = d.optBoolean("isHtml", isHtmlHint(name, mime));
+        boolean isImage = d.optBoolean("isImage", isImageHint(name, mime));
+        boolean isPdf = d.optBoolean("isPdf", isPdfHint(name, mime));
         String b64 = d.optString("dataB64", "").trim();
-        if (b64.isEmpty()) {
-            return new ExoRemoteClient.DesktopFileDownloadResult(false, fileId, d.optString("name", ""), "", new byte[0], false, false, "文件正文为空");
+        byte[] raw;
+        if (!b64.isEmpty()) {
+            if (b64.length() > (MAX_PREVIEW_DOWNLOAD_BYTES * 4L / 3L) + 64L) {
+                return new ExoRemoteClient.DesktopFileDownloadResult(false, fileId, name, mime, new byte[0],
+                        isImage, isPdf, isHtml, "文件体积超过 12 MB 预览上限");
+            }
+            try {
+                raw = ExoE2eeCrypto.decodeBase64(b64);
+            } catch (Throwable t) {
+                ExoRemoteClient.logWarn(LOG_AREA, "decodeDesktopFileBase64", t);
+                return new ExoRemoteClient.DesktopFileDownloadResult(false, fileId, name, mime, new byte[0],
+                        isImage, isPdf, isHtml, "解码文件失败：" + t.getMessage());
+            }
+        } else {
+            String inlineText = d.optString("html", d.optString("content", ""));
+            if (inlineText.isEmpty()) {
+                return new ExoRemoteClient.DesktopFileDownloadResult(false, fileId, name, mime, new byte[0],
+                        isImage, isPdf, isHtml, "文件正文为空");
+            }
+            raw = inlineText.getBytes(java.nio.charset.StandardCharsets.UTF_8);
         }
-        try {
-            byte[] raw = ExoE2eeCrypto.decodeBase64(b64);
-            return new ExoRemoteClient.DesktopFileDownloadResult(
-                    true,
-                    d.optString("fileId", fileId),
-                    d.optString("name", "desktop_file"),
-                    d.optString("mime", "application/octet-stream"),
-                    raw,
-                    d.optBoolean("isImage", false),
-                    d.optBoolean("isPdf", false),
-                    "");
-        } catch (Throwable t) {
-            ExoRemoteClient.logWarn(LOG_AREA, "decodeDesktopFileBase64", t);
-            return new ExoRemoteClient.DesktopFileDownloadResult(false, fileId, d.optString("name", ""), "", new byte[0], false, false, "解码文件失败：" + t.getMessage());
+        if (raw.length > MAX_PREVIEW_DOWNLOAD_BYTES) {
+            return new ExoRemoteClient.DesktopFileDownloadResult(false, fileId, name, mime, new byte[0],
+                    isImage, isPdf, isHtml, "文件体积超过 12 MB 预览上限");
         }
+        return new ExoRemoteClient.DesktopFileDownloadResult(
+                true,
+                d.optString("fileId", fileId),
+                name,
+                mime,
+                raw,
+                isImage,
+                isPdf,
+                isHtml,
+                "");
     }
 }

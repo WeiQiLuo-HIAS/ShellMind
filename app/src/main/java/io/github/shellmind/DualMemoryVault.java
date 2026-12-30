@@ -57,9 +57,12 @@ public class DualMemoryVault {
         public final boolean stale;
         public final long updatedAt;
         public final String remotePath; // 桌面外置皮层相对路径（如 cortex/domains/foo.md），本地卡片为空
+        public final String sourceRoomId;
+        public final String sourceThreadId;
+        public final String sourceMessageId;
 
         public MemoryCard(String id, String text, String category, String source, boolean stale, long updatedAt) {
-            this(id, text, category, source, stale, updatedAt, inferRemotePath(id, source));
+            this(id, text, category, source, stale, updatedAt, inferRemotePath(id, source), "", "", "");
         }
 
         public MemoryCard(
@@ -70,6 +73,21 @@ public class DualMemoryVault {
                 boolean stale,
                 long updatedAt,
                 String remotePath
+        ) {
+            this(id, text, category, source, stale, updatedAt, remotePath, "", "", "");
+        }
+
+        public MemoryCard(
+                String id,
+                String text,
+                String category,
+                String source,
+                boolean stale,
+                long updatedAt,
+                String remotePath,
+                String sourceRoomId,
+                String sourceThreadId,
+                String sourceMessageId
         ) {
             this.id = id != null ? id.trim() : "";
             this.text = text != null ? text.trim() : "";
@@ -82,6 +100,9 @@ public class DualMemoryVault {
                 cleanPath = inferRemotePath(this.id, this.source);
             }
             this.remotePath = cleanPath;
+            this.sourceRoomId = sourceRoomId != null ? sourceRoomId.trim() : "";
+            this.sourceThreadId = sourceThreadId != null ? sourceThreadId.trim() : "";
+            this.sourceMessageId = sourceMessageId != null ? sourceMessageId.trim() : "";
         }
 
         private static String inferRemotePath(String id, String source) {
@@ -98,8 +119,31 @@ public class DualMemoryVault {
                     && remotePath.startsWith("cortex/");
         }
 
+        public boolean hasDiscussionSource() {
+            return !sourceRoomId.isEmpty() || !sourceThreadId.isEmpty() || !sourceMessageId.isEmpty();
+        }
+
+        public String sourceDisplayLabel() {
+            if (hasDiscussionSource()) {
+                return "来自讨论帖";
+            }
+            if (isDesktopCortexCard() || "desktop".equalsIgnoreCase(source)) {
+                return "电脑同步";
+            }
+            return "本机";
+        }
+
         public MemoryCard withStale(boolean newStale, long newUpdatedAt) {
-            return new MemoryCard(id, text, category, source, newStale, newUpdatedAt, remotePath);
+            return new MemoryCard(id, text, category, source, newStale, newUpdatedAt,
+                    remotePath, sourceRoomId, sourceThreadId, sourceMessageId);
+        }
+
+        public MemoryCard withProvenance(String roomId, String threadId, String messageId) {
+            String nextRoom = (roomId != null && !roomId.trim().isEmpty()) ? roomId.trim() : this.sourceRoomId;
+            String nextThread = (threadId != null && !threadId.trim().isEmpty()) ? threadId.trim() : this.sourceThreadId;
+            String nextMsg = (messageId != null && !messageId.trim().isEmpty()) ? messageId.trim() : this.sourceMessageId;
+            return new MemoryCard(id, text, category, source, stale, updatedAt,
+                    remotePath, nextRoom, nextThread, nextMsg);
         }
 
         public JSONObject toJson() {
@@ -114,6 +158,9 @@ public class DualMemoryVault {
                 o.put("source", source);
                 o.put("stale", stale);
                 o.put("updatedAt", updatedAt);
+                if (!sourceRoomId.isEmpty()) o.put("sourceRoomId", sourceRoomId);
+                if (!sourceThreadId.isEmpty()) o.put("sourceThreadId", sourceThreadId);
+                if (!sourceMessageId.isEmpty()) o.put("sourceMessageId", sourceMessageId);
             } catch (Throwable ignored) {}
             return o;
         }
@@ -670,10 +717,29 @@ public class DualMemoryVault {
             String body,
             boolean alsoPinToUserMd
     ) {
+        return appendDreamingMemory(ctx, kind, title, body, alsoPinToUserMd, "", "", "");
+    }
+
+    /**
+     * 水位线增量做梦归档（支持附带讨论溯源 sourceRoomId / sourceThreadId / sourceMessageId）。
+     */
+    public static synchronized String appendDreamingMemory(
+            Context ctx,
+            String kind,
+            String title,
+            String body,
+            boolean alsoPinToUserMd,
+            String sourceRoomId,
+            String sourceThreadId,
+            String sourceMessageId
+    ) {
         if (body == null || body.trim().isEmpty()) return "空记忆已跳过";
         long seq = JOURNAL_SEQ.incrementAndGet();
         String docId = "mem_" + System.currentTimeMillis() + "_" + seq;
         String ts = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.ROOT).format(new Date());
+        String cleanRoomId = sourceRoomId != null ? sourceRoomId.trim() : "";
+        String cleanThreadId = sourceThreadId != null ? sourceThreadId.trim() : "";
+        String cleanMessageId = sourceMessageId != null ? sourceMessageId.trim() : "";
 
         try {
             JSONObject lineObj = new JSONObject();
@@ -682,6 +748,9 @@ public class DualMemoryVault {
             lineObj.put("kind", kind != null ? kind : "experience");
             lineObj.put("title", title != null ? title : "");
             lineObj.put("body", body.trim());
+            if (!cleanRoomId.isEmpty()) lineObj.put("sourceRoomId", cleanRoomId);
+            if (!cleanThreadId.isEmpty()) lineObj.put("sourceThreadId", cleanThreadId);
+            if (!cleanMessageId.isEmpty()) lineObj.put("sourceMessageId", cleanMessageId);
 
             File jf = new File(ensureMemDir(ctx), JOURNAL_FILE);
             try (FileOutputStream fos = new FileOutputStream(jf, true)) {
@@ -996,10 +1065,14 @@ public class DualMemoryVault {
                                     id = "journal_" + computeStablePrefId(body);
                                 }
                                 String cat = !title.isEmpty() ? title : ("preference".equals(kind) ? "个人习惯" : "记下的事");
+                                String srcRoomId = extractProvenanceField(obj, "sourceRoomId", "roomId");
+                                String srcThreadId = extractProvenanceField(obj, "sourceThreadId", "threadId");
+                                String srcMessageId = extractProvenanceField(obj, "sourceMessageId", "messageId");
                                 String key = computeMemoryCardKey(id, body);
                                 if (!map.containsKey(key)) {
                                     boolean stale = staleKeys.contains(key) || staleKeys.contains("id:" + id);
-                                    map.put(key, new MemoryCard(id, body, cat, "local", stale, now));
+                                    map.put(key, new MemoryCard(id, body, cat, "local", stale, now,
+                                            "", srcRoomId, srcThreadId, srcMessageId));
                                 }
                             } catch (Throwable ignored) {}
                         }
@@ -1188,14 +1261,49 @@ public class DualMemoryVault {
                     || c.optBoolean("obsolete", false);
 
             long updatedAt = parseRemoteUpdatedAtMs(c);
+            String srcRoomId = extractProvenanceField(c, "sourceRoomId", "roomId");
+            String srcThreadId = extractProvenanceField(c, "sourceThreadId", "threadId");
+            String srcMessageId = extractProvenanceField(c, "sourceMessageId", "messageId");
             String dedupKey = !remotePath.isEmpty()
                     ? ("path:" + remotePath)
                     : computeMemoryCardKey(id, displayText);
             if (!dedupKey.isEmpty() && !seenKeys.add(dedupKey)) {
                 continue;
             }
-            out.add(new MemoryCard(id, displayText, cat, "desktop", stale, updatedAt, remotePath));
+            out.add(new MemoryCard(id, displayText, cat, "desktop", stale, updatedAt,
+                    remotePath, srcRoomId, srcThreadId, srcMessageId));
         }
+    }
+
+    static String extractProvenanceField(JSONObject obj, String primaryKey, String aliasKey) {
+        if (obj == null) return "";
+        String val = obj.optString(primaryKey, "").trim();
+        if (!val.isEmpty()) return val;
+        if (aliasKey != null && !aliasKey.isEmpty()) {
+            val = obj.optString(aliasKey, "").trim();
+            if (!val.isEmpty()) return val;
+        }
+        JSONObject prov = obj.optJSONObject("provenance");
+        if (prov == null) prov = obj.optJSONObject("sourceMeta");
+        if (prov != null) {
+            val = prov.optString(primaryKey, "").trim();
+            if (!val.isEmpty()) return val;
+            if (aliasKey != null && !aliasKey.isEmpty()) {
+                val = prov.optString(aliasKey, "").trim();
+                if (!val.isEmpty()) return val;
+            }
+        }
+        Object srcObj = obj.opt("source");
+        if (srcObj instanceof JSONObject) {
+            JSONObject s = (JSONObject) srcObj;
+            val = s.optString(primaryKey, "").trim();
+            if (!val.isEmpty()) return val;
+            if (aliasKey != null && !aliasKey.isEmpty()) {
+                val = s.optString(aliasKey, "").trim();
+                if (!val.isEmpty()) return val;
+            }
+        }
+        return "";
     }
 
     private static String buildRemoteCardDisplayText(JSONObject c) {
@@ -1362,9 +1470,16 @@ public class DualMemoryVault {
                 MemoryCard existing = merged.get(key);
                 if (existing == null) {
                     merged.put(key, c);
-                } else if (c.stale && !existing.stale) {
-                    // 本地已标过时则以本地最新人工操作为准，同时保留远端 remotePath
-                    merged.put(key, existing.withStale(true, Math.max(existing.updatedAt, c.updatedAt)));
+                } else {
+                    MemoryCard updated = existing;
+                    if (!existing.hasDiscussionSource() && c.hasDiscussionSource()) {
+                        updated = updated.withProvenance(c.sourceRoomId, c.sourceThreadId, c.sourceMessageId);
+                    }
+                    if (c.stale && !updated.stale) {
+                        // 本地已标过时则以本地最新人工操作为准，同时保留远端 remotePath 与讨论溯源
+                        updated = updated.withStale(true, Math.max(updated.updatedAt, c.updatedAt));
+                    }
+                    merged.put(key, updated);
                 }
             }
         }
@@ -1424,7 +1539,11 @@ public class DualMemoryVault {
                             || staleKeys.contains(key)
                             || (!id.isEmpty() && staleKeys.contains("id:" + id))
                             || (!path.isEmpty() && staleKeys.contains("id:" + path));
-                    out.add(new MemoryCard(id, text, category, source, stale, updatedAt, path));
+                    String srcRoomId = extractProvenanceField(o, "sourceRoomId", "roomId");
+                    String srcThreadId = extractProvenanceField(o, "sourceThreadId", "threadId");
+                    String srcMessageId = extractProvenanceField(o, "sourceMessageId", "messageId");
+                    out.add(new MemoryCard(id, text, category, source, stale, updatedAt,
+                            path, srcRoomId, srcThreadId, srcMessageId));
                 }
             }
         } catch (Throwable ignored) {}
@@ -1539,5 +1658,107 @@ public class DualMemoryVault {
         List<MemoryCard> desktopMirror = hostBound ? loadCachedRemoteMemoryCards(ctx) : java.util.Collections.emptyList();
         String localUserMd = (hostBound && !desktopMirror.isEmpty()) ? "" : getFrozenUserMarkdown(ctx);
         return resolveSingleTruthMemoryPromptBlock(hostBound, desktopMirror, localUserMd);
+    }
+
+    /**
+     * 移动端知识资产纯本地关键词检索/过滤（零外网依赖、纯 JVM 可单测）：
+     * - 支持多词空格 AND 过滤，同时覆盖正文、类别、来源标注（来自讨论帖/电脑同步/本机）及来源房间标识；
+     * - 活跃记忆优先于过时记忆，正文前缀或标题直接命中权更高。
+     */
+    public static List<MemoryCard> filterMemoryCardsByQuery(List<MemoryCard> allCards, String rawQuery) {
+        if (allCards == null || allCards.isEmpty()) return new ArrayList<>();
+        String query = rawQuery == null ? "" : rawQuery.trim().toLowerCase(Locale.ROOT);
+        if (query.isEmpty()) {
+            return new ArrayList<>(allCards);
+        }
+        String[] rawTokens = query.split("\\s+");
+        List<String> tokens = new ArrayList<>();
+        for (String t : rawTokens) {
+            String clean = t != null ? t.trim() : "";
+            if (!clean.isEmpty()) tokens.add(clean);
+        }
+        if (tokens.isEmpty()) {
+            return new ArrayList<>(allCards);
+        }
+        List<MemoryCard> matched = new ArrayList<>();
+        Map<MemoryCard, Integer> scores = new LinkedHashMap<>();
+        for (MemoryCard card : allCards) {
+            if (card == null) continue;
+            String hayText = card.text.toLowerCase(Locale.ROOT);
+            String hayCat = card.category.toLowerCase(Locale.ROOT);
+            String haySource = card.sourceDisplayLabel().toLowerCase(Locale.ROOT);
+            String hayRoom = card.sourceRoomId.toLowerCase(Locale.ROOT);
+            String combined = hayText + "\n" + hayCat + "\n" + haySource + "\n" + hayRoom;
+            boolean allMatched = true;
+            int score = card.stale ? 0 : 100;
+            for (String tok : tokens) {
+                if (!combined.contains(tok)) {
+                    allMatched = false;
+                    break;
+                }
+                if (hayText.contains(tok)) score += 30;
+                if (hayCat.contains(tok)) score += 15;
+                if (haySource.contains(tok)) score += 10;
+                if (hayRoom.contains(tok)) score += 8;
+            }
+            if (allMatched) {
+                matched.add(card);
+                scores.put(card, score);
+            }
+        }
+        matched.sort((a, b) -> Integer.compare(
+                scores.getOrDefault(b, 0),
+                scores.getOrDefault(a, 0)));
+        return matched;
+    }
+
+    /**
+     * 结合 Android 原生 SQLite FTS4 索引与内存卡片快照的零外网实时秒搜（在 JVM/无 DB 环境自动无感退化到关键词过滤）。
+     */
+    public static List<MemoryCard> searchMemoryCardsLocal(
+            Context ctx,
+            List<MemoryCard> snapshotCards,
+            String rawQuery
+    ) {
+        List<MemoryCard> base = snapshotCards != null ? snapshotCards : new ArrayList<>();
+        String query = rawQuery == null ? "" : rawQuery.trim();
+        if (query.isEmpty()) {
+            return new ArrayList<>(base);
+        }
+        List<MemoryCard> filtered = filterMemoryCardsByQuery(base, query);
+        if (ctx == null) {
+            return filtered;
+        }
+        Set<String> ftsHitIds = new LinkedHashSet<>();
+        Set<String> ftsHitBodies = new LinkedHashSet<>();
+        try {
+            JSONArray ftsHits = searchMemoryFts(ctx, query, 20);
+            for (int i = 0; i < ftsHits.length(); i++) {
+                JSONObject hit = ftsHits.optJSONObject(i);
+                if (hit == null) continue;
+                String hid = hit.optString("id", "").trim();
+                String hbody = hit.optString("body", "").trim();
+                if (!hid.isEmpty()) ftsHitIds.add(hid);
+                if (!hbody.isEmpty()) ftsHitBodies.add(computeMemoryCardKey(hid, hbody));
+            }
+        } catch (Throwable ignored) {}
+        if (ftsHitIds.isEmpty() && ftsHitBodies.isEmpty()) {
+            return filtered;
+        }
+        LinkedHashMap<String, MemoryCard> combined = new LinkedHashMap<>();
+        for (MemoryCard c : filtered) {
+            String k = computeMemoryCardKey(c.id, c.text);
+            if (!k.isEmpty()) combined.put(k, c);
+        }
+        for (MemoryCard c : base) {
+            if (c == null) continue;
+            String k = computeMemoryCardKey(c.id, c.text);
+            if (combined.containsKey(k)) continue;
+            if ((!c.id.isEmpty() && ftsHitIds.contains(c.id))
+                    || (!k.isEmpty() && ftsHitBodies.contains(k))) {
+                combined.put(k, c);
+            }
+        }
+        return new ArrayList<>(combined.values());
     }
 }

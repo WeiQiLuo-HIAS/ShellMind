@@ -1,29 +1,61 @@
 package io.github.shellmind;
 
+import android.content.SharedPreferences;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
 import static io.github.shellmind.RemoteCodexChat.*;
 
-/** Only the current activity keeps drafts in memory. Replies are scoped to a desktop, app, project and thread. */
+/** Only the current activity keeps drafts in memory by default; optional persistence keeps unconfirmed optimistic turns and drafts across restarts. */
 final class RemoteConversationState {
 
     static final long POLL_FAST_MS = 2500L;
     static final long POLL_IDLE_MS = 6500L;
-    private static final long FAST_POLL_MAX_WINDOW_MS = 180_000L;
+    static final long FAST_POLL_MAX_WINDOW_MS = 600_000L;
+    static final int MESSAGE_CACHE_MAX_SESSIONS = 8;
+    static final int PERSISTED_PAGE_CACHE_MAX_SESSIONS = 12;
+    private static final int PERSISTED_PAGE_MAX_MESSAGES = 40;
     private static final int MAX_OPTIMISTIC_PER_SESSION = 30;
+    private static final String PERSIST_KEY_SNAPSHOT = "remote_conv_state_v1";
+    private static final String PERSIST_KEY_PAGE_CACHE = "remote_conv_page_cache_v1";
+
+    interface PersistenceStore {
+        String get(String key);
+        void put(String key, String value);
+    }
+
+    static final class CachedSessionSnapshot {
+        final List<Message> messages;
+        final int scrollY;
+        final long lastLoadedMs;
+
+        CachedSessionSnapshot(List<Message> messages, int scrollY, long lastLoadedMs) {
+            this.messages = messages == null || messages.isEmpty()
+                    ? Collections.emptyList()
+                    : Collections.unmodifiableList(new ArrayList<>(messages));
+            this.scrollY = Math.max(0, scrollY);
+            this.lastLoadedMs = Math.max(0L, lastLoadedMs);
+        }
+    }
 
     enum OptimisticStatus {
         SENDING,
         SENT_THINKING,
         REPLIED,
+        ENDED,
         UNCERTAIN,
         FAILED
     }
@@ -47,6 +79,7 @@ final class RemoteConversationState {
         long sentAtMs;
         boolean matchedServerUser;
         String matchedServerMessageId;
+        boolean serverReplySignaled;
 
         OptimisticTurn(
                 String localId,
@@ -76,6 +109,96 @@ final class RemoteConversationState {
             this.errorDetail = "";
             this.inlineReply = "";
             this.matchedServerMessageId = "";
+            this.serverReplySignaled = false;
+        }
+
+        JSONObject toPersistJson() {
+            JSONObject o = new JSONObject();
+            try {
+                o.put("localId", localId);
+                o.put("targetKey", targetKey);
+                o.put("requestId", requestId);
+                o.put("deliveryId", deliveryId);
+                o.put("text", text);
+                o.put("baselineServerCount", baselineServerCount);
+                o.put("baselineLastServerId", baselineLastServerId);
+                o.put("hasMaterials", hasMaterials);
+                o.put("createdAtMs", createdAtMs);
+                o.put("sentAtMs", sentAtMs);
+                o.put("status", status != null ? status.name() : OptimisticStatus.UNCERTAIN.name());
+                o.put("errorDetail", errorDetail);
+                o.put("inlineReply", inlineReply);
+                o.put("matchedServerUser", matchedServerUser);
+                o.put("matchedServerMessageId", matchedServerMessageId);
+                o.put("serverReplySignaled", serverReplySignaled);
+                if (attachments != null && !attachments.isEmpty()) {
+                    JSONArray arr = new JSONArray();
+                    for (Attachment a : attachments) {
+                        if (a == null) continue;
+                        JSONObject ao = new JSONObject();
+                        ao.put("attachmentId", a.attachmentId);
+                        ao.put("name", a.name);
+                        ao.put("kind", a.kind);
+                        ao.put("mimeType", a.mimeType);
+                        ao.put("sizeBytes", a.sizeBytes);
+                        ao.put("mediaToken", a.mediaToken);
+                        ao.put("sha256", a.sha256);
+                        ao.put("localPath", a.localPath);
+                        ao.put("remoteUrl", a.remoteUrl);
+                        arr.put(ao);
+                    }
+                    o.put("attachments", arr);
+                }
+            } catch (Throwable ignored) {}
+            return o;
+        }
+
+        static OptimisticTurn fromPersistJson(JSONObject o) {
+            if (o == null) return null;
+            String localId = cleanText(o.optString("localId", ""));
+            String targetKey = o.optString("targetKey", "");
+            if (localId.isEmpty() || targetKey.isEmpty()) return null;
+            List<Attachment> atts = new ArrayList<>();
+            JSONArray arr = o.optJSONArray("attachments");
+            for (int i = 0; arr != null && i < arr.length(); i++) {
+                Attachment a = Attachment.fromJson(arr.optJSONObject(i));
+                if (a != null) atts.add(a);
+            }
+            OptimisticTurn turn = new OptimisticTurn(
+                    localId,
+                    targetKey,
+                    o.optString("requestId", ""),
+                    o.optString("text", ""),
+                    atts,
+                    o.optInt("baselineServerCount", 0),
+                    o.optString("baselineLastServerId", ""),
+                    o.optBoolean("hasMaterials", false),
+                    o.optLong("createdAtMs", 0L)
+            );
+            turn.deliveryId = cleanText(o.optString("deliveryId", ""));
+            turn.sentAtMs = Math.max(0L, o.optLong("sentAtMs", 0L));
+            turn.errorDetail = cleanText(o.optString("errorDetail", ""));
+            turn.inlineReply = o.optString("inlineReply", "");
+            turn.matchedServerUser = o.optBoolean("matchedServerUser", false);
+            turn.matchedServerMessageId = cleanText(o.optString("matchedServerMessageId", ""));
+            turn.serverReplySignaled = o.optBoolean("serverReplySignaled", false);
+            String rawStatus = cleanText(o.optString("status", ""));
+            OptimisticStatus parsed;
+            try {
+                parsed = OptimisticStatus.valueOf(rawStatus);
+            } catch (Throwable ignored) {
+                parsed = OptimisticStatus.UNCERTAIN;
+            }
+            // 进程重启后尚未收到发送回包的 SENDING 回合转为 UNCERTAIN，提醒核对而非永久卡在发送中
+            if (parsed == OptimisticStatus.SENDING) {
+                turn.status = OptimisticStatus.UNCERTAIN;
+                if (turn.errorDetail.isEmpty()) {
+                    turn.errorDetail = "上次发送状态待核实 · 点此核对";
+                }
+            } else {
+                turn.status = parsed;
+            }
+            return turn;
         }
 
         String statusBadgeText() {
@@ -85,7 +208,9 @@ final class RemoteConversationState {
                 case SENT_THINKING:
                     return "已送达 · 思考中";
                 case REPLIED:
-                    return "已回复";
+                    return (inlineReply.isEmpty() && !progressText.isEmpty()) ? progressText : "已回复";
+                case ENDED:
+                    return !errorDetail.isEmpty() ? errorDetail : "本轮未继续";
                 case UNCERTAIN:
                     return "状态待核实 · 点此核对";
                 case FAILED:
@@ -100,15 +225,29 @@ final class RemoteConversationState {
         final Message message;
         final OptimisticTurn optimistic;
         final boolean fromServer;
+        final Message collapsedCommentary;
+        final boolean commentaryAlmostIdentical;
 
-        private DisplayItem(Message message, OptimisticTurn optimistic, boolean fromServer) {
+        private DisplayItem(
+                Message message,
+                OptimisticTurn optimistic,
+                boolean fromServer,
+                Message collapsedCommentary,
+                boolean commentaryAlmostIdentical
+        ) {
             this.message = message;
             this.optimistic = optimistic;
             this.fromServer = fromServer;
+            this.collapsedCommentary = collapsedCommentary;
+            this.commentaryAlmostIdentical = commentaryAlmostIdentical;
         }
 
         static DisplayItem server(Message msg, OptimisticTurn linked) {
-            return new DisplayItem(msg, linked, true);
+            return new DisplayItem(msg, linked, true, null, false);
+        }
+
+        static DisplayItem server(Message msg, OptimisticTurn linked, Message collapsedCommentary, boolean almostIdentical) {
+            return new DisplayItem(msg, linked, true, collapsedCommentary, almostIdentical);
         }
 
         static DisplayItem optimisticUser(OptimisticTurn turn, String hostName) {
@@ -122,7 +261,7 @@ final class RemoteConversationState {
                     turn.deliveryId,
                     turn.attachments
             );
-            return new DisplayItem(msg, turn, false);
+            return new DisplayItem(msg, turn, false, null, false);
         }
 
         static DisplayItem inlineAssistantReply(OptimisticTurn turn, String hostName) {
@@ -133,7 +272,7 @@ final class RemoteConversationState {
                     turn.inlineReply,
                     hostName
             );
-            return new DisplayItem(msg, turn, false);
+            return new DisplayItem(msg, turn, false, null, false);
         }
     }
 
@@ -153,7 +292,197 @@ final class RemoteConversationState {
     final ConversationFilePicker picker = new ConversationFilePicker();
     private final Map<String, Boolean> importing = new HashMap<>();
     private final Map<String, List<OptimisticTurn>> optimisticByTarget = new HashMap<>();
+    private final Map<String, Boolean> hostBusyByTarget = new HashMap<>();
+    private final Object cacheLock = new Object();
+    private final LinkedHashMap<String, CachedSessionSnapshot> messageCacheLru =
+            new LinkedHashMap<String, CachedSessionSnapshot>(16, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, CachedSessionSnapshot> eldest) {
+                    return size() > MESSAGE_CACHE_MAX_SESSIONS;
+                }
+            };
+    private final LinkedHashMap<String, CachedSessionSnapshot> persistedPageCacheLru =
+            new LinkedHashMap<String, CachedSessionSnapshot>(20, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, CachedSessionSnapshot> eldest) {
+                    return size() > PERSISTED_PAGE_CACHE_MAX_SESSIONS;
+                }
+            };
+    private PersistenceStore persistenceStore;
     private boolean disposed;
+
+    RemoteConversationState() {
+        this((PersistenceStore) null);
+    }
+
+    RemoteConversationState(SharedPreferences prefs) {
+        this(prefs != null ? wrapPrefs(prefs) : null);
+    }
+
+    RemoteConversationState(PersistenceStore store) {
+        if (store != null) {
+            attachPersistence(store);
+        }
+    }
+
+    void attachPersistence(SharedPreferences prefs) {
+        attachPersistence(prefs != null ? wrapPrefs(prefs) : null);
+    }
+
+    void attachPersistence(PersistenceStore store) {
+        this.persistenceStore = store;
+        if (store != null) {
+            restoreFromPersistence();
+        }
+    }
+
+    private static PersistenceStore wrapPrefs(SharedPreferences prefs) {
+        return new PersistenceStore() {
+            @Override
+            public String get(String key) {
+                return prefs.getString(key, "");
+            }
+
+            @Override
+            public void put(String key, String value) {
+                prefs.edit().putString(key, value).apply();
+            }
+        };
+    }
+
+    // ================= 内存热缓存 LRU（最近 8 个会话） =================
+
+    void putCachedMessages(String targetKey, List<Message> list) {
+        putCachedMessagesAt(targetKey, list, System.currentTimeMillis());
+    }
+
+    void putCachedMessagesAt(String targetKey, List<Message> list, long nowMs) {
+        if (targetKey == null || targetKey.isEmpty()) return;
+        long ts = nowMs > 0L ? nowMs : System.currentTimeMillis();
+        boolean shouldPersistPage = false;
+        synchronized (cacheLock) {
+            CachedSessionSnapshot prev = messageCacheLru.get(targetKey);
+            int scrollY = prev != null ? prev.scrollY : 0;
+            CachedSessionSnapshot snap = new CachedSessionSnapshot(list, scrollY, ts);
+            messageCacheLru.put(targetKey, snap);
+            if (list != null && !list.isEmpty()) {
+                List<Message> tail = list.size() > PERSISTED_PAGE_MAX_MESSAGES
+                        ? list.subList(list.size() - PERSISTED_PAGE_MAX_MESSAGES, list.size())
+                        : list;
+                persistedPageCacheLru.put(targetKey, new CachedSessionSnapshot(tail, scrollY, ts));
+                shouldPersistPage = true;
+            }
+        }
+        if (shouldPersistPage) {
+            persistPageCache();
+        }
+    }
+
+    List<Message> getPersistedPageMessages(String targetKey) {
+        if (targetKey == null || targetKey.isEmpty()) return Collections.emptyList();
+        synchronized (cacheLock) {
+            CachedSessionSnapshot snap = persistedPageCacheLru.get(targetKey);
+            return snap != null ? snap.messages : Collections.emptyList();
+        }
+    }
+
+    boolean hasPersistedPageMessages(String targetKey) {
+        if (targetKey == null || targetKey.isEmpty()) return false;
+        synchronized (cacheLock) {
+            CachedSessionSnapshot snap = persistedPageCacheLru.get(targetKey);
+            return snap != null && !snap.messages.isEmpty();
+        }
+    }
+
+    int persistedPageCacheCount() {
+        synchronized (cacheLock) {
+            return persistedPageCacheLru.size();
+        }
+    }
+
+    /** 优先命中内存热缓存，未命中时自动读取本地持久化最近一页缓存并回填，保证二次进入 0ms 秒开。 */
+    List<Message> getBestCachedMessages(String targetKey) {
+        if (targetKey == null || targetKey.isEmpty()) return Collections.emptyList();
+        synchronized (cacheLock) {
+            CachedSessionSnapshot mem = messageCacheLru.get(targetKey);
+            if (mem != null && !mem.messages.isEmpty()) {
+                return mem.messages;
+            }
+            CachedSessionSnapshot disk = persistedPageCacheLru.get(targetKey);
+            if (disk != null && !disk.messages.isEmpty()) {
+                messageCacheLru.put(targetKey, disk);
+                return disk.messages;
+            }
+            return Collections.emptyList();
+        }
+    }
+
+    List<Message> getCachedMessages(String targetKey) {
+        if (targetKey == null || targetKey.isEmpty()) return Collections.emptyList();
+        synchronized (cacheLock) {
+            CachedSessionSnapshot snap = messageCacheLru.get(targetKey);
+            return snap != null ? snap.messages : Collections.emptyList();
+        }
+    }
+
+    boolean hasCachedMessages(String targetKey) {
+        if (targetKey == null || targetKey.isEmpty()) return false;
+        synchronized (cacheLock) {
+            CachedSessionSnapshot snap = messageCacheLru.get(targetKey);
+            return snap != null && snap.lastLoadedMs > 0L;
+        }
+    }
+
+    long getCachedMessagesLoadedAtMs(String targetKey) {
+        if (targetKey == null || targetKey.isEmpty()) return 0L;
+        synchronized (cacheLock) {
+            CachedSessionSnapshot snap = messageCacheLru.get(targetKey);
+            return snap != null ? snap.lastLoadedMs : 0L;
+        }
+    }
+
+    void saveScrollY(String targetKey, int y) {
+        if (targetKey == null || targetKey.isEmpty()) return;
+        int safeY = Math.max(0, y);
+        synchronized (cacheLock) {
+            CachedSessionSnapshot prev = messageCacheLru.get(targetKey);
+            List<Message> msgs = prev != null ? prev.messages : Collections.emptyList();
+            long loadedAt = prev != null ? prev.lastLoadedMs : 0L;
+            messageCacheLru.put(targetKey, new CachedSessionSnapshot(msgs, safeY, loadedAt));
+        }
+    }
+
+    int getScrollY(String targetKey) {
+        if (targetKey == null || targetKey.isEmpty()) return 0;
+        synchronized (cacheLock) {
+            CachedSessionSnapshot snap = messageCacheLru.get(targetKey);
+            return snap != null ? snap.scrollY : 0;
+        }
+    }
+
+    void clearMessageCache() {
+        synchronized (cacheLock) {
+            messageCacheLru.clear();
+            persistedPageCacheLru.clear();
+        }
+        persistPageCache();
+    }
+
+    int cachedSessionCount() {
+        synchronized (cacheLock) {
+            return messageCacheLru.size();
+        }
+    }
+
+    void setHostBusy(Target target, boolean busy) {
+        if (target == null) return;
+        if (busy) hostBusyByTarget.put(target.key(), true);
+        else hostBusyByTarget.remove(target.key());
+    }
+
+    boolean isHostBusy(Target target) {
+        return target != null && Boolean.TRUE.equals(hostBusyByTarget.get(target.key()));
+    }
 
     boolean disposed() { return disposed; }
     boolean reading(Target t) { return importing.containsKey(t.key()); }
@@ -224,6 +553,7 @@ final class RemoteConversationState {
                 }
             }
         }
+        persistState();
         return true;
     }
 
@@ -263,6 +593,7 @@ final class RemoteConversationState {
         if (!text.equals(draft(current))) awaiting.remove(current.key());
         if (text.isEmpty()) drafts.remove(current.key());
         else drafts.put(current.key(), text);
+        persistState();
     }
 
     boolean busy(Target t) { return submitted.containsKey(t.key()); }
@@ -281,6 +612,7 @@ final class RemoteConversationState {
         updates.put(target.key(), text);
         if ((confirmed || disposed) && attached(target)) materials(target).clear();
         if (confirmed && draft(target).equals(originalDraft)) drafts.remove(target.key());
+        persistState();
     }
 
     void close() { revision++; current = null; }
@@ -327,6 +659,7 @@ final class RemoteConversationState {
         while (list.size() > MAX_OPTIMISTIC_PER_SESSION) {
             list.remove(0);
         }
+        persistState();
         return turn;
     }
 
@@ -342,6 +675,7 @@ final class RemoteConversationState {
         String cleanReq = cleanText(requestId);
         if (turn != null && !cleanReq.isEmpty()) {
             turn.requestId = cleanReq;
+            persistState();
         }
     }
 
@@ -349,6 +683,7 @@ final class RemoteConversationState {
         OptimisticTurn turn = findOptimistic(target, localId);
         if (turn != null && persisted != null && !persisted.isEmpty()) {
             turn.attachments = Collections.unmodifiableList(new ArrayList<>(persisted));
+            persistState();
         }
     }
 
@@ -389,6 +724,7 @@ final class RemoteConversationState {
         } else {
             turn.status = OptimisticStatus.SENT_THINKING;
         }
+        persistState();
     }
 
     void markOptimisticUncertain(Target target, String localId, String requestId, String detail) {
@@ -399,6 +735,27 @@ final class RemoteConversationState {
         turn.progressText = "";
         turn.errorDetail = cleanText(detail);
         turn.status = OptimisticStatus.UNCERTAIN;
+        persistState();
+    }
+
+    void markOptimisticEnded(
+            Target target,
+            String localId,
+            String requestId,
+            String deliveryId,
+            String detailText
+    ) {
+        OptimisticTurn turn = findOptimistic(target, localId);
+        if (turn == null) return;
+        String cleanReq = cleanText(requestId);
+        String cleanDel = cleanText(deliveryId);
+        if (!cleanReq.isEmpty()) turn.requestId = cleanReq;
+        if (!cleanDel.isEmpty()) turn.deliveryId = cleanDel;
+        turn.progressText = "";
+        turn.errorDetail = sanitizeStatusText(detailText);
+        turn.status = OptimisticStatus.ENDED;
+        setHostBusy(target, false);
+        persistState();
     }
 
     void markOptimisticFailed(Target target, String localId, String detail) {
@@ -407,35 +764,115 @@ final class RemoteConversationState {
         turn.progressText = "";
         turn.errorDetail = cleanText(detail);
         turn.status = OptimisticStatus.FAILED;
+        persistState();
     }
 
     void applyReceiptUpdate(Target target, Receipt receipt) {
         if (target == null || receipt == null || receipt.requestId.isEmpty()) return;
         List<OptimisticTurn> list = optimisticByTarget.get(target.key());
         if (list == null) return;
+        boolean changed = false;
         for (OptimisticTurn turn : list) {
-            if (receipt.requestId.equals(turn.requestId)) {
+            if (receipt.requestId.equals(turn.requestId)
+                    || (!receipt.deliveryId.isEmpty() && receipt.deliveryId.equals(turn.deliveryId))) {
                 if (!receipt.deliveryId.isEmpty()) turn.deliveryId = receipt.deliveryId;
-                if (receipt.completed) {
+                if (receipt.completed || "completed_no_reply".equals(receipt.state) || "done".equals(receipt.state)) {
                     turn.status = OptimisticStatus.REPLIED;
-                    if (!receipt.reply.isEmpty()) turn.inlineReply = receipt.reply;
+                    turn.serverReplySignaled = true;
+                    if (!receipt.reply.isEmpty()) {
+                        turn.inlineReply = receipt.reply;
+                        turn.progressText = "";
+                    } else {
+                        turn.progressText = "本轮已结束";
+                    }
+                    setHostBusy(target, false);
                 } else if ("failed".equals(receipt.state) || "rejected".equals(receipt.state)) {
-                    turn.status = OptimisticStatus.FAILED;
+                    boolean delivered = !receipt.deliveryId.isEmpty() || !turn.deliveryId.isEmpty();
+                    turn.progressText = "";
+                    turn.status = delivered ? OptimisticStatus.ENDED : OptimisticStatus.FAILED;
                     turn.errorDetail = receipt.title();
-                } else if (receipt.accepted() && turn.status != OptimisticStatus.REPLIED) {
+                    setHostBusy(target, false);
+                } else if (receipt.accepted() && turn.status != OptimisticStatus.REPLIED
+                        && turn.status != OptimisticStatus.ENDED) {
                     turn.status = OptimisticStatus.SENT_THINKING;
                     if (turn.sentAtMs == 0L) turn.sentAtMs = System.currentTimeMillis();
                 }
+                changed = true;
                 break;
             }
         }
+        if (changed) persistState();
+    }
+
+    /**
+     * 接入服务端实时 session.updated / session.reply_ready 推送：
+     * - 精确按 deliveryId / requestId 推进匹配乐观回合，并联动 hostBusy 态；
+     * - 避免长耗时任务在 180s 后被提前退出快轮询，也避免误判未回复消息为 REPLIED。
+     */
+    boolean applySessionUpdate(Target target, String deliveryId, String requestId, String state) {
+        if (target == null) return false;
+        String cleanDel = cleanText(deliveryId);
+        String cleanReq = cleanText(requestId);
+        String normState = cleanText(state).toLowerCase(Locale.ROOT);
+        boolean isBusyState = normState.contains("running") || normState.contains("working")
+                || normState.contains("thinking") || normState.contains("in_progress")
+                || "queued".equals(normState) || "accepted".equals(normState)
+                || "delivered".equals(normState) || "acknowledged".equals(normState);
+        boolean isRepliedState = "replied".equals(normState) || "completed".equals(normState)
+                || "reply_ready".equals(normState) || "done".equals(normState)
+                || "completed_no_reply".equals(normState);
+        boolean isNoReplyTerminal = "completed_no_reply".equals(normState) || "done".equals(normState);
+        boolean isFailedState = "failed".equals(normState) || "rejected".equals(normState)
+                || "error".equals(normState);
+
+        if (isBusyState) {
+            setHostBusy(target, true);
+        } else if (isRepliedState || isFailedState || "idle".equals(normState)) {
+            setHostBusy(target, false);
+        }
+
+        List<OptimisticTurn> list = optimisticByTarget.get(target.key());
+        if (list == null || list.isEmpty()) return isBusyState || isRepliedState || isFailedState;
+        boolean matched = false;
+        for (OptimisticTurn turn : list) {
+            boolean delMatch = !cleanDel.isEmpty() && cleanDel.equals(turn.deliveryId);
+            boolean reqMatch = !cleanReq.isEmpty() && cleanReq.equals(turn.requestId);
+            if (!delMatch && !reqMatch) continue;
+            matched = true;
+            if (!cleanDel.isEmpty() && turn.deliveryId.isEmpty()) turn.deliveryId = cleanDel;
+            if (isRepliedState) {
+                if (turn.status != OptimisticStatus.ENDED) {
+                    turn.serverReplySignaled = true;
+                    if (isNoReplyTerminal && turn.status == OptimisticStatus.SENT_THINKING) {
+                        turn.status = OptimisticStatus.REPLIED;
+                        if (turn.progressText.isEmpty()) turn.progressText = "本轮已结束";
+                    }
+                }
+            } else if (isFailedState) {
+                boolean delivered = !turn.deliveryId.isEmpty() || !cleanDel.isEmpty();
+                turn.progressText = "";
+                turn.status = delivered ? OptimisticStatus.ENDED : OptimisticStatus.FAILED;
+                if (turn.errorDetail.isEmpty()) {
+                    turn.errorDetail = delivered ? "原对话未能完成这次处理" : "电脑未能完成这次请求";
+                }
+            } else if (isBusyState && turn.status != OptimisticStatus.REPLIED
+                    && turn.status != OptimisticStatus.ENDED) {
+                turn.status = OptimisticStatus.SENT_THINKING;
+                if (turn.sentAtMs == 0L) turn.sentAtMs = System.currentTimeMillis();
+            }
+            break;
+        }
+        if (matched) persistState();
+        return matched;
     }
 
     boolean removeOptimistic(Target target, String localId) {
         if (target == null || localId == null) return false;
         List<OptimisticTurn> list = optimisticByTarget.get(target.key());
         if (list == null) return false;
-        return list.removeIf(t -> localId.equals(t.localId));
+        boolean removed = list.removeIf(t -> localId.equals(t.localId));
+        if (removed) persistState();
+        return removed;
     }
 
     List<OptimisticTurn> optimisticTurns(Target target) {
@@ -450,12 +887,13 @@ final class RemoteConversationState {
 
     boolean hasThinkingTurnAt(Target target, long nowMs) {
         if (target == null) return false;
+        boolean hostBusy = isHostBusy(target);
         List<OptimisticTurn> list = optimisticByTarget.get(target.key());
         if (list == null || list.isEmpty()) return false;
         for (OptimisticTurn turn : list) {
             if (turn.status == OptimisticStatus.SENT_THINKING) {
                 long ref = turn.sentAtMs > 0L ? turn.sentAtMs : turn.createdAtMs;
-                if (nowMs - ref <= FAST_POLL_MAX_WINDOW_MS) {
+                if (hostBusy || (nowMs - ref <= FAST_POLL_MAX_WINDOW_MS)) {
                     return true;
                 }
             }
@@ -533,7 +971,47 @@ final class RemoteConversationState {
             store.putAll(reordered);
             return changed;
         }
-        for (Message raw : incoming) {
+        List<Message> sanitizedIncoming = collapseSamePagePendingDuplicates(incoming);
+        Set<String> incomingIds = new HashSet<>();
+        for (Message raw : sanitizedIncoming) {
+            if (raw != null && !raw.id.isEmpty()) {
+                incomingIds.add(raw.id);
+            }
+        }
+
+        // 1. 找出本次最新页覆盖窗口起点（store 中第一个在 incoming 里出现的非 pendingSync 锚点）
+        List<String> existingKeys = new ArrayList<>(store.keySet());
+        int windowAnchorIdx = -1;
+        for (int i = 0; i < existingKeys.size(); i++) {
+            String key = existingKeys.get(i);
+            Message old = store.get(key);
+            if (old != null && !old.pendingSync && incomingIds.contains(key)) {
+                windowAnchorIdx = i;
+                break;
+            }
+        }
+
+        // 2. 驱逐已被服务端最新页毕业替换的待同步占位气泡（100% 保留用户真连发的独立原生 ID）
+        List<Message> graduatedProvisionals = new ArrayList<>();
+        for (int i = 0; i < existingKeys.size(); i++) {
+            String key = existingKeys.get(i);
+            Message old = store.get(key);
+            if (old == null || incomingIds.contains(key)) continue;
+            boolean explicitPending = old.pendingSync;
+            boolean legacyWindowProvisional = !explicitPending
+                    && windowAnchorIdx >= 0
+                    && i > windowAnchorIdx
+                    && "user".equals(old.role)
+                    && hasMatchingNewNativeUser(old, sanitizedIncoming, store);
+            if (explicitPending || legacyWindowProvisional) {
+                graduatedProvisionals.add(old);
+                store.remove(key);
+                changed = true;
+            }
+        }
+
+        boolean[] usedGraduated = new boolean[graduatedProvisionals.size()];
+        for (Message raw : sanitizedIncoming) {
             if (raw == null || raw.id.isEmpty()) continue;
             Message old = store.get(raw.id);
             Message next = raw;
@@ -544,6 +1022,12 @@ final class RemoteConversationState {
                 next = old.mergeRevision(next, false);
                 if (!sameMessageSnapshot(old, next)) changed = true;
             } else {
+                if (!next.pendingSync && "user".equals(next.role) && !graduatedProvisionals.isEmpty()) {
+                    Message inherited = consumeMatchingGraduated(next, graduatedProvisionals, usedGraduated);
+                    if (inherited != null) {
+                        next = next.withInheritedReceipt(inherited.requestId, inherited.deliveryId, inherited.attachments);
+                    }
+                }
                 changed = true;
             }
             store.put(next.id, next);
@@ -551,12 +1035,117 @@ final class RemoteConversationState {
         return changed;
     }
 
+    /**
+     * 消化服务端同一页内同时下发的 pendingSync 占位用户消息与正式落盘原生用户消息
+     * （例如前者无时间前缀、后者带「来自手机 · 2026-04-12 14:35」时间前缀），彻底根除双绿气泡。
+     */
+    static List<Message> collapseSamePagePendingDuplicates(List<Message> incoming) {
+        if (incoming == null || incoming.size() < 2) {
+            return incoming == null ? Collections.emptyList() : incoming;
+        }
+        List<Message> nativeUsers = new ArrayList<>();
+        for (Message m : incoming) {
+            if (m != null && !m.pendingSync && "user".equals(m.role)) {
+                nativeUsers.add(m);
+            }
+        }
+        if (nativeUsers.isEmpty()) {
+            return incoming;
+        }
+        Map<String, Message> inheritedByNativeId = new HashMap<>();
+        Set<Integer> dropIndices = new HashSet<>();
+        for (int i = 0; i < incoming.size(); i++) {
+            Message cand = incoming.get(i);
+            if (cand == null || !cand.pendingSync || !"user".equals(cand.role)) continue;
+            for (Message nativeMsg : nativeUsers) {
+                if (matchesProvisionalToNative(cand, nativeMsg)) {
+                    dropIndices.add(i);
+                    Message prevMerged = inheritedByNativeId.getOrDefault(nativeMsg.id, nativeMsg);
+                    inheritedByNativeId.put(
+                            nativeMsg.id,
+                            prevMerged.withInheritedReceipt(cand.requestId, cand.deliveryId, cand.attachments));
+                    break;
+                }
+            }
+        }
+        if (dropIndices.isEmpty()) {
+            return incoming;
+        }
+        List<Message> out = new ArrayList<>(incoming.size() - dropIndices.size());
+        for (int i = 0; i < incoming.size(); i++) {
+            if (dropIndices.contains(i)) continue;
+            Message m = incoming.get(i);
+            if (m != null && !m.id.isEmpty() && inheritedByNativeId.containsKey(m.id)) {
+                out.add(inheritedByNativeId.get(m.id));
+            } else {
+                out.add(m);
+            }
+        }
+        return out;
+    }
+
+    private static boolean hasMatchingNewNativeUser(
+            Message candidate,
+            List<Message> incoming,
+            java.util.LinkedHashMap<String, Message> store
+    ) {
+        if (candidate == null || incoming == null) return false;
+        for (Message raw : incoming) {
+            if (raw == null || raw.id.isEmpty() || raw.pendingSync || !"user".equals(raw.role)) continue;
+            if (store.containsKey(raw.id)) continue;
+            if (matchesProvisionalToNative(candidate, raw)) return true;
+        }
+        return false;
+    }
+
+    private static Message consumeMatchingGraduated(
+            Message nativeMsg,
+            List<Message> graduated,
+            boolean[] used
+    ) {
+        for (int i = 0; i < graduated.size(); i++) {
+            if (used[i]) continue;
+            Message prev = graduated.get(i);
+            if (matchesProvisionalToNative(prev, nativeMsg)) {
+                used[i] = true;
+                return prev;
+            }
+        }
+        return null;
+    }
+
+    private static boolean matchesProvisionalToNative(Message provisional, Message nativeMsg) {
+        if (provisional == null || nativeMsg == null) return false;
+        if (!"user".equals(provisional.role) || !"user".equals(nativeMsg.role)) return false;
+        if (!provisional.deliveryId.isEmpty() && provisional.deliveryId.equals(nativeMsg.deliveryId)) return true;
+        if (!provisional.requestId.isEmpty() && provisional.requestId.equals(nativeMsg.requestId)) return true;
+        String provNorm = normalizeForMatch(stripRelayHeaderPrefix(provisional.text));
+        String nativeNorm = normalizeForMatch(stripRelayHeaderPrefix(nativeMsg.text));
+        if (!provNorm.isEmpty() && provNorm.equals(nativeNorm)) return true;
+        if (!provNorm.isEmpty() && !nativeNorm.isEmpty()) {
+            int minPrefix = Math.min(40, Math.min(provNorm.length(), nativeNorm.length()));
+            if (minPrefix >= 12 && (provNorm.startsWith(nativeNorm) || nativeNorm.startsWith(provNorm))) {
+                return true;
+            }
+        }
+        if (!provisional.attachments.isEmpty() && !nativeMsg.attachments.isEmpty()
+                && provisional.attachments.size() == nativeMsg.attachments.size()) {
+            for (Attachment pa : provisional.attachments) {
+                for (Attachment na : nativeMsg.attachments) {
+                    if (!pa.name.isEmpty() && pa.name.equalsIgnoreCase(na.name)) return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private static boolean sameMessageSnapshot(Message a, Message b) {
         if (a == b) return true;
         if (a == null || b == null) return false;
         if (!a.id.equals(b.id) || !a.role.equals(b.role) || !a.phase.equals(b.phase)
                 || !a.text.equals(b.text) || !a.deliveryId.equals(b.deliveryId)
-                || !a.requestId.equals(b.requestId) || a.attachments.size() != b.attachments.size()) {
+                || !a.requestId.equals(b.requestId) || a.pendingSync != b.pendingSync
+                || a.attachments.size() != b.attachments.size()) {
             return false;
         }
         for (int i = 0; i < a.attachments.size(); i++) {
@@ -588,7 +1177,7 @@ final class RemoteConversationState {
                 }
             }
         }
-        List<Message> serverList = new ArrayList<>(dedupedServer.values());
+        List<Message> serverList = collapseSamePagePendingDuplicates(new ArrayList<>(dedupedServer.values()));
         List<OptimisticTurn> turns = target == null
                 ? Collections.emptyList()
                 : optimisticByTarget.getOrDefault(target.key(), Collections.emptyList());
@@ -637,6 +1226,8 @@ final class RemoteConversationState {
         }
 
         List<DisplayItem> display = new ArrayList<>(serverList.size() + turns.size());
+        boolean statusChanged = false;
+        boolean anyTurnJustReplied = false;
         for (int i = 0; i < serverList.size(); i++) {
             Message msg = serverList.get(i);
             OptimisticTurn linked = serverIdxToTurn.get(i);
@@ -644,16 +1235,21 @@ final class RemoteConversationState {
                 if (!linked.attachments.isEmpty()) {
                     msg = msg.withAttachments(linked.attachments);
                 }
+                if (!linked.requestId.isEmpty() || !linked.deliveryId.isEmpty()) {
+                    msg = msg.withInheritedReceipt(linked.requestId, linked.deliveryId, null);
+                }
                 if (linked.status == OptimisticStatus.SENT_THINKING
                         || linked.status == OptimisticStatus.UNCERTAIN) {
                     if (hasAssistantFinalReplyAfter(serverList, i)) {
                         linked.status = OptimisticStatus.REPLIED;
+                        statusChanged = true;
+                        anyTurnJustReplied = true;
                     }
                 }
                 display.add(DisplayItem.server(msg, linked));
             } else {
                 if ("user".equals(msg.role) && attachmentStore != null && target != null) {
-                    String cleaned = stripRelayHeaderPrefix(msg.text);
+                    String cleaned = normalizeForMatch(msg.text);
                     List<Attachment> localAtts = attachmentStore.lookup(
                             target, msg.requestId, msg.deliveryId, cleaned);
                     if (!localAtts.isEmpty()) {
@@ -664,15 +1260,23 @@ final class RemoteConversationState {
             }
         }
 
-        // 追加尚未在服务端历史中出现的乐观气泡，保证 0 闪烁、不蒸发
+        // 追加尚未在服务端历史中出现的乐观气泡，保证 0 闪烁、不蒸发；
+        // 严禁仅因 baselineServerCount 错位把旧历史的 assistant final_answer 误判为新回复！
         String hostName = target != null ? target.hostName() : "";
         for (OptimisticTurn turn : turns) {
             if (matchedTurnIds.contains(turn.localId)) continue;
-            // 若未匹配到服务端 user 行，但服务端的基线之后已经出现新的 assistant final_answer，也认为已有回复
             if (turn.status == OptimisticStatus.SENT_THINKING) {
-                int startIdx = resolveBaselineStartIndex(serverList, turn);
-                if (hasAssistantFinalReplyAfter(serverList, startIdx - 1)) {
+                if (hasMatchingAssistantFinalReplyById(serverList, turn)) {
                     turn.status = OptimisticStatus.REPLIED;
+                    statusChanged = true;
+                    anyTurnJustReplied = true;
+                } else if (turn.serverReplySignaled) {
+                    int anchorIdx = findExactBaselineAnchorIndex(serverList, turn);
+                    if (anchorIdx >= 0 && hasAssistantFinalReplyAfter(serverList, anchorIdx)) {
+                        turn.status = OptimisticStatus.REPLIED;
+                        statusChanged = true;
+                        anyTurnJustReplied = true;
+                    }
                 }
             }
             display.add(DisplayItem.optimisticUser(turn, hostName));
@@ -681,9 +1285,260 @@ final class RemoteConversationState {
                 display.add(DisplayItem.inlineAssistantReply(turn, hostName));
             }
         }
+        if (anyTurnJustReplied && target != null && !hasPendingSentThinkingTurn(turns)) {
+            setHostBusy(target, false);
+        }
+        if (statusChanged) {
+            persistState();
+        }
 
+        List<DisplayItem> dedupedDisplay = collapseRedundantCommentaryItems(display);
         boolean thinking = hasThinkingTurnAt(target, nowMs);
-        return new MergedTimeline(display, thinking, thinking);
+        return new MergedTimeline(dedupedDisplay, thinking, thinking);
+    }
+
+    private static boolean hasPendingSentThinkingTurn(List<OptimisticTurn> turns) {
+        if (turns == null) return false;
+        for (OptimisticTurn t : turns) {
+            if (t != null && t.status == OptimisticStatus.SENT_THINKING) return true;
+        }
+        return false;
+    }
+
+    /**
+     * 消除 Codex 双气泡复读：相邻两条助手消息前一条为 commentary（工作进展）且与紧随其后的
+     * final_answer 高度重合时，自动折叠合并为一条正式回复，不让人类读两遍。
+     */
+    static List<DisplayItem> collapseRedundantCommentaryItems(List<DisplayItem> items) {
+        if (items == null || items.size() < 2) {
+            return items == null ? Collections.emptyList() : items;
+        }
+        List<DisplayItem> out = new ArrayList<>(items.size());
+        int i = 0;
+        while (i < items.size()) {
+            DisplayItem cur = items.get(i);
+            if (cur != null && i + 1 < items.size()) {
+                DisplayItem next = items.get(i + 1);
+                if (next != null && cur.fromServer && next.fromServer
+                        && isRedundantCommentary(cur.message, next.message)) {
+                    double score = commentaryOverlapScore(cur.message, next.message);
+                    out.add(DisplayItem.server(next.message, next.optimistic, cur.message, score >= 0.90));
+                    i += 2;
+                    continue;
+                }
+            }
+            out.add(cur);
+            i++;
+        }
+        return out;
+    }
+
+    static boolean isRedundantCommentary(Message commentary, Message finalReply) {
+        return commentaryOverlapScore(commentary, finalReply) >= 0.72;
+    }
+
+    static double commentaryOverlapScore(Message commentary, Message finalReply) {
+        if (commentary == null || finalReply == null) return 0.0;
+        if (commentary.isInternalRelay() || finalReply.isInternalRelay()) return 0.0;
+        if (!"assistant".equals(commentary.role) || !"commentary".equals(commentary.phase)) return 0.0;
+        if (!"assistant".equals(finalReply.role) || !"final_answer".equals(finalReply.phase)) return 0.0;
+        if (!commentary.attachments.isEmpty()) return 0.0;
+        String cNorm = normalizeForSimilarity(commentary.text);
+        String fNorm = normalizeForSimilarity(finalReply.text);
+        if (cNorm.isEmpty() || fNorm.isEmpty()) return 0.0;
+        if (cNorm.equals(fNorm)) return 1.0;
+        int minLen = Math.min(cNorm.length(), fNorm.length());
+        int maxLen = Math.max(cNorm.length(), fNorm.length());
+        if (minLen >= 10 && (fNorm.contains(cNorm) || cNorm.contains(fNorm))) {
+            double ratio = (double) minLen / (double) maxLen;
+            if (fNorm.contains(cNorm)) {
+                return Math.max(0.92, ratio);
+            }
+            if (ratio >= 0.55) {
+                return Math.max(0.85, ratio);
+            }
+        }
+        if (cNorm.length() < 12 || fNorm.length() < 12) return 0.0;
+        Set<String> cBigrams = charBigrams(cNorm);
+        Set<String> fBigrams = charBigrams(fNorm);
+        if (cBigrams.isEmpty() || fBigrams.isEmpty()) return 0.0;
+        int overlap = 0;
+        for (String g : cBigrams) {
+            if (fBigrams.contains(g)) overlap++;
+        }
+        // containment：commentary 中有多少比例已经被 final_answer 完整说出
+        return (double) overlap / (double) cBigrams.size();
+    }
+
+    private static String normalizeForSimilarity(String raw) {
+        if (raw == null || raw.isEmpty()) return "";
+        String s = MarkdownRenderer.toPlainSummary(raw);
+        if (s.isEmpty()) s = raw;
+        return s.toLowerCase(Locale.ROOT)
+                .replaceAll("[\\s`*_#>~|\\-—·•.,，。！？?!:：;；()（）\\[\\]{}\"']+", "");
+    }
+
+    private static Set<String> charBigrams(String s) {
+        Set<String> grams = new HashSet<>();
+        if (s == null || s.length() < 2) return grams;
+        for (int i = 0; i < s.length() - 1; i++) {
+            grams.add(s.substring(i, i + 2));
+        }
+        return grams;
+    }
+
+    private static int findExactBaselineAnchorIndex(List<Message> serverList, OptimisticTurn turn) {
+        if (serverList == null || turn == null || turn.baselineLastServerId.isEmpty()) return -1;
+        for (int i = serverList.size() - 1; i >= 0; i--) {
+            if (turn.baselineLastServerId.equals(serverList.get(i).id)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static boolean hasMatchingAssistantFinalReplyById(List<Message> serverList, OptimisticTurn turn) {
+        if (serverList == null || turn == null) return false;
+        if (turn.deliveryId.isEmpty() && turn.requestId.isEmpty()) return false;
+        for (int i = serverList.size() - 1; i >= 0; i--) {
+            Message m = serverList.get(i);
+            if (!"assistant".equals(m.role) || !"final_answer".equals(m.phase)) continue;
+            boolean delMatch = !turn.deliveryId.isEmpty() && turn.deliveryId.equals(m.deliveryId);
+            boolean reqMatch = !turn.requestId.isEmpty() && turn.requestId.equals(m.requestId);
+            if (delMatch || reqMatch) return true;
+        }
+        return false;
+    }
+
+    private void persistState() {
+        PersistenceStore store = this.persistenceStore;
+        if (store == null) return;
+        try {
+            JSONObject root = new JSONObject();
+            JSONObject draftsObj = new JSONObject();
+            for (Map.Entry<String, String> e : drafts.entrySet()) {
+                if (e.getKey() != null && !e.getKey().isEmpty()
+                        && e.getValue() != null && !e.getValue().trim().isEmpty()) {
+                    draftsObj.put(e.getKey(), e.getValue());
+                }
+            }
+            root.put("drafts", draftsObj);
+
+            JSONArray turnsArr = new JSONArray();
+            for (List<OptimisticTurn> list : optimisticByTarget.values()) {
+                if (list == null) continue;
+                for (OptimisticTurn turn : list) {
+                    if (turn == null || turn.status == OptimisticStatus.REPLIED) continue;
+                    turnsArr.put(turn.toPersistJson());
+                }
+            }
+            root.put("optimisticTurns", turnsArr);
+            store.put(PERSIST_KEY_SNAPSHOT, root.toString());
+        } catch (Throwable ignored) {}
+    }
+
+    private void persistPageCache() {
+        PersistenceStore store = this.persistenceStore;
+        if (store == null) return;
+        try {
+            JSONArray sessionsArr = new JSONArray();
+            synchronized (cacheLock) {
+                for (Map.Entry<String, CachedSessionSnapshot> e : persistedPageCacheLru.entrySet()) {
+                    if (e.getKey() == null || e.getKey().isEmpty() || e.getValue() == null || e.getValue().messages.isEmpty()) {
+                        continue;
+                    }
+                    JSONObject so = new JSONObject();
+                    so.put("k", e.getKey());
+                    so.put("y", e.getValue().scrollY);
+                    so.put("t", e.getValue().lastLoadedMs);
+                    JSONArray msgArr = new JSONArray();
+                    for (Message m : e.getValue().messages) {
+                        if (m != null) msgArr.put(m.toCacheJson());
+                    }
+                    so.put("m", msgArr);
+                    sessionsArr.put(so);
+                }
+            }
+            JSONObject root = new JSONObject();
+            root.put("sessions", sessionsArr);
+            store.put(PERSIST_KEY_PAGE_CACHE, root.toString());
+        } catch (Throwable ignored) {}
+    }
+
+    private void restorePageCacheFromPersistence() {
+        PersistenceStore store = this.persistenceStore;
+        if (store == null) return;
+        String raw = store.get(PERSIST_KEY_PAGE_CACHE);
+        if (raw == null || raw.trim().isEmpty()) return;
+        try {
+            JSONObject root = new JSONObject(raw);
+            JSONArray sessionsArr = root.optJSONArray("sessions");
+            if (sessionsArr == null) return;
+            synchronized (cacheLock) {
+                for (int i = 0; i < sessionsArr.length(); i++) {
+                    JSONObject so = sessionsArr.optJSONObject(i);
+                    if (so == null) continue;
+                    String key = so.optString("k", "");
+                    if (key.isEmpty()) continue;
+                    int scrollY = Math.max(0, so.optInt("y", 0));
+                    long ts = Math.max(0L, so.optLong("t", 0L));
+                    JSONArray msgArr = so.optJSONArray("m");
+                    if (msgArr == null || msgArr.length() == 0) continue;
+                    List<Message> restored = new ArrayList<>(msgArr.length());
+                    for (int j = 0; j < msgArr.length(); j++) {
+                        Message m = Message.fromCacheJson(msgArr.optJSONObject(j));
+                        if (m != null) restored.add(m);
+                    }
+                    if (!restored.isEmpty()) {
+                        persistedPageCacheLru.put(key, new CachedSessionSnapshot(restored, scrollY, ts));
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void restoreFromPersistence() {
+        restorePageCacheFromPersistence();
+        PersistenceStore store = this.persistenceStore;
+        if (store == null) return;
+        String raw = store.get(PERSIST_KEY_SNAPSHOT);
+        if (raw == null || raw.trim().isEmpty()) return;
+        try {
+            JSONObject root = new JSONObject(raw);
+            JSONObject draftsObj = root.optJSONObject("drafts");
+            if (draftsObj != null) {
+                java.util.Iterator<String> it = draftsObj.keys();
+                while (it.hasNext()) {
+                    String k = it.next();
+                    String v = draftsObj.optString(k, "");
+                    if (k != null && !k.isEmpty() && !v.trim().isEmpty() && !drafts.containsKey(k)) {
+                        drafts.put(k, v);
+                    }
+                }
+            }
+            JSONArray turnsArr = root.optJSONArray("optimisticTurns");
+            if (turnsArr != null) {
+                for (int i = 0; i < turnsArr.length(); i++) {
+                    OptimisticTurn turn = OptimisticTurn.fromPersistJson(turnsArr.optJSONObject(i));
+                    if (turn == null || turn.status == OptimisticStatus.REPLIED) continue;
+                    List<OptimisticTurn> list = optimisticByTarget.computeIfAbsent(turn.targetKey, k -> new ArrayList<>());
+                    boolean dup = false;
+                    for (OptimisticTurn existing : list) {
+                        if (existing.localId.equals(turn.localId)
+                                || (!turn.requestId.isEmpty() && turn.requestId.equals(existing.requestId))) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        list.add(turn);
+                        while (list.size() > MAX_OPTIMISTIC_PER_SESSION) {
+                            list.remove(0);
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
     }
 
     private static int resolveBaselineStartIndex(List<Message> serverList, OptimisticTurn turn) {
@@ -725,6 +1580,9 @@ final class RemoteConversationState {
         int start = Math.max(0, userIndex + 1);
         for (int j = start; j < serverList.size(); j++) {
             Message m = serverList.get(j);
+            if ("user".equals(m.role) || m.isInternalRelay()) {
+                break;
+            }
             if ("assistant".equals(m.role) && "final_answer".equals(m.phase)) {
                 return true;
             }
@@ -746,7 +1604,6 @@ final class RemoteConversationState {
     }
 
     static String normalizeForMatch(String text) {
-        if (text == null) return "";
-        return text.replace("\r\n", "\n").trim();
+        return normalizeUserTextForDedup(text);
     }
 }

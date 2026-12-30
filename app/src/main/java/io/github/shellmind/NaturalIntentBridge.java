@@ -201,7 +201,9 @@ public final class NaturalIntentBridge {
             this.useCachedMessagesOnly = catchup && (localOnly || !desktopReachable);
             this.requiresInlineApproval = sensitiveActionDetected && mode != HarnessV2Contracts.AccessMode.FULL_ACCESS;
             this.explicitLocalOnly = localOnly;
-            this.requiresTargetSelection = (routeHint == IntentRouteHint.CROSS_DEVICE_ASSIST
+            boolean projectFreeMultiBrain = LocalUtilityToolPack.TOOL_START_MULTI_BRAIN_TOPIC.equals(suggestedToolName);
+            this.requiresTargetSelection = !projectFreeMultiBrain
+                    && (routeHint == IntentRouteHint.CROSS_DEVICE_ASSIST
                     || routeHint == IntentRouteHint.DIRECT_REMOTE_SESSION) && safe(suggestedSessionId).isEmpty();
             this.refMessageId = safe(messageId);
             this.refVersionId = safe(versionId);
@@ -250,6 +252,35 @@ public final class NaturalIntentBridge {
         String words = lower.replaceAll("\\s+", "");
         localOnly = localOnly || containsAny(words, "仅本机", "只用本机", "仅在本机", "只在本机", "仅用本机",
                 "只看本机", "只看手机", "手机缓存", "本机缓存", "本地缓存", "不连电脑", "不要连电脑");
+        if (!localOnly && requestsMultiBrainDiscussion(text)) {
+            boolean reachable = desktopOnline && !containsAny(words, "断网", "没网", "没有网络", "网络断了",
+                    "没信号", "电脑离线", "电脑不在线", "电脑没开", "离线讨论");
+            boolean anonymousHint = isAnonymousDiscussionHint(text);
+            String modeLabel = anonymousHint ? "匿名多脑讨论" : "多脑自由议题讨论";
+            String note = reachable
+                    ? ("已识别为" + modeLabel + "（无需绑定项目）。电脑在线，优先通过扩展组合工具落盘议题并邀请在线助手参与，不退化为单模型闲聊。")
+                    : ("当前仅手机单脑在线，电脑未连接，暂无法拉起多台电脑助手参与" + modeLabel
+                            + "；可先记为本机待讨论议题或先由手机单脑整理初稿，连上电脑后再一键拉群。");
+            return new IntentAnalysis(
+                    IntentRouteHint.CROSS_DEVICE_ASSIST,
+                    text,
+                    true,
+                    reachable,
+                    sensitive,
+                    "",
+                    "",
+                    LocalUtilityToolPack.TOOL_START_MULTI_BRAIN_TOPIC,
+                    note,
+                    Collections.emptyList(),
+                    mode,
+                    false,
+                    message,
+                    version,
+                    Collections.emptyList(),
+                    "",
+                    Collections.emptyList()
+            );
+        }
         boolean groupWrite = requestsGroupPost(words);
         if (groupWrite) {
             return new IntentAnalysis(IntentRouteHint.LOCAL_ONLY, text, false, desktopOnline, sensitive, "", "", "",
@@ -649,6 +680,78 @@ public final class NaturalIntentBridge {
                     locked, host, session), ref);
         }
         return tray;
+    }
+
+    /**
+     * Recognizes plain-language requests to start a multi-brain / anonymous / project-free topic
+     * discussion from the home chat without requiring slash commands or pre-bound workspaces.
+     * Deliberately avoids matching ordinary single-assistant Q&A, concept questions, or unread catchup.
+     */
+    public static boolean requestsMultiBrainDiscussion(String text) {
+        String clean = safe(text);
+        if (clean.length() < 3) return false;
+        String lower = clean.toLowerCase(Locale.ROOT);
+        String words = lower.replaceAll("\\s+", "");
+
+        // Do not hijack unread catchup, room inspection, or explicit forwarding into an existing room.
+        if (containsAny(words,
+                "未读", "错过了", "漏了什么", "聊了什么", "聊了些什么", "讨论了什么", "讨论了些什么",
+                "说了什么", "转发到群", "发到群", "发给群", "回复大家", "发一条消息", "发条消息")) {
+            return false;
+        }
+
+        // Do not hijack pure definitional questions like "什么是匿名讨论" unless an action verb is also present.
+        boolean pureDefinitionQuestion = containsAny(words, "是什么意思", "什么意思", "什么叫", "什么是", "指什么", "定义")
+                && !containsAny(words, "帮我", "开个", "开一", "发起", "新建", "建个", "拉个", "拉几", "叫几",
+                "找几", "一起", "一下", "聊聊", "想想", "来个", "搞个");
+        if (pureDefinitionQuestion) {
+            return false;
+        }
+
+        return containsAny(words,
+                "多找几个脑子", "找几个脑子", "多几个脑子", "几个脑子一起", "几个脑子想", "几个脑子帮",
+                "多找几个人", "找几个人看看", "找几个人看下", "找几个人看一下", "找几个人评", "找几个人帮",
+                "找几个人一起", "找几个人聊聊", "找几个人讨论", "找几个人想想",
+                "请几个人看看", "请几个人看下", "请几个人看一下", "请几个人分别", "请几个人评", "请几个人讨论",
+                "叫几个人看看", "叫几个人评", "叫几个人讨论", "拉几个人看看", "拉几个人讨论",
+                "找几位看看", "请几位看看", "请几位分别", "分别看看这版", "分别看看这份", "背靠背评",
+                "叫几个ai", "找几个ai", "拉几个ai", "几个ai一起", "多个ai一起", "多个ai讨论", "多个ai帮",
+                "叫几个助手", "找几个助手", "拉几个助手", "几个助手一起", "多个助手一起", "多个助手讨论",
+                "多模型讨论", "多个模型一起", "多个模型讨论", "多助手讨论", "多脑讨论", "多脑一起",
+                "群策群力", "集思广益",
+                "拉个群讨论", "拉群讨论", "开个群讨论", "建个群讨论", "建个话题群", "建个讨论群", "拉个自由群",
+                "匿名讨论", "匿名聊聊", "匿名评一下", "匿名评一评", "匿名议题", "匿名盲评", "开个匿名",
+                "盲评一下", "做个盲评", "找几个盲评",
+                "发起自由议题", "开个自由议题", "开自由议题", "发起自由讨论",
+                "开个自由帖", "发个自由帖", "发自由帖", "自由帖讨论",
+                "发起话题讨论", "发起议题", "开个议题", "开个话题讨论", "新开个议题", "新建议题", "新开话题讨论"
+        );
+    }
+
+    /** Detects whether the user explicitly asked for anonymous identity isolation (decoupled from blindFirstRound). */
+    public static boolean isAnonymousDiscussionHint(String text) {
+        String words = safe(text).toLowerCase(Locale.ROOT).replaceAll("\\s+", "");
+        return containsAny(words, "匿名", "不署名", "隐藏身份");
+    }
+
+    /** Detects whether the user asked for a blind/independent first round (decoupled from anonymous identity). */
+    public static boolean isBlindFirstRoundHint(String text) {
+        String words = safe(text).toLowerCase(Locale.ROOT).replaceAll("\\s+", "");
+        return containsAny(words, "盲评", "背靠背", "分别看", "互不干扰", "先各自");
+    }
+
+    /** Extracts optional preferred assistant / model hints mentioned in plain language. */
+    public static List<String> extractPreferredModelHints(String text) {
+        String lower = safe(text).toLowerCase(Locale.ROOT);
+        if (lower.isEmpty()) return Collections.emptyList();
+        List<String> hints = new ArrayList<>();
+        if (lower.contains("codex")) hints.add("codex");
+        if (containsAny(lower, "反重力", "antigravity")) hints.add("antigravity");
+        if (containsAny(lower, "dsh", "工作台")) hints.add("dsh");
+        if (lower.contains("claude")) hints.add("claude");
+        if (lower.contains("gemini")) hints.add("gemini");
+        if (containsAny(lower, "deepseek", "深度求索")) hints.add("deepseek");
+        return hints.isEmpty() ? Collections.emptyList() : Collections.unmodifiableList(hints);
     }
 
     private static boolean detectSensitiveBoundary(String lower) {

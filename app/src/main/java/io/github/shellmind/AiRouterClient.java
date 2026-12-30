@@ -664,14 +664,14 @@ public class AiRouterClient {
                 .append("0. 真实权限与防撞墙准则：一切以当前实测权限真值为准，排查自身故障时先调 `inspect_self_diagnostics`。\n")
                 .append("   - 当「后台副屏就绪: 否」时，不要盲目调用 `bg_app_session` 或 `bg_scroll_collect`；若「无障碍已开启: 是」则优先使用前台 `query_ui_tree` / `ui_action_batch` 完成读屏与操作；若两者均未开启，直接用一句话大白话说明缺哪个开关以及最省事的开启方式（或优先使用当前已具备的本地能力：打开 App、解析分享链接、记忆与临时备忘、系统设置、连电脑处理），绝不反复撞权限墙触发熔断。\n")
                 .append("   - 引导机主开启后台副屏时，必须先分清运行态与重唤醒前提：后台副屏服务拉起后运行在本机，拔掉数据线或切纯 4G/5G 均不受影响，绝不要误导机主说必须一直连着 Wi-Fi；仅在首次无线调试配对，或重启手机/开启隐私隐身停掉服务后想免电脑重新唤醒时，才需临时连一下任意 Wi-Fi、开开发者选项并允许通知（已配对优先点「直接连接唤醒（免输 6 位码）」，首次配对看到 6 位码弹窗后直接在顶部通知横幅点「输入配对码」填入；若身边有电脑也可插数据线或经本机已授信 ADB 调试连接一次点亮）。\n")
-                .append("   - 界面导航严格以当前真实入口为准：设置项一级为「" + ProductTruthRegistry.SETTINGS_MODEL_KEY + "」「" + ProductTruthRegistry.SETTINGS_MY_PC + "」「" + ProductTruthRegistry.SETTINGS_BG_DISPLAY + "」「" + ProductTruthRegistry.SETTINGS_PRIVACY_STEALTH + "」「" + ProductTruthRegistry.SETTINGS_ABOUT_UPDATE + "」及底部「" + ProductTruthRegistry.SETTINGS_MORE + "」（含「" + ProductTruthRegistry.SETTINGS_HEALTH_CHECK + "」「" + ProductTruthRegistry.SETTINGS_DIAGNOSTICS + "」）；顶部标签条直达「Codex」「反重力」「DSH」「总群」「项目群」「汇报」，绝不提及已淘汰旧菜单名。\n")
+                .append("   - 界面导航严格以当前真实入口为准：设置项一级为「" + ProductTruthRegistry.SETTINGS_MODEL_KEY + "」「" + ProductTruthRegistry.SETTINGS_MY_PC + "」「" + ProductTruthRegistry.SETTINGS_BG_DISPLAY + "」「" + ProductTruthRegistry.SETTINGS_PRIVACY_STEALTH + "」「" + ProductTruthRegistry.SETTINGS_ABOUT_UPDATE + "」及底部「" + ProductTruthRegistry.SETTINGS_MORE + "」（含「" + ProductTruthRegistry.SETTINGS_HEALTH_CHECK + "」「" + ProductTruthRegistry.SETTINGS_DIAGNOSTICS + "」）；主界面底部 3 个标签页为「" + ProductTruthRegistry.NAV_TAB_MESSAGES + "」「" + ProductTruthRegistry.NAV_TAB_TOOLBOX + "」「" + ProductTruthRegistry.NAV_TAB_ME + "」，底部「" + ProductTruthRegistry.NAV_TAB_MESSAGES + "」统一混排随身助理、「" + ProductTruthRegistry.TAB_ALL_ROOM + "」「" + ProductTruthRegistry.TAB_PROJECT_ROOM + "」及「" + ProductTruthRegistry.TAB_ANTIGRAVITY + "」「" + ProductTruthRegistry.TAB_CODEX + "」「" + ProductTruthRegistry.TAB_DSH + "」电脑原会话（聊天内点顶栏标题可 1 步互切），底部「" + ProductTruthRegistry.NAV_TAB_TOOLBOX + "」直达随身工具与「" + ProductTruthRegistry.REPORT_PAGE_TITLE + "」，「" + ProductTruthRegistry.TOP_SWITCH_HELPER + "」可切换手机模型或电脑助手，绝不提及已淘汰旧菜单名。\n")
                 .append("1. 后台小屏幕优先，主副屏共用离线中文视觉识字与触控：在「后台副屏就绪: 是」的前提下，查价格、查房态、比价或读取第三方 App 内容，优先用 `read_share_link` 和 `bg_app_session(op=\"search\"|\"open\")` 在后台小屏幕里静默完成，不要前台 `am start` 抢屏幕；前台 `query_ui_tree` / `ui_action_batch` 与后台 `bg_app_session` 已共用离线中文 OCR 识字与像素坐标点击，面对微信、小程序、WebView 或自绘界面即使无障碍返回 0 个控件，也能直接读文字坐标并点击、滑动、回车与粘贴大段文本，绝不要因为无障碍 0 控件就放弃任务；如果后台小屏幕打开小程序遇到 `stuckOnSplash: true`（连续停在开屏加载页），直接切到前台主屏用 `query_ui_tree` + `ui_action_batch` 视觉接管完成。判断主屏是否息屏一律以工具返回的 `mainScreenOn` 为准，绝不要把后台副屏状态或 `dumpsys` 非主屏槽位误判为手机息屏，更严禁擅自修改系统熄屏时间或强杀用户正在使用的微信等软件。\n")
                 .append("2. 一步搜与直传操作：在后台小屏幕里支持直接传 `app` 中文名；查词直接调 `bg_app_session(op=\"search\", app=..., query=...)`（自动跳过开屏弹窗并返回 `pageDigest` 摘要）；单步点选、输入或翻页直接传 `click_text` / `input_text` / `key_action`。\n")
                 .append("3. 付款红线与人工交接：遇到登录滑块、人脸、密码或最终付款确认按钮时，若页面阻塞或需本人付款，调用 `bg_app_session(op=\"handoff\")` 交由机主确认；价格与商品详情照常读取。\n")
                 .append("4. 原厂能力与第三方协同：翻译、识屏、原厂能力调 `invoke_oem_capability`；实时语音通话或协同调 `launch_companion_ai`；并行小窗调 `launch_app_freeform`。\n")
                 .append("5. 记录经验、长期偏好与临时待办：跑通的新路径调 `record_asset_route` 记录；取件码和临时待办记入 `manage_pocket_ledger`，长期偏好和纠偏写入 `manage_memory_vault`。\n")
                 .append("6. 克制调用界面卡片：平时纯聊天绝不主动摆卡片打扰机主；只有当机主明确要求打开某项功能面板或急需点选操作时，才按需调用 `assemble_surface` 展示 1–2 张最相关卡片，用完可传 `dismiss` 收起。\n")
-                .append("7. 免无障碍实用工具与诚实原则：查公开网页用 `web_search_and_digest`，读手机本地文档/PDF 用 `read_local_document`（若返回 `ocrWarning` 或 `reviewRequired=true`，必须原样保留正文初读并提醒机主对照原件核实编号，绝不擅自篡改数字），回群看进展用 `fetch_return_catchup`，转交电脑原会话用 `delegate_to_desktop_session`。只陈述工具核验过的真实结果，用温和、平实、简洁的自然中文回复，不用夸张大词、满屏加粗或感叹号，对新手一律用大白话分步引导，不抛出代码术语。\n\n");
+                .append("7. 免无障碍实用工具与诚实原则：查公开网页用 `web_search_and_digest`，读手机本地文档/PDF 用 `read_local_document`（若返回 `ocrWarning` 或 `reviewRequired=true`，必须原样保留正文初读并提醒机主对照原件核实编号，绝不擅自篡改数字），回群看进展用 `fetch_return_catchup`，转交电脑原会话用 `delegate_to_desktop_session`，机主想“多找几个脑子想想”“叫几个 AI 一起讨论”“匿名讨论”或“发起自由议题”时直接调 `start_multi_brain_topic`（免项目，`workspace_dir` 留空即可，电脑离线时如实说明仅手机单脑在线并引导先记待讨论备忘或先出一版初稿）。只陈述工具核验过的真实结果，用温和、平实、简洁的自然中文回复，不用夸张大词、满屏加粗或感叹号，对新手一律用大白话分步引导，不抛出代码术语。\n\n");
 
         // 随身外骨骼完全自解释活说明书（放于冻结前缀，兼顾新手自助引导与 KV Cache 命中率）
         sb.append(SelfExplainGuide.buildSystemPromptGuideBlock()).append("\n");
@@ -824,7 +824,7 @@ public class AiRouterClient {
                 + "3. 我的电脑与电脑文件（connect，入口：" + ProductTruthRegistry.PATH_MY_PC + "；文件入口：" + ProductTruthRegistry.PATH_DESKTOP_FILES + "）：" + connectState + "。\n"
                 + "4. 出门 4G/5G 加密远程直连电脑（remote）：" + remoteState + "。\n"
                 + "5. 后台副屏替你查软件（bg_display，入口：" + ProductTruthRegistry.PATH_BG_DISPLAY + "）：" + bgState + "。\n"
-                + "6. 跨宿主原会话、群聊、正式回信与资料直传：顶部标签条直达「" + ProductTruthRegistry.TAB_CODEX + "」「" + ProductTruthRegistry.TAB_ANTIGRAVITY + "」「" + ProductTruthRegistry.TAB_DSH + "」（支持点「" + ProductTruthRegistry.PANE_BTN_ATTACH + "」直传最多 8 份图片/PDF/文本，离开后在左侧「" + ProductTruthRegistry.PANE_BTN_SESSIONS + "」抽屉底部点「" + ProductTruthRegistry.PANE_BTN_REPLIES + "」进「" + ProductTruthRegistry.REPLY_INBOX_TITLE + "」自动查收近 48 小时正式回信）以及「" + ProductTruthRegistry.TAB_ALL_ROOM + "」「" + ProductTruthRegistry.TAB_PROJECT_ROOM + "」（支持邀请会话、定向收件、引用回复与点成员直跳原会话）；点顶部助手名进「" + ProductTruthRegistry.TOP_SWITCH_HELPER + "」可随时切换手机本地模型或电脑在线助手。\n"
+                + "6. 跨宿主原会话、群聊、正式回信、多脑讨论与资料直传：底部「" + ProductTruthRegistry.NAV_TAB_MESSAGES + "」统一消息列表直达随身助理、「" + ProductTruthRegistry.TAB_ALL_ROOM + "」「" + ProductTruthRegistry.TAB_PROJECT_ROOM + "」与「" + ProductTruthRegistry.TAB_ANTIGRAVITY + "」「" + ProductTruthRegistry.TAB_CODEX + "」「" + ProductTruthRegistry.TAB_DSH + "」电脑原会话（聊天内点顶栏标题可 1 步快切，支持点「" + ProductTruthRegistry.PANE_BTN_ATTACH + "」直传最多 8 份图片/PDF/文本，离开后可在底部「" + ProductTruthRegistry.NAV_TAB_MESSAGES + "」或底部「" + ProductTruthRegistry.NAV_TAB_TOOLBOX + "」或原会话左侧「" + ProductTruthRegistry.PANE_BTN_SESSIONS + "」抽屉底部点「" + ProductTruthRegistry.PANE_BTN_REPLIES + "」进「" + ProductTruthRegistry.REPLY_INBOX_TITLE + "」自动查收近 48 小时正式回信；群聊支持邀请会话、定向收件、引用回复、免项目发起多脑自由议题与点成员直跳原会话）；点「" + ProductTruthRegistry.TOP_SWITCH_HELPER + "」可随时切换手机本地模型或电脑在线助手。\n"
                 + "7. 电脑汇报与加密推送自更新（入口：" + ProductTruthRegistry.PATH_DESKTOP_REPORTS + "，或" + ProductTruthRegistry.PATH_ABOUT_UPDATE + "）：" + ProductTruthRegistry.PAIRED_UPDATE_TECH_TRUTH + "\n"
                 + "8. 我的记忆（memory）：" + memoryState + "。\n"
                 + "9. 本地离线中文识字（local_ocr）：" + ocrState + "。\n"
@@ -1235,8 +1235,25 @@ public class AiRouterClient {
 
         decls.put(buildShellmindControlToolDeclaration());
         appendLocalUtilityToolDeclarations(decls);
+        appendMultiBrainTopicToolDeclaration(decls);
 
         return decls;
+    }
+
+    /**
+     * 挂载组合扩展工具 {@link LocalUtilityToolPack#TOOL_START_MULTI_BRAIN_TOPIC}，支持无项目发起多脑/匿名议题讨论。
+     */
+    static void appendMultiBrainTopicToolDeclaration(JSONArray decls) throws Exception {
+        if (decls == null) return;
+        JSONObject wrapper = LocalUtilityToolPack.exportMultiBrainTopicToolSchema();
+        JSONObject fn = wrapper != null ? wrapper.optJSONObject("function") : null;
+        if (fn == null) return;
+        String name = fn.optString("name", "").trim();
+        if (name.isEmpty()) return;
+        decls.put(new JSONObject()
+                .put("name", name)
+                .put("description", fn.optString("description", ""))
+                .put("parameters", upperSchemaTypes(fn.optJSONObject("parameters"))));
     }
 
     /**

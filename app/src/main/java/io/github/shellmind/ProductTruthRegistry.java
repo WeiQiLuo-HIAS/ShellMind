@@ -33,9 +33,10 @@ public final class ProductTruthRegistry {
     public static final String BTN_CHECK_RELEASE_UPDATE = "检查正式版更新";
     public static final String BTN_CHECK_PAIRED_UPDATE = "从配对电脑接收测试包";
 
-    // 1.2 底部 4-Tab 主导航与跨端原会话窗控件（MobileRedesignViews.java / RemoteConversationPane.java）
-    public static final String NAV_TAB_ASSISTANT = "助理";
-    public static final String NAV_TAB_ROOMS = "群聊";
+    // 1.2 底部 3-Tab 主导航与单一主画布跨端会话控件（MobileRedesignViews.java / RemoteConversationPane.java）
+    public static final String NAV_TAB_MESSAGES = "消息";
+    public static final String NAV_TAB_ASSISTANT = NAV_TAB_MESSAGES;
+    public static final String NAV_TAB_ROOMS = NAV_TAB_MESSAGES;
     public static final String NAV_TAB_TOOLBOX = "百宝箱";
     public static final String NAV_TAB_ME = "我的";
     public static final String TAB_CODEX = "Codex";
@@ -81,13 +82,13 @@ public final class ProductTruthRegistry {
     public static final String PATH_DESKTOP_FILES =
             "主界面左下角「+」→「" + PLUS_DESKTOP_FILES + "」";
     public static final String PATH_DESKTOP_REPORTS =
-            "顶部标签条「" + TAB_REPORTS + "」（进入「" + REPORT_PAGE_TITLE + "」，点顶栏「" + REPORT_BTN_CHECK_UPDATE + "」）";
+            "底部「" + NAV_TAB_TOOLBOX + "」→「" + REPORT_PAGE_TITLE + "」（进入后可点顶栏「" + REPORT_BTN_CHECK_UPDATE + "」）";
     public static final String PATH_PROJECT_ROOM =
-            "顶部标签条「" + TAB_ALL_ROOM + "」/「" + TAB_PROJECT_ROOM + "」（或点顶部助手名 →「" + TOP_SWITCH_HELPER + "」→「" + BTN_PROJECT_ROOM + "」）";
+            "底部「" + NAV_TAB_MESSAGES + "」统一消息列表（筛选「群聊」进入「" + TAB_ALL_ROOM + "」与「" + TAB_PROJECT_ROOM + "」，或聊天内点顶栏标题 1 步互切，也可点「" + TOP_SWITCH_HELPER + "」→「" + BTN_PROJECT_ROOM + "」）";
     public static final String PATH_CROSS_HOST_HISTORY =
-            "顶部标签条「" + TAB_CODEX + "」「" + TAB_ANTIGRAVITY + "」「" + TAB_DSH + "」（点顶部助手名 →「" + TOP_SWITCH_HELPER + "」可切换手机模型或电脑在线助手）";
+            "底部「" + NAV_TAB_MESSAGES + "」统一消息列表（按「" + TAB_ANTIGRAVITY + "」「" + TAB_CODEX + "」「" + TAB_DSH + "」筛选或聊天内点顶栏标题 1 步互切，点「" + TOP_SWITCH_HELPER + "」可切换手机模型或电脑在线助手）";
     public static final String PATH_TURN_REPLIES =
-            "在「" + TAB_CODEX + " / " + TAB_ANTIGRAVITY + " / " + TAB_DSH + "」原会话左侧「" + PANE_BTN_SESSIONS + "」抽屉底部点「" + PANE_BTN_REPLIES + "」打开「" + REPLY_INBOX_TITLE + "」";
+            "底部「" + NAV_TAB_MESSAGES + "」或底部「" + NAV_TAB_TOOLBOX + "」打开「" + REPLY_INBOX_TITLE + "」（也可在「" + TAB_CODEX + " / " + TAB_ANTIGRAVITY + " / " + TAB_DSH + "」原会话左侧「" + PANE_BTN_SESSIONS + "」抽屉底部点「" + PANE_BTN_REPLIES + "」）";
     public static final String PATH_SESSION_ATTACHMENTS =
             "在「" + TAB_CODEX + " / " + TAB_ANTIGRAVITY + " / " + TAB_DSH + "」原会话输入框左侧点「" + PANE_BTN_ATTACH + "」直传图片、PDF 或文本（一次最多 8 份）";
 

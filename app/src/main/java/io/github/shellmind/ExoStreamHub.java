@@ -14,9 +14,12 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -47,6 +50,7 @@ public final class ExoStreamHub {
     public static final long DEFAULT_SEND_TIMEOUT_MS = 120_000L;
     public static final long DEFAULT_DECISION_TIMEOUT_MS = 10_000L;
     public static final long DEFAULT_CONTROL_TIMEOUT_MS = 12_000L;
+    public static final long RECONNECT_GRACE_WINDOW_MS = 45_000L;
 
     public enum TransportMode {
         FULL_DUPLEX_WS,
@@ -434,6 +438,40 @@ public final class ExoStreamHub {
         );
     }
 
+    public interface RoomUpdateListener {
+        void onRoomUpdated(String workspaceDir, long roomSeq, String messageId, String reason);
+    }
+
+    public interface SessionUpdateListener {
+        void onSessionUpdated(String hostId, String sessionId, String deliveryId, String requestId, String state);
+    }
+
+    public interface PreviewUpdateListener {
+        void onPreviewUpdated(String workspaceDir, String versionId, String label, String kind);
+    }
+
+    public interface OrphanReplayListener {
+        default void onOrphanSessionDelta(
+                String requestId,
+                String hostId,
+                String sessionId,
+                String deltaText,
+                String stageNote,
+                JSONObject rawFrame
+        ) {}
+
+        void onOrphanSessionSendAck(
+                String requestId,
+                String hostId,
+                String sessionId,
+                String deliveryId,
+                boolean ok,
+                String reply,
+                String error,
+                JSONObject rawFrame
+        );
+    }
+
     public interface UiObserver {
         default void onTransportModeChanged(TransportMode mode, String channelUsed, boolean fullDuplex) {}
         default void onMirrorUpdated(MirrorSnapshot mirror) {}
@@ -458,6 +496,9 @@ public final class ExoStreamHub {
         volatile String error = "";
         volatile boolean ok = false;
         volatile boolean ackReceived = false;
+        volatile boolean reconnecting = false;
+        volatile long disconnectedAtMs = 0L;
+        volatile ScheduledFuture<?> graceFuture;
 
         final String expectedHost;
         final String expectedSession;
@@ -468,6 +509,14 @@ public final class ExoStreamHub {
             this.expectedSession = clean(sessionId);
             this.requestId = requestId;
             this.actorLabel = actorLabel;
+        }
+
+        void cancelGraceTimer() {
+            ScheduledFuture<?> f = graceFuture;
+            graceFuture = null;
+            if (f != null) {
+                f.cancel(false);
+            }
         }
     }
 
@@ -493,6 +542,12 @@ public final class ExoStreamHub {
         }
     }
 
+    private static final ScheduledExecutorService GRACE_SCHEDULER = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "sm-stream-grace");
+        t.setDaemon(true);
+        return t;
+    });
+
     /**
      * 可独立实例化与纯 JVM 单测的全双工总装引擎。
      */
@@ -506,6 +561,10 @@ public final class ExoStreamHub {
         private final ConcurrentHashMap<String, PendingDecisionTurn> pendingDecisions = new ConcurrentHashMap<>();
         private final ConcurrentHashMap<String, PendingControlTurn> pendingControls = new ConcurrentHashMap<>();
         private final ConcurrentHashMap<String, Set<String>> knownDecisionIdsByHost = new ConcurrentHashMap<>();
+        private final CopyOnWriteArrayList<RoomUpdateListener> roomUpdateListeners = new CopyOnWriteArrayList<>();
+        private final CopyOnWriteArrayList<SessionUpdateListener> sessionUpdateListeners = new CopyOnWriteArrayList<>();
+        private final CopyOnWriteArrayList<PreviewUpdateListener> previewUpdateListeners = new CopyOnWriteArrayList<>();
+        private final CopyOnWriteArrayList<OrphanReplayListener> orphanReplayListeners = new CopyOnWriteArrayList<>();
         private final AtomicLong selectionGeneration = new AtomicLong(0L);
 
         private volatile ExoE2eeStreamClient activeClient;
@@ -515,6 +574,9 @@ public final class ExoStreamHub {
         private volatile SafetyStateEvent latestSafetyState;
         private volatile HandoffReadyEvent latestHandoffReady;
         private volatile String lastDisconnectReason = "";
+        private volatile boolean roomPushActiveOnConnection = false;
+        private volatile boolean sessionPushActiveOnConnection = false;
+        private volatile long reconnectGraceWindowMs = RECONNECT_GRACE_WINDOW_MS;
 
         public Engine(
                 FallbackPollerController fallbackPoller,
@@ -609,6 +671,8 @@ public final class ExoStreamHub {
                 activeClient = null;
                 activeSelection = null;
                 latestMirror = null;
+                roomPushActiveOnConnection = false;
+                sessionPushActiveOnConnection = false;
                 failAllPendingTurns("stream_stopped");
             }
             if (oldClient != null) {
@@ -627,6 +691,62 @@ public final class ExoStreamHub {
         public boolean isConnected() {
             ExoE2eeStreamClient c = activeClient;
             return c != null && c.isConnected();
+        }
+
+        public void addRoomUpdateListener(RoomUpdateListener listener) {
+            if (listener != null && !roomUpdateListeners.contains(listener)) {
+                roomUpdateListeners.add(listener);
+            }
+        }
+
+        public void removeRoomUpdateListener(RoomUpdateListener listener) {
+            if (listener != null) roomUpdateListeners.remove(listener);
+        }
+
+        public void addSessionUpdateListener(SessionUpdateListener listener) {
+            if (listener != null && !sessionUpdateListeners.contains(listener)) {
+                sessionUpdateListeners.add(listener);
+            }
+        }
+
+        public void removeSessionUpdateListener(SessionUpdateListener listener) {
+            if (listener != null) sessionUpdateListeners.remove(listener);
+        }
+
+        public void addPreviewUpdateListener(PreviewUpdateListener listener) {
+            if (listener != null && !previewUpdateListeners.contains(listener)) {
+                previewUpdateListeners.add(listener);
+            }
+        }
+
+        public void removePreviewUpdateListener(PreviewUpdateListener listener) {
+            if (listener != null) previewUpdateListeners.remove(listener);
+        }
+
+        public void addOrphanReplayListener(OrphanReplayListener listener) {
+            if (listener != null && !orphanReplayListeners.contains(listener)) {
+                orphanReplayListeners.add(listener);
+            }
+        }
+
+        public void removeOrphanReplayListener(OrphanReplayListener listener) {
+            if (listener != null) orphanReplayListeners.remove(listener);
+        }
+
+        public boolean hasActiveRoomPush() {
+            return isConnected() && roomPushActiveOnConnection;
+        }
+
+        public boolean hasActiveSessionPush() {
+            return isConnected() && sessionPushActiveOnConnection;
+        }
+
+        public void setReconnectGraceWindowMs(long graceMs) {
+            this.reconnectGraceWindowMs = Math.max(100L, graceMs);
+        }
+
+        public int getPendingSendCount() {
+            return pendingSends.size();
         }
 
         public TransportMode getTransportMode() {
@@ -745,7 +865,8 @@ public final class ExoStreamHub {
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
             } finally {
-                pendingSends.remove(reqId);
+                turn.cancelGraceTimer();
+                pendingSends.remove(reqId, turn);
             }
 
             String accumulatedText;
@@ -865,6 +986,13 @@ public final class ExoStreamHub {
                 public void onConnected(ExoE2eeStreamClient.HandshakeInfo info) {
                     if (!isCurrentSelection()) return;
                     lastDisconnectReason = "";
+                    // 重连恢复后取消断连宽限计时器，保留 in-flight pendingSends 等待 RingBuffer 重放补帧
+                    synchronized (lock) {
+                        for (PendingSendTurn t : pendingSends.values()) {
+                            t.reconnecting = false;
+                            t.cancelGraceTimer();
+                        }
+                    }
                     // 关键省电与去重纪律：全双工 WS 真正握手成功后立刻暂停 HTTP 长轮询！
                     fallbackPoller.setSuppressedByStream(true);
                     updateTransportMode(TransportMode.FULL_DUPLEX_WS, sel.channel);
@@ -882,12 +1010,17 @@ public final class ExoStreamHub {
                 public void onDisconnected(String reason, Throwable error) {
                     if (!isCurrentSelection()) return;
                     lastDisconnectReason = clean(reason);
+                    roomPushActiveOnConnection = false;
+                    sessionPushActiveOnConnection = false;
                     // 关键容错降级纪律：WS 断开立刻解除抑制，无缝唤醒 HTTP 长轮询托底！
                     fallbackPoller.setSuppressedByStream(false);
                     fallbackPoller.ensurePollerSynced();
                     synchronized (lock) {
                         if (!isCurrentSelection()) return;
-                        failAllPendingTurns("stream_disconnected:" + lastDisconnectReason);
+                        // 断连瞬间不再清光 pendingSends：标记为 reconnecting 并保留宽限窗口等待重连补帧；
+                        // 审批与控制帧保持快速失败释放以走 HTTP 兜底。
+                        markPendingSendsReconnectingLocked("stream_disconnected:" + lastDisconnectReason);
+                        failPendingDecisionsAndControlsLocked("stream_disconnected:" + lastDisconnectReason);
                     }
                     TransportMode nextMode = fallbackPoller.isPollerRunning()
                             ? TransportMode.HTTP_POLLING_FALLBACK
@@ -925,6 +1058,15 @@ public final class ExoStreamHub {
                     MirrorSnapshot snap = parseMirrorSnapshot(frame);
                     latestMirror = snap;
                     if (frame != null) {
+                        JSONObject caps = frame.optJSONObject("capabilities");
+                        if (frame.optBoolean("roomPushSupported", false)
+                                || (caps != null && caps.optBoolean("roomPush", false))) {
+                            roomPushActiveOnConnection = true;
+                        }
+                        if (frame.optBoolean("sessionPushSupported", false)
+                                || (caps != null && caps.optBoolean("sessionPush", false))) {
+                            sessionPushActiveOnConnection = true;
+                        }
                         JSONObject safetyObj = frame.optJSONObject("safety");
                         if (safetyObj != null && safetyObj.has("halted")) {
                             boolean halted = safetyObj.optBoolean("halted", false);
@@ -1002,6 +1144,13 @@ public final class ExoStreamHub {
                     final String fAcc = accumulatedNow;
                     final String fStage = stageNote;
                     final JSONObject fArt = artifact;
+                    if (turn == null && (!deltaText.isEmpty() || !stageNote.isEmpty())) {
+                        String host = clean(frame.optString("hostId", ""));
+                        String sid = clean(sessionId);
+                        for (OrphanReplayListener l : orphanReplayListeners) {
+                            safeCall(() -> l.onOrphanSessionDelta(fReqId, host, sid, deltaText, fStage, frame));
+                        }
+                    }
                     if (!fAcc.isEmpty() || !fStage.isEmpty() || fArt != null) {
                         safeCall(() -> observer.onAssistantDelta(fReqId, fActor, fAcc, fStage, fArt));
                     }
@@ -1012,7 +1161,28 @@ public final class ExoStreamHub {
                     if (!isCurrentSelection() || frame == null) return;
                     String reqId = clean(frame.optString("requestId", ""));
                     PendingSendTurn turn = !reqId.isEmpty() ? pendingSends.get(reqId) : null;
-                    if (turn == null) return;
+                    String actorLabel = sel.hostName.isEmpty() ? "电脑外骨骼" : sel.hostName;
+                    if (turn == null) {
+                        // 超出宽限或迟到的补帧 ack 绝不静默丢弃：交由 OrphanReplayListener 与 observer 落盘刷新
+                        String hostId = clean(frame.optString("hostId", ""));
+                        String sid = clean(frame.optString("sessionId", frame.optString("conversationId", "")));
+                        MobileDeliveryReceipt orphanReceipt = new MobileDeliveryReceipt(frame, hostId, sid);
+                        boolean accepted = frame.optBoolean("ok", false);
+                        boolean ok = accepted && orphanReceipt.validationError.isEmpty();
+                        String reply = cleanHuman(ok ? orphanReceipt.displayText(frame.optString("reply", "")) : "");
+                        String err = clean(accepted ? orphanReceipt.validationError : frame.optString("error", "电脑未确认投递"));
+                        String delId = orphanReceipt.deliveryId;
+                        for (OrphanReplayListener l : orphanReplayListeners) {
+                            safeCall(() -> l.onOrphanSessionSendAck(reqId, hostId, sid, delId, ok, reply, err, frame));
+                        }
+                        if (!reqId.isEmpty() && (!reply.isEmpty() || !ok)) {
+                            final String fActor = actorLabel;
+                            safeCall(() -> observer.onAssistantDone(reqId, fActor, reply, ok, err));
+                        }
+                        return;
+                    }
+                    turn.reconnecting = false;
+                    turn.cancelGraceTimer();
                     MobileDeliveryReceipt receipt = new MobileDeliveryReceipt(frame, turn.expectedHost, turn.expectedSession);
                     turn.receipt = receipt;
                     boolean accepted = frame.optBoolean("ok", false);
@@ -1022,7 +1192,6 @@ public final class ExoStreamHub {
                     String hostId = frame.optString("hostId", "");
                     String sid = frame.optString("sessionId", "");
 
-                    String actorLabel = sel.hostName.isEmpty() ? "电脑外骨骼" : sel.hostName;
                     String finalText = cleanHuman(reply);
                     if (!turn.actorLabel.isEmpty()) actorLabel = turn.actorLabel;
                     turn.ok = ok;
@@ -1046,8 +1215,126 @@ public final class ExoStreamHub {
                     turn.latch.countDown();
                 }
 
-                private void handleDecisionOrCrossEventFrame(JSONObject frame) {
+                private void handleDecisionOrCrossEventFrame(String explicitType, JSONObject frame) {
                     if (!isCurrentSelection() || frame == null) return;
+                    String rawType = !clean(explicitType).isEmpty()
+                            ? clean(explicitType).toLowerCase(Locale.ROOT)
+                            : clean(frame.optString("type", "")).toLowerCase(Locale.ROOT);
+                    JSONObject dataObj = frame.optJSONObject("data");
+                    String nestedEvent = firstNonEmpty(
+                            frame.optString("eventName", ""),
+                            frame.optString("action", ""),
+                            dataObj != null ? dataObj.optString("eventName", "") : "",
+                            dataObj != null ? dataObj.optString("action", "") : "").toLowerCase(Locale.ROOT);
+                    String frameType = ("decision.sync".equals(rawType) && !nestedEvent.isEmpty())
+                            ? nestedEvent
+                            : rawType;
+                    if ("room.updated".equals(frameType)
+                            || "room.message".equals(frameType)
+                            || "room.needs_human".equals(frameType)) {
+                        String ws = firstNonEmpty(
+                                frame.optString("workspaceDir", ""),
+                                frame.optString("roomId", ""),
+                                frame.optString("groupId", ""),
+                                dataObj != null ? dataObj.optString("workspaceDir", "") : "",
+                                dataObj != null ? dataObj.optString("roomId", "") : "");
+                        long roomSeq = Math.max(0L, frame.optLong("roomSeq",
+                                frame.optLong("seq", frame.optLong("latestSeq",
+                                        dataObj != null ? dataObj.optLong("roomSeq", dataObj.optLong("seq", 0L)) : 0L))));
+                        String messageId = firstNonEmpty(
+                                frame.optString("messageId", ""),
+                                frame.optString("msgId", ""),
+                                frame.optString("id", ""),
+                                dataObj != null ? dataObj.optString("messageId", "") : "");
+                        String reason = firstNonEmpty(
+                                frame.optString("reason", ""),
+                                frame.optString("action", ""),
+                                dataObj != null ? dataObj.optString("reason", "") : "",
+                                frameType);
+                        roomPushActiveOnConnection = true;
+                        for (RoomUpdateListener l : roomUpdateListeners) {
+                            safeCall(() -> l.onRoomUpdated(ws, roomSeq, messageId, reason));
+                        }
+                        return;
+                    }
+                    if ("session.updated".equals(frameType)
+                            || "session.reply_ready".equals(frameType)
+                            || "session.reply".equals(frameType)
+                            || "session.message_sent".equals(frameType)
+                            || "session.message_injected".equals(frameType)
+                            || "session.delivery_acked".equals(frameType)
+                            || "session.message_queued".equals(frameType)
+                            || "web_ai.message_replied".equals(frameType)) {
+                        String hId = firstNonEmpty(
+                                frame.optString("hostId", ""),
+                                frame.optString("targetHostId", ""),
+                                frame.optString("host", ""),
+                                dataObj != null ? dataObj.optString("hostId", "") : "");
+                        String sId = firstNonEmpty(
+                                frame.optString("sessionId", ""),
+                                frame.optString("conversationId", ""),
+                                dataObj != null ? dataObj.optString("sessionId", "") : "",
+                                dataObj != null ? dataObj.optString("conversationId", "") : "");
+                        String delId = firstNonEmpty(
+                                frame.optString("deliveryId", ""),
+                                dataObj != null ? dataObj.optString("deliveryId", "") : "");
+                        String reqId = firstNonEmpty(
+                                frame.optString("requestId", ""),
+                                frame.optString("clientRequestId", ""),
+                                dataObj != null ? dataObj.optString("requestId", "") : "",
+                                dataObj != null ? dataObj.optString("clientRequestId", "") : "");
+                        String state = firstNonEmpty(
+                                frame.optString("state", ""),
+                                frame.optString("status", ""),
+                                frame.optString("deliveryStatus", ""),
+                                dataObj != null ? dataObj.optString("state", "") : "",
+                                dataObj != null ? dataObj.optString("status", "") : "");
+                        if (state.isEmpty()) {
+                            if ("session.reply_ready".equals(frameType)) state = "replied";
+                            else if ("session.message_queued".equals(frameType)) state = "queued";
+                            else if ("session.message_sent".equals(frameType)) state = "delivered";
+                        }
+                        sessionPushActiveOnConnection = true;
+                        final String finalState = state;
+                        for (SessionUpdateListener l : sessionUpdateListeners) {
+                            safeCall(() -> l.onSessionUpdated(hId, sId, delId, reqId, finalState));
+                        }
+                        return;
+                    }
+                    if ("preview.updated".equals(frameType)
+                            || "preview.registered".equals(frameType)
+                            || "preview.switched".equals(frameType)) {
+                        String ws = firstNonEmpty(
+                                frame.optString("workspaceDir", ""),
+                                frame.optString("workspace", ""),
+                                frame.optString("projectDir", ""),
+                                dataObj != null ? dataObj.optString("workspaceDir", "") : "",
+                                dataObj != null ? dataObj.optString("workspace", "") : "");
+                        String verId = firstNonEmpty(
+                                frame.optString("versionId", ""),
+                                frame.optString("previewId", ""),
+                                frame.optString("id", ""),
+                                dataObj != null ? dataObj.optString("versionId", "") : "",
+                                dataObj != null ? dataObj.optString("previewId", "") : "",
+                                dataObj != null ? dataObj.optString("id", "") : "");
+                        String lbl = firstNonEmpty(
+                                frame.optString("label", ""),
+                                frame.optString("title", ""),
+                                frame.optString("name", ""),
+                                dataObj != null ? dataObj.optString("label", "") : "",
+                                dataObj != null ? dataObj.optString("title", "") : "",
+                                dataObj != null ? dataObj.optString("name", "") : "");
+                        String kind = firstNonEmpty(
+                                frame.optString("kind", ""),
+                                frame.optString("previewKind", ""),
+                                dataObj != null ? dataObj.optString("kind", "") : "",
+                                dataObj != null ? dataObj.optString("previewKind", "") : "",
+                                dataObj != null ? dataObj.optString("type", "") : "");
+                        for (PreviewUpdateListener l : previewUpdateListeners) {
+                            safeCall(() -> l.onPreviewUpdated(ws, verId, lbl, kind));
+                        }
+                        return;
+                    }
                     SafetyStateEvent safetyEv = parseSafetyEvent(frame);
                     if (safetyEv != null) {
                         latestSafetyState = safetyEv;
@@ -1070,12 +1357,12 @@ public final class ExoStreamHub {
 
                 @Override
                 public void onDecisionSync(JSONObject frame) {
-                    handleDecisionOrCrossEventFrame(frame);
+                    handleDecisionOrCrossEventFrame("decision.sync", frame);
                 }
 
                 @Override
                 public void onUnhandledFrame(String type, JSONObject frame) {
-                    handleDecisionOrCrossEventFrame(frame);
+                    handleDecisionOrCrossEventFrame(type, frame);
                 }
 
                 @Override
@@ -1152,13 +1439,24 @@ public final class ExoStreamHub {
             safeCall(() -> observer.onTransportModeChanged(this.transportMode, clean(channelUsed), fullDuplex));
         }
 
-        private void failAllPendingTurns(String reason) {
+        private void markPendingSendsReconnectingLocked(String reason) {
+            long now = System.currentTimeMillis();
+            long graceMs = reconnectGraceWindowMs;
             for (PendingSendTurn t : pendingSends.values()) {
-                if (!t.ackReceived) {
-                    t.error = reason;
-                    t.latch.countDown();
-                }
+                if (t.ackReceived || t.reconnecting) continue;
+                t.reconnecting = true;
+                t.disconnectedAtMs = now;
+                t.cancelGraceTimer();
+                t.graceFuture = GRACE_SCHEDULER.schedule(() -> {
+                    if (!t.ackReceived && t.reconnecting) {
+                        t.error = reason + "_grace_expired";
+                        t.latch.countDown();
+                    }
+                }, graceMs, TimeUnit.MILLISECONDS);
             }
+        }
+
+        private void failPendingDecisionsAndControlsLocked(String reason) {
             for (PendingDecisionTurn t : pendingDecisions.values()) {
                 if (t.result == null) {
                     t.result = new ExoRemoteClient.EngineApprovalResult(
@@ -1172,6 +1470,18 @@ public final class ExoStreamHub {
                     t.latch.countDown();
                 }
             }
+        }
+
+        private void failAllPendingTurns(String reason) {
+            for (PendingSendTurn t : pendingSends.values()) {
+                t.reconnecting = false;
+                t.cancelGraceTimer();
+                if (!t.ackReceived) {
+                    t.error = reason;
+                    t.latch.countDown();
+                }
+            }
+            failPendingDecisionsAndControlsLocked(reason);
         }
     }
 
@@ -1734,6 +2044,10 @@ public final class ExoStreamHub {
     private static final Object SINGLETON_LOCK = new Object();
     private static volatile Engine sGlobalEngine;
     private static volatile Context sAppContext;
+    private static final CopyOnWriteArrayList<RoomUpdateListener> GLOBAL_ROOM_LISTENERS = new CopyOnWriteArrayList<>();
+    private static final CopyOnWriteArrayList<SessionUpdateListener> GLOBAL_SESSION_LISTENERS = new CopyOnWriteArrayList<>();
+    private static final CopyOnWriteArrayList<PreviewUpdateListener> GLOBAL_PREVIEW_LISTENERS = new CopyOnWriteArrayList<>();
+    private static final CopyOnWriteArrayList<OrphanReplayListener> GLOBAL_ORPHAN_LISTENERS = new CopyOnWriteArrayList<>();
     private static final ExecutorService DECISION_RESOLVE_EXECUTOR = Executors.newCachedThreadPool(r -> {
         Thread t = new Thread(r, "sm-decision-resolve");
         t.setDaemon(true);
@@ -1919,6 +2233,42 @@ public final class ExoStreamHub {
                 }
             };
             sGlobalEngine = new Engine(pollerCtrl, factory, observer);
+            sGlobalEngine.addRoomUpdateListener((ws, roomSeq, msgId, reason) -> {
+                for (RoomUpdateListener l : GLOBAL_ROOM_LISTENERS) {
+                    safeCall(() -> l.onRoomUpdated(ws, roomSeq, msgId, reason));
+                }
+            });
+            sGlobalEngine.addSessionUpdateListener((hId, sId, delId, reqId, state) -> {
+                for (SessionUpdateListener l : GLOBAL_SESSION_LISTENERS) {
+                    safeCall(() -> l.onSessionUpdated(hId, sId, delId, reqId, state));
+                }
+            });
+            sGlobalEngine.addPreviewUpdateListener((ws, verId, lbl, kind) -> {
+                for (PreviewUpdateListener l : GLOBAL_PREVIEW_LISTENERS) {
+                    safeCall(() -> l.onPreviewUpdated(ws, verId, lbl, kind));
+                }
+            });
+            sGlobalEngine.addOrphanReplayListener(new OrphanReplayListener() {
+                @Override
+                public void onOrphanSessionDelta(
+                        String requestId, String hostId, String sessionId,
+                        String deltaText, String stageNote, JSONObject rawFrame) {
+                    for (OrphanReplayListener l : GLOBAL_ORPHAN_LISTENERS) {
+                        safeCall(() -> l.onOrphanSessionDelta(requestId, hostId, sessionId, deltaText, stageNote, rawFrame));
+                    }
+                }
+
+                @Override
+                public void onOrphanSessionSendAck(
+                        String requestId, String hostId, String sessionId, String deliveryId,
+                        boolean ok, String reply, String error, JSONObject rawFrame) {
+                    for (OrphanReplayListener l : GLOBAL_ORPHAN_LISTENERS) {
+                        safeCall(() -> l.onOrphanSessionSendAck(requestId, hostId, sessionId, deliveryId, ok, reply, error, rawFrame));
+                    }
+                    CommandCoordinator.notifyStreamOrphanSendAck(
+                            sAppContext, requestId, hostId, sessionId, deliveryId, ok, reply, error);
+                }
+            });
             return sGlobalEngine;
         }
     }
@@ -1981,6 +2331,56 @@ public final class ExoStreamHub {
     public static boolean isStreamConnected() {
         Engine eng = sGlobalEngine;
         return eng != null && eng.isConnected();
+    }
+
+    public static void addRoomUpdateListener(RoomUpdateListener listener) {
+        if (listener != null && !GLOBAL_ROOM_LISTENERS.contains(listener)) {
+            GLOBAL_ROOM_LISTENERS.add(listener);
+        }
+    }
+
+    public static void removeRoomUpdateListener(RoomUpdateListener listener) {
+        if (listener != null) GLOBAL_ROOM_LISTENERS.remove(listener);
+    }
+
+    public static void addSessionUpdateListener(SessionUpdateListener listener) {
+        if (listener != null && !GLOBAL_SESSION_LISTENERS.contains(listener)) {
+            GLOBAL_SESSION_LISTENERS.add(listener);
+        }
+    }
+
+    public static void removeSessionUpdateListener(SessionUpdateListener listener) {
+        if (listener != null) GLOBAL_SESSION_LISTENERS.remove(listener);
+    }
+
+    public static void addPreviewUpdateListener(PreviewUpdateListener listener) {
+        if (listener != null && !GLOBAL_PREVIEW_LISTENERS.contains(listener)) {
+            GLOBAL_PREVIEW_LISTENERS.add(listener);
+        }
+    }
+
+    public static void removePreviewUpdateListener(PreviewUpdateListener listener) {
+        if (listener != null) GLOBAL_PREVIEW_LISTENERS.remove(listener);
+    }
+
+    public static void addOrphanReplayListener(OrphanReplayListener listener) {
+        if (listener != null && !GLOBAL_ORPHAN_LISTENERS.contains(listener)) {
+            GLOBAL_ORPHAN_LISTENERS.add(listener);
+        }
+    }
+
+    public static void removeOrphanReplayListener(OrphanReplayListener listener) {
+        if (listener != null) GLOBAL_ORPHAN_LISTENERS.remove(listener);
+    }
+
+    public static boolean hasActiveRoomPush() {
+        Engine eng = sGlobalEngine;
+        return eng != null && eng.hasActiveRoomPush();
+    }
+
+    public static boolean hasActiveSessionPush() {
+        Engine eng = sGlobalEngine;
+        return eng != null && eng.hasActiveSessionPush();
     }
 
     public static TransportMode getActiveTransportMode() {

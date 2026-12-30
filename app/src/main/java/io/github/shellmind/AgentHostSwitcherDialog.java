@@ -115,15 +115,11 @@ final class AgentHostSwitcherDialog {
         box.addView(tvTitle);
 
         TextView tvSub = new TextView(host);
-        tvSub.setText("选手机自带助手（离线也能用），或切到电脑上的助手");
+        tvSub.setText("选择当前聊天的助手：手机自带可离线使用，连电脑后可切换电脑助手");
         tvSub.setTextColor(textSub);
         tvSub.setTextSize(12f);
         tvSub.setPadding(0, host.dp(4), 0, host.dp(12));
         box.addView(tvSub);
-        if (initialHost != null) {
-            box.addView(host.buildQuickRemoteSessionBar(initialHost));
-            box.addView(host.projectRoomButton(initialHost));
-        }
 
         final LinearLayout listContainer = new LinearLayout(host);
         listContainer.setOrientation(LinearLayout.VERTICAL);
@@ -705,6 +701,30 @@ final class AgentHostSwitcherDialog {
                     refreshHostsFromEngine.accept(true);
                 });
                 listContainer.addView(btnRefreshHosts);
+            }
+
+            if (curHost != null) {
+                LinearLayout roomEntryWrap = new LinearLayout(host);
+                roomEntryWrap.setOrientation(LinearLayout.VERTICAL);
+                LinearLayout.LayoutParams rwLp = new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                rwLp.topMargin = host.dp(8);
+                roomEntryWrap.setLayoutParams(rwLp);
+
+                Button btnRoom = host.projectRoomButton(curHost);
+                btnRoom.setOnClickListener(v -> {
+                    if (dlgRef[0] != null) dlgRef[0].dismiss();
+                    host.openProjectRoomDirect(curHost, "@all", false);
+                });
+                roomEntryWrap.addView(btnRoom);
+
+                TextView tvRoomTip = new TextView(host);
+                tvRoomTip.setText("多助手群聊与电脑原会话直聊也可直接从底部「群聊」进入");
+                tvRoomTip.setTextColor(textMuted);
+                tvRoomTip.setTextSize(11.4f);
+                tvRoomTip.setPadding(host.dp(2), host.dp(5), 0, 0);
+                roomEntryWrap.addView(tvRoomTip);
+                listContainer.addView(roomEntryWrap);
             }
         };
 

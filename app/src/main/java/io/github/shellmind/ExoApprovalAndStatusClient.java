@@ -991,6 +991,7 @@ final class ExoApprovalAndStatusClient {
                 ? targetHostId.trim() : ExoHostProfileStore.DEFAULT_AGENT_HOST_ID;
         String cleanSid = sessionId != null ? sessionId.trim() : "";
         JSONObject body = engineChatBody(cleanTarget, cleanSid, workspaceDir, text, requestId);
+        // 关键发送 POST：通道感知读超时自动放宽至 USB/LAN 26_000ms、REMOTE 32_000ms，高于电脑端同步投递上限
         ExoRemoteClient.EngineJsonResponse r = ExoRemoteClient.requestEngineJson(
                 ctx, hostProfile, "POST", "/api/exoskeleton/mobile/chat", body);
         if (!r.ok) {
