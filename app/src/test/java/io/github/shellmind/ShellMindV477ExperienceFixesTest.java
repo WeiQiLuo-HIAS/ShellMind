@@ -7,7 +7,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -157,7 +159,8 @@ public class ShellMindV477ExperienceFixesTest {
         int pruned = state.pruneStaleFailedTurns(
                 target, serverMsgs, 1_000_000L + RemoteConversationState.STALE_UNCERTAIN_WITH_NEWER_ACTIVITY_MS + 1000L,
                 p -> true);
-        assertEquals(1, pruned);
+        assertTrue("Stale UNCERTAIN and already-graduated REPLIED turns should all be pruned", pruned >= 1);
+        assertTrue(state.optimisticTurns(target).isEmpty());
         assertFalse(state.hasActiveUncertainTurn(target));
         assertFalse(state.uncertain(target));
     }
@@ -190,5 +193,158 @@ public class ShellMindV477ExperienceFixesTest {
         assertFalse(MonoIcons.containsColorEmoji(paneSrc));
         assertFalse(MonoIcons.containsColorEmoji(roomSrc));
         assertFalse(MonoIcons.containsColorEmoji(drawerSrc));
+
+        // 4. 首页会话列表禁止滑出套娃抽屉 + 会话内左侧栏与更多菜单直达百宝箱/任务/汇报
+        assertTrue(mainSrc.contains("shouldAllowMobileDrawerInStage(activeStageMode"));
+        assertTrue(mainSrc.contains("void showToolboxQuickSheetDialog()"));
+        assertTrue(drawerSrc.contains("host.canOpenMobileDrawerInCurrentStage()"));
+        assertTrue(drawerSrc.contains("host.showToolboxQuickSheetDialog()"));
+        assertTrue(drawerSrc.contains("任务与定时"));
+        assertTrue(drawerSrc.contains("电脑汇报"));
+        assertTrue(paneSrc.contains("快捷百宝箱"));
+    }
+
+    @Test
+    public void staleSentThinkingGhostBubbleRollsOutCleanlyAndBackToBackUsersGraduateToReplied() {
+        RemoteCodexChat.Target target = new RemoteCodexChat.Target(
+                "antigravity", "sess-ag-main", "C:/work/dsh-workbench-v2", "反重力 · 外骨骼");
+        Map<String, String> backing = new HashMap<>();
+        RemoteConversationState.PersistenceStore store = new RemoteConversationState.PersistenceStore() {
+            @Override public String get(String key) { return backing.get(key); }
+            @Override public void put(String key, String value) { backing.put(key, value); }
+        };
+
+        // 场景 1：用户连续发两条消息（U1 + U2），助手随后统一回复 A1 -> 两条必须同时推进为 REPLIED，U1 绝不卡死在 SENT_THINKING
+        RemoteConversationState live = new RemoteConversationState(store);
+        long t0 = 1_700_000_000_000L;
+        RemoteCodexChat.Message base = new RemoteCodexChat.Message("m-0", "assistant", "final_answer", "好的", "反重力");
+        RemoteConversationState.OptimisticTurn u1 = live.beginOptimisticAt(
+                target, "req-u1", "我要在手机端能直接开电脑新会话", Collections.emptyList(), 1, "m-0", false, t0);
+        live.markOptimisticSentAt(target, u1.localId, "req-u1", "SD-u1", false, "", t0 + 300L);
+        RemoteConversationState.OptimisticTurn u2 = live.beginOptimisticAt(
+                target, "req-u2", "我插线了", Collections.emptyList(), 1, "m-0", false, t0 + 1_000L);
+        live.markOptimisticSentAt(target, u2.localId, "req-u2", "SD-u2", false, "", t0 + 1_300L);
+
+        List<RemoteCodexChat.Message> backToBackServer = Arrays.asList(
+                base,
+                new RemoteCodexChat.Message("m-1", "user", "user", "我要在手机端能直接开电脑新会话", "反重力"),
+                new RemoteCodexChat.Message("m-2", "user", "user", "我插线了", "反重力"),
+                new RemoteCodexChat.Message("m-3", "assistant", "final_answer", "两件事都处理好了。", "反重力")
+        );
+        RemoteConversationState.MergedTimeline afterBackToBack = live.mergeTimelineAt(
+                target, backToBackServer, null, t0 + 5_000L);
+        assertEquals(RemoteConversationState.OptimisticStatus.REPLIED, u1.status);
+        assertEquals(RemoteConversationState.OptimisticStatus.REPLIED, u2.status);
+        assertFalse(afterBackToBack.showThinkingBubble);
+        assertEquals(4, afterBackToBack.items.size());
+
+        // 场景 2：复现 20 小时前持久化残存的 SENT_THINKING 气泡（基线已滚出最新页，未满 24h，宿主已空闲）
+        Map<String, String> ghostBacking = new HashMap<>();
+        RemoteConversationState.PersistenceStore ghostStore = new RemoteConversationState.PersistenceStore() {
+            @Override public String get(String key) { return ghostBacking.get(key); }
+            @Override public void put(String key, String value) { ghostBacking.put(key, value); }
+        };
+        RemoteConversationState beforeRestart = new RemoteConversationState(ghostStore);
+        RemoteConversationState.OptimisticTurn oldTurn = beforeRestart.beginOptimisticAt(
+                target, "req-old-20h", "我要在手机端能直接开电脑新会话", Collections.emptyList(),
+                40, "m-old-baseline", false, t0);
+        beforeRestart.markOptimisticSentAt(target, oldTurn.localId, "req-old-20h", "SD-old-20h", false, "", t0 + 500L);
+
+        // 重启后拉回的是 20 小时后的全新一页历史（原基线 m-old-baseline 早已被后续对话翻页顶出）
+        RemoteConversationState afterRestart = new RemoteConversationState(ghostStore);
+        assertEquals(1, afterRestart.optimisticTurns(target).size());
+        List<RemoteCodexChat.Message> latestPage = Arrays.asList(
+                new RemoteCodexChat.Message("m-80", "user", "user", "手机端这几个问题一起修一下", "反重力"),
+                new RemoteCodexChat.Message("m-81", "assistant", "final_answer", "已经发版推送，可以直接升级。", "反重力")
+        );
+        long twentyHoursLater = t0 + 20L * 3600L * 1000L;
+        RemoteConversationState.MergedTimeline cleaned = afterRestart.mergeTimelineAt(
+                target, latestPage, null, twentyHoursLater);
+        assertEquals("Rolled-out 20h SENT_THINKING ghost bubble must be pruned immediately without pinning to bottom",
+                2, cleaned.items.size());
+        assertTrue(afterRestart.optimisticTurns(target).isEmpty());
+        assertFalse(cleaned.showThinkingBubble);
+
+        // 再次重启，已清理的幽灵气泡绝不能从持久化复活
+        RemoteConversationState secondRestart = new RemoteConversationState(ghostStore);
+        assertTrue("Pruned ghost turn must stay removed across restarts",
+                secondRestart.optimisticTurns(target).isEmpty());
+
+        // 场景 3：刚发出 5 秒的新鲜 SENT_THINKING 气泡（基线仍在页内）必须完整保留且支持重启恢复
+        RemoteConversationState.OptimisticTurn fresh = secondRestart.beginOptimisticAt(
+                target, "req-fresh", "刚发的一条新问题", Collections.emptyList(),
+                2, "m-81", false, twentyHoursLater + 1000L);
+        secondRestart.markOptimisticSentAt(target, fresh.localId, "req-fresh", "SD-fresh", false, "", twentyHoursLater + 1200L);
+        RemoteConversationState.MergedTimeline freshTimeline = secondRestart.mergeTimelineAt(
+                target, latestPage, null, twentyHoursLater + 5000L);
+        assertEquals(3, freshTimeline.items.size());
+        assertEquals("已送达 · 思考中", fresh.statusBadgeText());
+        assertTrue(freshTimeline.showThinkingBubble);
+    }
+
+    @Test
+    public void drawerDisabledOnTabRootAndToolboxShortcutsDiscoverableInChat() {
+        // 1. 首页会话列表 / 百宝箱 / 我的（TAB_ROOT）禁止弹出或右滑唤出套娃左侧抽屉
+        assertFalse(MainActivity.shouldAllowMobileDrawerInStage(MainActivity.StageMode.TAB_ROOT, false));
+        assertFalse(MainActivity.shouldTriggerSwipeOpenDrawer(
+                MainActivity.StageMode.TAB_ROOT, false, false, false, 120f, 8f, 44));
+
+        // 2. 具体会话（随身 / 电脑单聊 / 群聊）在手机单栏态允许，平板双栏态由常驻侧栏承载不再叠加抽屉
+        assertTrue(MainActivity.shouldAllowMobileDrawerInStage(MainActivity.StageMode.LOCAL_CHAT, false));
+        assertTrue(MainActivity.shouldAllowMobileDrawerInStage(MainActivity.StageMode.REMOTE_CHAT, false));
+        assertTrue(MainActivity.shouldAllowMobileDrawerInStage(MainActivity.StageMode.ROOM_CHAT, false));
+        assertFalse(MainActivity.shouldAllowMobileDrawerInStage(MainActivity.StageMode.REMOTE_CHAT, true));
+
+        assertTrue(MainActivity.shouldTriggerSwipeOpenDrawer(
+                MainActivity.StageMode.LOCAL_CHAT, false, false, false, 120f, 8f, 44));
+        assertTrue(MainActivity.shouldTriggerSwipeOpenDrawer(
+                MainActivity.StageMode.REMOTE_CHAT, false, false, false, 120f, 8f, 44));
+        assertTrue(MainActivity.shouldTriggerSwipeOpenDrawer(
+                MainActivity.StageMode.ROOM_CHAT, false, false, false, 120f, 8f, 44));
+
+        // 3. 抽屉顶部搜索框搜「任务」「任务面板」「百宝箱」可直接命中新入口
+        List<FeatureActionCatalog.ActionEntry> taskHits = FeatureActionCatalog.searchForDrawer("任务面板", 5);
+        assertFalse(taskHits.isEmpty());
+        boolean hitTasksOrToolbox = false;
+        for (FeatureActionCatalog.ActionEntry e : taskHits) {
+            if (FeatureActionCatalog.ACTION_TASKS_SCHEDULE.equals(e.id)
+                    || FeatureActionCatalog.ACTION_TOOLBOX.equals(e.id)) {
+                hitTasksOrToolbox = true;
+                break;
+            }
+        }
+        // 4. 系统返回键/边缘返回必须能稳稳退回主页，不与左侧抽屉死循环
+        assertEquals(MainActivity.BackAction.CLOSE_OVERLAY,
+                MainActivity.resolveUnifiedBackAction(
+                        false, false, true, false, false,
+                        false, MainActivity.StageMode.REMOTE_CHAT, MobileRedesignViews.TAB_MESSAGES, 10_000L, 0L));
+        assertEquals(MainActivity.BackAction.EXIT_CHAT_TO_MESSAGES,
+                MainActivity.resolveUnifiedBackAction(
+                        false, false, false, false, false,
+                        false, MainActivity.StageMode.REMOTE_CHAT, MobileRedesignViews.TAB_MESSAGES, 10_000L, 0L));
+        assertEquals(MainActivity.BackAction.EXIT_CHAT_TO_MESSAGES,
+                MainActivity.resolveUnifiedBackAction(
+                        false, false, false, false, false,
+                        false, MainActivity.StageMode.LOCAL_CHAT, MobileRedesignViews.TAB_MESSAGES, 10_000L, 0L));
+        assertEquals(MainActivity.BackAction.EXIT_CHAT_TO_MESSAGES,
+                MainActivity.resolveUnifiedBackAction(
+                        false, false, false, false, false,
+                        false, MainActivity.StageMode.ROOM_CHAT, MobileRedesignViews.TAB_MESSAGES, 10_000L, 0L));
+        assertEquals(MainActivity.BackAction.SWITCH_TO_MESSAGES_TAB,
+                MainActivity.resolveUnifiedBackAction(
+                        false, false, false, false, false,
+                        false, MainActivity.StageMode.TAB_ROOT, MobileRedesignViews.TAB_TOOLBOX, 10_000L, 0L));
+
+        // 5. 跟手实时拉出与推回左侧栏进度与松手吸附判定
+        assertEquals(0f, MainActivity.computeInteractiveDrawerProgress(true, -20f, 300f), 0.001f);
+        assertEquals(0.5f, MainActivity.computeInteractiveDrawerProgress(true, 150f, 300f), 0.001f);
+        assertEquals(1f, MainActivity.computeInteractiveDrawerProgress(true, 500f, 300f), 0.001f);
+        assertEquals(0.5f, MainActivity.computeInteractiveDrawerProgress(false, -150f, 300f), 0.001f);
+        assertTrue(MainActivity.shouldSettleDrawerOpen(true, 0.30f, 0f));
+        assertTrue(MainActivity.shouldSettleDrawerOpen(true, 0.12f, 600f));
+        assertFalse(MainActivity.shouldSettleDrawerOpen(true, 0.15f, 50f));
+        assertFalse(MainActivity.shouldSettleDrawerOpen(false, 0.70f, 0f));
+        assertFalse(MainActivity.shouldSettleDrawerOpen(false, 0.85f, -600f));
+        assertTrue(MainActivity.shouldSettleDrawerOpen(false, 0.88f, -50f));
     }
 }

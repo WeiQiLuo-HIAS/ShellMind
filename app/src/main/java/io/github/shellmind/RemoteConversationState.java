@@ -31,6 +31,8 @@ final class RemoteConversationState {
     static final long STALE_FAILED_PRUNE_MS = 30L * 60L * 1000L;
     static final long STALE_FAILED_WITH_NEWER_ACTIVITY_MS = 5L * 60L * 1000L;
     static final long STALE_UNCERTAIN_WITH_NEWER_ACTIVITY_MS = 2L * 60L * 1000L;
+    static final long STALE_SENT_THINKING_SUPERSEDED_MS = 2L * 60L * 1000L;
+    static final long STALE_SENT_THINKING_IDLE_MS = FAST_POLL_MAX_WINDOW_MS;
     static final long ZOMBIE_OPTIMISTIC_MAX_AGE_MS = 24L * 3600L * 1000L;
     static final int MESSAGE_CACHE_MAX_SESSIONS = 8;
     static final int PERSISTED_PAGE_CACHE_MAX_SESSIONS = 12;
@@ -958,7 +960,13 @@ final class RemoteConversationState {
 
     static boolean hasNewerUserOrFinalReplyAfterTurn(List<Message> serverList, OptimisticTurn turn) {
         if (serverList == null || serverList.isEmpty() || turn == null) return false;
-        int startIdx = resolveBaselineStartIndex(serverList, turn);
+        int startIdx;
+        if (!turn.baselineLastServerId.isEmpty() && findExactBaselineAnchorIndex(serverList, turn) < 0) {
+            // 原发送基线消息已被后续更长的历史顶出当前最新页，当前页内容均晚于原基线
+            startIdx = 0;
+        } else {
+            startIdx = resolveBaselineStartIndex(serverList, turn);
+        }
         if (startIdx >= serverList.size()) return false;
         for (int i = startIdx; i < serverList.size(); i++) {
             Message m = serverList.get(i);
@@ -1013,12 +1021,14 @@ final class RemoteConversationState {
     }
 
     /**
-     * 自动清理陈旧、已无法重试或已被后续新对话取代的本地 FAILED / UNCERTAIN / 僵尸乐观气泡：
-     * 1. FAILED：距今 >= 30 分钟且已有更新服务端活动，或同一会话之后已有更新的用户/正式回复且距今 >= 5 分钟，
-     *    或本地附件已全部失效且当前草稿箱未附着新文件，或超过 24 小时的僵尸气泡；
-     * 2. UNCERTAIN：同一会话之后已有更新的服务端对话活动且距今 >= 2 分钟，或附件失效，或超过 24 小时僵尸气泡；
-     * 3. SENDING / SENT_THINKING：超过 24 小时的未匹配僵尸气泡；
-     * 刚刚失败/待确认且附件完好的最新气泡仍保留供用户点重试、核对或手动移除。
+     * 自动清理陈旧、已无法重试、已滑出最新页或已被后续新对话取代的本地乐观气泡：
+     * 1. 已匹配过服务端历史但在最新非空页中已滚出（matchedServerUser 且未命中）：非 FAILED 立即清理，禁止翻页复活；
+     * 2. SENT_THINKING / SENDING：基线已滚出最新页（>=2 分钟或宿主空闲）、或 >=2 分钟且有新对话且宿主空闲、
+     *    或距送达 >=10 分钟且宿主空闲（与顶栏空闲判据对齐）、或超过 24 小时僵尸气泡；
+     * 3. REPLIED / ENDED：滚出最新页、被新对话取代、已无待展示内联回复或超过 10 分钟空闲即清理；
+     * 4. UNCERTAIN：距今 >=2 分钟且有更新服务端活动/滚出最新页，或超过 24 小时僵尸气泡；
+     * 5. FAILED：距今 >=30 分钟且有更新服务端活动，或本地附件已失效且草稿箱未附着新文件，或超过 24 小时僵尸气泡；
+     * 刚刚发出/失败/待确认的新鲜气泡仍完整保留，保证 0 闪烁与一键重试。
      */
     int pruneStaleFailedTurns(
             Target target,
@@ -1026,13 +1036,14 @@ final class RemoteConversationState {
             long nowMs,
             Predicate<String> fileExistsCheck
     ) {
-        return pruneStaleUnmatchedTurns(target, serverList, Collections.emptySet(), nowMs, fileExistsCheck);
+        return pruneStaleUnmatchedTurns(target, serverList, Collections.emptySet(), false, nowMs, fileExistsCheck);
     }
 
     private int pruneStaleUnmatchedTurns(
             Target target,
             List<Message> serverList,
             Set<String> matchedTurnIds,
+            boolean matchingEvaluated,
             long nowMs,
             Predicate<String> fileExistsCheck
     ) {
@@ -1040,6 +1051,8 @@ final class RemoteConversationState {
         List<OptimisticTurn> list = optimisticByTarget.get(target.key());
         if (list == null || list.isEmpty()) return 0;
         boolean draftAttached = attached(target);
+        boolean hostBusy = isHostBusy(target);
+        boolean hasServerWindow = serverList != null && !serverList.isEmpty();
         int pruned = 0;
         Iterator<OptimisticTurn> it = list.iterator();
         while (it.hasNext()) {
@@ -1049,23 +1062,47 @@ final class RemoteConversationState {
             long ageMs = (nowMs > 0L && turn.createdAtMs > 0L && nowMs >= turn.createdAtMs)
                     ? (nowMs - turn.createdAtMs)
                     : 0L;
+            long refMs = turn.sentAtMs > 0L ? turn.sentAtMs : turn.createdAtMs;
+            long idleAgeMs = (nowMs > 0L && refMs > 0L && nowMs >= refMs)
+                    ? (nowMs - refMs)
+                    : ageMs;
             boolean zombie = ageMs >= ZOMBIE_OPTIMISTIC_MAX_AGE_MS;
             boolean newerServer = hasNewerServerActivityAfterTurn(serverList, turn);
             boolean newerConversation = hasNewerUserOrFinalReplyAfterTurn(serverList, turn);
+            boolean baselineRolledOut = hasServerWindow
+                    && !turn.baselineLastServerId.isEmpty()
+                    && findExactBaselineAnchorIndex(serverList, turn) < 0;
             boolean expiredAttachments = !draftAttached
                     && areLocalMaterialAttachmentsExpired(turn, fileExistsCheck);
 
             boolean shouldPrune = false;
-            if (turn.status == OptimisticStatus.FAILED) {
+            if (matchingEvaluated && hasServerWindow && turn.matchedServerUser
+                    && turn.status != OptimisticStatus.FAILED) {
+                shouldPrune = true;
+            } else if (turn.status == OptimisticStatus.FAILED) {
                 boolean staleWithNewerMessages = ageMs >= STALE_FAILED_PRUNE_MS && newerServer;
                 shouldPrune = staleWithNewerMessages || expiredAttachments || zombie;
             } else if (turn.status == OptimisticStatus.UNCERTAIN) {
                 boolean supersededUncertain = ageMs >= STALE_UNCERTAIN_WITH_NEWER_ACTIVITY_MS
-                        && (newerConversation || newerServer);
+                        && (newerConversation || newerServer || baselineRolledOut);
                 shouldPrune = supersededUncertain || zombie;
-            } else if ((turn.status == OptimisticStatus.SENDING || turn.status == OptimisticStatus.SENT_THINKING)
-                    && zombie) {
-                shouldPrune = true;
+            } else if (turn.status == OptimisticStatus.REPLIED) {
+                shouldPrune = (hasServerWindow && (turn.inlineReply.isEmpty()
+                        || ageMs >= STALE_SENT_THINKING_SUPERSEDED_MS
+                        || newerServer
+                        || baselineRolledOut)) || zombie;
+            } else if (turn.status == OptimisticStatus.ENDED) {
+                boolean supersededEnded = ageMs >= STALE_SENT_THINKING_SUPERSEDED_MS
+                        && (newerConversation || newerServer);
+                shouldPrune = baselineRolledOut || supersededEnded
+                        || idleAgeMs >= STALE_SENT_THINKING_IDLE_MS || zombie;
+            } else if (turn.status == OptimisticStatus.SENDING || turn.status == OptimisticStatus.SENT_THINKING) {
+                boolean rolledOutStale = baselineRolledOut
+                        && (ageMs >= STALE_SENT_THINKING_SUPERSEDED_MS || !hostBusy);
+                boolean supersededThinking = ageMs >= STALE_SENT_THINKING_SUPERSEDED_MS
+                        && newerConversation && !hostBusy;
+                boolean idleExpired = idleAgeMs >= STALE_SENT_THINKING_IDLE_MS && !hostBusy;
+                shouldPrune = rolledOutStale || supersededThinking || idleExpired || zombie;
             }
             if (shouldPrune) {
                 it.remove();
@@ -1400,6 +1437,7 @@ final class RemoteConversationState {
 
         Map<Integer, OptimisticTurn> serverIdxToTurn = new HashMap<>();
         Set<String> matchedTurnIds = new HashSet<>();
+        boolean statusChanged = false;
 
         // 第一轮：按 requestId / deliveryId 精确匹配（覆盖 UNCERTAIN 与客户端超时误标为 FAILED 但服务端已实收的回合）
         for (OptimisticTurn turn : turns) {
@@ -1413,8 +1451,11 @@ final class RemoteConversationState {
                 if (reqMatch || delMatch) {
                     serverIdxToTurn.put(i, turn);
                     matchedTurnIds.add(turn.localId);
-                    turn.matchedServerUser = true;
-                    turn.matchedServerMessageId = msg.id;
+                    if (!turn.matchedServerUser || !msg.id.equals(turn.matchedServerMessageId)) {
+                        turn.matchedServerUser = true;
+                        turn.matchedServerMessageId = msg.id;
+                        statusChanged = true;
+                    }
                     break;
                 }
             }
@@ -1433,15 +1474,17 @@ final class RemoteConversationState {
                 if (matchesOptimisticMessage(turn, turnNorm, msg)) {
                     serverIdxToTurn.put(i, turn);
                     matchedTurnIds.add(turn.localId);
-                    turn.matchedServerUser = true;
-                    turn.matchedServerMessageId = msg.id;
+                    if (!turn.matchedServerUser || !msg.id.equals(turn.matchedServerMessageId)) {
+                        turn.matchedServerUser = true;
+                        turn.matchedServerMessageId = msg.id;
+                        statusChanged = true;
+                    }
                     break;
                 }
             }
         }
 
         List<DisplayItem> display = new ArrayList<>(serverList.size() + turns.size());
-        boolean statusChanged = false;
         boolean anyTurnJustReplied = false;
         for (int i = 0; i < serverList.size(); i++) {
             Message msg = serverList.get(i);
@@ -1482,9 +1525,9 @@ final class RemoteConversationState {
             }
         }
 
-        // 先清理未被本次服务端历史认领的陈旧 FAILED / UNCERTAIN / 僵尸气泡，再追加真正待保留的乐观气泡
+        // 先清理未被本次服务端历史认领的陈旧/滚出页乐观气泡，再追加真正待保留的乐观气泡
         if (target != null && !serverList.isEmpty()) {
-            pruneStaleUnmatchedTurns(target, serverList, matchedTurnIds, nowMs, DEFAULT_LOCAL_FILE_EXISTS);
+            pruneStaleUnmatchedTurns(target, serverList, matchedTurnIds, true, nowMs, DEFAULT_LOCAL_FILE_EXISTS);
             turns = optimisticByTarget.getOrDefault(target.key(), Collections.emptyList());
         }
         // 追加尚未在服务端历史中出现的乐观气泡，保证 0 闪烁、不蒸发；
@@ -1862,8 +1905,8 @@ final class RemoteConversationState {
         int start = Math.max(0, userIndex + 1);
         for (int j = start; j < serverList.size(); j++) {
             Message m = serverList.get(j);
-            if ("user".equals(m.role) || m.isInternalRelay()) {
-                break;
+            if (m == null || m.isInternalRelay()) {
+                continue;
             }
             if ("assistant".equals(m.role) && "final_answer".equals(m.phase)) {
                 return true;

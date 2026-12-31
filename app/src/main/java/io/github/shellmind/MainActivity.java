@@ -7,6 +7,7 @@ import android.animation.ObjectAnimator;
 import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -48,6 +49,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewOutlineProvider;
 import android.view.Window;
+import android.view.WindowManager;
 import android.view.animation.DecelerateInterpolator;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
@@ -221,7 +223,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             return BackAction.CLOSE_OVERLAY;
         }
         if (stageMode != null && stageMode != StageMode.TAB_ROOT) {
-            return dualPane ? BackAction.EXIT_CHAT_TO_MESSAGES : BackAction.OPEN_DRAWER;
+            return BackAction.EXIT_CHAT_TO_MESSAGES;
         }
         if (!MobileRedesignViews.TAB_MESSAGES.equals(MobileRedesignViews.normalizeNavTab(activeNavTab))) {
             return BackAction.SWITCH_TO_MESSAGES_TAB;
@@ -233,7 +235,12 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         return BackAction.PROMPT_DOUBLE_BACK_EXIT;
     }
 
-    /** 手机单栏态在任意会话或首页向右水平滑动（避开横向滚动区）均展开全局左侧栏。 */
+    /** 仅在具体会话页（随身/电脑单聊/群聊）且手机单栏态允许侧滑或点击打开左侧抽屉；在首页会话列表等 TAB_ROOT 一级页面禁止套娃滑出。 */
+    static boolean shouldAllowMobileDrawerInStage(StageMode stageMode, boolean dualPane) {
+        return !dualPane && stageMode != null && stageMode != StageMode.TAB_ROOT;
+    }
+
+    /** 手机单栏态在任意会话内向右水平滑动（避开横向滚动区）展开全局左侧栏。 */
     static boolean shouldTriggerSwipeOpenDrawer(
             boolean drawerOpen,
             boolean dualPane,
@@ -245,6 +252,34 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         if (drawerOpen || dualPane || insideHorizontalScrollable) return false;
         int minDx = Math.max(1, thresholdPx);
         return dxPx > minDx && dxPx > Math.abs(dyPx) * 1.45f;
+    }
+
+    static boolean shouldTriggerSwipeOpenDrawer(
+            StageMode stageMode,
+            boolean drawerOpen,
+            boolean dualPane,
+            boolean insideHorizontalScrollable,
+            float dxPx,
+            float dyPx,
+            int thresholdPx
+    ) {
+        if (!shouldAllowMobileDrawerInStage(stageMode, dualPane)) return false;
+        return shouldTriggerSwipeOpenDrawer(drawerOpen, dualPane, insideHorizontalScrollable, dxPx, dyPx, thresholdPx);
+    }
+
+    /** 计算跟手拉出/推回左侧栏的实时进度 [0f, 1f]。 */
+    static float computeInteractiveDrawerProgress(boolean opening, float dxPx, float drawerWidthPx) {
+        float width = Math.max(1f, drawerWidthPx);
+        float raw = opening ? (dxPx / width) : (1f + (dxPx / width));
+        return Math.max(0f, Math.min(1f, raw));
+    }
+
+    /** 松手吸附判定：拉出过 26% 或顺向轻甩即展开，推回低于 74% 或向左轻甩即收起。 */
+    static boolean shouldSettleDrawerOpen(boolean opening, float progress, float velocityXPxPerSec) {
+        if (opening) {
+            return progress >= 0.26f || (progress > 0.08f && velocityXPxPerSec >= 420f);
+        }
+        return !(progress <= 0.74f || (progress < 0.92f && velocityXPxPerSec <= -420f));
     }
 
     /** 空白欢迎态以外收起输入框上方与百宝箱重复的固定快捷胶囊，把手机聊天视野留给对话流。 */
@@ -673,6 +708,13 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
     private float edgeTouchStartX = -1f;
     private float edgeTouchStartY = -1f;
     private boolean edgeSwipeTracking = false;
+    private boolean drawerDragActive = false;
+    private boolean drawerDragOpening = true;
+    private float drawerDragAnchorX = 0f;
+    private float drawerDragLastX = 0f;
+    private long drawerDragLastTimeMs = 0L;
+    private float drawerDragVelocityX = 0f;
+    private float drawerDragProgress = 0f;
     private boolean drawerCloseSwipeTracking = false;
     private boolean voiceHoldToTalkActive = false;
     private boolean voiceHoldCancelPending = false;
@@ -1361,10 +1403,42 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 edgeTouchStartX = ev.getX();
                 edgeTouchStartY = ev.getY();
                 edgeSwipeConsumed = false;
+                drawerDragActive = false;
+                drawerDragVelocityX = 0f;
+                drawerDragProgress = mobileDrawerOpen ? 1f : 0f;
+                drawerDragLastX = ev.getX();
+                drawerDragLastTimeMs = ev.getEventTime();
                 boolean insideHoriz = isTouchInsideHorizontalScrollable(rootContainer, ev.getRawX(), ev.getRawY());
-                // 全会话与首页均支持非横向滚动区向右滑展开全局左侧栏，抽屉已开时向左滑关闭
-                edgeSwipeTracking = !mobileDrawerOpen && !insideHoriz;
+                // 仅在具体会话内支持页内向右跟手拉出左侧栏（首页会话列表等一级页不触发），不接管系统返回
+                boolean allowDrawerSwipe = shouldAllowMobileDrawerInStage(activeStageMode, isDualPaneActive());
+                edgeSwipeTracking = allowDrawerSwipe && !mobileDrawerOpen && !insideHoriz;
                 drawerCloseSwipeTracking = mobileDrawerOpen && !insideHoriz;
+            } else if (drawerDragActive) {
+                float curX = ev.getX();
+                long curTime = ev.getEventTime();
+                long dt = curTime - drawerDragLastTimeMs;
+                if (dt > 0L) {
+                    drawerDragVelocityX = ((curX - drawerDragLastX) * 1000f) / (float) dt;
+                }
+                drawerDragLastX = curX;
+                drawerDragLastTimeMs = curTime;
+                float drawerWidth = Math.max(1f, mainDrawerController.drawerWidthPx());
+                if (action == MotionEvent.ACTION_MOVE) {
+                    float delta = curX - drawerDragAnchorX + (drawerDragOpening ? dp(10) : -dp(10));
+                    drawerDragProgress = computeInteractiveDrawerProgress(drawerDragOpening, delta, drawerWidth);
+                    mainDrawerController.updateInteractiveDrag(drawerDragProgress);
+                    return true;
+                } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                    boolean openTarget = action != MotionEvent.ACTION_CANCEL
+                            && shouldSettleDrawerOpen(drawerDragOpening, drawerDragProgress, drawerDragVelocityX);
+                    drawerDragActive = false;
+                    edgeSwipeTracking = false;
+                    drawerCloseSwipeTracking = false;
+                    edgeSwipeConsumed = false;
+                    mainDrawerController.settleInteractiveDrag(openTarget);
+                    return true;
+                }
+                return true;
             } else if (edgeSwipeConsumed) {
                 if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                     edgeSwipeConsumed = false;
@@ -1373,19 +1447,37 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             } else if (action == MotionEvent.ACTION_MOVE) {
                 float dx = ev.getX() - edgeTouchStartX;
                 float dy = Math.abs(ev.getY() - edgeTouchStartY);
-                if (edgeSwipeTracking && shouldTriggerSwipeOpenDrawer(
-                        mobileDrawerOpen, isDualPaneActive(), false, dx, dy, dp(44))) {
+                if (dy > dp(24) && dy > Math.abs(dx) * 1.2f) {
                     edgeSwipeTracking = false;
-                    edgeSwipeConsumed = true;
-                    dispatchCancelEventToChildren(ev);
-                    openMobileDrawer();
-                    return true;
-                }
-                if (drawerCloseSwipeTracking && dx < -dp(44) && Math.abs(dx) > dy * 1.4f) {
                     drawerCloseSwipeTracking = false;
-                    edgeSwipeConsumed = true;
+                } else if (edgeSwipeTracking && shouldTriggerSwipeOpenDrawer(
+                        activeStageMode, mobileDrawerOpen, isDualPaneActive(), false, dx, dy, dp(18))) {
+                    edgeSwipeTracking = false;
+                    drawerDragActive = true;
+                    drawerDragOpening = true;
+                    drawerDragAnchorX = ev.getX();
+                    drawerDragLastX = ev.getX();
+                    drawerDragLastTimeMs = ev.getEventTime();
+                    drawerDragVelocityX = 0f;
                     dispatchCancelEventToChildren(ev);
-                    closeMobileDrawer();
+                    mainDrawerController.beginInteractiveDrag(true);
+                    float drawerWidth = Math.max(1f, mainDrawerController.drawerWidthPx());
+                    drawerDragProgress = computeInteractiveDrawerProgress(true, dp(10), drawerWidth);
+                    mainDrawerController.updateInteractiveDrag(drawerDragProgress);
+                    return true;
+                } else if (drawerCloseSwipeTracking && dx < -dp(18) && Math.abs(dx) > dy * 1.45f) {
+                    drawerCloseSwipeTracking = false;
+                    drawerDragActive = true;
+                    drawerDragOpening = false;
+                    drawerDragAnchorX = ev.getX();
+                    drawerDragLastX = ev.getX();
+                    drawerDragLastTimeMs = ev.getEventTime();
+                    drawerDragVelocityX = 0f;
+                    dispatchCancelEventToChildren(ev);
+                    mainDrawerController.beginInteractiveDrag(false);
+                    float drawerWidth = Math.max(1f, mainDrawerController.drawerWidthPx());
+                    drawerDragProgress = computeInteractiveDrawerProgress(false, -dp(10), drawerWidth);
+                    mainDrawerController.updateInteractiveDrag(drawerDragProgress);
                     return true;
                 }
             } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
@@ -1678,7 +1770,10 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         } else {
             if (tabletDrawerHost != null) tabletDrawerHost.setVisibility(View.GONE);
             if (tabletDrawerDivider != null) tabletDrawerDivider.setVisibility(View.GONE);
-            if (btnDrawerToggle != null) btnDrawerToggle.setVisibility(View.VISIBLE);
+            if (btnDrawerToggle != null) {
+                btnDrawerToggle.setVisibility(shouldAllowMobileDrawerInStage(activeStageMode, false)
+                        ? View.VISIBLE : View.GONE);
+            }
             if (btnPreviewToggle != null) btnPreviewToggle.setVisibility(View.GONE);
             mountDrawerIntoHost(mobileDrawerHost);
 
@@ -3553,6 +3648,10 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             showAboutAndUpdateDialog();
         } else if (FeatureActionCatalog.ACTION_TURN_REPLIES.equals(actionId)) {
             startActivity(TurnReplyAlerts.open(this, ""));
+        } else if (FeatureActionCatalog.ACTION_TOOLBOX.equals(actionId)) {
+            showToolboxQuickSheetDialog();
+        } else if (FeatureActionCatalog.ACTION_TASKS_SCHEDULE.equals(actionId)) {
+            showNotificationHubAndSchedulerDialog();
         }
     }
 
@@ -8403,6 +8502,11 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             public void onCreateTopicRoom() {
                 openCreateTopicRoomFlow();
             }
+
+            @Override
+            public void onOpenToolbox() {
+                showToolboxQuickSheetDialog();
+            }
         };
     }
 
@@ -10944,6 +11048,133 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         }
     }
 
+    boolean canOpenMobileDrawerInCurrentStage() {
+        return shouldAllowMobileDrawerInStage(activeStageMode, isDualPaneActive());
+    }
+
+    void openNotificationAndTasksDialogBridge() {
+        showNotificationHubAndSchedulerDialog();
+    }
+
+    void openDesktopReportsBridge() {
+        startActivity(new Intent(this, DesktopReportActivity.class));
+    }
+
+    /**
+     * 在任意会话内直接浮层呼出「快捷百宝箱」（复用首页百宝箱全套工具与实时角标），
+     * 点选任务与定时、电脑汇报、电脑文件、备忘等工具后无需退出当前对话。
+     */
+    void showToolboxQuickSheetDialog() {
+        if (isFinishing() || isDestroyed()) return;
+        ThemeManager t = theme != null ? theme : ThemeManager.load(this);
+        final Dialog dlg = new Dialog(this, t.isDark
+                ? android.R.style.Theme_DeviceDefault_Dialog
+                : android.R.style.Theme_DeviceDefault_Light_Dialog);
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+        LinearLayout sheet = new LinearLayout(this);
+        sheet.setOrientation(LinearLayout.VERTICAL);
+        sheet.setPadding(dp(12), dp(10), dp(12), dp(12));
+        GradientDrawable sheetBg = new GradientDrawable();
+        sheetBg.setColor(ThemeManager.parseColorSafe(t.bg, Color.WHITE));
+        float r = dp(20);
+        sheetBg.setCornerRadii(new float[]{r, r, r, r, 0f, 0f, 0f, 0f});
+        sheet.setBackground(sheetBg);
+
+        View handle = new View(this);
+        GradientDrawable handleBg = new GradientDrawable();
+        handleBg.setColor(ThemeManager.parseColorSafe(t.borderStrong, Color.GRAY));
+        handleBg.setCornerRadius(dp(99));
+        handle.setBackground(handleBg);
+        handle.setMinimumWidth(dp(36));
+        handle.setMinimumHeight(dp(4));
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hlp.gravity = Gravity.CENTER_HORIZONTAL;
+        hlp.bottomMargin = dp(8);
+        sheet.addView(handle, hlp);
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setBaselineAligned(false);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(4), dp(2), dp(4), dp(8));
+
+        TextView tvTitle = new TextView(this);
+        tvTitle.setText("快捷百宝箱");
+        tvTitle.setTextColor(ThemeManager.parseColorSafe(t.textPrimary, Color.BLACK));
+        tvTitle.setTextSize(15.5f);
+        tvTitle.setTypeface(null, Typeface.BOLD);
+        tvTitle.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        header.addView(tvTitle);
+
+        TextView btnClose = new TextView(this);
+        btnClose.setText("关闭");
+        btnClose.setTextColor(ThemeManager.parseColorSafe(t.textSecondary, Color.GRAY));
+        btnClose.setTextSize(13f);
+        btnClose.setPadding(dp(10), dp(6), dp(6), dp(6));
+        btnClose.setOnClickListener(v -> dlg.dismiss());
+        header.addView(btnClose);
+        sheet.addView(header);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(body);
+
+        int maxScrollHeight = (int) (getResources().getDisplayMetrics().heightPixels * 0.74f);
+        sheet.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(dp(280), maxScrollHeight)));
+
+        final MobileRedesignViews.Callbacks baseCb = createRedesignCallbacks();
+        MobileRedesignViews.Callbacks sheetCb = new MobileRedesignViews.Callbacks() {
+            @Override public void onSelectNavTab(String tabId) { dlg.dismiss(); baseCb.onSelectNavTab(tabId); }
+            @Override public void onBgStealthTrial() { dlg.dismiss(); baseCb.onBgStealthTrial(); }
+            @Override public void onBgStealthPause() { dlg.dismiss(); baseCb.onBgStealthPause(); }
+            @Override public void onQuickChipOcr() { dlg.dismiss(); baseCb.onQuickChipOcr(); }
+            @Override public void onQuickChipPocket() { dlg.dismiss(); baseCb.onQuickChipPocket(); }
+            @Override public void onQuickChipPrivacy() { dlg.dismiss(); baseCb.onQuickChipPrivacy(); }
+            @Override public void onQuickChipRepeatLast() { dlg.dismiss(); baseCb.onQuickChipRepeatLast(); }
+            @Override public void onRoomsSegmentChanged(String segment) { baseCb.onRoomsSegmentChanged(segment); }
+            @Override public void onDirectHostSelected(String hostId) { baseCb.onDirectHostSelected(hostId); }
+            @Override public void onRefreshRoomsData() { baseCb.onRefreshRoomsData(); }
+            @Override public void onOpenAllRoom() { dlg.dismiss(); baseCb.onOpenAllRoom(); }
+            @Override public void onOpenProjectRoom(ProjectRoomClient.Project project) { dlg.dismiss(); baseCb.onOpenProjectRoom(project); }
+            @Override public void onOpenDirectConversation(String hostId, RemoteCodexChat.Target target) { dlg.dismiss(); baseCb.onOpenDirectConversation(hostId, target); }
+            @Override public void onOpenTurnReplyInbox() { dlg.dismiss(); baseCb.onOpenTurnReplyInbox(); }
+            @Override public void onToggleFloatingCapsule() { dlg.dismiss(); baseCb.onToggleFloatingCapsule(); }
+            @Override public void onOpenNotificationHubAndScheduler() { dlg.dismiss(); baseCb.onOpenNotificationHubAndScheduler(); }
+            @Override public void onOpenQuickScenes() { dlg.dismiss(); baseCb.onOpenQuickScenes(); }
+            @Override public void onOpenMemoryManager() { dlg.dismiss(); baseCb.onOpenMemoryManager(); }
+            @Override public void onOpenDesktopFiles() { dlg.dismiss(); baseCb.onOpenDesktopFiles(); }
+            @Override public void onOpenDesktopReports() { dlg.dismiss(); baseCb.onOpenDesktopReports(); }
+            @Override public void onOpenPairConnect() { dlg.dismiss(); baseCb.onOpenPairConnect(); }
+            @Override public void onOpenModelAndApi() { dlg.dismiss(); baseCb.onOpenModelAndApi(); }
+            @Override public void onOpenHostSwitcher() { dlg.dismiss(); baseCb.onOpenHostSwitcher(); }
+            @Override public void onOpenAboutAndUpdate() { dlg.dismiss(); baseCb.onOpenAboutAndUpdate(); }
+            @Override public void onOpenDeveloperOptions() { dlg.dismiss(); baseCb.onOpenDeveloperOptions(); }
+            @Override public void onCheckPairedUpdateDirect() { dlg.dismiss(); baseCb.onCheckPairedUpdateDirect(); }
+            @Override public void onTriggerAvailablePairedUpdate(PairedUpdate.Manifest manifest) { dlg.dismiss(); baseCb.onTriggerAvailablePairedUpdate(manifest); }
+            @Override public void onOpenBackupManage() { dlg.dismiss(); baseCb.onOpenBackupManage(); }
+            @Override public void onOpenDeviceHealth() { dlg.dismiss(); baseCb.onOpenDeviceHealth(); }
+            @Override public void onOpenAuditLogs() { dlg.dismiss(); baseCb.onOpenAuditLogs(); }
+            @Override public void onOpenSettingsDialog() { dlg.dismiss(); baseCb.onOpenSettingsDialog(); }
+            @Override public void onOpenExternalWebBookmark() { dlg.dismiss(); baseCb.onOpenExternalWebBookmark(); }
+            @Override public void onToggleLightDark() { dlg.dismiss(); baseCb.onToggleLightDark(); }
+        };
+        MobileRedesignViews.renderToolboxPage(this, body, buildRedesignStateSnapshot(), sheetCb);
+
+        dlg.setContentView(sheet);
+        dlg.show();
+        Window win = dlg.getWindow();
+        if (win != null) {
+            win.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            win.setGravity(Gravity.BOTTOM);
+            win.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT);
+        }
+    }
+
     private void toggleMobileDrawer() {
         mainDrawerController.toggleMobileDrawer();
         updateChatForegroundVisible();
@@ -11719,7 +11950,8 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             btnBackToInbox.setTextColor(ThemeManager.parseColorSafe(theme.textPrimary, Color.BLACK));
         }
         if (btnDrawerToggle != null) {
-            btnDrawerToggle.setVisibility(!dual ? View.VISIBLE : View.GONE);
+            btnDrawerToggle.setVisibility(shouldAllowMobileDrawerInStage(activeStageMode, dual)
+                    ? View.VISIBLE : View.GONE);
         }
         if (btnConnPill != null) {
             btnConnPill.setVisibility(inLocalChat ? View.VISIBLE : View.GONE);

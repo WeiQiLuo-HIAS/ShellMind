@@ -201,6 +201,7 @@ final class RemoteConversationPane {
         default void onNewLocalChat() {}
         default void onManageLocalSessions() {}
         default void onCreateTopicRoom() {}
+        default void onOpenToolbox() {}
     }
 
     /**
@@ -1951,6 +1952,12 @@ final class RemoteConversationPane {
         LinearLayout list = col();
         final Dialog[] dlgRef = new Dialog[1];
 
+        if (embeddedMode && quickSwitcherCallback != null) {
+            addMoreMenuRow(list, MonoIcons.Icon.TOOLBOX, "快捷百宝箱", "直接打开任务与定时、电脑汇报、文件等面板", () -> {
+                if (dlgRef[0] != null) dlgRef[0].dismiss();
+                quickSwitcherCallback.onOpenToolbox();
+            });
+        }
         addMoreMenuRow(list, MonoIcons.Icon.NEW_CHAT, "新建电脑对话", "在电脑端开启新的 AI 对话", () -> {
             if (dlgRef[0] != null) dlgRef[0].dismiss();
             openNewDesktopSessionFromMoreMenu();
@@ -2751,7 +2758,11 @@ final class RemoteConversationPane {
                     deleteLink.setPadding(dp(10), dp(2), dp(2), dp(2));
                     deleteLink.setOnClickListener(v -> deleteFailedOptimistic(t, opt));
                     metaBar.addView(deleteLink);
-                } else if (opt.status == RemoteConversationState.OptimisticStatus.UNCERTAIN) {
+                } else if (opt.status == RemoteConversationState.OptimisticStatus.UNCERTAIN
+                        || opt.status == RemoteConversationState.OptimisticStatus.ENDED
+                        || (!item.fromServer
+                        && opt.status == RemoteConversationState.OptimisticStatus.SENT_THINKING
+                        && !state.hasThinkingTurn(t))) {
                     TextView removeLink = text("移除", 11f, false);
                     removeLink.setTextColor(color(theme.textMuted));
                     removeLink.setPadding(dp(10), dp(2), dp(2), dp(2));

@@ -233,6 +233,38 @@ final class MainDrawerController {
         footerWrap.setOrientation(LinearLayout.VERTICAL);
         footerWrap.setPadding(host.dp(12), host.dp(8), host.dp(12), host.dp(10));
 
+        LinearLayout quickStripTop = new LinearLayout(host);
+        quickStripTop.setOrientation(LinearLayout.HORIZONTAL);
+        quickStripTop.setBaselineAligned(false);
+        quickStripTop.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams qstLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        qstLp.bottomMargin = host.dp(6);
+        quickStripTop.setLayoutParams(qstLp);
+
+        LinearLayout btnToolbox = buildFooterChip(
+                MonoIcons.Icon.TOOLBOX,
+                "百宝箱",
+                bgColor, borderColor, textPrimary, ThemeManager.parseColorSafe(theme.accentTextHex(), textSub),
+                v -> {
+                    closeMobileDrawer();
+                    host.showToolboxQuickSheetDialog();
+                });
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        tlp.setMarginEnd(host.dp(6));
+        quickStripTop.addView(btnToolbox, tlp);
+
+        LinearLayout btnTasks = buildFooterChip(
+                MonoIcons.Icon.BELL,
+                "任务与定时",
+                bgColor, borderColor, textPrimary, textSub,
+                v -> {
+                    closeMobileDrawer();
+                    host.openNotificationAndTasksDialogBridge();
+                });
+        quickStripTop.addView(btnTasks, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        footerWrap.addView(quickStripTop);
+
         LinearLayout quickStrip = new LinearLayout(host);
         quickStrip.setOrientation(LinearLayout.HORIZONTAL);
         quickStrip.setBaselineAligned(false);
@@ -242,6 +274,18 @@ final class MainDrawerController {
         qslp.bottomMargin = host.dp(6);
         quickStrip.setLayoutParams(qslp);
 
+        LinearLayout btnReports = buildFooterChip(
+                MonoIcons.Icon.LIST,
+                "电脑汇报",
+                bgColor, borderColor, textPrimary, textSub,
+                v -> {
+                    closeMobileDrawer();
+                    host.openDesktopReportsBridge();
+                });
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        rlp.setMarginEnd(host.dp(6));
+        quickStrip.addView(btnReports, rlp);
+
         LinearLayout btnFiles = buildFooterChip(
                 MonoIcons.Icon.FILE,
                 UnifiedSessionDrawerController.ENTRY_DESKTOP_FILES,
@@ -250,19 +294,7 @@ final class MainDrawerController {
                     closeMobileDrawer();
                     host.onUnifiedUtilityActionSelected(UnifiedSessionDrawerController.UtilityAction.DESKTOP_FILES);
                 });
-        LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        flp.setMarginEnd(host.dp(6));
-        quickStrip.addView(btnFiles, flp);
-
-        LinearLayout btnPerms = buildFooterChip(
-                MonoIcons.Icon.SHIELD,
-                UnifiedSessionDrawerController.ENTRY_DEVICE_PERMISSIONS,
-                bgColor, borderColor, textPrimary, textSub,
-                v -> {
-                    closeMobileDrawer();
-                    host.onUnifiedUtilityActionSelected(UnifiedSessionDrawerController.UtilityAction.DEVICE_PERMISSIONS);
-                });
-        quickStrip.addView(btnPerms, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        quickStrip.addView(btnFiles, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         footerWrap.addView(quickStrip);
 
         LinearLayout footerMain = new LinearLayout(host);
@@ -294,6 +326,19 @@ final class MainDrawerController {
             host.openSettingsDialogBridge();
         });
         footerMain.addView(btnSettingsRow);
+
+        LinearLayout btnPermsInline = buildFooterChip(
+                MonoIcons.Icon.SHIELD,
+                UnifiedSessionDrawerController.ENTRY_DEVICE_PERMISSIONS,
+                bgColor, borderColor, textSub, textSub,
+                v -> {
+                    closeMobileDrawer();
+                    host.onUnifiedUtilityActionSelected(UnifiedSessionDrawerController.UtilityAction.DEVICE_PERMISSIONS);
+                });
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        plp.setMarginEnd(host.dp(4));
+        footerMain.addView(btnPermsInline, plp);
 
         host.drawerThemeBtn = new ImageView(host);
         host.drawerThemeBtn.setImageDrawable(MonoIcons.create(host,
@@ -723,6 +768,78 @@ final class MainDrawerController {
         );
     }
 
+    int drawerWidthPx() {
+        if (host.mobileDrawerHost != null && host.mobileDrawerHost.getWidth() > 0) {
+            return host.mobileDrawerHost.getWidth();
+        }
+        return host.dp(308);
+    }
+
+    void beginInteractiveDrag(boolean opening) {
+        if (host.mobileDrawerHost == null || host.drawerScrim == null) return;
+        if (opening && !host.canOpenMobileDrawerInCurrentStage()) return;
+        host.mobileDrawerHost.animate().cancel();
+        host.drawerScrim.animate().cancel();
+        int width = drawerWidthPx();
+        if (opening) {
+            host.hideSoftKeyboardForDrawer();
+            host.mountDrawerIntoHost(host.mobileDrawerHost);
+            host.refreshDrawerData();
+            host.drawerScrim.setVisibility(View.VISIBLE);
+            host.drawerScrim.setAlpha(0f);
+            host.mobileDrawerHost.setVisibility(View.VISIBLE);
+            host.mobileDrawerHost.setTranslationX(-width);
+        } else {
+            host.drawerScrim.setVisibility(View.VISIBLE);
+            host.mobileDrawerHost.setVisibility(View.VISIBLE);
+        }
+    }
+
+    void updateInteractiveDrag(float progress) {
+        if (host.mobileDrawerHost == null || host.drawerScrim == null) return;
+        float p = Math.max(0f, Math.min(1f, progress));
+        int width = drawerWidthPx();
+        host.mobileDrawerHost.setTranslationX(-width * (1f - p));
+        host.drawerScrim.setAlpha(p);
+    }
+
+    void settleInteractiveDrag(boolean openTarget) {
+        if (host.mobileDrawerHost == null || host.drawerScrim == null) return;
+        int width = drawerWidthPx();
+        host.mobileDrawerHost.animate().cancel();
+        host.drawerScrim.animate().cancel();
+        if (openTarget && host.canOpenMobileDrawerInCurrentStage()) {
+            host.mobileDrawerOpen = true;
+            host.syncDrawerOpenToHarnessShell(true);
+            host.syncRemoteMemoryCardsAsync();
+            float curTx = host.mobileDrawerHost.getTranslationX();
+            float remainFrac = Math.max(0f, Math.min(1f, Math.abs(curTx) / Math.max(1f, (float) width)));
+            long dur = Math.max(100L, Math.min(210L, (long) (200f * remainFrac + 70f)));
+            host.drawerScrim.setVisibility(View.VISIBLE);
+            host.drawerScrim.animate().alpha(1f).setDuration(dur).start();
+            host.mobileDrawerHost.setVisibility(View.VISIBLE);
+            host.mobileDrawerHost.animate().translationX(0f).setDuration(dur).start();
+        } else {
+            host.mobileDrawerOpen = false;
+            host.syncDrawerOpenToHarnessShell(false);
+            float curTx = host.mobileDrawerHost.getTranslationX();
+            float remainFrac = Math.max(0f, Math.min(1f, (width + curTx) / Math.max(1f, (float) width)));
+            long dur = Math.max(100L, Math.min(190L, (long) (180f * remainFrac + 60f)));
+            host.drawerScrim.animate().alpha(0f).setDuration(dur)
+                    .withEndAction(() -> {
+                        if (!host.mobileDrawerOpen && host.drawerScrim != null) {
+                            host.drawerScrim.setVisibility(View.GONE);
+                        }
+                    }).start();
+            host.mobileDrawerHost.animate().translationX(-width).setDuration(dur)
+                    .withEndAction(() -> {
+                        if (!host.mobileDrawerOpen && host.mobileDrawerHost != null) {
+                            host.mobileDrawerHost.setVisibility(View.GONE);
+                        }
+                    }).start();
+        }
+    }
+
     void toggleMobileDrawer() {
         if (host.isDualPaneActive()) return;
         if (host.mobileDrawerOpen) closeMobileDrawer();
@@ -730,7 +847,8 @@ final class MainDrawerController {
     }
 
     void openMobileDrawer() {
-        if (host.isDualPaneActive() || host.mobileDrawerHost == null || host.drawerScrim == null) return;
+        if (!host.canOpenMobileDrawerInCurrentStage()
+                || host.mobileDrawerHost == null || host.drawerScrim == null) return;
         host.hideSoftKeyboardForDrawer();
         host.mountDrawerIntoHost(host.mobileDrawerHost);
         host.mobileDrawerOpen = true;

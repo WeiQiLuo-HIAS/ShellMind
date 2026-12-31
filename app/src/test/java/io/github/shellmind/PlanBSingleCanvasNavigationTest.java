@@ -75,16 +75,16 @@ public class PlanBSingleCanvasNavigationTest {
                         false, false, false, false, true,
                         MainActivity.StageMode.TAB_ROOT, MobileRedesignViews.TAB_TOOLBOX, 10_000L, 0L));
 
-        // 层级 2：任一活跃聊天画布（随身 / 电脑原会话 / 群聊）在手机单栏态展开左侧栏，平板双栏态无损回 Tab 0「消息」
-        assertEquals(MainActivity.BackAction.OPEN_DRAWER,
+        // 层级 2：任一活跃聊天画布（随身 / 电脑原会话 / 群聊）按返回键或全面屏边缘返回均无损回到 Tab 0「消息」主页
+        assertEquals(MainActivity.BackAction.EXIT_CHAT_TO_MESSAGES,
                 MainActivity.resolveUnifiedBackAction(
                         false, false, false, false, false,
                         MainActivity.StageMode.LOCAL_CHAT, MobileRedesignViews.TAB_MESSAGES, 10_000L, 0L));
-        assertEquals(MainActivity.BackAction.OPEN_DRAWER,
+        assertEquals(MainActivity.BackAction.EXIT_CHAT_TO_MESSAGES,
                 MainActivity.resolveUnifiedBackAction(
                         false, false, false, false, false,
                         MainActivity.StageMode.REMOTE_CHAT, MobileRedesignViews.TAB_MESSAGES, 10_000L, 0L));
-        assertEquals(MainActivity.BackAction.OPEN_DRAWER,
+        assertEquals(MainActivity.BackAction.EXIT_CHAT_TO_MESSAGES,
                 MainActivity.resolveUnifiedBackAction(
                         false, false, false, false, false,
                         MainActivity.StageMode.ROOM_CHAT, MobileRedesignViews.TAB_MESSAGES, 10_000L, 0L));

@@ -27,6 +27,8 @@ public final class FeatureActionCatalog {
     public static final String ACTION_STEALTH = "stealth";
     public static final String ACTION_OFFLINE_OCR = "offline_ocr";
     public static final String ACTION_DIAGNOSTICS = "diagnostics";
+    public static final String ACTION_TOOLBOX = "toolbox";
+    public static final String ACTION_TASKS_SCHEDULE = "tasks_schedule";
 
     public static final class ActionEntry {
         public final String id;
@@ -142,6 +144,20 @@ public final class FeatureActionCatalog {
                     "查看权限准备度、导出恢复记忆或排查问题日志",
                     new String[]{"体检", "日志", "诊断", "备份", "换机", "导出", "恢复", "版本"},
                     new String[]{"设备体检", "设备状态体检", "运行日志", "诊断日志", "记忆备份", "换机备份"}
+            ),
+            new ActionEntry(
+                    ACTION_TOOLBOX,
+                    "快捷百宝箱",
+                    "不退出当前对话，直接呼出定时任务、电脑汇报、文件、悬浮球等全部工具",
+                    new String[]{"百宝箱", "工具箱", "面板", "任务面板", "悬浮球", "快捷语", "常用工具"},
+                    new String[]{"打开百宝箱", "快捷百宝箱", "打开工具箱", "常用工具"}
+            ),
+            new ActionEntry(
+                    ACTION_TASKS_SCHEDULE,
+                    "任务与定时提醒",
+                    "查看通知摘要、日程待办与定时任务面板",
+                    new String[]{"任务", "任务面板", "任务看板", "定时", "定时任务", "提醒", "日程", "通知摘要"},
+                    new String[]{"打开任务面板", "任务面板", "定时任务", "打开通知摘要", "看定时任务"}
             )
     ));
 
