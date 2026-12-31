@@ -762,7 +762,7 @@ public class BgDisplayOnDemandResumeAndVoiceHardeningTest {
 
     @Test
     public void versionIsBumpedTo475AndVersionCode64() {
-        assertEquals(65, BuildConfig.VERSION_CODE);
-        assertEquals("4.7.6", BuildConfig.VERSION_NAME);
+        assertEquals(66, BuildConfig.VERSION_CODE);
+        assertEquals("4.7.7", BuildConfig.VERSION_NAME);
     }
 }

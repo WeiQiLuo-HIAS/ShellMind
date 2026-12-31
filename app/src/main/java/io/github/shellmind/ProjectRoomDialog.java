@@ -21,6 +21,7 @@ import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -1097,6 +1098,8 @@ final class ProjectRoomDialog {
     private final List<HarnessV2Contracts.InlineApprovalRequest> pendingApprovals = new ArrayList<>();
     private final ScrollView scroll;
     private final Button title, refresh, older, send, address, invite, catchupBtn, expandAllBtn, anonymousBtn;
+    private final FrameLayout leftNavBtnHost;
+    private final Button closeBtn;
     private final FrameLayout attachBtn;
     private final TextView attachCountBadge;
     private final Button replyModeAuthorBtn, replyModeSilentBtn, verifyPendingBtn, resendPendingBtn, discardPendingBtn;
@@ -1132,6 +1135,7 @@ final class ProjectRoomDialog {
     private boolean hostResumed = true;
     private ViewGroup embeddedHost;
     private Runnable embeddedCloseCallback;
+    private Runnable embeddedDrawerCallback;
     private RemoteConversationPane.QuickSwitcherCallback quickSwitcherCallback;
     private Dialog quickSwitcherDialog;
     private int readingY, anchorDelta;
@@ -1241,8 +1245,9 @@ final class ProjectRoomDialog {
         LinearLayout head = row();
         head.setBackgroundColor(color(theme.surface));
         head.setPadding(dp(10), dp(8), dp(10), dp(8));
-        Button close = button("返回", false);
-        close.setOnClickListener(v -> {
+        leftNavBtnHost = new FrameLayout(app);
+        closeBtn = button("返回", false);
+        closeBtn.setOnClickListener(v -> {
             if (handleBackPress()) return;
             if (embeddedMode) {
                 requestCloseEmbedded();
@@ -1250,7 +1255,8 @@ final class ProjectRoomDialog {
                 dialog.dismiss();
             }
         });
-        head.addView(close);
+        leftNavBtnHost.addView(closeBtn, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+        head.addView(leftNavBtnHost);
         title = button("选择群聊", true);
         LinearLayout.LayoutParams titleLp = weighted();
         titleLp.setMargins(dp(8), 0, dp(8), 0);
@@ -1309,8 +1315,17 @@ final class ProjectRoomDialog {
         root.addView(tools);
         scroll = new ScrollView(app);
         scroll.setBackgroundColor(color(theme.bg));
+        scroll.setClipToPadding(false);
+        scroll.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            int oldH = ob - ot;
+            int newH = b - t;
+            if (oldH > 0 && newH > 0 && newH < oldH
+                    && (followLatest || isEditorFocused())) {
+                scroll.post(this::scrollToBottomNow);
+            }
+        });
         LinearLayout container = column();
-        container.setPadding(dp(6), dp(4), dp(6), dp(12));
+        container.setPadding(dp(6), dp(4), dp(6), dp(18));
         scroll.addView(container);
         older = chipButton("加载更早消息", false);
         older.setOnClickListener(v -> load(true, true));
@@ -1646,6 +1661,17 @@ final class ProjectRoomDialog {
             Runnable onRequestClose,
             RemoteConversationPane.QuickSwitcherCallback onSwitchRequested
     ) {
+        attachEmbedded(hostContainer, preloadedProject, initialDir, onRequestClose, onSwitchRequested, null);
+    }
+
+    void attachEmbedded(
+            ViewGroup hostContainer,
+            Project preloadedProject,
+            String initialDir,
+            Runnable onRequestClose,
+            RemoteConversationPane.QuickSwitcherCallback onSwitchRequested,
+            Runnable onOpenDrawer
+    ) {
         if (hostContainer == null) return;
         final long myGeneration = DIALOG_GUARD.claim();
         dialogGeneration = myGeneration;
@@ -1654,7 +1680,9 @@ final class ProjectRoomDialog {
         hostResumed = true;
         embeddedHost = hostContainer;
         embeddedCloseCallback = onRequestClose;
+        embeddedDrawerCallback = onOpenDrawer;
         quickSwitcherCallback = onSwitchRequested;
+        applyLeftNavButtonForMode();
 
         root.setPadding(0, 0, 0, 0);
         if (root.getParent() instanceof ViewGroup) {
@@ -1721,7 +1749,38 @@ final class ProjectRoomDialog {
         }
         embeddedHost = null;
         embeddedCloseCallback = null;
+        embeddedDrawerCallback = null;
         quickSwitcherCallback = null;
+    }
+
+    private void applyLeftNavButtonForMode() {
+        if (leftNavBtnHost == null) return;
+        leftNavBtnHost.removeAllViews();
+        if (embeddedMode && embeddedDrawerCallback != null) {
+            ImageView drawerBtn = new ImageView(app);
+            drawerBtn.setImageDrawable(MonoIcons.create(app, MonoIcons.Icon.MENU, 20, color(theme.textPrimary)));
+            drawerBtn.setPadding(dp(8), dp(8), dp(8), dp(8));
+            drawerBtn.setContentDescription("展开左侧栏");
+            drawerBtn.setClickable(true);
+            drawerBtn.setFocusable(true);
+            drawerBtn.setOnClickListener(v -> {
+                if (embeddedDrawerCallback != null) embeddedDrawerCallback.run();
+            });
+            leftNavBtnHost.addView(drawerBtn, new FrameLayout.LayoutParams(dp(36), dp(36), Gravity.CENTER));
+        } else {
+            leftNavBtnHost.addView(closeBtn, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+        }
+    }
+
+    private boolean isEditorFocused() {
+        return editor != null && editor.hasFocus();
+    }
+
+    void onKeyboardShown() {
+        if (!isRoomActive() || scroll == null) return;
+        if (followLatest || isEditorFocused()) {
+            scroll.post(this::scrollToBottomNow);
+        }
     }
 
     private void rememberPosition() {

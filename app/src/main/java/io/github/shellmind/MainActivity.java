@@ -147,6 +147,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
     enum BackAction {
         CLOSE_OVERLAY,
+        OPEN_DRAWER,
         EXIT_CHAT_TO_MESSAGES,
         SWITCH_TO_MESSAGES_TAB,
         PROMPT_DOUBLE_BACK_EXIT,
@@ -182,9 +183,9 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
     }
 
     /**
-     * 方案 B 统一 4 层侧滑返回状态机（纯 JVM 可单测）：
+     * 方案 B 统一侧滑/返回状态机（纯 JVM 可单测）：
      * 层级 1：关闭子浮层（快切面板 / 嵌入式聊天内子浮层 / 抽屉 / + 栏 / 右预览）；
-     * 层级 2：活跃聊天画布（随身 / 电脑原会话 / 群聊）无损退回 Tab 0「消息」统一列表；
+     * 层级 2：任一活跃会话（随身 / 电脑原会话 / 群聊）在手机单栏态展开全局左侧栏，平板双栏态无损回消息列表；
      * 层级 3：「百宝箱」/「我的」Tab 回到 Tab 0「消息」；
      * 层级 4：已在 Tab 0「消息」根视图 -> 2 秒内再划一次退出应用。
      */
@@ -199,11 +200,28 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             long nowMs,
             long lastExitPromptMs
     ) {
+        return resolveUnifiedBackAction(
+                hasQuickSwitcher, hasEmbeddedInnerOverlay, drawerOpen, plusSheetOpen, rightPreviewOpen,
+                false, stageMode, activeNavTab, nowMs, lastExitPromptMs);
+    }
+
+    static BackAction resolveUnifiedBackAction(
+            boolean hasQuickSwitcher,
+            boolean hasEmbeddedInnerOverlay,
+            boolean drawerOpen,
+            boolean plusSheetOpen,
+            boolean rightPreviewOpen,
+            boolean dualPane,
+            StageMode stageMode,
+            String activeNavTab,
+            long nowMs,
+            long lastExitPromptMs
+    ) {
         if (hasQuickSwitcher || hasEmbeddedInnerOverlay || drawerOpen || plusSheetOpen || rightPreviewOpen) {
             return BackAction.CLOSE_OVERLAY;
         }
         if (stageMode != null && stageMode != StageMode.TAB_ROOT) {
-            return BackAction.EXIT_CHAT_TO_MESSAGES;
+            return dualPane ? BackAction.EXIT_CHAT_TO_MESSAGES : BackAction.OPEN_DRAWER;
         }
         if (!MobileRedesignViews.TAB_MESSAGES.equals(MobileRedesignViews.normalizeNavTab(activeNavTab))) {
             return BackAction.SWITCH_TO_MESSAGES_TAB;
@@ -213,6 +231,20 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             return BackAction.EXIT_APP;
         }
         return BackAction.PROMPT_DOUBLE_BACK_EXIT;
+    }
+
+    /** 手机单栏态在任意会话或首页向右水平滑动（避开横向滚动区）均展开全局左侧栏。 */
+    static boolean shouldTriggerSwipeOpenDrawer(
+            boolean drawerOpen,
+            boolean dualPane,
+            boolean insideHorizontalScrollable,
+            float dxPx,
+            float dyPx,
+            int thresholdPx
+    ) {
+        if (drawerOpen || dualPane || insideHorizontalScrollable) return false;
+        int minDx = Math.max(1, thresholdPx);
+        return dxPx > minDx && dxPx > Math.abs(dyPx) * 1.45f;
     }
 
     /** 空白欢迎态以外收起输入框上方与百宝箱重复的固定快捷胶囊，把手机聊天视野留给对话流。 */
@@ -650,10 +682,19 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
     private ScreenLayoutSpec currentLayoutSpec;
     private String activeSideTab = "console";
     private int systemBarVerticalInsetPx = 0;
+    private int lastImeBottomPx = 0;
     private int lastRootWidthPx = -1;
     private int lastRootHeightPx = -1;
+    private boolean alignTopBarPending = false;
+    private String lastTopBarRenderSignature = "";
+    private String lastPlusSheetSignature = "";
+    private boolean drawerDataDirty = false;
     private boolean suppressNextPanelDropAnim = false;
     private final Runnable viewportRelayoutRunnable = this::recomputeViewportAndApply;
+    private final Runnable alignTopBarRunnable = () -> {
+        alignTopBarPending = false;
+        alignTopBarTitleStrictlyCentered();
+    };
 
     private static volatile boolean sChatForegroundVisible = false;
     private static volatile boolean sActivityVisible = false;
@@ -787,13 +828,29 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
         rootContainer = findViewById(R.id.rootContainer);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && rootContainer != null) {
+            try {
+                if (getWindow() != null) {
+                    getWindow().setDecorFitsSystemWindows(false);
+                }
+            } catch (Throwable ignored) {}
             rootContainer.setOnApplyWindowInsetsListener((v, insets) -> {
-                Insets sysBars = insets.getInsets(WindowInsets.Type.systemBars());
+                Insets sysBars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                Insets imeInsets = insets.getInsets(WindowInsets.Type.ime());
                 systemBarVerticalInsetPx = sysBars.top + sysBars.bottom;
-                Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.ime());
-                v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+                int bottomInset = Math.max(sysBars.bottom, imeInsets.bottom);
+                if (v.getPaddingLeft() != sysBars.left || v.getPaddingTop() != sysBars.top
+                        || v.getPaddingRight() != sysBars.right || v.getPaddingBottom() != bottomInset) {
+                    v.setPadding(sysBars.left, sysBars.top, sysBars.right, bottomInset);
+                }
+                boolean imeExpanded = imeInsets.bottom > sysBars.bottom && imeInsets.bottom > lastImeBottomPx;
+                lastImeBottomPx = imeInsets.bottom;
+                if (imeExpanded) {
+                    onSoftKeyboardShownForActiveChat();
+                }
                 return WindowInsets.CONSUMED;
             });
+        } else if (rootContainer != null) {
+            rootContainer.setFitsSystemWindows(true);
         }
 
         mainSplitContainer = findViewById(R.id.mainSplitContainer);
@@ -817,7 +874,11 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         btnNewSession = findViewById(R.id.btnNewSession);
         setupTopBarCenterAndPcStatusPill();
         if (topBar != null) {
-            topBar.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> alignTopBarTitleStrictlyCentered());
+            topBar.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+                if ((r - l) != (or - ol)) {
+                    scheduleAlignTopBarTitle();
+                }
+            });
         }
         assistantPageContainer = findViewById(R.id.assistantPageContainer);
         pairedUpdateBannerHost = findViewById(R.id.pairedUpdateBannerHost);
@@ -946,6 +1007,19 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             btnPlus.setOnClickListener(v -> togglePlusSheet());
         }
         if (scrollView != null) {
+            scrollView.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+                int oldH = ob - ot;
+                int newH = b - t;
+                if (oldH > 0 && newH > 0 && newH < oldH
+                        && activeStageMode == StageMode.LOCAL_CHAT
+                        && (!userScrolledUp || (etInput != null && etInput.hasFocus()))) {
+                    scrollView.post(() -> {
+                        if (scrollView != null && activeStageMode == StageMode.LOCAL_CHAT) {
+                            scrollView.fullScroll(View.FOCUS_DOWN);
+                        }
+                    });
+                }
+            });
             scrollView.setOnScrollChangeListener((v, scrollX, scrollY, oldScrollX, oldScrollY) -> {
                 View child = scrollView.getChildCount() > 0 ? scrollView.getChildAt(0) : null;
                 int contentH = child != null ? child.getHeight() : 0;
@@ -1288,8 +1362,8 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 edgeTouchStartY = ev.getY();
                 edgeSwipeConsumed = false;
                 boolean insideHoriz = isTouchInsideHorizontalScrollable(rootContainer, ev.getRawX(), ev.getRawY());
-                // 方案 B：关闭与 Android 15 全面屏侧滑返回打架的左边缘打开抽屉拦截（顶栏按钮打开左抽屉，仅保留已开抽屉左滑关闭）
-                edgeSwipeTracking = false;
+                // 全会话与首页均支持非横向滚动区向右滑展开全局左侧栏，抽屉已开时向左滑关闭
+                edgeSwipeTracking = !mobileDrawerOpen && !insideHoriz;
                 drawerCloseSwipeTracking = mobileDrawerOpen && !insideHoriz;
             } else if (edgeSwipeConsumed) {
                 if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
@@ -1299,7 +1373,15 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             } else if (action == MotionEvent.ACTION_MOVE) {
                 float dx = ev.getX() - edgeTouchStartX;
                 float dy = Math.abs(ev.getY() - edgeTouchStartY);
-                if (drawerCloseSwipeTracking && dx < -dp(56) && Math.abs(dx) > dy * 1.4f) {
+                if (edgeSwipeTracking && shouldTriggerSwipeOpenDrawer(
+                        mobileDrawerOpen, isDualPaneActive(), false, dx, dy, dp(44))) {
+                    edgeSwipeTracking = false;
+                    edgeSwipeConsumed = true;
+                    dispatchCancelEventToChildren(ev);
+                    openMobileDrawer();
+                    return true;
+                }
+                if (drawerCloseSwipeTracking && dx < -dp(44) && Math.abs(dx) > dy * 1.4f) {
                     drawerCloseSwipeTracking = false;
                     edgeSwipeConsumed = true;
                     dispatchCancelEventToChildren(ev);
@@ -1377,8 +1459,12 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         long nowMs = System.currentTimeMillis();
         BackAction action = resolveUnifiedBackAction(
                 false, false, false, false, false,
-                activeStageMode, activeNavTab, nowMs, lastBackExitPromptMs);
+                isDualPaneActive(), activeStageMode, activeNavTab, nowMs, lastBackExitPromptMs);
         switch (action) {
+            case OPEN_DRAWER:
+                lastBackExitPromptMs = 0L;
+                openMobileDrawer();
+                return;
             case EXIT_CHAT_TO_MESSAGES:
                 lastBackExitPromptMs = 0L;
                 exitActiveChatToMessagesList();
@@ -8638,7 +8724,8 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 hostId,
                 target,
                 this::exitActiveChatToMessagesList,
-                createEmbeddedQuickSwitcherCallback());
+                createEmbeddedQuickSwitcherCallback(),
+                this::openMobileDrawer);
         bridgeLegacyPaneDrawerToGlobal(activeChatStageHost);
         updateChatForegroundVisible();
     }
@@ -8673,7 +8760,8 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                 preloaded,
                 targetDir,
                 this::exitActiveChatToMessagesList,
-                createEmbeddedQuickSwitcherCallback());
+                createEmbeddedQuickSwitcherCallback(),
+                this::openMobileDrawer);
         updateChatForegroundVisible();
     }
 
@@ -9733,6 +9821,18 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
     private void buildPlusSheet(ConnectionStateEngine.Snapshot snapInput) {
         if (plusSheet == null || theme == null) return;
         final ConnectionStateEngine.Snapshot snap = snapInput != null ? snapInput : captureCurrentConnectionSnapshot();
+        final boolean engineOnline = snap.isEngineConnected();
+        final boolean hasSavedPc = ExoHostProfileStore.hasAnyConfiguredHost(this);
+        final boolean localModelConfigured = snap.localModelConfigured;
+        String plusSig = (theme.isDark ? "D|" : "L|") + theme.surface + "|" + theme.accent
+                + "|" + engineOnline + "|" + hasSavedPc + "|" + localModelConfigured;
+        if (!plusSheetOpen && plusSheet.getChildCount() > 0 && plusSig.equals(lastPlusSheetSignature)) {
+            return;
+        }
+        if (plusSig.equals(lastPlusSheetSignature) && plusSheet.getChildCount() > 0) {
+            return;
+        }
+        lastPlusSheetSignature = plusSig;
         plusSheet.removeAllViews();
         plusSheet.setOrientation(LinearLayout.VERTICAL);
 
@@ -9743,9 +9843,6 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         int textPrimary = ThemeManager.parseColorSafe(theme.textPrimary, Color.BLACK);
         int textMuted = ThemeManager.parseColorSafe(theme.textMuted, Color.GRAY);
 
-        final boolean engineOnline = snap.isEngineConnected();
-        final boolean hasSavedPc = ExoHostProfileStore.hasAnyConfiguredHost(this);
-        final boolean localModelConfigured = snap.localModelConfigured;
         List<PlusSheetTileSpec> specs = buildPlusSheetSpecs(engineOnline, hasSavedPc, localModelConfigured);
 
         LinearLayout localRow = new LinearLayout(this);
@@ -10805,12 +10902,46 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
     }
 
     void refreshDrawerData() {
+        if (!mobileDrawerOpen && !isDualPaneActive()) {
+            drawerDataDirty = true;
+            return;
+        }
+        drawerDataDirty = false;
         if (drawerSearchQuery != null && !drawerSearchQuery.trim().isEmpty()) {
             scheduleAsyncDrawerSearch();
             return;
         }
         mainDrawerController.refreshDrawerData();
         renderCrossHostDrawerSectionInMainDrawer("", null);
+    }
+
+    void hideSoftKeyboardForDrawer() {
+        try {
+            android.view.inputmethod.InputMethodManager imm =
+                    (android.view.inputmethod.InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+            View focus = getCurrentFocus();
+            if (focus == null && rootContainer != null) focus = rootContainer;
+            if (imm != null && focus != null && focus.getWindowToken() != null) {
+                imm.hideSoftInputFromWindow(focus.getWindowToken(), 0);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void onSoftKeyboardShownForActiveChat() {
+        if (isFinishing() || isDestroyed()) return;
+        if (activeStageMode == StageMode.LOCAL_CHAT) {
+            if (scrollView != null && (!userScrolledUp || (etInput != null && etInput.hasFocus()))) {
+                scrollView.post(() -> {
+                    if (scrollView != null && activeStageMode == StageMode.LOCAL_CHAT) {
+                        scrollView.fullScroll(View.FOCUS_DOWN);
+                    }
+                });
+            }
+        } else if (activeStageMode == StageMode.REMOTE_CHAT && activeEmbeddedRemotePane != null) {
+            activeEmbeddedRemotePane.onKeyboardShown();
+        } else if (activeStageMode == StageMode.ROOM_CHAT && activeProjectRoomDialog != null) {
+            activeProjectRoomDialog.onKeyboardShown();
+        }
     }
 
     private void toggleMobileDrawer() {
@@ -11558,17 +11689,37 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         }
     }
 
+    private void scheduleAlignTopBarTitle() {
+        if (topBar == null || alignTopBarPending) return;
+        alignTopBarPending = true;
+        topBar.post(alignTopBarRunnable);
+    }
+
     private void refreshTopBarForActiveNavTab() {
         if (theme == null) return;
         boolean inLocalChat = activeStageMode == StageMode.LOCAL_CHAT;
         boolean inMessagesHome = activeStageMode == StageMode.TAB_ROOT
                 && MobileRedesignViews.TAB_MESSAGES.equals(activeNavTab);
+        boolean dual = isDualPaneActive();
+        boolean stealth = AutoStealthGuard.isLevel1ManualStealthActive(this);
+        boolean pcOnline = !stealth && (desktopConnectedCached || usbConnectedCached
+                || remoteEngineOnlineCached || ExoStreamHub.isStreamConnected());
+        boolean hasSavedPc = ExoHostProfileStore.hasAnyConfiguredHost(this);
+        boolean showingOrb = OverlayHudManager.isShowingAny();
+        String topSig = (theme.isDark ? "D|" : "L|") + theme.accent + "|" + theme.textPrimary
+                + "|" + activeStageMode + "|" + activeNavTab + "|" + dual
+                + "|" + stealth + "|" + pcOnline + "|" + hasSavedPc + "|" + showingOrb;
+        if (topSig.equals(lastTopBarRenderSignature)) {
+            return;
+        }
+        lastTopBarRenderSignature = topSig;
+
         if (btnBackToInbox != null) {
-            btnBackToInbox.setVisibility(inLocalChat ? View.VISIBLE : View.GONE);
+            btnBackToInbox.setVisibility(View.GONE);
             btnBackToInbox.setTextColor(ThemeManager.parseColorSafe(theme.textPrimary, Color.BLACK));
         }
         if (btnDrawerToggle != null) {
-            btnDrawerToggle.setVisibility(!inLocalChat && !isDualPaneActive() ? View.VISIBLE : View.GONE);
+            btnDrawerToggle.setVisibility(!dual ? View.VISIBLE : View.GONE);
         }
         if (btnConnPill != null) {
             btnConnPill.setVisibility(inLocalChat ? View.VISIBLE : View.GONE);
@@ -11582,10 +11733,6 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         if (topBarPcStatusPill != null && topBarPcStatusDot != null && tvTopBarPcStatus != null) {
             topBarPcStatusPill.setVisibility(inMessagesHome ? View.VISIBLE : View.GONE);
             if (inMessagesHome) {
-                boolean stealth = AutoStealthGuard.isLevel1ManualStealthActive(this);
-                boolean pcOnline = !stealth && (desktopConnectedCached || usbConnectedCached
-                        || remoteEngineOnlineCached || ExoStreamHub.isStreamConnected());
-                boolean hasSavedPc = ExoHostProfileStore.hasAnyConfiguredHost(this);
                 String pillBgHex = pcOnline ? theme.accentSoftHex() : theme.inputBg;
                 String pillFgHex = pcOnline ? theme.accentTextHex() : theme.textSecondary;
                 String dotHex = stealth ? ThemeManager.SEMANTIC_AMBER
@@ -11612,12 +11759,11 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         if (btnCapsuleToggle != null) {
             btnCapsuleToggle.setVisibility(inLocalChat || MobileRedesignViews.TAB_MESSAGES.equals(activeNavTab)
                     ? View.VISIBLE : View.GONE);
-            boolean showing = OverlayHudManager.isShowingAny();
             int iconColor = ThemeManager.parseColorSafe(
-                    showing ? theme.accent : theme.textSecondary, Color.GRAY);
-            btnCapsuleToggle.setImageDrawable(OverlayHudManager.createFloatingOrbIcon(this, 20, iconColor, showing));
-            btnCapsuleToggle.setContentDescription(showing ? "悬浮球（已开启）" : "开启悬浮球");
-            if (showing) {
+                    showingOrb ? theme.accent : theme.textSecondary, Color.GRAY);
+            btnCapsuleToggle.setImageDrawable(OverlayHudManager.createFloatingOrbIcon(this, 20, iconColor, showingOrb));
+            btnCapsuleToggle.setContentDescription(showingOrb ? "悬浮球（已开启）" : "开启悬浮球");
+            if (showingOrb) {
                 GradientDrawable bg = new GradientDrawable();
                 bg.setColor(ThemeManager.parseColorSafe(theme.accentSoftHex(), Color.LTGRAY));
                 bg.setCornerRadius(dp(99));
@@ -11627,8 +11773,7 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
             }
         }
         if (topBar != null) {
-            alignTopBarTitleStrictlyCentered();
-            topBar.post(this::alignTopBarTitleStrictlyCentered);
+            scheduleAlignTopBarTitle();
         }
     }
 
@@ -12012,8 +12157,10 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         st.pcDisplayName = !snap.activeHostName.isEmpty()
                 ? snap.activeHostName
                 : (activeHost != null ? activeHost.shortLabel() : ConfigManager.getDesktopName(this));
+        String streamCh = ExoStreamHub.isStreamConnected() ? ExoStreamHub.getActiveChannel() : "";
         st.pcChannelLabel = usbConnectedCached ? "有线直连"
-                : (remoteEngineOnlineCached ? "4G 加密直连" : (desktopConnectedCached ? "局域网直连" : ""));
+                : (remoteEngineOnlineCached || ExoHostProfileStore.CHANNEL_REMOTE.equals(streamCh) ? "4G 加密直连"
+                : (desktopConnectedCached || !streamCh.isEmpty() ? "局域网直连" : ""));
         st.activePocketCount = countActivePocketItems();
         st.activeScheduledTaskCount = TaskSchedulerEngine.listActiveTasks(this).size();
         st.quickSceneCount = QuickSceneVault.listScenes(this).size();

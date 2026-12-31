@@ -651,6 +651,9 @@ public final class RecentSpacesStore {
                     .needsAttention(needsAttention)
                     .lastActivityMs(nextActivity)
                     .build();
+            if (sameSpaceEntry(prev, updated)) {
+                return prev;
+            }
             spaces.put(id, updated);
             persistSpacesAndPointersLocked();
         }

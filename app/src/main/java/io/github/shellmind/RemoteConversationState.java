@@ -29,6 +29,9 @@ final class RemoteConversationState {
     static final long POLL_IDLE_MS = 6500L;
     static final long FAST_POLL_MAX_WINDOW_MS = 600_000L;
     static final long STALE_FAILED_PRUNE_MS = 30L * 60L * 1000L;
+    static final long STALE_FAILED_WITH_NEWER_ACTIVITY_MS = 5L * 60L * 1000L;
+    static final long STALE_UNCERTAIN_WITH_NEWER_ACTIVITY_MS = 2L * 60L * 1000L;
+    static final long ZOMBIE_OPTIMISTIC_MAX_AGE_MS = 24L * 3600L * 1000L;
     static final int MESSAGE_CACHE_MAX_SESSIONS = 8;
     static final int PERSISTED_PAGE_CACHE_MAX_SESSIONS = 12;
     private static final int PERSISTED_PAGE_MAX_MESSAGES = 40;
@@ -931,10 +934,40 @@ final class RemoteConversationState {
     }
 
     /**
-     * 手动删除一条发送失败的本地气泡：立即从内存队列与磁盘持久化状态中清除。
+     * 手动删除一条发送失败或待核实的本地乐观气泡：立即从内存队列与磁盘持久化状态中清除。
      */
     boolean dismissFailedOptimistic(Target target, String localId) {
-        return removeOptimistic(target, localId);
+        boolean removed = removeOptimistic(target, localId);
+        if (target != null && !hasActiveUncertainTurn(target)) {
+            uncertain(target, false);
+        }
+        return removed;
+    }
+
+    boolean hasActiveUncertainTurn(Target target) {
+        if (target == null) return false;
+        List<OptimisticTurn> list = optimisticByTarget.get(target.key());
+        if (list == null || list.isEmpty()) return false;
+        for (OptimisticTurn turn : list) {
+            if (turn != null && turn.status == OptimisticStatus.UNCERTAIN && !turn.matchedServerUser) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean hasNewerUserOrFinalReplyAfterTurn(List<Message> serverList, OptimisticTurn turn) {
+        if (serverList == null || serverList.isEmpty() || turn == null) return false;
+        int startIdx = resolveBaselineStartIndex(serverList, turn);
+        if (startIdx >= serverList.size()) return false;
+        for (int i = startIdx; i < serverList.size(); i++) {
+            Message m = serverList.get(i);
+            if (m == null) continue;
+            if ("user".equals(m.role) || ("assistant".equals(m.role) && "final_answer".equals(m.phase))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static final Predicate<String> DEFAULT_LOCAL_FILE_EXISTS = path -> {
@@ -980,14 +1013,26 @@ final class RemoteConversationState {
     }
 
     /**
-     * 自动清理陈旧或已无法重试的本地 FAILED 气泡：
-     * 1. 距今 >= 30 分钟且同一会话已有更新的服务端成功消息；
-     * 2. 或待发本地附件已全部失效/不存在且无法重试（且当前草稿箱未附着新文件）；
-     * 刚刚失败（< 30 分钟）且附件完好（或纯文本）的新失败气泡保留供用户点重试或手动删除。
+     * 自动清理陈旧、已无法重试或已被后续新对话取代的本地 FAILED / UNCERTAIN / 僵尸乐观气泡：
+     * 1. FAILED：距今 >= 30 分钟且已有更新服务端活动，或同一会话之后已有更新的用户/正式回复且距今 >= 5 分钟，
+     *    或本地附件已全部失效且当前草稿箱未附着新文件，或超过 24 小时的僵尸气泡；
+     * 2. UNCERTAIN：同一会话之后已有更新的服务端对话活动且距今 >= 2 分钟，或附件失效，或超过 24 小时僵尸气泡；
+     * 3. SENDING / SENT_THINKING：超过 24 小时的未匹配僵尸气泡；
+     * 刚刚失败/待确认且附件完好的最新气泡仍保留供用户点重试、核对或手动移除。
      */
     int pruneStaleFailedTurns(
             Target target,
             List<Message> serverList,
+            long nowMs,
+            Predicate<String> fileExistsCheck
+    ) {
+        return pruneStaleUnmatchedTurns(target, serverList, Collections.emptySet(), nowMs, fileExistsCheck);
+    }
+
+    private int pruneStaleUnmatchedTurns(
+            Target target,
+            List<Message> serverList,
+            Set<String> matchedTurnIds,
             long nowMs,
             Predicate<String> fileExistsCheck
     ) {
@@ -999,20 +1044,38 @@ final class RemoteConversationState {
         Iterator<OptimisticTurn> it = list.iterator();
         while (it.hasNext()) {
             OptimisticTurn turn = it.next();
-            if (turn == null || turn.status != OptimisticStatus.FAILED) continue;
+            if (turn == null) continue;
+            if (matchedTurnIds != null && matchedTurnIds.contains(turn.localId)) continue;
             long ageMs = (nowMs > 0L && turn.createdAtMs > 0L && nowMs >= turn.createdAtMs)
                     ? (nowMs - turn.createdAtMs)
                     : 0L;
-            boolean staleWithNewerMessages = ageMs >= STALE_FAILED_PRUNE_MS
-                    && hasNewerServerActivityAfterTurn(serverList, turn);
+            boolean zombie = ageMs >= ZOMBIE_OPTIMISTIC_MAX_AGE_MS;
+            boolean newerServer = hasNewerServerActivityAfterTurn(serverList, turn);
+            boolean newerConversation = hasNewerUserOrFinalReplyAfterTurn(serverList, turn);
             boolean expiredAttachments = !draftAttached
                     && areLocalMaterialAttachmentsExpired(turn, fileExistsCheck);
-            if (staleWithNewerMessages || expiredAttachments) {
+
+            boolean shouldPrune = false;
+            if (turn.status == OptimisticStatus.FAILED) {
+                boolean staleWithNewerMessages = ageMs >= STALE_FAILED_PRUNE_MS && newerServer;
+                shouldPrune = staleWithNewerMessages || expiredAttachments || zombie;
+            } else if (turn.status == OptimisticStatus.UNCERTAIN) {
+                boolean supersededUncertain = ageMs >= STALE_UNCERTAIN_WITH_NEWER_ACTIVITY_MS
+                        && (newerConversation || newerServer);
+                shouldPrune = supersededUncertain || zombie;
+            } else if ((turn.status == OptimisticStatus.SENDING || turn.status == OptimisticStatus.SENT_THINKING)
+                    && zombie) {
+                shouldPrune = true;
+            }
+            if (shouldPrune) {
                 it.remove();
                 pruned++;
             }
         }
         if (pruned > 0) {
+            if (!hasActiveUncertainTurn(target)) {
+                uncertain(target, false);
+            }
             persistState();
         }
         return pruned;
@@ -1262,8 +1325,8 @@ final class RemoteConversationState {
         if (!"user".equals(provisional.role) || !"user".equals(nativeMsg.role)) return false;
         if (!provisional.deliveryId.isEmpty() && provisional.deliveryId.equals(nativeMsg.deliveryId)) return true;
         if (!provisional.requestId.isEmpty() && provisional.requestId.equals(nativeMsg.requestId)) return true;
-        String provNorm = normalizeForMatch(stripRelayHeaderPrefix(provisional.text));
-        String nativeNorm = normalizeForMatch(stripRelayHeaderPrefix(nativeMsg.text));
+        String provNorm = normalizeForMatch(stripMobileAttachmentNoticeBlock(stripRelayHeaderPrefix(provisional.text)));
+        String nativeNorm = normalizeForMatch(stripMobileAttachmentNoticeBlock(stripRelayHeaderPrefix(nativeMsg.text)));
         if (!provNorm.isEmpty() && provNorm.equals(nativeNorm)) return true;
         if (!provNorm.isEmpty() && !nativeNorm.isEmpty()) {
             int minPrefix = Math.min(40, Math.min(provNorm.length(), nativeNorm.length()));
@@ -1271,11 +1334,21 @@ final class RemoteConversationState {
                 return true;
             }
         }
-        if (!provisional.attachments.isEmpty() && !nativeMsg.attachments.isEmpty()
-                && provisional.attachments.size() == nativeMsg.attachments.size()) {
-            for (Attachment pa : provisional.attachments) {
-                for (Attachment na : nativeMsg.attachments) {
-                    if (!pa.name.isEmpty() && pa.name.equalsIgnoreCase(na.name)) return true;
+        Set<String> nativeNoticeNames = extractAttachmentNamesFromNotice(nativeMsg.text);
+        if (!provisional.attachments.isEmpty()) {
+            if (!nativeMsg.attachments.isEmpty()
+                    && provisional.attachments.size() == nativeMsg.attachments.size()) {
+                for (Attachment pa : provisional.attachments) {
+                    for (Attachment na : nativeMsg.attachments) {
+                        if (!pa.name.isEmpty() && pa.name.equalsIgnoreCase(na.name)) return true;
+                    }
+                }
+            }
+            if (!nativeNoticeNames.isEmpty()) {
+                for (Attachment pa : provisional.attachments) {
+                    if (!pa.name.isEmpty() && nativeNoticeNames.contains(pa.name.toLowerCase(Locale.ROOT))) {
+                        return true;
+                    }
                 }
             }
         }
@@ -1321,9 +1394,6 @@ final class RemoteConversationState {
             }
         }
         List<Message> serverList = collapseSamePagePendingDuplicates(new ArrayList<>(dedupedServer.values()));
-        if (target != null && !serverList.isEmpty()) {
-            pruneStaleFailedTurns(target, serverList, nowMs, DEFAULT_LOCAL_FILE_EXISTS);
-        }
         List<OptimisticTurn> turns = target == null
                 ? Collections.emptyList()
                 : optimisticByTarget.getOrDefault(target.key(), Collections.emptyList());
@@ -1331,9 +1401,8 @@ final class RemoteConversationState {
         Map<Integer, OptimisticTurn> serverIdxToTurn = new HashMap<>();
         Set<String> matchedTurnIds = new HashSet<>();
 
-        // 第一轮：按 requestId / deliveryId 精确匹配
+        // 第一轮：按 requestId / deliveryId 精确匹配（覆盖 UNCERTAIN 与客户端超时误标为 FAILED 但服务端已实收的回合）
         for (OptimisticTurn turn : turns) {
-            if (turn.status == OptimisticStatus.FAILED) continue;
             if (turn.requestId.isEmpty() && turn.deliveryId.isEmpty()) continue;
             for (int i = 0; i < serverList.size(); i++) {
                 if (serverIdxToTurn.containsKey(i)) continue;
@@ -1351,12 +1420,12 @@ final class RemoteConversationState {
             }
         }
 
-        // 第二轮：对尚未按 ID 命中的乐观回合，在发送基线之后的新用户消息里按文本/附件智能匹配
+        // 第二轮：对尚未按 ID 命中的乐观回合，在发送基线之后的新用户消息里按正文与附件区块智能匹配
         for (OptimisticTurn turn : turns) {
-            if (turn.status == OptimisticStatus.FAILED || matchedTurnIds.contains(turn.localId)) continue;
+            if (matchedTurnIds.contains(turn.localId)) continue;
             int startIdx = resolveBaselineStartIndex(serverList, turn);
             if (startIdx >= serverList.size()) continue;
-            String turnNorm = normalizeForMatch(turn.text);
+            String turnNorm = normalizeForMatch(stripMobileAttachmentNoticeBlock(turn.text));
             for (int i = startIdx; i < serverList.size(); i++) {
                 if (serverIdxToTurn.containsKey(i)) continue;
                 Message msg = serverList.get(i);
@@ -1385,11 +1454,18 @@ final class RemoteConversationState {
                     msg = msg.withInheritedReceipt(linked.requestId, linked.deliveryId, null);
                 }
                 if (linked.status == OptimisticStatus.SENT_THINKING
-                        || linked.status == OptimisticStatus.UNCERTAIN) {
+                        || linked.status == OptimisticStatus.UNCERTAIN
+                        || linked.status == OptimisticStatus.FAILED) {
                     if (hasAssistantFinalReplyAfter(serverList, i)) {
                         linked.status = OptimisticStatus.REPLIED;
+                        linked.errorDetail = "";
                         statusChanged = true;
                         anyTurnJustReplied = true;
+                    } else if (linked.status == OptimisticStatus.UNCERTAIN
+                            || linked.status == OptimisticStatus.FAILED) {
+                        linked.status = OptimisticStatus.SENT_THINKING;
+                        linked.errorDetail = "";
+                        statusChanged = true;
                     }
                 }
                 display.add(DisplayItem.server(msg, linked));
@@ -1406,6 +1482,11 @@ final class RemoteConversationState {
             }
         }
 
+        // 先清理未被本次服务端历史认领的陈旧 FAILED / UNCERTAIN / 僵尸气泡，再追加真正待保留的乐观气泡
+        if (target != null && !serverList.isEmpty()) {
+            pruneStaleUnmatchedTurns(target, serverList, matchedTurnIds, nowMs, DEFAULT_LOCAL_FILE_EXISTS);
+            turns = optimisticByTarget.getOrDefault(target.key(), Collections.emptyList());
+        }
         // 追加尚未在服务端历史中出现的乐观气泡，保证 0 闪烁、不蒸发；
         // 严禁仅因 baselineServerCount 错位把旧历史的 assistant final_answer 误判为新回复！
         String hostName = target != null ? target.hostName() : "";
@@ -1698,24 +1779,79 @@ final class RemoteConversationState {
         return Math.min(turn.baselineServerCount, serverList.size());
     }
 
+    /**
+     * 剥离外骨骼投递附件时附加到用户消息末尾的「【机主提供的附件...】」资料清单，
+     * 避免手机本地纯正文/默认提示语无法与服务端落盘消息对齐导致气泡堆积。
+     */
+    static String stripMobileAttachmentNoticeBlock(String text) {
+        if (text == null || text.isEmpty()) return "";
+        int idx = text.indexOf("【机主提供的附件");
+        if (idx < 0) idx = text.indexOf("【附件");
+        if (idx < 0) idx = text.indexOf("[Attachments]");
+        if (idx < 0) return text;
+        return text.substring(0, idx).trim();
+    }
+
+    static Set<String> extractAttachmentNamesFromNotice(String text) {
+        if (text == null || text.isEmpty()) return Collections.emptySet();
+        int idx = text.indexOf("【机主提供的附件");
+        if (idx < 0) idx = text.indexOf("【附件");
+        if (idx < 0) return Collections.emptySet();
+        String tail = text.substring(idx);
+        Set<String> names = new HashSet<>();
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("\"([^\"\\r\\n]{1,180})\"")
+                .matcher(tail);
+        while (m.find()) {
+            String n = m.group(1);
+            if (n != null && !n.trim().isEmpty()) {
+                names.add(n.trim().toLowerCase(Locale.ROOT));
+            }
+        }
+        return names;
+    }
+
     private static boolean matchesOptimisticMessage(OptimisticTurn turn, String turnNorm, Message msg) {
-        String msgNorm = normalizeForMatch(stripRelayHeaderPrefix(msg.text));
+        String rawWithoutRelay = stripRelayHeaderPrefix(msg.text);
+        String strippedMsgText = stripMobileAttachmentNoticeBlock(rawWithoutRelay);
+        String msgNorm = normalizeForMatch(strippedMsgText);
         if (!turnNorm.isEmpty() && turnNorm.equals(msgNorm)) {
             return true;
         }
-        // 纯附件或默认说明文案匹配
-        if (!turn.attachments.isEmpty() && !msg.attachments.isEmpty()) {
-            boolean textCompatible = turnNorm.equals(msgNorm)
-                    || (turnNorm.equals(ConversationMaterials.DEFAULT_TEXT) && msgNorm.isEmpty())
-                    || (turnNorm.isEmpty() && msgNorm.equals(ConversationMaterials.DEFAULT_TEXT));
-            if (textCompatible && turn.attachments.size() == msg.attachments.size()) {
-                return true;
-            }
-            for (Attachment ta : turn.attachments) {
-                for (Attachment ma : msg.attachments) {
-                    if (!ta.name.isEmpty() && ta.name.equalsIgnoreCase(ma.name)) {
+        boolean msgHasNoticeBlock = strippedMsgText.length() < rawWithoutRelay.trim().length();
+        Set<String> noticeNames = msgHasNoticeBlock
+                ? extractAttachmentNamesFromNotice(rawWithoutRelay)
+                : Collections.emptySet();
+        // 纯附件、带附件清单段落或默认说明文案匹配
+        if (!turn.attachments.isEmpty()) {
+            if (!noticeNames.isEmpty()) {
+                for (Attachment ta : turn.attachments) {
+                    if (!ta.name.isEmpty() && noticeNames.contains(ta.name.toLowerCase(Locale.ROOT))) {
                         return true;
                     }
+                }
+            }
+            if (!msg.attachments.isEmpty()) {
+                boolean textCompatible = turnNorm.equals(msgNorm)
+                        || (turnNorm.equals(ConversationMaterials.DEFAULT_TEXT) && msgNorm.isEmpty())
+                        || (turnNorm.isEmpty() && msgNorm.equals(ConversationMaterials.DEFAULT_TEXT));
+                if (textCompatible && turn.attachments.size() == msg.attachments.size()) {
+                    return true;
+                }
+                for (Attachment ta : turn.attachments) {
+                    for (Attachment ma : msg.attachments) {
+                        if (!ta.name.isEmpty() && ta.name.equalsIgnoreCase(ma.name)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            if (msgHasNoticeBlock) {
+                boolean textCompatible = turnNorm.equals(msgNorm)
+                        || (turnNorm.equals(ConversationMaterials.DEFAULT_TEXT) && (msgNorm.isEmpty() || msgNorm.equals(ConversationMaterials.DEFAULT_TEXT)))
+                        || (turnNorm.isEmpty() && msgNorm.equals(ConversationMaterials.DEFAULT_TEXT));
+                if (textCompatible) {
+                    return true;
                 }
             }
         }

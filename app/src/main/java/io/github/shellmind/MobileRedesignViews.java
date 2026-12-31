@@ -586,6 +586,11 @@ final class MobileRedesignViews {
         final LinearLayout listHost;
         String lastThemeKey = "";
         String lastBodySignature = "";
+        String lastFilterSignature = "";
+        String lastBannerSignature = "";
+        TextView recentHeaderView;
+        TextView syncActionView;
+        Button emptyRefreshBtn;
         boolean updatingSearchFromState = false;
 
         UnifiedMessagesHolder(
@@ -607,39 +612,56 @@ final class MobileRedesignViews {
         }
     }
 
+    static String computeUnifiedMessagesFilterSignature(UiStateSnapshot st) {
+        if (st == null) return "";
+        String curFilter = st.messagesFilter != null && !st.messagesFilter.isEmpty()
+                ? st.messagesFilter : QuickSpaceSwitcherSheet.FILTER_ALL;
+        List<String[]> filterOptions = QuickSpaceSwitcherSheet.buildFilterOptions(st.unifiedSpaces);
+        StringBuilder sb = new StringBuilder(96);
+        sb.append(themeSignature(st.theme)).append('|').append(curFilter).append('|');
+        for (String[] opt : filterOptions) {
+            if (opt != null && opt.length >= 2) {
+                sb.append(opt[0]).append('=').append(opt[1]).append(',');
+            }
+        }
+        return sb.toString();
+    }
+
+    static String computeUnifiedMessagesBannerSignature(UiStateSnapshot st) {
+        if (st == null) return "";
+        boolean showUpdate = shouldShowPairedUpdateBanner(st.developerModeEnabled, st.availablePairedUpdate);
+        boolean showBg = shouldShowBgStealthMicroCard(st.bgVirtualDisplayCreated, st.bgTaskActive);
+        String updateId = showUpdate && st.availablePairedUpdate != null ? st.availablePairedUpdate.identity() : "";
+        return themeSignature(st.theme) + "|" + showUpdate + "|" + updateId + "|" + showBg + "|" + st.bgTaskActive;
+    }
+
     static String computeUnifiedMessagesSignature(UiStateSnapshot st) {
         if (st == null) return "";
+        String curFilter = st.messagesFilter != null && !st.messagesFilter.isEmpty()
+                ? st.messagesFilter : QuickSpaceSwitcherSheet.FILTER_ALL;
+        List<RecentSpacesStore.SpaceEntry> visibleSpaces = QuickSpaceSwitcherSheet.filterSpaces(
+                st.unifiedSpaces, curFilter, st.messagesSearchQuery);
         StringBuilder sb = new StringBuilder(220);
-        String updateId = st.availablePairedUpdate != null ? st.availablePairedUpdate.identity() : "";
-        sb.append(themeSignature(st.theme)).append('|')
-                .append(st.messagesFilter).append('|')
+        sb.append(computeUnifiedMessagesFilterSignature(st)).append('|')
+                .append(computeUnifiedMessagesBannerSignature(st)).append('|')
                 .append(st.messagesSearchQuery).append('|')
-                .append(st.messagesSyncing).append('|')
                 .append(st.pcConnected).append('|')
                 .append(st.hasSavedPc).append('|')
-                .append(st.pcDisplayName).append('|')
-                .append(st.pcChannelLabel).append('|')
-                .append(st.bgVirtualDisplayCreated).append('|')
-                .append(st.bgTaskActive).append('|')
-                .append(st.developerModeEnabled).append('|')
-                .append(st.unreadOfflineReplyCount).append('|')
-                .append(updateId).append('|');
-        if (st.unifiedSpaces != null) {
-            sb.append('S').append(st.unifiedSpaces.size()).append(':');
-            for (RecentSpacesStore.SpaceEntry e : st.unifiedSpaces) {
-                if (e == null) continue;
-                sb.append(e.spaceId).append('#')
-                        .append(e.pinned).append('#')
-                        .append(e.title).append('#')
-                        .append(e.subtitle).append('#')
-                        .append(e.hasDraft).append('#')
-                        .append(e.draftPreview).append('#')
-                        .append(e.unreadCount).append('#')
-                        .append(e.busy).append('#')
-                        .append(e.needsAttention).append('#')
-                        .append(e.lastActivityMs).append('#')
-                        .append(e.lastVisitedMs).append(',');
-            }
+                .append(st.unreadOfflineReplyCount).append('|');
+        sb.append('V').append(visibleSpaces.size()).append(':');
+        for (RecentSpacesStore.SpaceEntry e : visibleSpaces) {
+            if (e == null) continue;
+            sb.append(e.spaceId).append('#')
+                    .append(e.pinned).append('#')
+                    .append(e.title).append('#')
+                    .append(e.subtitle).append('#')
+                    .append(e.hasDraft).append('#')
+                    .append(e.draftPreview).append('#')
+                    .append(e.unreadCount).append('#')
+                    .append(e.busy).append('#')
+                    .append(e.needsAttention).append('#')
+                    .append(e.lastActivityMs).append('#')
+                    .append(e.lastVisitedMs).append(',');
         }
         return sb.toString();
     }
@@ -1218,6 +1240,7 @@ final class MobileRedesignViews {
                 }
             }
             if (bodySig.equals(holder.lastBodySignature)) {
+                updateUnifiedMessagesSyncLabelsInPlace(holder, st.messagesSyncing);
                 return;
             }
         } else {
@@ -1318,54 +1341,65 @@ final class MobileRedesignViews {
 
         holder.lastBodySignature = bodySig;
         final UnifiedMessagesHolder activeHolder = holder;
-
-        // 1. 渲染筛选胶囊（极轻柔底色、无生硬边框，与现代旗舰风格一致）
-        holder.filterRow.removeAllViews();
         String curFilter = st.messagesFilter != null && !st.messagesFilter.isEmpty()
                 ? st.messagesFilter : QuickSpaceSwitcherSheet.FILTER_ALL;
-        List<String[]> filterOptions = QuickSpaceSwitcherSheet.buildFilterOptions(st.unifiedSpaces);
-        for (int i = 0; i < filterOptions.size(); i++) {
-            final String fKey = filterOptions.get(i)[0];
-            final String fLabel = filterOptions.get(i)[1];
-            boolean selected = fKey.equals(curFilter);
-            TextView pill = makeMiniPill(
-                    ctx,
-                    fLabel,
-                    selected ? t.primaryBtnBg : t.inputBg,
-                    selected ? t.primaryBtnFg : t.textSecondary,
-                    null);
-            pill.setPadding(dp(ctx, 13), dp(ctx, 7), dp(ctx, 13), dp(ctx, 7));
-            pill.setTextSize(12.2f);
-            pill.setTypeface(null, selected ? Typeface.BOLD : Typeface.NORMAL);
-            pill.setClickable(true);
-            pill.setFocusable(true);
-            pill.setOnClickListener(v -> {
-                Callbacks cur = activeHolder.cbSlot.current;
-                if (cur != null) cur.onMessagesFilterChanged(fKey);
-            });
-            LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            if (i > 0) plp.setMarginStart(dp(ctx, 8));
-            holder.filterRow.addView(pill, plp);
+
+        // 1. 筛选胶囊独立签名防抖：仅在选项集合、当前选中项或主题真正改变时重绘，避免切页/同步时闪烁与重置横向滚动位
+        String filterSig = computeUnifiedMessagesFilterSignature(st);
+        if (!filterSig.equals(holder.lastFilterSignature) || holder.filterRow.getChildCount() == 0) {
+            holder.lastFilterSignature = filterSig;
+            holder.filterRow.removeAllViews();
+            List<String[]> filterOptions = QuickSpaceSwitcherSheet.buildFilterOptions(st.unifiedSpaces);
+            for (int i = 0; i < filterOptions.size(); i++) {
+                final String fKey = filterOptions.get(i)[0];
+                final String fLabel = filterOptions.get(i)[1];
+                boolean selected = fKey.equals(curFilter);
+                TextView pill = makeMiniPill(
+                        ctx,
+                        fLabel,
+                        selected ? t.primaryBtnBg : t.inputBg,
+                        selected ? t.primaryBtnFg : t.textSecondary,
+                        null);
+                pill.setPadding(dp(ctx, 13), dp(ctx, 7), dp(ctx, 13), dp(ctx, 7));
+                pill.setTextSize(12.2f);
+                pill.setTypeface(null, selected ? Typeface.BOLD : Typeface.NORMAL);
+                pill.setClickable(true);
+                pill.setFocusable(true);
+                pill.setOnClickListener(v -> {
+                    Callbacks cur = activeHolder.cbSlot.current;
+                    if (cur != null) cur.onMessagesFilterChanged(fKey);
+                });
+                LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                if (i > 0) plp.setMarginStart(dp(ctx, 8));
+                holder.filterRow.addView(pill, plp);
+            }
         }
 
-        // 2. 顶部按需状态微卡（无新版/无副屏运行完全 0 像素占位）
-        holder.bannersHost.removeAllViews();
-        if (shouldShowPairedUpdateBanner(st.developerModeEnabled, st.availablePairedUpdate)) {
-            holder.bannersHost.addView(buildPairedUpdateBannerCard(ctx, t, st.availablePairedUpdate,
-                    activeHolder.cbSlot.current));
-        }
-        if (shouldShowBgStealthMicroCard(st.bgVirtualDisplayCreated, st.bgTaskActive)) {
-            LinearLayout bgWrap = vCol(ctx);
-            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            blp.bottomMargin = dp(ctx, 10);
-            bgWrap.setLayoutParams(blp);
-            renderBgStealthMicroCard(ctx, bgWrap, st, activeHolder.cbSlot.current);
-            holder.bannersHost.addView(bgWrap);
+        // 2. 顶部按需状态微卡独立签名防抖（无新版/无副屏运行完全 0 像素占位）
+        String bannerSig = computeUnifiedMessagesBannerSignature(st);
+        if (!bannerSig.equals(holder.lastBannerSignature)) {
+            holder.lastBannerSignature = bannerSig;
+            holder.bannersHost.removeAllViews();
+            if (shouldShowPairedUpdateBanner(st.developerModeEnabled, st.availablePairedUpdate)) {
+                holder.bannersHost.addView(buildPairedUpdateBannerCard(ctx, t, st.availablePairedUpdate,
+                        activeHolder.cbSlot.current));
+            }
+            if (shouldShowBgStealthMicroCard(st.bgVirtualDisplayCreated, st.bgTaskActive)) {
+                LinearLayout bgWrap = vCol(ctx);
+                LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                blp.bottomMargin = dp(ctx, 10);
+                bgWrap.setLayoutParams(blp);
+                renderBgStealthMicroCard(ctx, bgWrap, st, activeHolder.cbSlot.current);
+                holder.bannersHost.addView(bgWrap);
+            }
         }
 
         // 3. 统一混排列表（双核置顶区 + 最近活跃区）
+        holder.recentHeaderView = null;
+        holder.syncActionView = null;
+        holder.emptyRefreshBtn = null;
         holder.listHost.removeAllViews();
         List<RecentSpacesStore.SpaceEntry> filtered = QuickSpaceSwitcherSheet.filterSpaces(
                 st.unifiedSpaces, curFilter, st.messagesSearchQuery);
@@ -1391,6 +1425,7 @@ final class MobileRedesignViews {
                 actRow.addView(btnConn);
             }
             Button btnRefresh = makePillButton(ctx, t, st.messagesSyncing ? "同步中…" : "刷新列表", false);
+            holder.emptyRefreshBtn = btnRefresh;
             LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             if (actRow.getChildCount() > 0) rlp.setMarginStart(dp(ctx, 8));
@@ -1413,6 +1448,7 @@ final class MobileRedesignViews {
                     shownRecentHeader = true;
                     TextView recentHeader = makeUnifiedSectionTitle(ctx, t,
                             st.messagesSyncing ? "最近对话 · 同步中…" : "最近对话");
+                    holder.recentHeaderView = recentHeader;
                     if (shownPinnedHeader) {
                         recentHeader.setPadding(dp(ctx, 4), dp(ctx, 10), dp(ctx, 4), dp(ctx, 7));
                     }
@@ -1451,6 +1487,7 @@ final class MobileRedesignViews {
             quickBar.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
 
             TextView tvSync = text(ctx, st.messagesSyncing ? "同步中…" : "刷新", 12.2f, true, t.accent);
+            holder.syncActionView = tvSync;
             tvSync.setPadding(dp(ctx, 10), dp(ctx, 6), dp(ctx, 4), dp(ctx, 6));
             tvSync.setOnClickListener(v -> {
                 Callbacks cur = activeHolder.cbSlot.current;
@@ -1492,6 +1529,28 @@ final class MobileRedesignViews {
             hlp.topMargin = dp(ctx, 8);
             hintCard.setLayoutParams(hlp);
             holder.listHost.addView(hintCard);
+        }
+    }
+
+    private static void updateUnifiedMessagesSyncLabelsInPlace(UnifiedMessagesHolder holder, boolean syncing) {
+        if (holder == null) return;
+        if (holder.recentHeaderView != null) {
+            String desired = syncing ? "最近对话 · 同步中…" : "最近对话";
+            if (!desired.contentEquals(holder.recentHeaderView.getText())) {
+                holder.recentHeaderView.setText(desired);
+            }
+        }
+        if (holder.syncActionView != null) {
+            String desired = syncing ? "同步中…" : "刷新";
+            if (!desired.contentEquals(holder.syncActionView.getText())) {
+                holder.syncActionView.setText(desired);
+            }
+        }
+        if (holder.emptyRefreshBtn != null) {
+            String desired = syncing ? "同步中…" : "刷新列表";
+            if (!desired.contentEquals(holder.emptyRefreshBtn.getText())) {
+                holder.emptyRefreshBtn.setText(desired);
+            }
         }
     }
 

@@ -8,7 +8,7 @@ Not sure how to configure it after installing? Just type your question straight 
 
 ---
 
-## What ShellMind Does (v4.7.6)
+## What ShellMind Does (v4.7.7)
 
 ShellMind uses a clean **3-tab navigation**: **Messages** (`消息` — standalone Mobile Assistant, paired desktop AI sessions, and project rooms in one unified single-canvas feed with 1-tap switching), **Toolbox** (`百宝箱` — offline OCR, off-screen runner, stealth shield, quick notes, and bidirectional PC file transfer), and **Me** (`我的` — model keys, voice takeover, one-code PC pairing, and automatic silent updates).
 
@@ -30,7 +30,7 @@ ShellMind uses a clean **3-tab navigation**: **Messages** (`消息` — standalo
 Pair with [dsh-exoskeleton](https://github.com/WeiQiLuo-HIAS/dsh-exoskeleton) under **Me** -> **My Computer** (`我的电脑`) by scanning, pasting a link, or entering a 6-digit code. One pairing automatically relays across USB cable, local Wi-Fi, personal hotspot, and end-to-end encrypted 4G/5G (no third-party server stores plaintext chats):
 
 - **In-bubble 25 MB deliverable previews with silent prefetch**: Desktop-generated PDFs, PPTX decks, Word/Excel files, and high-res images up to **25 MB** render directly as cards inside chat bubbles and prefetch quietly in the background. Tap to preview immediately, zoom high-res images full-screen, and send inline image annotations straight back into the thread.
-- **Start new PC AI sessions from your phone, 1-tap switching & failed-bubble deletion**: Open **New Chat** from Messages, the side drawer, or a PC conversation menu to launch a brand-new `Antigravity` or `DSH` session right on your paired computer with workspace and model selection (with automatic idempotency guards against duplicate windows on spotty networks). Jump across `Antigravity`, `Codex`, `DSH`, and **Project Rooms** (`项目群聊`) in one tap while preserving drafts and scroll position, or retry/delete failed bubbles cleanly.
+- **Start new PC AI sessions, unified side-drawer navigation & zero message pile-ups**: Open **New Chat** from Messages, the side drawer, or a PC conversation menu to launch a brand-new `Antigravity` or `DSH` session right on your paired computer with workspace and model selection (with automatic idempotency guards against duplicate windows on spotty networks). In any conversation (Mobile Assistant, PC chat, or Project Room), tap the top-left button or swipe to open the global side drawer directly, keep the latest messages cleanly above the soft keyboard when typing, and let timed-out attachment bubbles reconcile cleanly without piling up.
 - **Offline replies, mobile approvals & bidirectional file transfer**: Leave long desktop tasks running and review finished answers in **Offline Replies** (`离线回复`) or **Desktop Reports** (`电脑汇报`), approve or reject pending cards with comments right on your phone, and transfer files both ways via **Desktop Files** (`电脑文件`) with offline caching.
 
 ### 4. One-Tap Install Banner & Trusted-PC Automatic Silent Updates

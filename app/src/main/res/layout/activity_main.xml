@@ -3,8 +3,7 @@
     android:id="@+id/rootContainer"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@color/sm_bg"
-    android:fitsSystemWindows="true">
+    android:background="@color/sm_bg">
 
     <!-- 主三段容器：平板常驻左抽屉 + 单一主画布（3-Tab 消息/百宝箱/我的 + 全高嵌入式聊天舞台） + 按需右侧预览画板 -->
     <LinearLayout

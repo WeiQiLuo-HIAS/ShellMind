@@ -77,6 +77,20 @@ final class MainDrawerController {
         tvHead.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         headRow.addView(tvHead);
 
+        TextView btnHome = new TextView(host);
+        btnHome.setText("首页");
+        btnHome.setTextColor(ThemeManager.parseColorSafe(theme.accentTextHex(), textSub));
+        btnHome.setTextSize(12.2f);
+        btnHome.setTypeface(null, Typeface.BOLD);
+        btnHome.setPadding(host.dp(8), host.dp(6), host.dp(6), host.dp(6));
+        btnHome.setContentDescription("返回消息首页");
+        btnHome.setOnClickListener(v -> {
+            closeMobileDrawer();
+            host.exitActiveChatToMessagesList();
+        });
+        headRow.addView(btnHome, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
         TextView btnManageSessions = new TextView(host);
         btnManageSessions.setText("管理");
         btnManageSessions.setTextColor(textSub);
@@ -377,55 +391,20 @@ final class MainDrawerController {
             host.drawerRemoteShortcutRow.setVisibility(View.GONE);
         }
 
-        // 1. 统一会话列表（本地对话 + 电脑 AI + 群聊唯一收口，搜索时原地按词过滤，彻底消除双「新对话」）
+        // 1. 统一会话列表唯一由 MainActivity.renderCrossHostDrawerSectionInMainDrawer 渲染（支持 6 组筛选且签名防闪屏），
+        //    此处仅统计搜索命中数，不再先渲染旧 4 项布局再被外层覆盖造成左侧抽屉双连闪。
         int matchedSessionCount = 0;
         if (host.unifiedDrawerSessionHost != null) {
-            List<HarnessV2Contracts.UnifiedSessionItem> allUnified =
-                    host.buildUnifiedSessionItemsSnapshot();
-            List<HarnessV2Contracts.UnifiedSessionItem> visibleUnified = q.isEmpty()
-                    ? allUnified
-                    : UnifiedSessionDrawerController.filterSessionsByQuery(host, allUnified, q);
-            matchedSessionCount = visibleUnified.size();
             host.unifiedDrawerSessionHost.setVisibility(View.VISIBLE);
-            host.unifiedSessionDrawerController.renderDrawerInto(
-                    host.unifiedDrawerSessionHost,
-                    visibleUnified,
-                    q.isEmpty() ? host.activeUnifiedDrawerFilter : UnifiedSessionDrawerController.FilterTab.ALL,
-                    q.isEmpty() ? host.getUnifiedRecentSpaceIds() : Collections.emptyList(),
-                    host.getActiveUnifiedSpaceId(),
-                    theme,
-                    new UnifiedSessionDrawerController.DrawerCallbacks() {
-                        @Override
-                        public void onFilterSelected(UnifiedSessionDrawerController.FilterTab filter) {
-                            host.activeUnifiedDrawerFilter = filter;
-                        }
-
-                        @Override
-                        public void onSessionSelected(HarnessV2Contracts.UnifiedSessionItem item) {
-                            closeMobileDrawer();
-                            host.onUnifiedDrawerSessionSelected(item);
-                        }
-
-                        @Override
-                        public void onSessionLongClicked(HarnessV2Contracts.UnifiedSessionItem item) {
-                            closeMobileDrawer();
-                            host.showUnifiedDrawerSessionLongPressMenu(item);
-                        }
-
-                        @Override
-                        public void onNewLocalChatRequested() {
-                            closeMobileDrawer();
-                            host.createAndSwitchNewSession();
-                        }
-
-                        @Override
-                        public void onUtilityActionSelected(UnifiedSessionDrawerController.UtilityAction action) {
-                            closeMobileDrawer();
-                            host.onUnifiedUtilityActionSelected(action);
-                        }
-                    },
-                    UnifiedSessionDrawerController.RenderOptions.embeddedInMainDrawer()
-            );
+            if (!q.isEmpty()) {
+                List<HarnessV2Contracts.UnifiedSessionItem> allUnified =
+                        host.buildUnifiedSessionItemsSnapshot();
+                List<HarnessV2Contracts.UnifiedSessionItem> visibleUnified =
+                        UnifiedSessionDrawerController.filterSessionsByQuery(host, allUnified, q);
+                matchedSessionCount = visibleUnified.size();
+            } else {
+                matchedSessionCount = 1;
+            }
         }
 
         // 搜索无命中会话时给出「让助理帮你找」轻量引导；正常状态不重复渲染旧「以前聊过」
@@ -690,6 +669,60 @@ final class MainDrawerController {
         return "更早";
     }
 
+    void handleUnifiedSessionLongClick(HarnessV2Contracts.UnifiedSessionItem item) {
+        closeMobileDrawer();
+        host.showUnifiedDrawerSessionLongPressMenu(item);
+    }
+
+    /** 保留给独立兼容模式按需调用；主侧栏日常走 6 组跨端渲染路径，避免双次渲染闪屏。 */
+    void renderEmbeddedUnifiedDrawerFallback(
+            List<HarnessV2Contracts.UnifiedSessionItem> visibleUnified,
+            String query,
+            ThemeManager theme
+    ) {
+        if (host.unifiedDrawerSessionHost == null || theme == null) return;
+        String q = query != null ? query.trim() : "";
+        host.unifiedDrawerSessionHost.setVisibility(View.VISIBLE);
+        host.unifiedSessionDrawerController.renderDrawerInto(
+                host.unifiedDrawerSessionHost,
+                visibleUnified,
+                q.isEmpty() ? host.activeUnifiedDrawerFilter : UnifiedSessionDrawerController.FilterTab.ALL,
+                q.isEmpty() ? host.getUnifiedRecentSpaceIds() : Collections.emptyList(),
+                host.getActiveUnifiedSpaceId(),
+                theme,
+                new UnifiedSessionDrawerController.DrawerCallbacks() {
+                    @Override
+                    public void onFilterSelected(UnifiedSessionDrawerController.FilterTab filter) {
+                        host.activeUnifiedDrawerFilter = filter;
+                    }
+
+                    @Override
+                    public void onSessionSelected(HarnessV2Contracts.UnifiedSessionItem item) {
+                        closeMobileDrawer();
+                        host.onUnifiedDrawerSessionSelected(item);
+                    }
+
+                    @Override
+                    public void onSessionLongClicked(HarnessV2Contracts.UnifiedSessionItem item) {
+                        handleUnifiedSessionLongClick(item);
+                    }
+
+                    @Override
+                    public void onNewLocalChatRequested() {
+                        closeMobileDrawer();
+                        host.createAndSwitchNewSession();
+                    }
+
+                    @Override
+                    public void onUtilityActionSelected(UnifiedSessionDrawerController.UtilityAction action) {
+                        closeMobileDrawer();
+                        host.onUnifiedUtilityActionSelected(action);
+                    }
+                },
+                UnifiedSessionDrawerController.RenderOptions.embeddedInMainDrawer()
+        );
+    }
+
     void toggleMobileDrawer() {
         if (host.isDualPaneActive()) return;
         if (host.mobileDrawerOpen) closeMobileDrawer();
@@ -698,10 +731,11 @@ final class MainDrawerController {
 
     void openMobileDrawer() {
         if (host.isDualPaneActive() || host.mobileDrawerHost == null || host.drawerScrim == null) return;
+        host.hideSoftKeyboardForDrawer();
         host.mountDrawerIntoHost(host.mobileDrawerHost);
-        refreshDrawerData();
-        host.syncRemoteMemoryCardsAsync();
         host.mobileDrawerOpen = true;
+        host.refreshDrawerData();
+        host.syncRemoteMemoryCardsAsync();
         host.syncDrawerOpenToHarnessShell(true);
         host.drawerScrim.setVisibility(View.VISIBLE);
         host.drawerScrim.setAlpha(0f);

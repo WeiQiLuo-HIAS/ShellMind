@@ -177,9 +177,54 @@ public final class UnifiedHarnessShellController {
         return out;
     }
 
+    private static final class EmbeddedDrawerHolder {
+        final LinearLayout tabsRow;
+        final LinearLayout listHost;
+        GlobalSessionDrawerCallbacks cb;
+        CrossHostDrawerFilter activeFilter = CrossHostDrawerFilter.ALL;
+        String lastThemeKey = "";
+        String lastTabsSig = "";
+        String lastListSig = "";
+        List<RecentSpacesStore.SpaceEntry> source = Collections.emptyList();
+        String searchQuery = "";
+        String activeSpaceId = "";
+
+        EmbeddedDrawerHolder(LinearLayout tabsRow, LinearLayout listHost) {
+            this.tabsRow = tabsRow;
+            this.listHost = listHost;
+        }
+    }
+
+    private static String computeEmbeddedDrawerListSignature(
+            String themeKey,
+            CrossHostDrawerFilter filter,
+            String searchQuery,
+            String activeSpaceId,
+            List<RecentSpacesStore.SpaceEntry> visible
+    ) {
+        StringBuilder sb = new StringBuilder(160);
+        sb.append(themeKey).append('|')
+                .append(filter != null ? filter.name() : "ALL").append('|')
+                .append(searchQuery != null ? searchQuery : "").append('|')
+                .append(activeSpaceId != null ? activeSpaceId : "").append('|')
+                .append(visible.size()).append(':');
+        for (RecentSpacesStore.SpaceEntry e : visible) {
+            if (e == null) continue;
+            sb.append(e.spaceId).append('#')
+                    .append(e.pinned).append('#')
+                    .append(e.title).append('#')
+                    .append(e.subtitle).append('#')
+                    .append(e.unreadCount).append('#')
+                    .append(e.busy).append('#')
+                    .append(e.needsAttention).append('#')
+                    .append(e.lastActivityMs).append(',');
+        }
+        return sb.toString();
+    }
+
     /**
      * 在主界面左侧抽屉容器内渲染跨端全局会话区（顶部 6 组快捷标签：全部 / 随身 / 群聊 / 反重力 / Codex / DSH），
-     * 取消旧版抽屉只切单一来源的限制，且零工程味、无多余「回信」按钮。
+     * 取消旧版抽屉只切单一来源的限制，且采用签名缓存防闪屏与横向滚动位保留，零工程味、无多余「回信」按钮。
      */
     public static void renderCrossHostEmbeddedSection(
             LinearLayout container,
@@ -193,55 +238,85 @@ public final class UnifiedHarnessShellController {
         if (container == null) return;
         Context ctx = container.getContext();
         ThemeManager t = theme != null ? theme : ThemeManager.load(ctx);
-        CrossHostDrawerFilter[] filterHolder = {activeFilter != null ? activeFilter : CrossHostDrawerFilter.ALL};
+        String themeKey = (t.isDark ? "D|" : "L|") + t.surface + "|" + t.accent + "|" + t.border + "|" + t.fontScale;
+        CrossHostDrawerFilter safeFilter = activeFilter != null ? activeFilter : CrossHostDrawerFilter.ALL;
         List<RecentSpacesStore.SpaceEntry> source = allSpaces != null ? allSpaces : Collections.emptyList();
+        String safeQuery = searchQuery != null ? searchQuery : "";
+        String safeActiveId = activeSpaceId != null ? activeSpaceId : "";
 
-        container.removeAllViews();
-        container.setOrientation(LinearLayout.VERTICAL);
+        EmbeddedDrawerHolder holder;
+        if (container.getTag() instanceof EmbeddedDrawerHolder && container.getChildCount() >= 2) {
+            holder = (EmbeddedDrawerHolder) container.getTag();
+        } else {
+            container.removeAllViews();
+            container.setOrientation(LinearLayout.VERTICAL);
 
-        HorizontalScrollView tabsScroll = new HorizontalScrollView(ctx);
-        tabsScroll.setHorizontalScrollBarEnabled(false);
-        tabsScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
-        LinearLayout tabsRow = row(ctx);
-        tabsScroll.addView(tabsRow, new ViewGroup.LayoutParams(WRAP, WRAP));
-        LinearLayout.LayoutParams tslp = new LinearLayout.LayoutParams(MATCH, WRAP);
-        tslp.topMargin = dp(ctx, 2);
-        tslp.bottomMargin = dp(ctx, 8);
-        container.addView(tabsScroll, tslp);
+            HorizontalScrollView tabsScroll = new HorizontalScrollView(ctx);
+            tabsScroll.setHorizontalScrollBarEnabled(false);
+            tabsScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+            LinearLayout tabsRow = row(ctx);
+            tabsScroll.addView(tabsRow, new ViewGroup.LayoutParams(WRAP, WRAP));
+            LinearLayout.LayoutParams tslp = new LinearLayout.LayoutParams(MATCH, WRAP);
+            tslp.topMargin = dp(ctx, 2);
+            tslp.bottomMargin = dp(ctx, 8);
+            container.addView(tabsScroll, tslp);
 
-        LinearLayout listHost = column(ctx);
-        container.addView(listHost, new LinearLayout.LayoutParams(MATCH, WRAP));
+            LinearLayout listHost = column(ctx);
+            container.addView(listHost, new LinearLayout.LayoutParams(MATCH, WRAP));
 
+            holder = new EmbeddedDrawerHolder(tabsRow, listHost);
+            container.setTag(holder);
+        }
+
+        holder.cb = cb;
+        holder.activeFilter = safeFilter;
+        holder.source = source;
+        holder.searchQuery = safeQuery;
+        holder.activeSpaceId = safeActiveId;
+        holder.lastThemeKey = themeKey;
+
+        final EmbeddedDrawerHolder activeHolder = holder;
         final Runnable[] paint = new Runnable[1];
         paint[0] = () -> {
-            tabsRow.removeAllViews();
-            CrossHostDrawerFilter cur = filterHolder[0];
-            for (int i = 0; i < CrossHostDrawerFilter.values().length; i++) {
-                final CrossHostDrawerFilter tab = CrossHostDrawerFilter.values()[i];
-                boolean selected = tab == cur;
-                TextView pill = buildDrawerFilterPill(ctx, t, tab.label, selected);
-                pill.setOnClickListener(v -> {
-                    if (filterHolder[0] == tab) return;
-                    filterHolder[0] = tab;
-                    if (cb != null) cb.onFilterChanged(tab);
-                    paint[0].run();
-                });
-                LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(WRAP, WRAP);
-                if (i > 0) plp.setMarginStart(dp(ctx, 6));
-                tabsRow.addView(pill, plp);
+            CrossHostDrawerFilter cur = activeHolder.activeFilter;
+            String tabsSig = activeHolder.lastThemeKey + "|" + cur.name();
+            if (!tabsSig.equals(activeHolder.lastTabsSig) || activeHolder.tabsRow.getChildCount() == 0) {
+                activeHolder.lastTabsSig = tabsSig;
+                activeHolder.tabsRow.removeAllViews();
+                for (int i = 0; i < CrossHostDrawerFilter.values().length; i++) {
+                    final CrossHostDrawerFilter tab = CrossHostDrawerFilter.values()[i];
+                    boolean selected = tab == cur;
+                    TextView pill = buildDrawerFilterPill(ctx, t, tab.label, selected);
+                    pill.setOnClickListener(v -> {
+                        if (activeHolder.activeFilter == tab) return;
+                        activeHolder.activeFilter = tab;
+                        if (activeHolder.cb != null) activeHolder.cb.onFilterChanged(tab);
+                        paint[0].run();
+                    });
+                    LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(WRAP, WRAP);
+                    if (i > 0) plp.setMarginStart(dp(ctx, 6));
+                    activeHolder.tabsRow.addView(pill, plp);
+                }
             }
 
-            listHost.removeAllViews();
-            List<RecentSpacesStore.SpaceEntry> visible = filterGlobalDrawerSpaces(source, cur, searchQuery);
+            List<RecentSpacesStore.SpaceEntry> visible =
+                    filterGlobalDrawerSpaces(activeHolder.source, cur, activeHolder.searchQuery);
+            String listSig = computeEmbeddedDrawerListSignature(
+                    activeHolder.lastThemeKey, cur, activeHolder.searchQuery, activeHolder.activeSpaceId, visible);
+            if (listSig.equals(activeHolder.lastListSig) && activeHolder.listHost.getChildCount() > 0) {
+                return;
+            }
+            activeHolder.lastListSig = listSig;
+            activeHolder.listHost.removeAllViews();
             long nowMs = System.currentTimeMillis();
             if (visible.isEmpty()) {
                 TextView empty = label(ctx,
-                        (searchQuery != null && !searchQuery.trim().isEmpty())
+                        !activeHolder.searchQuery.trim().isEmpty()
                                 ? "当前分组下没有匹配的对话"
                                 : "当前分组下暂无会话",
                         12.2f, t.textMuted, t);
                 empty.setPadding(dp(ctx, 6), dp(ctx, 10), dp(ctx, 6), dp(ctx, 10));
-                listHost.addView(empty);
+                activeHolder.listHost.addView(empty);
                 return;
             }
             boolean shownPinned = false;
@@ -250,16 +325,16 @@ public final class UnifiedHarnessShellController {
                 if (entry == null) continue;
                 if (entry.pinned && !shownPinned) {
                     shownPinned = true;
-                    listHost.addView(buildDrawerSubSection(ctx, t, "置顶"));
+                    activeHolder.listHost.addView(buildDrawerSubSection(ctx, t, "置顶"));
                 } else if (!entry.pinned && !shownRecent) {
                     shownRecent = true;
                     if (shownPinned) {
-                        listHost.addView(buildDrawerSubSection(ctx, t, "最近对话"));
+                        activeHolder.listHost.addView(buildDrawerSubSection(ctx, t, "最近对话"));
                     }
                 }
-                boolean isCurrent = activeSpaceId != null && !activeSpaceId.isEmpty()
-                        && activeSpaceId.equals(entry.spaceId);
-                listHost.addView(buildDrawerSpaceRow(ctx, t, entry, isCurrent, nowMs, cb));
+                boolean isCurrent = !activeHolder.activeSpaceId.isEmpty()
+                        && activeHolder.activeSpaceId.equals(entry.spaceId);
+                activeHolder.listHost.addView(buildDrawerSpaceRow(ctx, t, entry, isCurrent, nowMs, activeHolder.cb));
             }
         };
         paint[0].run();

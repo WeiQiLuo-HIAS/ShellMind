@@ -503,6 +503,8 @@ final class RemoteConversationPane {
     private final View headerStatusDot, shade, moreBadgeDot;
     private final TextView older;
     private final Button send;
+    private final FrameLayout leftNavBtnHost;
+    private final TextView closeBtn;
     private final FrameLayout attach;
     private final ScrollView history;
     private final EditText filter, input;
@@ -539,6 +541,7 @@ final class RemoteConversationPane {
     private boolean applyingDraftToInput = false;
     private ViewGroup embeddedHost;
     private Runnable embeddedCloseCallback;
+    private Runnable embeddedDrawerCallback;
     private QuickSwitcherCallback quickSwitcherCallback;
     private Dialog quickSwitcherDialog;
     private String lastServerMessageTailId = "";
@@ -811,12 +814,13 @@ final class RemoteConversationPane {
         menu = col();
         root.addView(menu);
 
-        // ===== 极简 3 控件单行导航栏：[←] + [点击可切换的会话标题 ▾ + 真实状态副标] + [···] =====
+        // ===== 极简 3 控件单行导航栏：[≡ 或 ←] + [点击可切换的会话标题 ▾ + 真实状态副标] + [···] =====
         LinearLayout heading = row();
         heading.setBackgroundColor(color(theme.surface));
         heading.setPadding(dp(10), dp(7), dp(10), dp(7));
 
-        TextView closeBtn = new TextView(app);
+        leftNavBtnHost = new FrameLayout(app);
+        closeBtn = new TextView(app);
         closeBtn.setText("←");
         closeBtn.setTextSize(18f);
         closeBtn.setTypeface(null, Typeface.BOLD);
@@ -831,8 +835,9 @@ final class RemoteConversationPane {
                 screen.dismiss();
             }
         });
+        leftNavBtnHost.addView(closeBtn, new FrameLayout.LayoutParams(dp(36), dp(36), Gravity.CENTER));
         LinearLayout.LayoutParams closeLp = new LinearLayout.LayoutParams(dp(36), dp(36));
-        heading.addView(closeBtn, closeLp);
+        heading.addView(leftNavBtnHost, closeLp);
 
         LinearLayout titleBox = col();
         titleBox.setPadding(dp(12), 0, dp(10), 0);
@@ -920,6 +925,16 @@ final class RemoteConversationPane {
         history.setBackgroundColor(color(theme.bg));
         history.setFillViewport(true);
         history.setClipToPadding(false);
+        history.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            int oldH = ob - ot;
+            int newH = b - t;
+            if (oldH > 0 && newH > 0 && newH < oldH
+                    && (userPinnedToBottom || isInputFocused())) {
+                history.post(() -> {
+                    if (active()) scrollToBottom(false);
+                });
+            }
+        });
 
         LinearLayout pages = col();
         pages.setPadding(dp(6), dp(8), dp(6), dp(24));
@@ -1338,6 +1353,17 @@ final class RemoteConversationPane {
             Runnable onRequestClose,
             QuickSwitcherCallback onSwitchRequested
     ) {
+        attachEmbedded(hostContainer, hostId, target, onRequestClose, onSwitchRequested, null);
+    }
+
+    void attachEmbedded(
+            ViewGroup hostContainer,
+            String hostId,
+            Target target,
+            Runnable onRequestClose,
+            QuickSwitcherCallback onSwitchRequested,
+            Runnable onOpenDrawer
+    ) {
         if (hostContainer == null || !supported(hostId) || computer == null) {
             Toast.makeText(app, "请先连接有此会话的电脑。", Toast.LENGTH_SHORT).show();
             return;
@@ -1348,7 +1374,9 @@ final class RemoteConversationPane {
         windowHasFocus = true;
         embeddedHost = hostContainer;
         embeddedCloseCallback = onRequestClose;
+        embeddedDrawerCallback = onOpenDrawer;
         quickSwitcherCallback = onSwitchRequested;
+        applyLeftNavButtonForMode();
 
         root.setFitsSystemWindows(false);
         menu.setVisibility(View.GONE);
@@ -1414,7 +1442,40 @@ final class RemoteConversationPane {
         }
         embeddedHost = null;
         embeddedCloseCallback = null;
+        embeddedDrawerCallback = null;
         quickSwitcherCallback = null;
+    }
+
+    private void applyLeftNavButtonForMode() {
+        if (leftNavBtnHost == null) return;
+        leftNavBtnHost.removeAllViews();
+        if (embeddedMode && embeddedDrawerCallback != null) {
+            ImageView drawerBtn = new ImageView(app);
+            drawerBtn.setImageDrawable(MonoIcons.create(app, MonoIcons.Icon.MENU, 20, color(theme.textPrimary)));
+            drawerBtn.setPadding(dp(8), dp(8), dp(8), dp(8));
+            drawerBtn.setContentDescription("展开左侧栏");
+            drawerBtn.setClickable(true);
+            drawerBtn.setFocusable(true);
+            drawerBtn.setOnClickListener(v -> {
+                if (embeddedDrawerCallback != null) embeddedDrawerCallback.run();
+            });
+            leftNavBtnHost.addView(drawerBtn, new FrameLayout.LayoutParams(dp(36), dp(36), Gravity.CENTER));
+        } else {
+            leftNavBtnHost.addView(closeBtn, new FrameLayout.LayoutParams(dp(36), dp(36), Gravity.CENTER));
+        }
+    }
+
+    private boolean isInputFocused() {
+        return input != null && input.hasFocus();
+    }
+
+    void onKeyboardShown() {
+        if (!active() || history == null) return;
+        if (userPinnedToBottom || isInputFocused()) {
+            history.post(() -> {
+                if (active()) scrollToBottom(false);
+            });
+        }
     }
 
     private boolean isNearBottom() {
@@ -1817,15 +1878,6 @@ final class RemoteConversationPane {
         } finally {
             applyingDraftToInput = false;
         }
-        controls();
-        Receipt last = latest(target);
-        if (last != null) {
-            state.uncertain(target, last.unconfirmed());
-            if (last.unconfirmed()) {
-                showBanner("上一条消息状态待确认，点此查看发送记录或先刷新。", "warn", true);
-            }
-        }
-
         // 0ms 秒开：优先命中内存热缓存，未命中则读取本地持久化 12 会话页缓存 + 无损滚动位恢复
         List<Message> cachedMessages = state.getBestCachedMessages(target.key());
         int savedScrollY = state.getScrollY(target.key());
@@ -1842,6 +1894,21 @@ final class RemoteConversationPane {
                 }
             }
             lastServerMessageTailId = lastServerId();
+            state.pruneStaleFailedTurns(target, cachedMessages, System.currentTimeMillis());
+        }
+        controls();
+        Receipt last = latest(target);
+        if (last != null && last.unconfirmed()) {
+            boolean stillUncertain = state.hasActiveUncertainTurn(target) || !hasCached;
+            state.uncertain(target, stillUncertain);
+            if (stillUncertain) {
+                showBanner("上一条消息状态待确认，点此查看发送记录或先刷新。", "warn", true);
+            } else {
+                hideBanner();
+            }
+        } else {
+            state.uncertain(target, false);
+            hideBanner();
         }
         final boolean restoreExactScroll = hasCached && savedScrollY > 0;
         final int targetScrollY = savedScrollY;
@@ -2270,6 +2337,12 @@ final class RemoteConversationPane {
                     } else {
                         updateHeaderMeta(t, state.hasThinkingTurn(t));
                     }
+                    if (!state.hasActiveUncertainTurn(t) && !messages.isEmpty()) {
+                        state.uncertain(t, false);
+                        if (bannerClickableForReceipt) {
+                            hideBanner();
+                        }
+                    }
                     if (!earlier && manual && nextLookup == 0) checkReceipt();
                     if (needReplay) {
                         load(false, reloadCoordinator.consumePendingManual());
@@ -2678,6 +2751,12 @@ final class RemoteConversationPane {
                     deleteLink.setPadding(dp(10), dp(2), dp(2), dp(2));
                     deleteLink.setOnClickListener(v -> deleteFailedOptimistic(t, opt));
                     metaBar.addView(deleteLink);
+                } else if (opt.status == RemoteConversationState.OptimisticStatus.UNCERTAIN) {
+                    TextView removeLink = text("移除", 11f, false);
+                    removeLink.setTextColor(color(theme.textMuted));
+                    removeLink.setPadding(dp(10), dp(2), dp(2), dp(2));
+                    removeLink.setOnClickListener(v -> deleteFailedOptimistic(t, opt));
+                    metaBar.addView(removeLink);
                 }
             }
         }
