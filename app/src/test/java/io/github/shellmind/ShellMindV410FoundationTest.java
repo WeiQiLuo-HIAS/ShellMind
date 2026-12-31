@@ -606,7 +606,7 @@ public class ShellMindV410FoundationTest {
     @Test
     public void v410VersionAndClipboardExtractorAligned() throws Exception {
         assertEquals("4.7.8", BuildConfig.VERSION_NAME);
-        assertEquals(67, BuildConfig.VERSION_CODE);
+        assertEquals(68, BuildConfig.VERSION_CODE);
         assertEquals("https://remote.example.org/desk",
                 RemoteWebChannelManager.extractUrlFromClipboardText("电脑远程链接：https://remote.example.org/desk，复制即用"));
         assertEquals("", RemoteWebChannelManager.extractUrlFromClipboardText("没有链接的普通消息"));

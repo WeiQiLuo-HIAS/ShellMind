@@ -586,9 +586,12 @@ final class DesktopFilesBrowserDialog {
                 host.showThemedDialog(b);
             } else if (isPdf) {
                 showInlinePdfPreviewDialog(fileName, bytes, finalUri);
-            } else if (fileName.toLowerCase(Locale.ROOT).endsWith(".md")
-                    || fileName.toLowerCase(Locale.ROOT).endsWith(".markdown")
-                    || fileName.toLowerCase(Locale.ROOT).endsWith(".txt")
+            } else if (ChatAttachmentMedia.isInlineMarkdownFile(fileName, effectiveMime)) {
+                Runnable openExt = finalUri == null ? null : () -> openSharedFileExternally(finalUri, effectiveMime);
+                ChatAttachmentMedia.tryOpenInlineDocument(
+                        host, bytes, fileName, effectiveMime, openExt,
+                        RichContentViewerDialog.getDefaultFeedbackListener());
+            } else if (fileName.toLowerCase(Locale.ROOT).endsWith(".txt")
                     || fileName.toLowerCase(Locale.ROOT).endsWith(".csv")
                     || fileName.toLowerCase(Locale.ROOT).endsWith(".json")
                     || fileName.toLowerCase(Locale.ROOT).endsWith(".log")) {

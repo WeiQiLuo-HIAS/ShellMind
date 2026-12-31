@@ -44,7 +44,7 @@ public class MobileRedesignV43Test {
 
     @Test
     public void versionIsBumpedTo438And51() {
-        assertEquals(67, BuildConfig.VERSION_CODE);
+        assertEquals(68, BuildConfig.VERSION_CODE);
         assertEquals("4.7.8", BuildConfig.VERSION_NAME);
     }
 

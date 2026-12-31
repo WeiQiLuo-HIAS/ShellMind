@@ -202,6 +202,7 @@ final class RemoteConversationPane {
         default void onManageLocalSessions() {}
         default void onCreateTopicRoom() {}
         default void onOpenToolbox() {}
+        default void onOpenRightDrawer() {}
     }
 
     /**
@@ -877,26 +878,21 @@ final class RemoteConversationPane {
 
         FrameLayout moreBtn = new FrameLayout(app);
         moreBtn.setBackground(cardFill(theme.bg, theme.border, 10));
-        moreBtn.setContentDescription("更多操作：会话列表、刷新、发送记录");
-        TextView moreDots = new TextView(app);
-        moreDots.setText("···");
-        moreDots.setTextSize(17f);
-        moreDots.setTypeface(null, Typeface.BOLD);
-        moreDots.setGravity(Gravity.CENTER);
-        moreDots.setTextColor(color(theme.textPrimary));
-        moreBtn.addView(moreDots, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
+        moreBtn.setContentDescription("打开右侧工作栏");
+        ImageView moreIcon = new ImageView(app);
+        moreIcon.setImageDrawable(MonoIcons.create(app, MonoIcons.Icon.SPLIT_PANE, 17, color(theme.textPrimary)));
+        moreIcon.setPadding(dp(8), dp(8), dp(8), dp(8));
+        moreBtn.addView(moreIcon, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
 
         moreBadgeDot = new View(app);
-        GradientDrawable moreDotShape = new GradientDrawable();
-        moreDotShape.setShape(GradientDrawable.OVAL);
-        moreDotShape.setColor(color(theme.accent));
-        moreBadgeDot.setBackground(moreDotShape);
         moreBadgeDot.setVisibility(View.GONE);
-        FrameLayout.LayoutParams mdl = new FrameLayout.LayoutParams(dp(7), dp(7), Gravity.TOP | Gravity.END);
-        mdl.topMargin = dp(5);
-        mdl.rightMargin = dp(5);
-        moreBtn.addView(moreBadgeDot, mdl);
-        moreBtn.setOnClickListener(v -> showHeaderMoreMenu());
+        moreBtn.setOnClickListener(v -> {
+            if (embeddedMode && quickSwitcherCallback != null) {
+                quickSwitcherCallback.onOpenRightDrawer();
+            } else {
+                showHeaderMoreMenu();
+            }
+        });
         heading.addView(moreBtn, new LinearLayout.LayoutParams(dp(36), dp(36)));
 
         root.addView(heading);
@@ -1947,6 +1943,30 @@ final class RemoteConversationPane {
         return state.current != null ? cleanText(state.current.workspace) : "";
     }
 
+    void triggerRefreshFromRightDrawer() {
+        if (!active()) return;
+        if (state.current == null) {
+            fetchList();
+        } else {
+            nextLookup = 0;
+            load(false, true);
+        }
+    }
+
+    void triggerNewDesktopSessionFromRightDrawer() {
+        if (!active()) return;
+        openNewDesktopSessionFromMoreMenu();
+    }
+
+    void triggerShowTurnsFromRightDrawer() {
+        if (!active()) return;
+        if (state.current != null) {
+            showTurns();
+        } else {
+            Toast.makeText(app, "当前尚未打开会话", Toast.LENGTH_SHORT).show();
+        }
+    }
+
     private void showHeaderMoreMenu() {
         Target cur = state.current;
         LinearLayout list = col();
@@ -2968,37 +2988,44 @@ final class RemoteConversationPane {
                         app.getApplicationContext(), safeName, data);
             } catch (Throwable ignored) {}
             final android.net.Uri uri = sharedUri;
+            Runnable openExternal = uri == null ? null : () -> {
+                try {
+                    Intent view = new Intent(Intent.ACTION_VIEW);
+                    view.setDataAndType(uri, mime);
+                    view.setClipData(android.content.ClipData.newRawUri("", uri));
+                    view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                    app.startActivity(view);
+                    return;
+                } catch (Throwable ignored) {}
+                try {
+                    Intent view = new Intent(Intent.ACTION_VIEW);
+                    view.setDataAndType(uri, mime);
+                    view.setClipData(android.content.ClipData.newRawUri("", uri));
+                    view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                    Intent chooser = Intent.createChooser(view, "选择应用打开文件");
+                    chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                    app.startActivity(chooser);
+                } catch (Throwable ignored) {
+                    Toast.makeText(app, "手机里暂时没有能打开这类文件的应用", Toast.LENGTH_SHORT).show();
+                }
+            };
             mainHandler.post(() -> {
                 if (!active()) return;
-                if (uri != null) {
-                    try {
-                        Intent view = new Intent(Intent.ACTION_VIEW);
-                        view.setDataAndType(uri, mime);
-                        view.setClipData(android.content.ClipData.newRawUri("", uri));
-                        view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-                        app.startActivity(view);
-                        return;
-                    } catch (Throwable ignored) {
-                        // Fall through to chooser or built-in text reader
-                    }
-                    try {
-                        Intent view = new Intent(Intent.ACTION_VIEW);
-                        view.setDataAndType(uri, mime);
-                        view.setClipData(android.content.ClipData.newRawUri("", uri));
-                        view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-                        Intent chooser = Intent.createChooser(view, "选择应用打开文件");
-                        chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-                        app.startActivity(chooser);
-                        return;
-                    } catch (Throwable ignored) {}
+                if (ChatAttachmentMedia.tryOpenInlineDocument(
+                        app, data, safeName, mime, openExternal,
+                        (previewTitle, targetItemName, feedbackText) -> {
+                            String formatted = RichContentViewerDialog.formatFeedbackMessage(
+                                    previewTitle, targetItemName, feedbackText);
+                            if (!formatted.isEmpty()) {
+                                input.setText(formatted);
+                                input.setSelection(formatted.length());
+                                submit();
+                            }
+                        })) {
+                    return;
                 }
-                if (mime.startsWith("text/") || mime.contains("json") || mime.contains("xml")) {
-                    String previewText = new String(data, 0, Math.min(data.length, 256 * 1024), java.nio.charset.StandardCharsets.UTF_8);
-                    TextView tv = text(previewText, 13f, false);
-                    tv.setTextIsSelectable(true);
-                    ScrollView sv = new ScrollView(app);
-                    sv.addView(tv);
-                    showThemedDialog(safeName, "", sv, "复制内容", () -> copyToClipboard(previewText), "关闭", null);
+                if (openExternal != null) {
+                    openExternal.run();
                 } else {
                     Toast.makeText(app, "手机里暂时没有能打开这类文件的应用", Toast.LENGTH_SHORT).show();
                 }
@@ -3528,7 +3555,8 @@ final class RemoteConversationPane {
         }
         cachedTurnCount = list.size();
         cachedPendingTurnCount = pendingCount;
-        moreBadgeDot.setVisibility(pendingCount > 0 ? View.VISIBLE : View.GONE);
+        // 顶栏右侧栏入口保持简洁无常亮干扰小点，发送记录统一在右侧工作栏中按需查看
+        moreBadgeDot.setVisibility(View.GONE);
         return list;
     }
 

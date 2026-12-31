@@ -483,7 +483,7 @@ public class LatexMathRendererTest {
 
         assertFalse("LatexMathRenderer.java must have zero color emoji", MonoIcons.containsColorEmoji(latexSrc));
         assertFalse("CodeSyntaxHighlighter.java must have zero color emoji", MonoIcons.containsColorEmoji(highlightSrc));
-        assertEquals(67, BuildConfig.VERSION_CODE);
+        assertEquals(68, BuildConfig.VERSION_CODE);
         assertEquals("4.7.8", BuildConfig.VERSION_NAME);
     }
 }

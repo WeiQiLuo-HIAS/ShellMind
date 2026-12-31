@@ -1274,6 +1274,20 @@ final class ProjectRoomDialog {
             else load(false, true);
         });
         head.addView(refresh);
+        ImageView rightPanelBtn = new ImageView(app);
+        rightPanelBtn.setImageDrawable(MonoIcons.create(app, MonoIcons.Icon.SPLIT_PANE, 18, color(theme.textPrimary)));
+        rightPanelBtn.setPadding(dp(8), dp(8), dp(8), dp(8));
+        rightPanelBtn.setContentDescription("打开右侧工作栏");
+        rightPanelBtn.setClickable(true);
+        rightPanelBtn.setFocusable(true);
+        rightPanelBtn.setOnClickListener(v -> {
+            if (embeddedMode && quickSwitcherCallback != null) {
+                quickSwitcherCallback.onOpenRightDrawer();
+            }
+        });
+        LinearLayout.LayoutParams rpbLp = new LinearLayout.LayoutParams(dp(34), dp(34));
+        rpbLp.setMarginStart(dp(6));
+        head.addView(rightPanelBtn, rpbLp);
         root.addView(head);
         View headDiv = new View(app);
         headDiv.setBackgroundColor(color(theme.border));
@@ -1562,6 +1576,30 @@ final class ProjectRoomDialog {
             return true;
         }
         return false;
+    }
+
+    void triggerRefreshFromRightDrawer() {
+        if (!isRoomActive()) return;
+        if (project == null) chooseProject(true);
+        else load(false, true);
+    }
+
+    void triggerCatchupFromRightDrawer() {
+        if (!isRoomActive()) return;
+        requestRoomCatchupBrief();
+    }
+
+    void triggerInviteFromRightDrawer() {
+        if (!isRoomActive()) return;
+        inviteDialog();
+    }
+
+    void triggerToggleExpandAllFromRightDrawer() {
+        if (!isRoomActive()) return;
+        expandAllThreads = !expandAllThreads;
+        if (shellController != null) shellController.showAllMessages(expandAllThreads);
+        if (expandAllBtn != null) expandAllBtn.setText(expandAllThreads ? "收起讨论" : "看全部");
+        renderDualSpeedTimeline();
     }
 
     private void requestCloseEmbedded() {

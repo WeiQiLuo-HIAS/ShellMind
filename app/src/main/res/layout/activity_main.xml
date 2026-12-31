@@ -623,4 +623,15 @@
         android:elevation="12dp"
         android:visibility="gone" />
 
+    <!-- 手机态会话右侧工具与操作抽屉容器 -->
+    <LinearLayout
+        android:id="@+id/mobileRightDrawerHost"
+        android:layout_width="308dp"
+        android:layout_height="match_parent"
+        android:layout_gravity="end"
+        android:orientation="vertical"
+        android:background="@color/sm_surface"
+        android:elevation="12dp"
+        android:visibility="gone" />
+
 </FrameLayout>

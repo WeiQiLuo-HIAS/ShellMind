@@ -33,6 +33,7 @@ final class RemoteConversationState {
     static final long STALE_UNCERTAIN_WITH_NEWER_ACTIVITY_MS = 2L * 60L * 1000L;
     static final long STALE_SENT_THINKING_SUPERSEDED_MS = 2L * 60L * 1000L;
     static final long STALE_SENT_THINKING_IDLE_MS = FAST_POLL_MAX_WINDOW_MS;
+    static final long STALE_SENT_THINKING_HARD_UNMATCHED_MS = 15L * 60L * 1000L;
     static final long ZOMBIE_OPTIMISTIC_MAX_AGE_MS = 24L * 3600L * 1000L;
     static final int MESSAGE_CACHE_MAX_SESSIONS = 8;
     static final int PERSISTED_PAGE_CACHE_MAX_SESSIONS = 12;
@@ -1053,6 +1054,12 @@ final class RemoteConversationState {
         boolean draftAttached = attached(target);
         boolean hostBusy = isHostBusy(target);
         boolean hasServerWindow = serverList != null && !serverList.isEmpty();
+        long newestOptimisticCreatedAtMs = 0L;
+        for (OptimisticTurn t : list) {
+            if (t != null && t.createdAtMs > newestOptimisticCreatedAtMs) {
+                newestOptimisticCreatedAtMs = t.createdAtMs;
+            }
+        }
         int pruned = 0;
         Iterator<OptimisticTurn> it = list.iterator();
         while (it.hasNext()) {
@@ -1069,6 +1076,8 @@ final class RemoteConversationState {
             boolean zombie = ageMs >= ZOMBIE_OPTIMISTIC_MAX_AGE_MS;
             boolean newerServer = hasNewerServerActivityAfterTurn(serverList, turn);
             boolean newerConversation = hasNewerUserOrFinalReplyAfterTurn(serverList, turn);
+            boolean hasNewerOptimistic = turn.createdAtMs > 0L
+                    && newestOptimisticCreatedAtMs > turn.createdAtMs + 5_000L;
             boolean baselineRolledOut = hasServerWindow
                     && !turn.baselineLastServerId.isEmpty()
                     && findExactBaselineAnchorIndex(serverList, turn) < 0;
@@ -1084,7 +1093,7 @@ final class RemoteConversationState {
                 shouldPrune = staleWithNewerMessages || expiredAttachments || zombie;
             } else if (turn.status == OptimisticStatus.UNCERTAIN) {
                 boolean supersededUncertain = ageMs >= STALE_UNCERTAIN_WITH_NEWER_ACTIVITY_MS
-                        && (newerConversation || newerServer || baselineRolledOut);
+                        && (newerConversation || newerServer || baselineRolledOut || hasNewerOptimistic);
                 shouldPrune = supersededUncertain || zombie;
             } else if (turn.status == OptimisticStatus.REPLIED) {
                 shouldPrune = (hasServerWindow && (turn.inlineReply.isEmpty()
@@ -1093,16 +1102,18 @@ final class RemoteConversationState {
                         || baselineRolledOut)) || zombie;
             } else if (turn.status == OptimisticStatus.ENDED) {
                 boolean supersededEnded = ageMs >= STALE_SENT_THINKING_SUPERSEDED_MS
-                        && (newerConversation || newerServer);
+                        && (newerConversation || newerServer || hasNewerOptimistic);
                 shouldPrune = baselineRolledOut || supersededEnded
                         || idleAgeMs >= STALE_SENT_THINKING_IDLE_MS || zombie;
             } else if (turn.status == OptimisticStatus.SENDING || turn.status == OptimisticStatus.SENT_THINKING) {
+                // 不受 hostBusy 阻挡：当前宿主正在忙最新消息绝不能保活几分钟或几小时前的未匹配老幽灵气泡
                 boolean rolledOutStale = baselineRolledOut
-                        && (ageMs >= STALE_SENT_THINKING_SUPERSEDED_MS || !hostBusy);
+                        && (ageMs >= STALE_SENT_THINKING_SUPERSEDED_MS || !hostBusy || newerServer || hasNewerOptimistic);
                 boolean supersededThinking = ageMs >= STALE_SENT_THINKING_SUPERSEDED_MS
-                        && newerConversation && !hostBusy;
+                        && (newerConversation || newerServer || hasNewerOptimistic);
                 boolean idleExpired = idleAgeMs >= STALE_SENT_THINKING_IDLE_MS && !hostBusy;
-                shouldPrune = rolledOutStale || supersededThinking || idleExpired || zombie;
+                boolean hardUnmatchedExpired = idleAgeMs >= STALE_SENT_THINKING_HARD_UNMATCHED_MS;
+                shouldPrune = rolledOutStale || supersededThinking || idleExpired || hardUnmatchedExpired || zombie;
             }
             if (shouldPrune) {
                 it.remove();
@@ -1136,7 +1147,11 @@ final class RemoteConversationState {
         for (OptimisticTurn turn : list) {
             if (turn.status == OptimisticStatus.SENT_THINKING) {
                 long ref = turn.sentAtMs > 0L ? turn.sentAtMs : turn.createdAtMs;
-                if (hostBusy || (nowMs - ref <= FAST_POLL_MAX_WINDOW_MS)) {
+                long elapsed = (nowMs > 0L && ref > 0L && nowMs >= ref) ? (nowMs - ref) : 0L;
+                if (!turn.matchedServerUser && elapsed >= STALE_SENT_THINKING_HARD_UNMATCHED_MS) {
+                    continue;
+                }
+                if (hostBusy || (elapsed <= FAST_POLL_MAX_WINDOW_MS)) {
                     return true;
                 }
             }
@@ -1499,6 +1514,9 @@ final class RemoteConversationState {
                 if (linked.status == OptimisticStatus.SENT_THINKING
                         || linked.status == OptimisticStatus.UNCERTAIN
                         || linked.status == OptimisticStatus.FAILED) {
+                    long linkedAgeMs = (nowMs > 0L && linked.createdAtMs > 0L && nowMs >= linked.createdAtMs)
+                            ? (nowMs - linked.createdAtMs)
+                            : 0L;
                     if (hasAssistantFinalReplyAfter(serverList, i)) {
                         linked.status = OptimisticStatus.REPLIED;
                         linked.errorDetail = "";
@@ -1506,8 +1524,16 @@ final class RemoteConversationState {
                         anyTurnJustReplied = true;
                     } else if (linked.status == OptimisticStatus.UNCERTAIN
                             || linked.status == OptimisticStatus.FAILED) {
-                        linked.status = OptimisticStatus.SENT_THINKING;
+                        // 超过 10 分钟的旧消息重新与服务端对上号时直接标为历史已落地，绝不再复活成「思考中」
+                        linked.status = linkedAgeMs >= STALE_SENT_THINKING_IDLE_MS
+                                ? OptimisticStatus.REPLIED
+                                : OptimisticStatus.SENT_THINKING;
                         linked.errorDetail = "";
+                        statusChanged = true;
+                    } else if (linked.status == OptimisticStatus.SENT_THINKING
+                            && linkedAgeMs >= STALE_SENT_THINKING_HARD_UNMATCHED_MS
+                            && !isHostBusy(target)) {
+                        linked.status = OptimisticStatus.REPLIED;
                         statusChanged = true;
                     }
                 }

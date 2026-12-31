@@ -782,6 +782,7 @@ final class MainDrawerController {
         host.drawerScrim.animate().cancel();
         int width = drawerWidthPx();
         if (opening) {
+            if (host.mobileRightDrawerOpen) host.closeMobileRightDrawerQuietlyForLeftDrawer();
             host.hideSoftKeyboardForDrawer();
             host.mountDrawerIntoHost(host.mobileDrawerHost);
             host.refreshDrawerData();
@@ -827,7 +828,7 @@ final class MainDrawerController {
             long dur = Math.max(100L, Math.min(190L, (long) (180f * remainFrac + 60f)));
             host.drawerScrim.animate().alpha(0f).setDuration(dur)
                     .withEndAction(() -> {
-                        if (!host.mobileDrawerOpen && host.drawerScrim != null) {
+                        if (!host.mobileDrawerOpen && !host.mobileRightDrawerOpen && host.drawerScrim != null) {
                             host.drawerScrim.setVisibility(View.GONE);
                         }
                     }).start();
@@ -849,6 +850,7 @@ final class MainDrawerController {
     void openMobileDrawer() {
         if (!host.canOpenMobileDrawerInCurrentStage()
                 || host.mobileDrawerHost == null || host.drawerScrim == null) return;
+        if (host.mobileRightDrawerOpen) host.closeMobileRightDrawerQuietlyForLeftDrawer();
         host.hideSoftKeyboardForDrawer();
         host.mountDrawerIntoHost(host.mobileDrawerHost);
         host.mobileDrawerOpen = true;
@@ -869,10 +871,10 @@ final class MainDrawerController {
         if (!host.mobileDrawerOpen) return;
         host.mobileDrawerOpen = false;
         host.syncDrawerOpenToHarnessShell(false);
-        if (host.drawerScrim != null) {
+        if (host.drawerScrim != null && !host.mobileRightDrawerOpen) {
             host.drawerScrim.animate().alpha(0f).setDuration(180)
                     .withEndAction(() -> {
-                        if (!host.mobileDrawerOpen && host.drawerScrim != null) {
+                        if (!host.mobileDrawerOpen && !host.mobileRightDrawerOpen && host.drawerScrim != null) {
                             host.drawerScrim.setVisibility(View.GONE);
                         }
                     }).start();

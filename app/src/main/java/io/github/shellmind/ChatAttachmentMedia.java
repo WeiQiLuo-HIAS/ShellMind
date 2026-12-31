@@ -514,6 +514,103 @@ public final class ChatAttachmentMedia {
         }
     }
 
+    private static final int MAX_INLINE_DOC_CHARS = 160_000;
+
+    static boolean isInlineMarkdownFile(String fileName, String mimeType) {
+        String lowName = fileName != null ? fileName.trim().toLowerCase(java.util.Locale.ROOT) : "";
+        String lowMime = mimeType != null ? mimeType.trim().toLowerCase(java.util.Locale.ROOT) : "";
+        return lowName.endsWith(".md")
+                || lowName.endsWith(".markdown")
+                || lowName.endsWith(".mdown")
+                || lowName.endsWith(".mkd")
+                || lowMime.contains("markdown");
+    }
+
+    static boolean isInlineHtmlFile(String fileName, String mimeType) {
+        String lowName = fileName != null ? fileName.trim().toLowerCase(java.util.Locale.ROOT) : "";
+        String lowMime = mimeType != null ? mimeType.trim().toLowerCase(java.util.Locale.ROOT) : "";
+        return lowName.endsWith(".html")
+                || lowName.endsWith(".htm")
+                || "text/html".equals(lowMime);
+    }
+
+    static boolean isInlinePlainTextFile(String fileName, String mimeType) {
+        String lowName = fileName != null ? fileName.trim().toLowerCase(java.util.Locale.ROOT) : "";
+        String lowMime = mimeType != null ? mimeType.trim().toLowerCase(java.util.Locale.ROOT) : "";
+        return lowName.endsWith(".txt")
+                || lowName.endsWith(".log")
+                || lowName.endsWith(".json")
+                || lowName.endsWith(".jsonl")
+                || lowName.endsWith(".yaml")
+                || lowName.endsWith(".yml")
+                || lowName.endsWith(".csv")
+                || lowName.endsWith(".tsv")
+                || lowName.endsWith(".xml")
+                || lowName.endsWith(".ini")
+                || lowName.endsWith(".toml")
+                || lowMime.equals("text/plain")
+                || lowMime.equals("text/csv")
+                || lowMime.contains("json");
+    }
+
+    static String decodeUtf8DocumentText(byte[] bytes, int maxChars) {
+        if (bytes == null || bytes.length == 0) return "";
+        int limitBytes = Math.min(bytes.length, Math.max(1024, maxChars * 4));
+        String text = new String(bytes, 0, limitBytes, java.nio.charset.StandardCharsets.UTF_8);
+        if (!text.isEmpty() && text.charAt(0) == '\uFEFF') {
+            text = text.substring(1);
+        }
+        int safeMax = Math.max(256, maxChars);
+        if (text.length() > safeMax) {
+            return text.substring(0, safeMax) + "\n\n……（文档较长，已截断前 " + safeMax + " 字预览）";
+        }
+        if (bytes.length > limitBytes) {
+            return text + "\n\n……（文档较大，已截断预览）";
+        }
+        return text;
+    }
+
+    /**
+     * 手机端会话内优先直接阅读 Markdown / HTML / 纯文本文档，不再因为系统缺少 Markdown 应用而打不开。
+     * 返回 true 表示已通过内置全屏阅读器打开；返回 false 时由调用方回退系统应用打开。
+     */
+    public static boolean tryOpenInlineDocument(
+            Activity activity,
+            byte[] bytes,
+            String fileName,
+            String mimeType,
+            Runnable onExternalOpen,
+            RichContentViewerDialog.OnPreviewFeedbackListener feedbackListener
+    ) {
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()
+                || bytes == null || bytes.length == 0) {
+            return false;
+        }
+        String safeName = (fileName != null && !fileName.trim().isEmpty()) ? fileName.trim() : "文档预览";
+        ThemeManager theme = ThemeManager.load(activity);
+        if (isInlineMarkdownFile(safeName, mimeType)) {
+            String md = decodeUtf8DocumentText(bytes, MAX_INLINE_DOC_CHARS);
+            RichContentViewerDialog.showRichText(activity, safeName, md, onExternalOpen, feedbackListener, theme);
+            return true;
+        }
+        if (isInlineHtmlFile(safeName, mimeType)) {
+            RichContentViewerDialog.showHtmlBytesPreview(
+                    activity, safeName, bytes, onExternalOpen, feedbackListener, theme);
+            return true;
+        }
+        if (isInlinePlainTextFile(safeName, mimeType)) {
+            String body = decodeUtf8DocumentText(bytes, MAX_INLINE_DOC_CHARS);
+            String low = safeName.toLowerCase(java.util.Locale.ROOT);
+            String lang = low.endsWith(".json") || low.endsWith(".jsonl") ? "json"
+                    : (low.endsWith(".yaml") || low.endsWith(".yml") ? "yaml"
+                    : (low.endsWith(".xml") ? "xml" : ""));
+            String wrapped = lang.isEmpty() ? body : ("```" + lang + "\n" + body + "\n```");
+            RichContentViewerDialog.showRichText(activity, safeName, wrapped, onExternalOpen, feedbackListener, theme);
+            return true;
+        }
+        return false;
+    }
+
     // ==================== 文件/PDF 通用打开 ====================
 
     public static void openAttachmentFile(Activity activity, HarnessSessionStore.Attachment att) {
@@ -546,12 +643,7 @@ public final class ChatAttachmentMedia {
                 uri = CameraCaptureProvider.saveAndCreateSharedFileUri(activity.getApplicationContext(), name, bytes);
             } catch (Throwable ignored) {}
             final Uri finalUri = uri;
-            AppExecutors.postMain(() -> {
-                if (activity.isFinishing() || activity.isDestroyed()) return;
-                if (finalUri == null) {
-                    Toast.makeText(activity.getApplicationContext(), "无法生成文件预览链接", Toast.LENGTH_SHORT).show();
-                    return;
-                }
+            Runnable launchExternal = finalUri == null ? null : () -> {
                 try {
                     Intent intent = new Intent(Intent.ACTION_VIEW);
                     intent.setDataAndType(finalUri, mime);
@@ -560,6 +652,18 @@ public final class ChatAttachmentMedia {
                 } catch (Throwable err) {
                     Toast.makeText(activity.getApplicationContext(), "手机里未找到可打开此类文件的应用", Toast.LENGTH_SHORT).show();
                 }
+            };
+            AppExecutors.postMain(() -> {
+                if (activity.isFinishing() || activity.isDestroyed()) return;
+                if (tryOpenInlineDocument(activity, bytes, name, mime, launchExternal,
+                        RichContentViewerDialog.getDefaultFeedbackListener())) {
+                    return;
+                }
+                if (launchExternal == null) {
+                    Toast.makeText(activity.getApplicationContext(), "无法生成文件预览链接", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                launchExternal.run();
             });
         });
     }

@@ -189,19 +189,29 @@ public class ShellMindV477ExperienceFixesTest {
         assertFalse("activity_main rootContainer must not set fitsSystemWindows=true alongside custom insets listener",
                 xmlSrc.contains("android:fitsSystemWindows=\"true\""));
 
-        // 3. 零彩色 Emoji 守卫（覆盖本次改动的全部会话与侧栏视图组件）
+        // 3. 零彩色 Emoji 守卫（覆盖本次改动的全部会话与左右侧栏视图组件）
+        String rightDrawerSrc = readRepoFile("app/src/main/java/io/github/shellmind/RightDrawerController.java");
+        String attachSrc = readRepoFile("app/src/main/java/io/github/shellmind/ChatAttachmentMedia.java");
+        String filesDlgSrc = readRepoFile("app/src/main/java/io/github/shellmind/DesktopFilesBrowserDialog.java");
         assertFalse(MonoIcons.containsColorEmoji(paneSrc));
         assertFalse(MonoIcons.containsColorEmoji(roomSrc));
         assertFalse(MonoIcons.containsColorEmoji(drawerSrc));
+        assertFalse(MonoIcons.containsColorEmoji(rightDrawerSrc));
 
-        // 4. 首页会话列表禁止滑出套娃抽屉 + 会话内左侧栏与更多菜单直达百宝箱/任务/汇报
+        // 4. 首页会话列表禁止滑出套娃抽屉 + 会话内左右双侧栏与 .md 直看接通 + 右上角绿点彻底关闭
         assertTrue(mainSrc.contains("shouldAllowMobileDrawerInStage(activeStageMode"));
-        assertTrue(mainSrc.contains("void showToolboxQuickSheetDialog()"));
+        assertTrue(mainSrc.contains("void openMobileRightDrawer()"));
+        assertTrue(xmlSrc.contains("android:id=\"@+id/mobileRightDrawerHost\""));
         assertTrue(drawerSrc.contains("host.canOpenMobileDrawerInCurrentStage()"));
-        assertTrue(drawerSrc.contains("host.showToolboxQuickSheetDialog()"));
-        assertTrue(drawerSrc.contains("任务与定时"));
-        assertTrue(drawerSrc.contains("电脑汇报"));
-        assertTrue(paneSrc.contains("快捷百宝箱"));
+        assertTrue(rightDrawerSrc.contains("任务与定时"));
+        assertTrue(rightDrawerSrc.contains("电脑汇报"));
+        assertTrue(paneSrc.contains("quickSwitcherCallback.onOpenRightDrawer()"));
+        assertTrue(roomSrc.contains("quickSwitcherCallback.onOpenRightDrawer()"));
+        assertFalse("RemoteConversationPane must not keep annoying persistent green badge dot on top-right button",
+                paneSrc.contains("moreBadgeDot.setVisibility(pendingCount > 0"));
+        assertTrue(attachSrc.contains("RichContentViewerDialog.showRichText"));
+        assertTrue(paneSrc.contains("ChatAttachmentMedia.tryOpenInlineDocument"));
+        assertTrue(filesDlgSrc.contains("ChatAttachmentMedia.tryOpenInlineDocument"));
     }
 
     @Test
@@ -279,7 +289,40 @@ public class ShellMindV477ExperienceFixesTest {
                 target, latestPage, null, twentyHoursLater + 5000L);
         assertEquals(3, freshTimeline.items.size());
         assertEquals("已送达 · 思考中", fresh.statusBadgeText());
-        assertTrue(freshTimeline.showThinkingBubble);
+        // 场景 4：即使宿主当前正在忙最新一条消息（hostBusy=true），20 小时前或 3 分钟前被新消息取代的旧未匹配气泡仍必须立刻清理！
+        Map<String, String> busyBacking = new HashMap<>();
+        RemoteConversationState.PersistenceStore busyStore = new RemoteConversationState.PersistenceStore() {
+            @Override public String get(String key) { return busyBacking.get(key); }
+            @Override public void put(String key, String value) { busyBacking.put(key, value); }
+        };
+        RemoteConversationState busyState = new RemoteConversationState(busyStore);
+        RemoteConversationState.OptimisticTurn oldNoBaseline = busyState.beginOptimisticAt(
+                target, "req-old-shot", "请查看这次附上的文件", Collections.emptyList(),
+                0, "", true, t0);
+        busyState.markOptimisticSentAt(target, oldNoBaseline.localId, "req-old-shot", "SD-old-shot", false, "", t0 + 400L);
+        RemoteConversationState.OptimisticTurn brandNew = busyState.beginOptimisticAt(
+                target, "req-brand-new", "刚刚发出的新消息", Collections.emptyList(),
+                2, "m-81", false, twentyHoursLater);
+        busyState.markOptimisticSentAt(target, brandNew.localId, "req-brand-new", "SD-brand-new", false, "", twentyHoursLater + 300L);
+        busyState.setHostBusy(target, true);
+
+        RemoteConversationState.MergedTimeline busyMerged = busyState.mergeTimelineAt(
+                target, latestPage, null, twentyHoursLater + 2000L);
+        assertEquals("Old unmatched turn must be pruned even while hostBusy=true for a newer turn",
+                3, busyMerged.items.size());
+        assertEquals(1, busyState.optimisticTurns(target).size());
+        assertEquals("req-brand-new", busyState.optimisticTurns(target).get(0).requestId);
+
+        // 场景 5：超过 10 分钟的旧 UNCERTAIN 气泡若在服务端历史重新对上号，直接收口为 REPLIED，绝不再复活成 SENT_THINKING
+        RemoteConversationState oldUncState = new RemoteConversationState();
+        RemoteConversationState.OptimisticTurn oldUnc = oldUncState.beginOptimisticAt(
+                target, "req-old-unc", "昨晚发过的一条消息", Collections.emptyList(),
+                0, "", false, t0);
+        oldUncState.markOptimisticUncertain(target, oldUnc.localId, "req-old-unc", "超时");
+        List<RemoteCodexChat.Message> singleOldMatch = Collections.singletonList(
+                new RemoteCodexChat.Message("m-old-u", "user", "user", "昨晚发过的一条消息", "反重力", "req-old-unc", ""));
+        oldUncState.mergeTimelineAt(target, singleOldMatch, null, t0 + 20L * 60L * 1000L);
+        assertEquals(RemoteConversationState.OptimisticStatus.REPLIED, oldUnc.status);
     }
 
     @Test
@@ -335,16 +378,60 @@ public class ShellMindV477ExperienceFixesTest {
                         false, false, false, false, false,
                         false, MainActivity.StageMode.TAB_ROOT, MobileRedesignViews.TAB_TOOLBOX, 10_000L, 0L));
 
-        // 5. 跟手实时拉出与推回左侧栏进度与松手吸附判定
+        // 5. 跟手实时拉出与推回左右双侧栏（屏幕中间短划 36dp 即可顺手展开，明显往回拉才取消）
+        assertFalse(MainActivity.shouldTriggerSwipeOpenRightDrawer(
+                MainActivity.StageMode.TAB_ROOT, false, false, false, false, -30f, 4f, 12));
+        assertTrue(MainActivity.shouldTriggerSwipeOpenRightDrawer(
+                MainActivity.StageMode.REMOTE_CHAT, false, false, false, false, -30f, 4f, 12));
+        assertTrue(MainActivity.shouldTriggerSwipeOpenRightDrawer(
+                MainActivity.StageMode.LOCAL_CHAT, false, false, false, false, -30f, 4f, 12));
+        assertTrue(MainActivity.shouldTriggerSwipeOpenRightDrawer(
+                MainActivity.StageMode.ROOM_CHAT, false, false, false, false, -30f, 4f, 12));
+        assertFalse(MainActivity.shouldTriggerSwipeOpenRightDrawer(
+                MainActivity.StageMode.REMOTE_CHAT, true, false, false, false, -30f, 4f, 12));
+
         assertEquals(0f, MainActivity.computeInteractiveDrawerProgress(true, -20f, 300f), 0.001f);
         assertEquals(0.5f, MainActivity.computeInteractiveDrawerProgress(true, 150f, 300f), 0.001f);
         assertEquals(1f, MainActivity.computeInteractiveDrawerProgress(true, 500f, 300f), 0.001f);
         assertEquals(0.5f, MainActivity.computeInteractiveDrawerProgress(false, -150f, 300f), 0.001f);
-        assertTrue(MainActivity.shouldSettleDrawerOpen(true, 0.30f, 0f));
-        assertTrue(MainActivity.shouldSettleDrawerOpen(true, 0.12f, 600f));
-        assertFalse(MainActivity.shouldSettleDrawerOpen(true, 0.15f, 50f));
-        assertFalse(MainActivity.shouldSettleDrawerOpen(false, 0.70f, 0f));
-        assertFalse(MainActivity.shouldSettleDrawerOpen(false, 0.85f, -600f));
-        assertTrue(MainActivity.shouldSettleDrawerOpen(false, 0.88f, -50f));
+
+        assertEquals(0.5f, MainActivity.computeInteractiveRightDrawerProgress(true, -150f, 300f), 0.001f);
+        assertEquals(0.5f, MainActivity.computeInteractiveRightDrawerProgress(false, 150f, 300f), 0.001f);
+
+        assertTrue(MainActivity.shouldSettleDrawerOpen(true, 0.14f, 0f));
+        assertTrue(MainActivity.shouldSettleDrawerOpen(true, 0.08f, 300f));
+        assertFalse(MainActivity.shouldSettleDrawerOpen(true, 0.06f, 20f));
+        assertFalse(MainActivity.shouldSettleDrawerOpen(true, 0.15f, -300f));
+        assertFalse(MainActivity.shouldSettleDrawerOpen(false, 0.85f, 0f));
+        assertFalse(MainActivity.shouldSettleDrawerOpen(false, 0.92f, -300f));
+        assertTrue(MainActivity.shouldSettleDrawerOpen(false, 0.94f, -30f));
+
+        assertTrue(MainActivity.shouldSettleRightDrawerOpen(true, 0.14f, 0f));
+        assertTrue(MainActivity.shouldSettleRightDrawerOpen(true, 0.08f, -300f));
+        assertFalse(MainActivity.shouldSettleRightDrawerOpen(true, 0.15f, 300f));
+        assertFalse(MainActivity.shouldSettleRightDrawerOpen(false, 0.85f, 0f));
+    }
+
+    @Test
+    public void inlineMarkdownAndTextDocumentDetectionAndBomDecoding() {
+        assertTrue(ChatAttachmentMedia.isInlineMarkdownFile("plan.md", ""));
+        assertTrue(ChatAttachmentMedia.isInlineMarkdownFile("README.MARKDOWN", "application/octet-stream"));
+        assertTrue(ChatAttachmentMedia.isInlineMarkdownFile("notes.txt", "text/markdown"));
+        assertFalse(ChatAttachmentMedia.isInlineMarkdownFile("report.pdf", "application/pdf"));
+
+        assertTrue(ChatAttachmentMedia.isInlineHtmlFile("preview.html", ""));
+        assertTrue(ChatAttachmentMedia.isInlineHtmlFile("index.HTM", "text/html"));
+        assertTrue(ChatAttachmentMedia.isInlinePlainTextFile("config.json", ""));
+        assertTrue(ChatAttachmentMedia.isInlinePlainTextFile("trace.log", "text/plain"));
+
+        String decoded = ChatAttachmentMedia.decodeUtf8DocumentText(
+                "\uFEFF# 实验记录\n- 第一步".getBytes(StandardCharsets.UTF_8), 2048);
+        assertEquals("# 实验记录\n- 第一步", decoded);
+
+        StringBuilder huge = new StringBuilder();
+        for (int i = 0; i < 600; i++) huge.append("测试内容");
+        String truncated = ChatAttachmentMedia.decodeUtf8DocumentText(
+                huge.toString().getBytes(StandardCharsets.UTF_8), 300);
+        assertTrue(truncated.contains("已截断"));
     }
 }

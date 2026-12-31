@@ -40,7 +40,7 @@ public class ShellMindV434BrainAndSlimTest {
 
     @Test
     public void versionIs438AndCode51() {
-        assertEquals(67, BuildConfig.VERSION_CODE);
+        assertEquals(68, BuildConfig.VERSION_CODE);
         assertEquals("4.7.8", BuildConfig.VERSION_NAME);
     }
 
