@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="description" content="ShellMind v4.7.6 在线互动演示：免 Root 独立随身 AI 助手 + 后台副屏跨 App 跑腿，3-Tab 极简架构（消息 / 百宝箱 / 我的），气泡内 25MB 交付文件直看预览、语音接管输入法、失败气泡一键删除、按需静默续接与首帧校验、可信电脑自动静默更新。">
+<meta name="description" content="ShellMind v4.7.6 在线互动演示：免 Root 独立随身 AI 助手 + 后台副屏跨 App 跑腿，3-Tab 极简架构（消息 / 百宝箱 / 我的），支持手机直建电脑 AI 新会话、气泡内 25MB 交付文件直看预览、语音接管输入法、失败气泡一键删除、按需静默续接与首帧校验、可信电脑自动静默更新。">
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231F6F5B'/%3E%3Cpath d='M7 20l5-7 4 5 4-6 5 8' fill='none' stroke='%23FFFFFF' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <title>ShellMind v4.7.6 · 随身 AI 助手互动演示</title>
 <style>
@@ -1419,6 +1419,192 @@
     font-weight: 700;
   }
 
+  /* 新建电脑 AI 对话弹窗表单组件（还原 NewDesktopSessionDialog，亮暗双态适配） */
+  .nds-section {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .nds-sec-label {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-sub);
+  }
+  .nds-chip-wrap {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 7px;
+  }
+  .nds-chip {
+    min-height: 32px;
+    padding: 5px 11px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    max-width: 100%;
+  }
+  .nds-chip:hover { background: var(--hover-bg); }
+  .nds-chip.active {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent-text);
+    font-weight: 700;
+  }
+  .nds-chip.disabled {
+    background: var(--surface-soft);
+    border-color: var(--border);
+    color: var(--text-muted);
+    opacity: 0.8;
+  }
+  .nds-chip-tag {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1px 5px;
+    border-radius: 999px;
+    background: var(--hover-bg);
+    color: var(--text-muted);
+  }
+  .nds-hint-warn {
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: var(--amber-soft);
+    color: var(--amber-text);
+    font-size: 11.5px;
+    line-height: 1.48;
+  }
+  .nds-hint-err {
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: var(--red-soft);
+    color: var(--red-text);
+    font-size: 11.5px;
+    line-height: 1.48;
+  }
+  .nds-textarea {
+    width: 100%;
+    min-height: 70px;
+    padding: 9px 11px;
+    border-radius: 12px;
+    background: var(--input-bg);
+    border: 1px solid var(--border);
+    color: var(--text);
+    font-size: 12.5px;
+    line-height: 1.5;
+    resize: none;
+  }
+  .nds-textarea:focus,
+  .nds-input:focus {
+    border-color: var(--accent);
+  }
+  .nds-textarea::placeholder,
+  .nds-input::placeholder {
+    color: var(--text-muted);
+  }
+  .nds-input {
+    width: 100%;
+    height: 36px;
+    padding: 0 11px;
+    border-radius: 11px;
+    background: var(--input-bg);
+    border: 1px solid var(--border);
+    color: var(--text);
+    font-size: 12.5px;
+  }
+  .nds-quick-fill {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .nds-toggle-link {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--accent-text);
+    padding: 2px 0;
+  }
+  .nds-toggle-link:hover { text-decoration: underline; }
+  .nds-footer {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    padding-top: 4px;
+    border-top: 1px solid var(--border);
+  }
+  .nds-btn-cancel {
+    height: 36px;
+    padding: 0 14px;
+    border-radius: 10px;
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
+    color: var(--text);
+    font-size: 12.5px;
+    font-weight: 600;
+  }
+  .nds-btn-cancel:hover { background: var(--hover-bg); }
+  .nds-btn-submit {
+    height: 36px;
+    padding: 0 15px;
+    border-radius: 10px;
+    background: var(--accent);
+    color: var(--accent-on);
+    font-size: 12.5px;
+    font-weight: 700;
+  }
+  .nds-btn-submit:hover { background: var(--accent-hover); }
+  .nds-btn-submit:disabled { opacity: 0.48; cursor: not-allowed; }
+  .nds-model-row {
+    width: 100%;
+    min-height: 38px;
+    padding: 7px 11px;
+    border-radius: 11px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12.5px;
+    color: var(--text);
+    text-align: left;
+  }
+  .nds-model-row:hover { background: var(--hover-bg); }
+  .nds-model-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 7px;
+    border-radius: 11px;
+    background: var(--surface-soft);
+    border: 1px solid var(--border);
+  }
+  .nds-model-opt {
+    width: 100%;
+    padding: 7px 10px;
+    border-radius: 8px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12px;
+    text-align: left;
+  }
+  .nds-model-opt.active {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent-text);
+    font-weight: 600;
+  }
+
   /* 轻提示 Toast（位于顶部状态栏下方，绝不遮挡底部弹窗开关与说明文字） */
   .phone-toast {
     position: absolute;
@@ -1494,7 +1680,7 @@
     </div>
 
     <div class="rail-desc">
-      不用连电脑就能独立聊天、离线识字、后台小窗跨 App 查信息；连上电脑后平权互借能力，气泡里直看 25MB 交付文件、一键批注与静默更新。右侧 400dp 手机框内所有按钮均可直接点击体验。
+      不用连电脑就能独立聊天、离线识字、后台小窗跨 App 跑腿；连上电脑后平权互借能力，可从手机直接新建电脑 AI 新会话、气泡里直看 25MB 交付文件、一键批注与静默更新。右侧 400dp 手机框内所有按钮均可直接点击体验。
     </div>
 
     <div class="rail-actions">
@@ -1520,6 +1706,14 @@
         <span class="scene-info">
           <div class="scene-name">3-Tab 首页总览（消息 / 百宝箱 / 我的）</div>
           <div class="scene-hint">随身助理、电脑多 AI 与项目群平等混排，顶栏同步挂载一键安装横幅</div>
+        </span>
+      </button>
+
+      <button class="scene-btn" type="button" data-scene="new-desktop-session">
+        <span class="scene-ic"><svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="11.3" rx="2"/><path d="M9 19.5h6M12 15.8v3.7M12 8v4.4M9.8 10.2h4.4"/></svg></span>
+        <span class="scene-info">
+          <div class="scene-name">手机直建电脑 AI 新会话（v4.7.6）</div>
+          <div class="scene-hint">选 Antigravity / DSH、项目目录与模型档位，输入首句直接新建并进入会话</div>
         </span>
       </button>
 
@@ -1953,8 +2147,59 @@
         "pc-ag": "",
         "room-review": "",
         "pc-codex": ""
-      }
+      },
+      createdDesktopSessions: [],
+      createdSeq: 0
     };
+  }
+
+  /* ---------------- 手机直建电脑 AI 会话目录（脱敏示例数据，还原 NewDesktopSessionDialog） ---------------- */
+  const DESKTOP_CREATE_CATALOG = {
+    hosts: [
+      {
+        id: "antigravity",
+        shortName: "反重力",
+        label: "Antigravity（反重力）",
+        supportsCreateLive: true,
+        unavailableReason: "",
+        models: [
+          { id: "", label: "跟随电脑默认", sub: "沿用电脑当前工作区设置" },
+          { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", sub: "长文与复杂推理档位" },
+          { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", sub: "轻量快速响应档位" },
+          { id: "claude-sonnet-4", label: "Claude Sonnet 4", sub: "代码与文档精修档位" }
+        ]
+      },
+      {
+        id: "dsh",
+        shortName: "DSH",
+        label: "DSH",
+        supportsCreateLive: true,
+        unavailableReason: "",
+        models: [
+          { id: "", label: "跟随电脑默认", sub: "沿用电脑当前工作区设置" },
+          { id: "gpt-5.4", label: "GPT-5.4", sub: "综合工程与分析档位" },
+          { id: "claude-sonnet-4", label: "Claude Sonnet 4", sub: "长上下文与代码审查" },
+          { id: "deepseek-r1", label: "DeepSeek 深度思考", sub: "多步骤逻辑推导档位" }
+        ]
+      },
+      {
+        id: "codex",
+        shortName: "Codex",
+        label: "Codex",
+        supportsCreateLive: false,
+        unavailableReason: "Codex 当前暂不支持从手机端远程新建空白会话，请在已有 Codex 会话中继续对话或在电脑端新建。"
+      }
+    ],
+    workspaces: [
+      { id: "", name: "不限 / 默认" },
+      { id: "ws-shellmind", name: "ShellMind" },
+      { id: "ws-weekly", name: "季度实验报告" },
+      { id: "ws-notes", name: "日常项目笔记" }
+    ]
+  };
+
+  function findCreatedSession(chatId) {
+    return state.createdDesktopSessions.find((s) => s.id === chatId) || null;
   }
 
   let state = createInitialState();
@@ -2056,6 +2301,7 @@
     if (state.activeChatId !== null) {
       elIcTopLeft.innerHTML = '<path d="M15 18l-6-6 6-6"/>';
       elBtnTopLeft.setAttribute("aria-label", "返回消息列表");
+      const createdSess = findCreatedSession(state.activeChatId);
       const titles = {
         local: "随身助理（本机独立）",
         "pc-ag": state.activeHost === "codex" ? "Codex · 自动化脚本排查" : state.activeHost === "dsh" ? "DSH · 综合协作" : "反重力 · 季度方案整理",
@@ -2063,9 +2309,9 @@
         "pc-codex": "Codex · 自动化脚本排查"
       };
       elTopPillDot.className = "dot" + (state.activeChatId === "local" ? "" : state.pcConnected ? "" : " amber");
-      elTopPillText.textContent = titles[state.activeChatId] || "对话";
+      elTopPillText.textContent = createdSess ? createdSess.title : (titles[state.activeChatId] || "对话");
       elBtnTopRight.textContent = state.activeChatId === "local" ? "离线 OCR" : "快切";
-      elChatHostStrip.classList.toggle("show", state.activeChatId === "pc-ag" || state.activeChatId === "pc-codex");
+      elChatHostStrip.classList.toggle("show", state.activeChatId === "pc-ag" || state.activeChatId === "pc-codex" || Boolean(createdSess));
     } else {
       elIcTopLeft.innerHTML = '<path d="M4 7h16M4 12h12M4 17h16"/>';
       elBtnTopLeft.setAttribute("aria-label", "功能面板");
@@ -2120,7 +2366,21 @@
 
   /* ---------------- 渲染 Tab 0：消息列表 ---------------- */
   function renderMessagesList() {
+    const dynamicSpaces = state.createdDesktopSessions.map((s) => ({
+      id: s.id,
+      kind: "pc",
+      avatarClass: "pc",
+      icon: '<rect x="3.5" y="4.5" width="17" height="11.3" rx="2"/><path d="M9 19.5h6M12 15.8v3.7"/>',
+      title: s.title,
+      tag: s.workspaceName && s.workspaceName !== "不限 / 默认" ? s.workspaceName : "新建电脑对话",
+      tagClass: "live",
+      time: s.time,
+      sub: s.lastPreview || s.replyText,
+      unread: 0
+    }));
+
     const spaces = [
+      ...dynamicSpaces,
       {
         id: "local",
         kind: "local",
@@ -2214,6 +2474,10 @@
 
     html += `
       <div class="quick-bar">
+        <button class="quick-pill" type="button" id="btnQuickNewDesktop">
+          <svg class="ic ic-xs" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+          新建电脑 AI 对话
+        </button>
         ${state.unreadOfflineReplies > 0
           ? `<button class="quick-pill highlight" type="button" id="btnQuickOfflineReplies">
               <svg class="ic ic-xs" viewBox="0 0 24 24"><path d="M6 17h12l-1.5-2.5V10a4.5 4.5 0 0 0-9 0v4.5z"/></svg>
@@ -2235,6 +2499,8 @@
     elMessagesArea.querySelectorAll("[data-open-chat]").forEach((btn) => {
       btn.addEventListener("click", () => openChat(btn.dataset.openChat));
     });
+    const btnQuickNewDesktop = $("btnQuickNewDesktop");
+    if (btnQuickNewDesktop) btnQuickNewDesktop.addEventListener("click", () => openNewDesktopSessionFlow());
     const btnMicro = $("btnMicroBgCheck");
     if (btnMicro) btnMicro.addEventListener("click", openBgDisplayModal);
     const btnQReply = $("btnQuickOfflineReplies");
@@ -2432,6 +2698,37 @@
             </div>
           </div>
         </div>`;
+    } else {
+      const createdSess = findCreatedSession(state.activeChatId);
+      if (createdSess) {
+        const metaParts = [createdSess.time, "手机新建电脑会话"];
+        if (createdSess.workspaceName && createdSess.workspaceName !== "不限 / 默认") {
+          metaParts.push("项目：" + createdSess.workspaceName);
+        }
+        metaParts.push("模型：" + createdSess.modelLabel);
+        html += `
+          <div class="msg-row user">
+            <div class="msg-bubble">${escapeHtml(createdSess.firstPrompt)}</div>
+            <div class="msg-meta"><span>${escapeHtml(metaParts.join(" · "))}</span></div>
+          </div>
+          <div class="msg-row ai">
+            <div class="msg-sender"><span>${escapeHtml(createdSess.hostShortName)}</span><span>· 电脑新会话已开启</span></div>
+            <div class="msg-bubble">
+              ${escapeHtml(createdSess.replyText)}
+              <div class="inline-card">
+                <div class="inline-card-head">
+                  <span>新会话上下文已同步</span>
+                  <span class="space-tag live">已置顶到首页</span>
+                </div>
+                <div class="inline-card-body">
+                  电脑 AI：${escapeHtml(createdSess.hostLabel)}<br>
+                  所属项目：${escapeHtml(createdSess.workspaceName)}<br>
+                  模型档位：${escapeHtml(createdSess.modelLabel)}
+                </div>
+              </div>
+            </div>
+          </div>`;
+      }
     }
 
     // 追加用户现场互动发出的气泡
@@ -3188,7 +3485,22 @@
 
   // 14. 1 步快切会话面板
   function openQuickSwitcherModal() {
+    const createdRows = state.createdDesktopSessions.map((s) => `
+      <button class="tool-row-card" type="button" data-sw="${escapeHtml(s.id)}">
+        <span class="space-tag live">${escapeHtml(s.hostShortName)}</span>
+        <span class="tool-row-info"><div class="tool-name">${escapeHtml(s.title)}</div><div class="tool-desc">${escapeHtml(s.workspaceName)} · ${escapeHtml(s.modelLabel)}</div></span>
+      </button>
+    `).join("");
+
     openModal("1 步快切会话", `
+      <button class="tool-row-card" type="button" id="btnQuickSwitchNewDesktop" style="border-color:var(--accent);background:var(--accent-soft)">
+        <span class="space-tag live">新会话</span>
+        <span class="tool-row-info">
+          <div class="tool-name" style="color:var(--accent-text)">新建电脑 AI 对话</div>
+          <div class="tool-desc">直接开启电脑端的 Antigravity、DSH 等新对话</div>
+        </span>
+      </button>
+      ${createdRows}
       <button class="tool-row-card" type="button" data-sw="local">
         <span class="space-tag live">随身</span>
         <span class="tool-row-info"><div class="tool-name">随身助理</div><div class="tool-desc">离电脑可用 · 离线识字与后台小窗</div></span>
@@ -3206,6 +3518,7 @@
         <span class="tool-row-info"><div class="tool-name">Codex · 自动化脚本排查</div><div class="tool-desc">离线正式回复与核验报告</div></span>
       </button>
     `, () => {
+      $("btnQuickSwitchNewDesktop").addEventListener("click", () => openNewDesktopSessionFlow());
       elModalBody.querySelectorAll("[data-sw]").forEach((b) => {
         b.addEventListener("click", () => {
           closeModal();
@@ -3215,9 +3528,320 @@
     });
   }
 
+  // 14B. 首页「新对话」菜单（还原 MainActivity 新建菜单：置顶「新建电脑 AI 对话」）
+  function openNewConversationMenuModal() {
+    const pcSub = state.pcConnected
+      ? "直接开启电脑端的 Antigravity、DSH 等新对话"
+      : "连接电脑后可远程新建电脑 AI 对话";
+    openModal("新对话", `
+      <button class="tool-row-card" type="button" id="menuNewDesktop" style="${state.pcConnected ? "border-color:var(--accent);background:var(--accent-soft)" : ""}">
+        <span class="tool-ic blue"><svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="11.3" rx="2"/><path d="M9 19.5h6M12 15.8v3.7"/></svg></span>
+        <span class="tool-row-info">
+          <div class="tool-name" style="${state.pcConnected ? "color:var(--accent-text)" : ""}">新建电脑 AI 对话</div>
+          <div class="tool-desc">${escapeHtml(pcSub)}</div>
+        </span>
+        <span class="space-tag ${state.pcConnected ? "live" : ""}">${state.pcConnected ? "推荐" : "需连电脑"}</span>
+      </button>
+
+      <button class="tool-row-card" type="button" id="menuNewLocal">
+        <span class="tool-ic"><svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M12 3.5C12.6 11.4 20.5 12 20.5 12s-7.9.6-8.5 8.5C11.4 12.6 3.5 12 3.5 12s7.9-.6 8.5-8.5z"/></svg></span>
+        <span class="tool-row-info">
+          <div class="tool-name">新建随身助理对话</div>
+          <div class="tool-desc">手机本地独立对话，离电脑和断网也能用</div>
+        </span>
+      </button>
+
+      <button class="tool-row-card" type="button" id="menuOpenRoom">
+        <span class="tool-ic amber"><svg class="ic ic-sm" viewBox="0 0 24 24"><circle cx="9" cy="8.5" r="3"/><path d="M3.5 19a5.5 5.5 0 0 1 11 0"/><circle cx="16.5" cy="9.5" r="2.3"/><path d="M13.5 19a4.5 4.5 0 0 1 7 0"/></svg></span>
+        <span class="tool-row-info">
+          <div class="tool-name">进入项目评审群</div>
+          <div class="tool-desc">与电脑端在线助手同群讨论与拍板</div>
+        </span>
+      </button>
+
+      <button class="tool-row-card" type="button" id="menuOpenReplies">
+        <span class="tool-ic"><svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M6 17h12l-1.5-2.5V10a4.5 4.5 0 0 0-9 0v4.5z"/><path d="M10 17a2 2 0 0 0 4 0"/></svg></span>
+        <span class="tool-row-info">
+          <div class="tool-name">离线回复</div>
+          <div class="tool-desc">查看离开聊天页后电脑发回的正式答复</div>
+        </span>
+      </button>
+    `, () => {
+      $("menuNewDesktop").addEventListener("click", () => openNewDesktopSessionFlow());
+      $("menuNewLocal").addEventListener("click", () => {
+        closeModal();
+        openChat("local");
+      });
+      $("menuOpenRoom").addEventListener("click", () => {
+        closeModal();
+        openChat("room-review");
+      });
+      $("menuOpenReplies").addEventListener("click", () => openOfflineRepliesModal());
+    });
+  }
+
+  function openNewDesktopSessionFlow(preferredHostId) {
+    if (!state.pcConnected) {
+      showToast("请先在「我的电脑」配对并连接电脑，再远程新建电脑 AI 对话");
+      openPairPcModal();
+      return;
+    }
+    openNewDesktopSessionModal(preferredHostId);
+  }
+
+  // 14C. 新建电脑 AI 对话体验弹窗（100% 还原 NewDesktopSessionDialog v4.7.6）
+  function openNewDesktopSessionModal(preferredHostId) {
+    syncSceneHighlight("new-desktop-session");
+    const defaultHost = DESKTOP_CREATE_CATALOG.hosts.find(
+      (h) => h.supportsCreateLive && h.id === preferredHostId
+    ) || DESKTOP_CREATE_CATALOG.hosts.find((h) => h.supportsCreateLive);
+
+    const form = {
+      hostId: defaultHost ? defaultHost.id : "antigravity",
+      workspaceId: "ws-shellmind",
+      modelId: "",
+      modelPickerOpen: false,
+      prompt: "",
+      customTitleOpen: false,
+      customTitle: "",
+      unavailableHint: "",
+      errorText: ""
+    };
+
+    function getHost() {
+      return DESKTOP_CREATE_CATALOG.hosts.find((h) => h.id === form.hostId) || DESKTOP_CREATE_CATALOG.hosts[0];
+    }
+
+    function getModel(host) {
+      const models = (host && host.models) || [];
+      return models.find((m) => m.id === form.modelId) || models[0] || { id: "", label: "跟随电脑默认", sub: "" };
+    }
+
+    function getWorkspace() {
+      return DESKTOP_CREATE_CATALOG.workspaces.find((w) => w.id === form.workspaceId) || DESKTOP_CREATE_CATALOG.workspaces[0];
+    }
+
+    function renderDialog() {
+      const host = getHost();
+      const model = getModel(host);
+      const hasModels = Boolean(host && host.models && host.models.length > 0);
+
+      openModal("新建电脑 AI 对话", `
+        <div class="nds-section">
+          <div class="nds-sec-label">选择电脑 AI</div>
+          <div class="nds-chip-wrap" id="ndsHostChips">
+            ${DESKTOP_CREATE_CATALOG.hosts.map((h) => {
+              const isSelected = h.supportsCreateLive && h.id === form.hostId;
+              const cls = h.supportsCreateLive ? (isSelected ? "active" : "") : "disabled";
+              return `
+                <button class="nds-chip ${cls}" type="button" data-nds-host="${h.id}" aria-pressed="${isSelected ? "true" : "false"}">
+                  <span>${escapeHtml(h.label)}</span>
+                  ${h.supportsCreateLive ? "" : '<span class="nds-chip-tag">暂不支持新建</span>'}
+                </button>`;
+            }).join("")}
+          </div>
+          ${form.unavailableHint ? `<div class="nds-hint-warn" id="ndsHostHint">${escapeHtml(form.unavailableHint)}</div>` : ""}
+        </div>
+
+        <div class="nds-section">
+          <div class="nds-sec-label">所属项目（可选）</div>
+          <div class="nds-chip-wrap" id="ndsWorkspaceChips">
+            ${DESKTOP_CREATE_CATALOG.workspaces.map((w) => `
+              <button class="nds-chip ${w.id === form.workspaceId ? "active" : ""}" type="button" data-nds-ws="${w.id}">
+                ${escapeHtml(w.name)}
+              </button>
+            `).join("")}
+          </div>
+        </div>
+
+        ${hasModels ? `
+          <div class="nds-section">
+            <div class="nds-sec-label">模型档位（可选）</div>
+            <button class="nds-model-row" type="button" id="ndsModelToggle">
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">模型：<strong>${escapeHtml(model.label)}</strong></span>
+              <span style="font-size:11.5px;color:var(--text-sub);flex-shrink:0">${form.modelPickerOpen ? "收起 ▴" : "选择 ▾"}</span>
+            </button>
+            ${form.modelPickerOpen ? `
+              <div class="nds-model-panel" id="ndsModelPanel">
+                ${host.models.map((m) => `
+                  <button class="nds-model-opt ${m.id === form.modelId ? "active" : ""}" type="button" data-nds-model="${escapeHtml(m.id)}">
+                    <span style="min-width:0">
+                      <div>${escapeHtml(m.label)}</div>
+                      <div style="font-size:11px;color:var(--text-muted);font-weight:400">${escapeHtml(m.sub)}</div>
+                    </span>
+                    ${m.id === form.modelId ? '<span style="font-size:11px">已选</span>' : ""}
+                  </button>
+                `).join("")}
+              </div>
+            ` : ""}
+          </div>
+        ` : ""}
+
+        <div class="nds-section">
+          <div class="nds-quick-fill">
+            <span class="nds-sec-label">第一句话</span>
+            <button class="nds-toggle-link" type="button" id="ndsFillSample">填入示例首句</button>
+          </div>
+          <textarea class="nds-textarea" id="ndsPromptInput" rows="3" placeholder="输入第一句话，电脑端会直接开启新对话并回复…">${escapeHtml(form.prompt)}</textarea>
+          <div class="nds-quick-fill">
+            <button class="nds-toggle-link" type="button" id="ndsTitleToggle">${form.customTitleOpen ? "收起自定义标题" : "自定义会话标题（可选）"}</button>
+            <span style="font-size:11px;color:var(--text-muted)">弱网自动防重复建窗</span>
+          </div>
+          ${form.customTitleOpen ? `
+            <input class="nds-input" type="text" id="ndsTitleInput" value="${escapeHtml(form.customTitle)}" placeholder="留空则根据第一句话自动命名">
+          ` : ""}
+        </div>
+
+        ${form.errorText ? `<div class="nds-hint-err" id="ndsErrorBox">${escapeHtml(form.errorText)}</div>` : ""}
+
+        <div class="nds-footer">
+          <button class="nds-btn-cancel" type="button" id="ndsCancelBtn">取消</button>
+          <button class="nds-btn-submit" type="button" id="ndsSubmitBtn">开始新对话</button>
+        </div>
+      `, () => {
+        const promptEl = $("ndsPromptInput");
+        const titleEl = $("ndsTitleInput");
+
+        function syncInputs() {
+          if (promptEl) form.prompt = promptEl.value;
+          if (titleEl) form.customTitle = titleEl.value;
+        }
+
+        if (promptEl) {
+          promptEl.addEventListener("input", () => {
+            form.prompt = promptEl.value;
+            if (form.errorText && form.prompt.trim()) {
+              form.errorText = "";
+              const errEl = $("ndsErrorBox");
+              if (errEl) errEl.remove();
+            }
+          });
+        }
+        if (titleEl) {
+          titleEl.addEventListener("input", () => {
+            form.customTitle = titleEl.value;
+          });
+        }
+
+        elModalBody.querySelectorAll("[data-nds-host]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            syncInputs();
+            const picked = DESKTOP_CREATE_CATALOG.hosts.find((h) => h.id === btn.dataset.ndsHost);
+            if (!picked) return;
+            form.errorText = "";
+            if (!picked.supportsCreateLive) {
+              form.unavailableHint = picked.unavailableReason;
+              renderDialog();
+              return;
+            }
+            form.unavailableHint = "";
+            if (form.hostId !== picked.id) {
+              form.hostId = picked.id;
+              form.modelId = "";
+              form.modelPickerOpen = false;
+            }
+            renderDialog();
+          });
+        });
+
+        elModalBody.querySelectorAll("[data-nds-ws]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            syncInputs();
+            form.workspaceId = btn.dataset.ndsWs;
+            renderDialog();
+          });
+        });
+
+        const modelToggle = $("ndsModelToggle");
+        if (modelToggle) {
+          modelToggle.addEventListener("click", () => {
+            syncInputs();
+            form.modelPickerOpen = !form.modelPickerOpen;
+            renderDialog();
+          });
+        }
+
+        elModalBody.querySelectorAll("[data-nds-model]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            syncInputs();
+            form.modelId = btn.dataset.ndsModel;
+            form.modelPickerOpen = false;
+            renderDialog();
+          });
+        });
+
+        $("ndsFillSample").addEventListener("click", () => {
+          syncInputs();
+          form.prompt = "帮我梳理本周进度并列出一份待确认清单，完成后回传到我手机。";
+          form.errorText = "";
+          renderDialog();
+        });
+
+        $("ndsTitleToggle").addEventListener("click", () => {
+          syncInputs();
+          form.customTitleOpen = !form.customTitleOpen;
+          renderDialog();
+          if (form.customTitleOpen && $("ndsTitleInput")) $("ndsTitleInput").focus();
+        });
+
+        $("ndsCancelBtn").addEventListener("click", closeModal);
+
+        $("ndsSubmitBtn").addEventListener("click", () => {
+          syncInputs();
+          const promptText = form.prompt.trim();
+          if (!promptText) {
+            form.errorText = "请先输入第一句话，电脑端将以此开启新对话。";
+            renderDialog();
+            if ($("ndsPromptInput")) $("ndsPromptInput").focus();
+            return;
+          }
+          const pickedHost = getHost();
+          const pickedWs = getWorkspace();
+          const pickedModel = getModel(pickedHost);
+          const customTitle = form.customTitleOpen ? form.customTitle.trim() : "";
+          const shortPrompt = promptText.length > 14 ? promptText.slice(0, 14) + "…" : promptText;
+          const displayTitle = customTitle
+            ? (pickedHost.shortName + " · " + customTitle)
+            : (pickedHost.shortName + " · " + shortPrompt);
+
+          state.createdSeq += 1;
+          const newId = "pc-new-" + state.createdSeq;
+          const wsDesc = pickedWs.id ? ("（项目：" + pickedWs.name + "）") : "";
+          const modelDesc = pickedModel.id ? ("，已选用 " + pickedModel.label) : "，沿用电脑默认模型";
+          const replyText = "已在电脑端为你开启全新 " + pickedHost.shortName + " 对话" + wsDesc + modelDesc
+            + "，正在按你的第一句话开始处理。长任务可以放心切走，结果会直接回到本会话与「离线回复」。";
+
+          state.createdDesktopSessions.unshift({
+            id: newId,
+            hostId: pickedHost.id,
+            hostShortName: pickedHost.shortName,
+            hostLabel: pickedHost.label,
+            workspaceName: pickedWs.name,
+            modelLabel: pickedModel.label,
+            title: displayTitle,
+            firstPrompt: promptText,
+            replyText: replyText,
+            lastPreview: replyText,
+            time: "刚刚"
+          });
+          state.extraChats[newId] = [];
+          state.drafts[newId] = "";
+          state.activeHost = pickedHost.id;
+
+          closeModal();
+          openChat(newId);
+          showToast("已在电脑端开启新对话并置顶到首页列表");
+        });
+      });
+    }
+
+    renderDialog();
+  }
+
   // 15. 窄屏场景切换弹窗
   function openMobileScenesModal() {
     const list = [
+      { id: "new-desktop-session", title: "手机直建电脑 AI 新会话（v4.7.6）" },
       { id: "pc-deliverables", title: "25MB 交付直看 & 顶栏安装横幅" },
       { id: "standalone-ai", title: "独立随身 AI · 离线识字与小窗跑腿" },
       { id: "offline-approval", title: "离线回复与待确认拍板" },
@@ -3262,8 +3886,14 @@
       state.unreadOfflineReplies = 0;
     } else if (chatId === "pc-ag") {
       state.activeHost = "antigravity";
+    } else {
+      const createdSess = findCreatedSession(chatId);
+      if (createdSess) {
+        state.activeHost = createdSess.hostId;
+      }
     }
     if (chatId === "local") syncSceneHighlight("standalone-ai");
+    else if (findCreatedSession(chatId)) syncSceneHighlight("new-desktop-session");
     else if (chatId === "pc-ag" || chatId === "pc-codex") syncSceneHighlight("pc-deliverables");
     else if (chatId === "room-review") syncSceneHighlight("offline-approval");
     syncHostChips();
@@ -3297,6 +3927,12 @@
       state.pcConnected = true;
       state.activeFilter = "all";
       switchTab("messages");
+    } else if (sceneId === "new-desktop-session") {
+      state.pcConnected = true;
+      state.activeFilter = "all";
+      switchTab("messages");
+      syncSceneHighlight("new-desktop-session");
+      openNewDesktopSessionModal("antigravity");
     } else if (sceneId === "pc-deliverables") {
       state.pcConnected = true;
       state.updateBannerVisible = true;
@@ -3364,10 +4000,12 @@
     elChatInput.value = "";
 
     const cid = state.activeChatId;
+    if (!state.extraChats[cid]) state.extraChats[cid] = [];
     state.extraChats[cid].push({ role: "user", text: txt, meta: "刚刚" });
 
     let replySender = "随身助理";
     let replyText = "已收到你的消息，我可以直接在本机帮你整理要点或执行离线工具。";
+    const createdSess = findCreatedSession(cid);
     if (cid === "local") {
       if (txt.includes("取件") || txt.includes("提醒")) {
         state.pocketItems.unshift({ id: "p-" + Date.now(), text: txt, sub: "刚刚 · 对话自动存入", done: false });
@@ -3375,6 +4013,11 @@
       } else if (txt.includes("不会") || txt.includes("怎么")) {
         replyText = "不用翻说明书：点底部「我的」就能配模型或一码连电脑，点「百宝箱」可以直接试离线识字和后台小窗。";
       }
+    } else if (createdSess) {
+      replySender = createdSess.hostShortName;
+      replyText = "已收到补充要求，继续在「" + createdSess.workspaceName + "」新会话里为你推进处理。";
+      createdSess.lastPreview = replyText;
+      createdSess.time = "刚刚";
     } else if (cid === "pc-ag" || cid === "pc-codex") {
       replySender = state.activeHost === "codex" ? "Codex" : state.activeHost === "dsh" ? "DSH" : "反重力";
       replyText = "已通过端到端加密通道收到指令，正在按你的要求处理并同步最新交付卡片。";
@@ -3442,7 +4085,7 @@
     } else if (state.activeChatId !== null) {
       openQuickSwitcherModal();
     } else if (state.activeTab === "messages") {
-      openChat("local");
+      openNewConversationMenuModal();
     } else if (state.activeTab === "toolbox") {
       openOcrModal();
     } else {
