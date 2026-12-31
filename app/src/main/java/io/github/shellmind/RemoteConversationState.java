@@ -360,6 +360,57 @@ final class RemoteConversationState {
         putCachedMessagesAt(targetKey, list, System.currentTimeMillis());
     }
 
+    /**
+     * 手机端新建电脑 AI 会话成功后，立即将开场白（以及若服务端同步返回的 reply）写入会话缓存，
+     * 使用 pendingSync=true 确保进入会话秒见首句，且服务端正式历史拉回时平滑替换零重影。
+     */
+    void seedCreatedDesktopSession(CreatedDesktopSession created, String initialPrompt) {
+        if (created == null || created.target == null || !created.target.ready()) return;
+        Target target = created.target;
+        String prompt = initialPrompt == null ? "" : initialPrompt.trim();
+        String seedBase = !created.requestId.isEmpty() ? created.requestId : UUID.randomUUID().toString();
+        List<Message> seeded = new ArrayList<>(2);
+        if (!prompt.isEmpty()) {
+            seeded.add(new Message(
+                    "created-u-" + seedBase,
+                    "user",
+                    "user",
+                    prompt,
+                    target.hostName(),
+                    created.requestId,
+                    created.deliveryId,
+                    Collections.emptyList(),
+                    true,
+                    null));
+        }
+        if (!created.reply.isEmpty()) {
+            seeded.add(new Message(
+                    "created-a-" + seedBase,
+                    "assistant",
+                    "final_answer",
+                    created.reply,
+                    target.hostName(),
+                    created.requestId,
+                    created.deliveryId,
+                    Collections.emptyList(),
+                    true,
+                    null));
+        }
+        if (!seeded.isEmpty()) {
+            putCachedMessages(target.key(), seeded);
+        }
+        if (!created.completed && created.reply.isEmpty()) {
+            setHostBusy(target, true);
+            if (!prompt.isEmpty()) {
+                OptimisticTurn turn = beginOptimistic(
+                        target, created.requestId, prompt, Collections.emptyList(), 0, "", false);
+                markOptimisticSent(target, turn.localId, created.requestId, created.deliveryId, false, "");
+            }
+        } else {
+            setHostBusy(target, false);
+        }
+    }
+
     void putCachedMessagesAt(String targetKey, List<Message> list, long nowMs) {
         if (targetKey == null || targetKey.isEmpty()) return;
         long ts = nowMs > 0L ? nowMs : System.currentTimeMillis();

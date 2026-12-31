@@ -23,6 +23,8 @@ import java.util.UUID;
 /** An explicitly scoped WAN conversation. Lookup routes are stored apart from conversation text. */
 final class RemoteCodexChat {
     static final String LIST = "/api/exoskeleton/mobile/sessions?hostId=codex";
+    static final String CATALOG = "/api/exoskeleton/mobile/sessions";
+    static final String CREATE = "/api/exoskeleton/mobile/sessions/create";
     static final String CHAT = "/api/exoskeleton/mobile/chat";
     static final String SESSION_MEDIA = "/api/exoskeleton/mobile/session-media";
     private static final Pattern RAW_UUID_PATTERN = Pattern.compile(
@@ -316,6 +318,323 @@ final class RemoteCodexChat {
             }
         }
         return "";
+    }
+
+    static final class ModelOption {
+        final String id, label, provider;
+
+        ModelOption(String id, String label, String provider) {
+            String cleanId = cleanText(id);
+            String cleanLabel = cleanText(label);
+            this.id = !cleanId.isEmpty() ? cleanId : cleanLabel;
+            this.label = !cleanLabel.isEmpty() ? cleanLabel : this.id;
+            this.provider = cleanText(provider);
+        }
+    }
+
+    static final class WorkspaceOption {
+        final String workspaceDir, name;
+        final boolean active;
+
+        WorkspaceOption(String workspaceDir, String name, boolean active) {
+            this.workspaceDir = cleanText(workspaceDir);
+            String cleanName = cleanText(name);
+            this.name = !cleanName.isEmpty() ? cleanName : extractWorkspaceLeafName(this.workspaceDir);
+            this.active = active;
+        }
+    }
+
+    static final class CreatableHost {
+        final String hostId, hostName, createUnavailableReason;
+        final boolean online, supportsCreateLive;
+        final List<ModelOption> models;
+
+        CreatableHost(
+                String hostId,
+                String hostName,
+                boolean online,
+                boolean supportsCreateLive,
+                String createUnavailableReason,
+                List<ModelOption> models
+        ) {
+            this.hostId = cleanText(hostId).toLowerCase(Locale.ROOT);
+            this.hostName = cleanText(hostName);
+            this.online = online;
+            this.supportsCreateLive = supportsCreateLive;
+            this.createUnavailableReason = cleanText(createUnavailableReason);
+            this.models = models == null || models.isEmpty()
+                    ? java.util.Collections.emptyList()
+                    : java.util.Collections.unmodifiableList(new ArrayList<>(models));
+        }
+
+        String displayName() {
+            if ("antigravity".equalsIgnoreCase(hostId)) return "反重力";
+            if ("codex".equalsIgnoreCase(hostId)) return "Codex";
+            if ("dsh".equalsIgnoreCase(hostId)) return "DSH";
+            return !hostName.isEmpty() ? hostName : hostId;
+        }
+    }
+
+    static final class DesktopCatalogSnapshot {
+        final List<CreatableHost> hosts;
+        final List<WorkspaceOption> workspaces;
+        final boolean legacyServer;
+
+        DesktopCatalogSnapshot(
+                List<CreatableHost> hosts,
+                List<WorkspaceOption> workspaces,
+                boolean legacyServer
+        ) {
+            this.hosts = hosts == null || hosts.isEmpty()
+                    ? java.util.Collections.emptyList()
+                    : java.util.Collections.unmodifiableList(new ArrayList<>(hosts));
+            this.workspaces = workspaces == null || workspaces.isEmpty()
+                    ? java.util.Collections.emptyList()
+                    : java.util.Collections.unmodifiableList(new ArrayList<>(workspaces));
+            this.legacyServer = legacyServer;
+        }
+
+        boolean hasAnyCreatableHost() {
+            for (CreatableHost h : hosts) {
+                if (h != null && h.supportsCreateLive) return true;
+            }
+            return false;
+        }
+    }
+
+    static final class CreatedDesktopSession {
+        final Target target;
+        final String deliveryId, requestId, reply, notice;
+        final boolean completed, idempotent, receiptSupported;
+
+        CreatedDesktopSession(
+                Target target,
+                String deliveryId,
+                String requestId,
+                String reply,
+                String notice,
+                boolean completed,
+                boolean idempotent
+        ) {
+            this(target, deliveryId, requestId, reply, notice, completed, idempotent, false);
+        }
+
+        CreatedDesktopSession(
+                Target target,
+                String deliveryId,
+                String requestId,
+                String reply,
+                String notice,
+                boolean completed,
+                boolean idempotent,
+                boolean receiptSupported
+        ) {
+            this.target = target;
+            this.deliveryId = cleanText(deliveryId);
+            this.requestId = cleanText(requestId);
+            this.reply = reply == null ? "" : reply.trim();
+            this.notice = cleanText(notice);
+            this.completed = completed;
+            this.idempotent = idempotent;
+            this.receiptSupported = receiptSupported;
+        }
+    }
+
+    private static String extractWorkspaceLeafName(String workspaceDir) {
+        String ws = cleanText(workspaceDir).replace('\\', '/');
+        while (ws.endsWith("/") && ws.length() > 1) {
+            ws = ws.substring(0, ws.length() - 1);
+        }
+        if (ws.isEmpty()) return "";
+        int idx = ws.lastIndexOf('/');
+        String leaf = idx >= 0 ? ws.substring(idx + 1) : ws;
+        return leaf.isEmpty() ? ws : leaf;
+    }
+
+    private static int creatableHostSortRank(String hostId) {
+        if ("antigravity".equalsIgnoreCase(hostId)) return 0;
+        if ("dsh".equalsIgnoreCase(hostId)) return 1;
+        if ("codex".equalsIgnoreCase(hostId)) return 2;
+        return 3;
+    }
+
+    static DesktopCatalogSnapshot parseCreateCatalog(JSONObject data) {
+        if (data == null) {
+            return new DesktopCatalogSnapshot(
+                    java.util.Collections.emptyList(),
+                    java.util.Collections.emptyList(),
+                    false);
+        }
+        List<CreatableHost> hosts = new ArrayList<>();
+        Set<String> seenHostIds = new HashSet<>();
+        boolean anyGroupHasCreateFlag = false;
+        JSONArray groups = data.optJSONArray("groups");
+        if (groups != null) {
+            for (int i = 0; i < groups.length(); i++) {
+                JSONObject g = groups.optJSONObject(i);
+                if (g == null) continue;
+                String hostId = cleanText(g.optString("hostId", g.optString("id", ""))).toLowerCase(Locale.ROOT);
+                if (hostId.isEmpty() || !seenHostIds.add(hostId)) continue;
+                if (g.has("supportsCreateLive") && !g.isNull("supportsCreateLive")) {
+                    anyGroupHasCreateFlag = true;
+                }
+                String hostName = cleanText(g.optString("hostName", g.optString("name", "")));
+                boolean online = g.optBoolean("callable", g.optBoolean("online", false));
+                boolean supportsCreateLive = g.optBoolean("supportsCreateLive", false);
+                String reason = cleanText(g.optString("createUnavailableReason", ""));
+                List<ModelOption> models = new ArrayList<>();
+                Set<String> seenModels = new HashSet<>();
+                JSONArray modelsArr = g.optJSONArray("models");
+                if (modelsArr != null) {
+                    for (int j = 0; j < modelsArr.length(); j++) {
+                        JSONObject mo = modelsArr.optJSONObject(j);
+                        if (mo == null) continue;
+                        String mid = cleanText(mo.optString("id", ""));
+                        String mlabel = cleanText(mo.optString("label", mo.optString("name", "")));
+                        String mprovider = cleanText(mo.optString("provider", ""));
+                        if (mid.isEmpty() && mlabel.isEmpty()) continue;
+                        ModelOption opt = new ModelOption(mid, mlabel, mprovider);
+                        String mkey = opt.id.toLowerCase(Locale.ROOT) + "\n" + opt.provider.toLowerCase(Locale.ROOT);
+                        if (seenModels.add(mkey)) {
+                            models.add(opt);
+                        }
+                    }
+                }
+                hosts.add(new CreatableHost(hostId, hostName, online, supportsCreateLive, reason, models));
+            }
+        }
+        boolean legacyServer = !hosts.isEmpty() && !anyGroupHasCreateFlag;
+        hosts.sort((a, b) -> Integer.compare(
+                creatableHostSortRank(a != null ? a.hostId : ""),
+                creatableHostSortRank(b != null ? b.hostId : "")));
+
+        List<WorkspaceOption> workspaces = new ArrayList<>();
+        Set<String> seenWorkspaces = new HashSet<>();
+        JSONArray wsArr = data.optJSONArray("workspaces");
+        if (wsArr != null) {
+            for (int i = 0; i < wsArr.length(); i++) {
+                JSONObject w = wsArr.optJSONObject(i);
+                if (w == null) continue;
+                String dir = cleanText(w.optString("workspaceDir",
+                        w.optString("dir", w.optString("path", ""))));
+                if (dir.isEmpty()) continue;
+                String normKey = ProjectRoomClient.normalizeWorkspaceDir(dir);
+                if (normKey.isEmpty() || !seenWorkspaces.add(normKey)) continue;
+                String name = cleanText(w.optString("name", w.optString("title", "")));
+                boolean active = w.optBoolean("active", false);
+                workspaces.add(new WorkspaceOption(dir, name, active));
+            }
+        }
+        return new DesktopCatalogSnapshot(hosts, workspaces, legacyServer);
+    }
+
+    static JSONObject buildCreateRequestBody(
+            String hostId,
+            String text,
+            String title,
+            String workspaceDir,
+            String model,
+            String provider,
+            String requestId
+    ) {
+        String cleanHostId = cleanText(hostId).toLowerCase(Locale.ROOT);
+        String cleanTextVal = text == null ? "" : text.trim();
+        if (cleanHostId.isEmpty()) {
+            throw new IllegalArgumentException("请先选择要开启的电脑 AI。");
+        }
+        if (cleanTextVal.isEmpty()) {
+            throw new IllegalArgumentException("请输入第一句话。");
+        }
+        JSONObject body = new JSONObject();
+        try {
+            body.put("hostId", cleanHostId);
+            body.put("text", cleanTextVal);
+            String cleanTitle = cleanText(title);
+            if (!cleanTitle.isEmpty()) body.put("title", cleanTitle);
+            String cleanWorkspace = cleanText(workspaceDir);
+            if (!cleanWorkspace.isEmpty()) body.put("workspaceDir", cleanWorkspace);
+            String cleanModel = cleanText(model);
+            if (!cleanModel.isEmpty()) body.put("model", cleanModel);
+            String cleanProvider = cleanText(provider);
+            if (!cleanProvider.isEmpty()) body.put("provider", cleanProvider);
+            String cleanReqId = cleanText(requestId);
+            if (!cleanReqId.isEmpty()) body.put("requestId", cleanReqId);
+        } catch (org.json.JSONException e) {
+            throw new IllegalStateException("构造新建对话请求失败。", e);
+        }
+        return body;
+    }
+
+    static CreatedDesktopSession parseCreatedDesktopSession(
+            JSONObject data,
+            String expectedHostId,
+            String expectedRequestId
+    ) {
+        if (data == null || !data.optBoolean("ok", false)) {
+            String serverErr = data != null
+                    ? cleanText(data.optString("error", data.optString("message", "")))
+                    : "";
+            throw new IllegalStateException(!serverErr.isEmpty()
+                    ? serverErr
+                    : "电脑未能确认新建对话，请稍后重试。");
+        }
+        String respHostId = cleanText(data.optString("hostId", "")).toLowerCase(Locale.ROOT);
+        String expHost = cleanText(expectedHostId).toLowerCase(Locale.ROOT);
+        if (respHostId.isEmpty() || (!expHost.isEmpty() && !respHostId.equalsIgnoreCase(expHost))) {
+            throw new IllegalStateException("电脑返回的软件类型与所选不一致，已取消打开。");
+        }
+        String sid = cleanText(data.optString("sessionId", ""));
+        if (sid.isEmpty()) {
+            sid = cleanText(data.optString("conversationId", ""));
+        }
+        if (sid.isEmpty() || sid.startsWith("ws:") || sid.startsWith("strm_") || sid.length() > 120) {
+            throw new IllegalStateException("电脑未返回有效的对话标识，请刷新后核对。");
+        }
+        String expReq = cleanText(expectedRequestId);
+        String respReq = cleanText(data.optString("requestId", ""));
+        if (!expReq.isEmpty() && !respReq.isEmpty() && !expReq.equals(respReq)) {
+            throw new IllegalStateException("电脑回包与本次请求编号不一致，已取消打开。");
+        }
+        String finalReqId = !respReq.isEmpty() ? respReq : expReq;
+        String workspaceDir = cleanText(data.optString("workspaceDir", data.optString("workspace", "")));
+        String title = cleanText(data.optString("title", data.optString("name", "")));
+        String rawReply = data.optString("reply", "");
+        String reply = rawReply == null ? "" : rawReply.trim();
+        boolean completed = data.optBoolean("completed", false);
+        boolean idempotent = data.optBoolean("idempotent", false);
+        String runState = cleanText(data.optString("runState",
+                data.optString("status", completed ? "idle" : "running")));
+        String nowIso = optTimeString(data);
+        if (nowIso.isEmpty()) {
+            nowIso = cleanText(data.optString("createdAt", ""));
+        }
+        if (nowIso.isEmpty()) {
+            nowIso = Instant.now().toString();
+        }
+        String projectName = cleanText(data.optString("projectName", data.optString("project", "")));
+        String summary = !reply.isEmpty() ? reply : "";
+        String deliveryId = cleanText(data.optString("deliveryId", ""));
+        String notice = cleanText(data.optString("notice", ""));
+        boolean receiptSupported = Boolean.TRUE.equals(data.opt("receiptSupported"));
+        Target target = new Target(respHostId, sid, workspaceDir, title, runState, nowIso, projectName, summary);
+        return new CreatedDesktopSession(target, deliveryId, finalReqId, reply, notice, completed, idempotent, receiptSupported);
+    }
+
+    static List<Target> prependTargetToBucket(List<Target> existing, Target created) {
+        List<Target> merged = new ArrayList<>();
+        if (created != null && !created.session.isEmpty()) {
+            merged.add(created);
+        }
+        if (existing != null) {
+            for (Target t : existing) {
+                if (t == null || t.session.isEmpty()) continue;
+                if (created != null && created.hostId.equals(t.hostId) && created.session.equals(t.session)) {
+                    continue;
+                }
+                merged.add(t);
+            }
+        }
+        return merged;
     }
 
     static boolean supported(String hostId) {
@@ -1472,8 +1791,8 @@ final class RemoteCodexChat {
     private final RemoteTurnStore receipts;
     // Capabilities are local to the current pane and its authenticated computer.
     private final ConcurrentHashMap<String,String> scopes=new ConcurrentHashMap<>();
-    private void markCapability(Target t,boolean supported) {
-        if(t.ready() && !"codex".equals(t.hostId))scopes.put(t.key(),supported ? receipts.scope() : "");
+    void markCapability(Target t,boolean supported) {
+        if(t != null && t.ready() && !"codex".equals(t.hostId))scopes.put(t.key(),supported ? receipts.scope() : "");
     }
     boolean known(Target t) {return "codex".equals(t.hostId) || scopes.containsKey(t.key());}
     boolean canLookup(Target t) {return "codex".equals(t.hostId) || !scopes.getOrDefault(t.key(),"").isEmpty();}
@@ -1515,15 +1834,40 @@ final class RemoteCodexChat {
                 || SESSION_MEDIA.equals(path)
                 || "history".equals(body.optString("action"))
                 || "receipt".equals(body.optString("action"));
+        int readTimeoutMs = CREATE.equals(path) ? 42000 : (idempotent ? 24000 : 0);
         ExoRemoteClient.EngineJsonResponse response = ExoRemoteClient.requestEngineJsonOverPairedE2ee(
-                app, freshHost, body == null ? "GET" : "POST", path, body, idempotent ? 24000 : 0, idempotent);
+                app, freshHost, body == null ? "GET" : "POST", path, body, readTimeoutMs, idempotent);
         if (!response.ok || !response.encrypted || response.data == null || !response.data.optBoolean("ok", false)) {
             int status = response.status;
             if ("stealth_active".equals(response.error)) throw new IllegalStateException("隐身期间不会连接电脑。");
             if (!idempotent && response.outcomeUnknown) {
+                if (CREATE.equals(path)) {
+                    throw new IllegalStateException("本次新建请求已发出但回包未能确认，未自动重发。请刷新会话列表核对。");
+                }
                 throw new IllegalStateException("本次消息已发出但回包未能确认，未自动重发。请刷新核对原会话。");
             }
             if (status == 401 || status == 403) throw new IllegalStateException("电脑未确认现有配对。请核对所选电脑。");
+            if (CREATE.equals(path)) {
+                if (status == 404) {
+                    throw new IllegalStateException("电脑端暂未升级到支持手机新建会话的版本，请先更新电脑版外骨骼。");
+                }
+                String serverErr = response.data != null
+                        ? cleanText(response.data.optString("error", response.data.optString("message", "")))
+                        : "";
+                if ((status == 400 || status == 422 || status == 503) && !serverErr.isEmpty()) {
+                    throw new IllegalStateException(serverErr);
+                }
+                if (!serverErr.isEmpty() && response.encrypted) {
+                    throw new IllegalStateException(serverErr);
+                }
+                if (status == 503) {
+                    throw new IllegalStateException("所选电脑 AI 当前暂不可用，请先在电脑端确认它已打开并在线。");
+                }
+                if (status == 400 || status == 422) {
+                    throw new IllegalStateException("电脑未能接受本次新建参数，请核对所选 AI 与输入内容。");
+                }
+                throw new IllegalStateException("暂时没收到电脑回包。请检查电脑中转与手机网络。");
+            }
             if (SESSION_MEDIA.equals(path)) {
                 if (status == 404) throw new IllegalStateException("电脑尚未支持原图回看或该媒体已过期。");
                 throw new IllegalStateException("暂时无法读取原图，请稍后重试。");
@@ -1542,6 +1886,42 @@ final class RemoteCodexChat {
             throw new IllegalStateException("回包电脑身份与当前配对不一致，已拦截。");
         }
         return response.data;
+    }
+
+    DesktopCatalogSnapshot fetchCreateCatalog() {
+        JSONObject data = call(null, CATALOG);
+        return parseCreateCatalog(data);
+    }
+
+    CreatedDesktopSession createDesktopSession(
+            String hostId,
+            String text,
+            String title,
+            String workspaceDir,
+            String model,
+            String provider,
+            String requestId
+    ) {
+        String cleanHostId = cleanText(hostId).toLowerCase(Locale.ROOT);
+        String cleanPrompt = text == null ? "" : text.trim();
+        if (cleanHostId.isEmpty()) {
+            throw new IllegalArgumentException("请先选择要开启的电脑 AI。");
+        }
+        if (cleanPrompt.isEmpty()) {
+            throw new IllegalArgumentException("请输入第一句话。");
+        }
+        String reqId = cleanText(requestId);
+        if (reqId.isEmpty()) {
+            reqId = UUID.randomUUID().toString();
+        }
+        JSONObject body = buildCreateRequestBody(
+                cleanHostId, cleanPrompt, title, workspaceDir, model, provider, reqId);
+        JSONObject data = call(body, CREATE);
+        CreatedDesktopSession created = parseCreatedDesktopSession(data, cleanHostId, reqId);
+        if (created.receiptSupported) {
+            markCapability(created.target, true);
+        }
+        return created;
     }
 
     List<Target> list(String hostId) {

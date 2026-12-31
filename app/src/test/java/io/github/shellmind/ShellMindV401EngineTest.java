@@ -313,9 +313,9 @@ public class ShellMindV401EngineTest {
 
     @Test
     public void v401UiAuditInvariantsAndZeroCrashColdStartChips() throws Exception {
-        // 1. 版本号升级至 4.7.5 (versionCode 64)
-        assertEquals("4.7.5", BuildConfig.VERSION_NAME);
-        assertEquals(64, BuildConfig.VERSION_CODE);
+        // 1. 版本号升级至 4.7.6 (versionCode 65)
+        assertEquals("4.7.6", BuildConfig.VERSION_NAME);
+        assertEquals(65, BuildConfig.VERSION_CODE);
 
         // 2. 远程通道名称默认回退
         assertEquals(RemoteWebChannelManager.DEFAULT_LABEL, MainActivity.resolveRemoteChannelLabel(null));
@@ -422,7 +422,7 @@ public class ShellMindV401EngineTest {
         assertTrue(changelog.contains("## v4.5.0") || changelog.contains("## [4.5.0]"));
         assertTrue(changelog.contains("## v4.6.0") || changelog.contains("## [4.6.0]"));
         assertTrue(changelog.contains("## v4.6.1") || changelog.contains("## [4.6.1]"));
-        assertTrue(demoHtml.contains("ShellMind v4.7.5"));
+        assertTrue(demoHtml.contains("ShellMind v4.7.6"));
         assertFalse("docs/demo/index.html must contain zero color emoji", MonoIcons.containsColorEmoji(demoHtml));
     }
 

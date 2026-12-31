@@ -1784,13 +1784,19 @@ final class RemoteConversationPane {
 
         String sid = spaceIdFor(target);
         if (recentSpaces != null) {
+            RecentSpacesStore.SpaceEntry existingEntry = recentSpaces.getSpace(sid);
+            String resolvedPreview = MobileRedesignViews.resolveDirectTargetMessagePreview(target);
+            String visitSubtitle = (!cleanText(target.summary).isEmpty()
+                    || existingEntry == null || existingEntry.subtitle.isEmpty())
+                    ? resolvedPreview
+                    : "";
             recentSpaces.recordVisit(RecentSpacesStore.SpaceEntry.builder(sid, RecentSpacesStore.SpaceKind.DIRECT_HOST)
                     .pairKey(pairKey)
                     .hostId(target.hostId)
                     .sessionId(target.session)
                     .workspaceDir(target.workspace)
                     .title(displayTitle)
-                    .subtitle(MobileRedesignViews.sanitizeDirectTargetSubtitle(target))
+                    .subtitle(visitSubtitle)
                     .busy(target.isRunning())
                     .needsAttention(target.isWaiting())
                     .lastActivityMs(target.updatedAtMs > 0L ? target.updatedAtMs : System.currentTimeMillis())
@@ -1864,11 +1870,24 @@ final class RemoteConversationPane {
         updateHeaderDot(isRunningWord, isThinkingWord);
     }
 
+    String getCurrentHostId() {
+        if (state.current != null && !state.current.hostId.isEmpty()) return state.current.hostId;
+        return cleanText(state.host);
+    }
+
+    String getCurrentWorkspaceDir() {
+        return state.current != null ? cleanText(state.current.workspace) : "";
+    }
+
     private void showHeaderMoreMenu() {
         Target cur = state.current;
         LinearLayout list = col();
         final Dialog[] dlgRef = new Dialog[1];
 
+        addMoreMenuRow(list, MonoIcons.Icon.NEW_CHAT, "新建电脑对话", "在电脑端开启新的 AI 对话", () -> {
+            if (dlgRef[0] != null) dlgRef[0].dismiss();
+            openNewDesktopSessionFromMoreMenu();
+        });
         addMoreMenuRow(list, MonoIcons.Icon.LIST, "切换会话列表", "查看并切换其他电脑会话", () -> {
             if (dlgRef[0] != null) dlgRef[0].dismiss();
             if (embeddedMode && quickSwitcherCallback != null) {
@@ -1902,6 +1921,87 @@ final class RemoteConversationPane {
         });
 
         dlgRef[0] = showThemedDialog("会话操作", null, list, null, null, "关闭", null);
+    }
+
+    private void openNewDesktopSessionFromMoreMenu() {
+        if (!active()) return;
+        ExoHostProfileStore.HostProfile freshHost = resolveFreshHost();
+        ExoHostProfileStore.HostProfile targetHost = freshHost != null ? freshHost : computer;
+        if (targetHost == null || !PairedUpdate.hasEncryptedUpdateChannel(targetHost)) {
+            Toast.makeText(app, "请先在“我的电脑”配对并连接电脑。", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String prefHost = getCurrentHostId();
+        String prefWs = getCurrentWorkspaceDir();
+        Dialog createDlg = NewDesktopSessionDialog.showAndReturn(
+                app,
+                theme,
+                targetHost,
+                prefHost,
+                prefWs,
+                this::onNewDesktopSessionCreatedInPane);
+        if (createDlg != null) {
+            openDialogs.add(createDlg);
+            createDlg.setOnDismissListener(d -> openDialogs.remove(createDlg));
+        }
+    }
+
+    private void onNewDesktopSessionCreatedInPane(CreatedDesktopSession created, String initialPrompt) {
+        if (!active() || created == null || created.target == null || !created.target.ready()) return;
+        Target target = created.target;
+        List<Target> mergedBucket = prependTargetToBucket(
+                recentSpaces != null ? recentSpaces.loadHostTargets(pairKey, target.hostId) : Collections.emptyList(),
+                target);
+        if (recentSpaces != null) {
+            recentSpaces.saveHostTargets(pairKey, target.hostId, mergedBucket);
+            long nowMs = System.currentTimeMillis();
+            String sid = spaceIdFor(target);
+            String cleanTitle = MobileRedesignViews.sanitizeDirectTargetTitle(target);
+            String initialPreview = !created.reply.isEmpty()
+                    ? compactSummaryTitle(created.reply)
+                    : compactSummaryTitle(initialPrompt);
+            if (initialPreview.isEmpty()) {
+                initialPreview = MobileRedesignViews.resolveDirectTargetMessagePreview(target);
+            }
+            recentSpaces.recordVisit(RecentSpacesStore.SpaceEntry.builder(sid, RecentSpacesStore.SpaceKind.DIRECT_HOST)
+                    .pairKey(pairKey)
+                    .hostId(target.hostId)
+                    .sessionId(target.session)
+                    .workspaceDir(target.workspace)
+                    .title(cleanTitle)
+                    .subtitle(initialPreview)
+                    .busy(!created.completed && created.reply.isEmpty())
+                    .needsAttention(target.isWaiting())
+                    .lastVisitedMs(nowMs)
+                    .lastActivityMs(Math.max(nowMs, target.updatedAtMs))
+                    .build());
+        }
+        state.seedCreatedDesktopSession(created, initialPrompt);
+        if (created.receiptSupported) {
+            client.markCapability(target, true);
+        }
+        if (!target.hostId.equals(state.host)) {
+            persistCurrentSessionSnapshot();
+            state.switchHost(target.hostId);
+            if (!embeddedMode) {
+                menu.removeAllViews();
+                menu.addView(tabs(app, theme, target.hostId, this::switchHost));
+            }
+            catalog = new ArrayList<>(mergedBucket);
+        } else {
+            catalog = new ArrayList<>(prependTargetToBucket(catalog, target));
+        }
+        select(target);
+        fetchList();
+        if (app instanceof MainActivity) {
+            ((MainActivity) app).onExternalDesktopSessionCreatedSync();
+        }
+    }
+
+    void markCreatedTargetReceiptSupported(Target target, boolean supported) {
+        if (supported && target != null && target.ready()) {
+            client.markCapability(target, true);
+        }
     }
 
     private void addMoreMenuRow(LinearLayout container, MonoIcons.Icon icon, String titleStr, String subStr, Runnable onClick) {

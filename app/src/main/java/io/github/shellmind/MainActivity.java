@@ -8533,7 +8533,11 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
                     @Override
                     public void onNewLocalChat() {
                         activeQuickSwitcherDialog = null;
-                        createAndSwitchNewSession();
+                        if (hasPairedConnectedDesktop()) {
+                            showMessagesNewMenuDialog();
+                        } else {
+                            createAndSwitchNewSession();
+                        }
                     }
 
                     @Override
@@ -12062,19 +12066,36 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         }
     }
 
+    private boolean hasPairedConnectedDesktop() {
+        ExoHostProfileStore.HostProfile host = ExoHostProfileStore.getActiveHost(this);
+        if (host == null || !host.hasAnyEndpoint() || !PairedUpdate.hasEncryptedUpdateChannel(host)) {
+            return false;
+        }
+        return desktopConnectedCached || usbConnectedCached
+                || remoteEngineOnlineCached || ExoStreamHub.isStreamConnected();
+    }
+
     private void showMessagesNewMenuDialog() {
         if (isFinishing() || isDestroyed()) return;
+        ScrollView sv = new ScrollView(this);
+        sv.setVerticalScrollBarEnabled(false);
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(16), dp(8), dp(16), dp(8));
+        sv.addView(box, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         final AlertDialog[] dlgRef = new AlertDialog[1];
-        Runnable addBtn = null;
+        boolean pcOnline = hasPairedConnectedDesktop();
+        String newDesktopSub = pcOnline
+                ? "直接开启电脑端的反重力、DSH 等新对话"
+                : "连接电脑后可远程新建桌面 AI 对话";
         String[][] actions = {
-                {"new_local", "新对话", "开启一段新的随身助理对话"},
-                {"manage_local", "管理 / 删除对话", "查看全部随身助理对话，支持重命名、清空或删除"},
+                {"new_desktop", "新建电脑 AI 对话", newDesktopSub},
+                {"new_local", "新建随身助理对话", "手机本地独立对话，离线可用"},
                 {"new_topic", "拉群一起讨论", "邀请电脑端助手一起讨论话题"},
                 {"open_all", "进入全员活跃大群", "与电脑端全部在线助手同群协作"},
+                {"manage_local", "管理 / 删除对话", "查看全部随身助理对话，支持重命名、清空或删除"},
                 {"replies", "离线回复", "查看离开后电脑发回的离线回复"}
         };
         for (String[] act : actions) {
@@ -12107,7 +12128,15 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
 
             row.setOnClickListener(v -> {
                 if (dlgRef[0] != null) dlgRef[0].dismiss();
-                if ("new_local".equals(act[0])) {
+                if ("new_desktop".equals(act[0])) {
+                    String prefHost = (activeStageMode == StageMode.REMOTE_CHAT && activeEmbeddedRemotePane != null)
+                            ? activeEmbeddedRemotePane.getCurrentHostId()
+                            : "";
+                    String prefWs = (activeStageMode == StageMode.REMOTE_CHAT && activeEmbeddedRemotePane != null)
+                            ? activeEmbeddedRemotePane.getCurrentWorkspaceDir()
+                            : "";
+                    openNewDesktopSessionFlow(prefHost, prefWs);
+                } else if ("new_local".equals(act[0])) {
                     createAndSwitchNewSession();
                 } else if ("manage_local".equals(act[0])) {
                     showSessionManagerDialog();
@@ -12123,8 +12152,90 @@ public class MainActivity extends Activity implements CommandCoordinator.UiSink 
         }
         dlgRef[0] = showThemedDialog(createThemedDialogBuilder()
                 .setTitle("新建或直达")
-                .setView(box)
+                .setView(sv)
                 .setNegativeButton("取消", null));
+    }
+
+    void openNewDesktopSessionFlow(String preferredHostId, String preferredWorkspaceDir) {
+        if (isFinishing() || isDestroyed()) return;
+        ExoHostProfileStore.HostProfile host = ExoHostProfileStore.getActiveHost(this);
+        if (host == null || !host.hasAnyEndpoint() || !PairedUpdate.hasEncryptedUpdateChannel(host)) {
+            toastLong("请先在“我的电脑”配对并连接电脑，再远程新建电脑 AI 对话。");
+            showPairConnectDialog();
+            return;
+        }
+        NewDesktopSessionDialog.show(
+                this,
+                currentTheme(),
+                host,
+                preferredHostId,
+                preferredWorkspaceDir,
+                (created, initialPrompt) -> onDesktopSessionCreated(host, created, initialPrompt));
+    }
+
+    private void onDesktopSessionCreated(
+            ExoHostProfileStore.HostProfile host,
+            RemoteCodexChat.CreatedDesktopSession created,
+            String initialPrompt
+    ) {
+        if (isFinishing() || isDestroyed() || host == null || created == null
+                || created.target == null || !created.target.ready()) {
+            return;
+        }
+        RemoteCodexChat.Target target = created.target;
+        String pk = RemoteTurnStore.pairKey(host);
+        RecentSpacesStore store = RecentSpacesStore.global(this);
+        List<RemoteCodexChat.Target> prevBucket = store.loadHostTargets(pk, target.hostId);
+        List<RemoteCodexChat.Target> nextBucket = RemoteCodexChat.prependTargetToBucket(prevBucket, target);
+        store.saveHostTargets(pk, target.hostId, nextBucket);
+
+        long nowMs = System.currentTimeMillis();
+        String sid = RecentSpacesStore.directSpaceId(pk, target.hostId, target.session);
+        String cleanTitle = MobileRedesignViews.sanitizeDirectTargetTitle(target);
+        String initialPreview = !created.reply.isEmpty()
+                ? RemoteCodexChat.compactSummaryTitle(created.reply)
+                : RemoteCodexChat.compactSummaryTitle(initialPrompt);
+        if (initialPreview.isEmpty()) {
+            initialPreview = MobileRedesignViews.resolveDirectTargetMessagePreview(target);
+        }
+        store.recordVisit(RecentSpacesStore.SpaceEntry.builder(sid, RecentSpacesStore.SpaceKind.DIRECT_HOST)
+                .pairKey(pk)
+                .hostId(target.hostId)
+                .sessionId(target.session)
+                .workspaceDir(target.workspace)
+                .title(cleanTitle)
+                .subtitle(initialPreview)
+                .busy(!created.completed && created.reply.isEmpty())
+                .needsAttention(target.isWaiting())
+                .lastVisitedMs(nowMs)
+                .lastActivityMs(Math.max(nowMs, target.updatedAtMs))
+                .build());
+
+        RemoteConversationState st = conversationStates.computeIfAbsent(pk, k -> {
+            RemoteConversationState s = new RemoteConversationState();
+            s.attachPersistence(getSharedPreferences("shellmind_remote_conv_state_v1", Context.MODE_PRIVATE));
+            return s;
+        });
+        conversationState = st;
+        st.seedCreatedDesktopSession(created, initialPrompt);
+
+        if (target.hostId.equals(activeDirectHostId)) {
+            cachedDirectTargets = nextBucket;
+        }
+        showDesktopPane(host, target.hostId, target);
+        if (activeEmbeddedRemotePane != null && created.receiptSupported) {
+            activeEmbeddedRemotePane.markCreatedTargetReceiptSupported(target, true);
+        }
+        syncUnifiedSessionsSnapshotToCoordinator();
+        refreshRedesignChromeAndPages();
+        warmupAllSpacesInBackgroundAsync(true);
+    }
+
+    void onExternalDesktopSessionCreatedSync() {
+        if (isFinishing() || isDestroyed()) return;
+        syncUnifiedSessionsSnapshotToCoordinator();
+        refreshRedesignChromeAndPages();
+        warmupAllSpacesInBackgroundAsync(true);
     }
 
     private String resolveLocalSessionIdFromEntry(RecentSpacesStore.SpaceEntry entry) {

@@ -120,6 +120,47 @@ final class MobileRedesignViews {
             "^(?:刚刚|\\d+\\s*分钟前|今天\\s*\\d{1,2}:\\d{2}|昨天|\\d+\\s*天前|\\d{2}-\\d{2}|\\d{4}-\\d{2}-\\d{2}|\\d{1,2}:\\d{2})$");
     private static final Pattern AUTO_CHAT_SLUG_PATTERN = Pattern.compile(
             "(?i)^(?:new[-_]?chat(?:[-_]?\\d+)?|chat[-_]?\\d+|session[-_]?\\d+|untitled)$");
+    private static final Pattern WINDOWS_BARE_DISK_PATH_PATTERN = Pattern.compile(
+            "^[A-Za-z]:[\\\\/][^\\s]*$");
+    private static final Pattern POSIX_BARE_DISK_PATH_PATTERN = Pattern.compile(
+            "^/(?:Users|home|var|tmp|mnt|opt)/[^\\s]*$");
+    private static final Pattern UNC_BARE_DISK_PATH_PATTERN = Pattern.compile(
+            "^\\\\\\\\[^\\s]+$");
+    private static final Pattern QUOTED_ABSOLUTE_DISK_PATH_PREFIX_PATTERN = Pattern.compile(
+            "^(?:[A-Za-z]:[\\\\/]|/(?:Users|home|var|tmp|mnt|opt)/|\\\\\\\\).+$");
+
+    /** 判定一条摘要是否只是原始绝对磁盘路径（含去除前后引号后仅为路径的情况），避免在手机消息列表副标题裸露硬盘路径。 */
+    static boolean isBareAbsoluteDiskPath(String raw) {
+        if (raw == null) return false;
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) return false;
+        boolean wasQuoted = false;
+        String candidate = trimmed;
+        while (candidate.length() >= 2) {
+            char first = candidate.charAt(0);
+            char last = candidate.charAt(candidate.length() - 1);
+            boolean pairQuote = (first == '"' && last == '"')
+                    || (first == '\'' && last == '\'')
+                    || (first == '`' && last == '`')
+                    || (first == '「' && last == '」')
+                    || (first == '<' && last == '>');
+            if (!pairQuote) break;
+            wasQuoted = true;
+            candidate = candidate.substring(1, candidate.length() - 1).trim();
+        }
+        if (candidate.isEmpty()) return false;
+        if (WINDOWS_BARE_DISK_PATH_PATTERN.matcher(candidate).matches()
+                || POSIX_BARE_DISK_PATH_PATTERN.matcher(candidate).matches()
+                || UNC_BARE_DISK_PATH_PATTERN.matcher(candidate).matches()) {
+            return true;
+        }
+        if (wasQuoted && !candidate.contains("\n") && !candidate.contains("\r")
+                && QUOTED_ABSOLUTE_DISK_PATH_PREFIX_PATTERN.matcher(candidate).matches()
+                && !candidate.matches(".*[，。！？；：?!].*")) {
+            return true;
+        }
+        return false;
+    }
 
     /** 面向 4-Tab 页面的电脑名净化：剥离 #XXXXXX 十六进制指纹，多台同名自动附加简洁序号。 */
     static String sanitizePcDisplayName(Context ctx, String rawName, String fallback) {
@@ -201,10 +242,11 @@ final class MobileRedesignViews {
         if (target == null) return "";
         String cleanTitle = sanitizeDirectTargetTitle(target);
         String rawSummary = target.summary != null ? target.summary.trim() : "";
-        if (!rawSummary.isEmpty()) {
+        if (!rawSummary.isEmpty() && !isBareAbsoluteDiskPath(rawSummary)) {
             String plain = MarkdownRenderer.toPlainSummary(rawSummary);
             plain = plain.replace('\r', ' ').replace('\n', ' ').replaceAll("\\s+", " ").trim();
             if (!plain.isEmpty()
+                    && !isBareAbsoluteDiskPath(plain)
                     && !plain.equalsIgnoreCase(cleanTitle)
                     && !DualSpeedGroupTimelineView.isSystemGeneratedCode(plain)
                     && !MACHINE_STATE_META_PREFIX.matcher(plain).find()) {
@@ -226,10 +268,10 @@ final class MobileRedesignViews {
     static String formatUnifiedCardSubtitle(RecentSpacesStore.SpaceEntry entry, String cleanTitle) {
         if (entry == null) return "";
         String rawSub = entry.subtitle != null ? entry.subtitle.trim() : "";
-        if (!rawSub.isEmpty()) {
+        if (!rawSub.isEmpty() && !isBareAbsoluteDiskPath(rawSub)) {
             String plain = MarkdownRenderer.toPlainSummary(rawSub);
             plain = plain.replace('\r', ' ').replace('\n', ' ').replaceAll("\\s+", " ").trim();
-            if (!plain.isEmpty()) {
+            if (!plain.isEmpty() && !isBareAbsoluteDiskPath(plain)) {
                 if (MACHINE_STATE_META_PREFIX.matcher(plain).find()) {
                     String stripped = stripRedundantMachineMeta(plain, cleanTitle);
                     if (!stripped.isEmpty()) {

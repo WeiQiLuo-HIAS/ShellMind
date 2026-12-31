@@ -605,8 +605,8 @@ public class ShellMindV410FoundationTest {
     // 13. 验证 BuildConfig.VERSION_NAME == "4.7.5" (versionCode 64) 与文档/Demo/远程剪贴板别名
     @Test
     public void v410VersionAndClipboardExtractorAligned() throws Exception {
-        assertEquals("4.7.5", BuildConfig.VERSION_NAME);
-        assertEquals(64, BuildConfig.VERSION_CODE);
+        assertEquals("4.7.6", BuildConfig.VERSION_NAME);
+        assertEquals(65, BuildConfig.VERSION_CODE);
         assertEquals("https://remote.example.org/desk",
                 RemoteWebChannelManager.extractUrlFromClipboardText("电脑远程链接：https://remote.example.org/desk，复制即用"));
         assertEquals("", RemoteWebChannelManager.extractUrlFromClipboardText("没有链接的普通消息"));
@@ -631,7 +631,7 @@ public class ShellMindV410FoundationTest {
         assertTrue(changelog.contains("## [4.3.0]"));
         assertTrue(changelog.contains("## [4.2.7]"));
         assertTrue(changelog.contains("## [4.1.0]"));
-        assertTrue(demoHtml.contains("ShellMind v4.7.5"));
+        assertTrue(demoHtml.contains("ShellMind v4.7.6"));
         assertFalse("Demo HTML must remain zero color emoji", MonoIcons.containsColorEmoji(demoHtml));
     }
 
